@@ -104,6 +104,7 @@ pub fn view(
             TranscriptHooks {
                 copied_key: s.shell.copied_key(),
                 media: Some((s, &gallery)),
+                cx: Some(&*cx),
                 key_prefix: "",
                 show_working_dot: true,
                 bot_bubbles: false,

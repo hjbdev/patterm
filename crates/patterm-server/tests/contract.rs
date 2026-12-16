@@ -6260,6 +6260,10 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         "template_list",
         "template_get",
         "template_publish",
+        "figure_render",
+        "figure_template_list",
+        "figure_template_get",
+        "figure_template_publish",
     ];
 
     for (identity, allowed) in [
@@ -6361,6 +6365,274 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             reply["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("not available to bots")),
+            "{tool}: {reply}"
+        );
+    }
+}
+
+/// Native figures and templates round-trip through the real MCP tools and
+/// HTTP read routes, the figures switch gates them, and legacy HTML figures
+/// remain stored and readable for Vue.
+#[tokio::test]
+async fn native_figures_templates_and_legacy_html_round_trip() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-native-figures-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    std::fs::create_dir_all(std::path::Path::new(&root).join("alpha")).expect("alpha dir");
+    let socket = server._data.path().join("mcp.sock");
+    run_sql(&server.app.db, &mcp_fixture(&root))
+        .await
+        .expect("fixture");
+    let _mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
+    server
+        .app
+        .external
+        .start(&server.app.0)
+        .await
+        .expect("external MCP");
+
+    let script = "const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\"); module.exports = { render() { return ui.col([], [ui.text(`cards ${patterm.data && patterm.data.title}`)]); } };";
+    let schema = json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": { "title": { "type": "string" } }
+    });
+    let publish = |version: u32| {
+        let script = script.to_owned();
+        let schema = schema.clone();
+        let socket = socket.clone();
+        async move {
+            mcp_request(
+                &socket,
+                &json!({
+                    "tool": "figure_template_publish",
+                    "identity": "identity-orch",
+                    "args": {
+                        "name": "cards/verdict",
+                        "description": format!("Verdict card v{version}"),
+                        "script": script,
+                        "schema": schema,
+                        "example": { "title": format!("Example {version}") }
+                    }
+                }),
+            )
+            .await
+        }
+    };
+    let first = publish(1).await;
+    assert_eq!(first["result"]["version"], 1, "{first}");
+    assert_eq!(first["result"]["unchanged"], false, "{first}");
+    let same = publish(1).await;
+    assert_eq!(same["result"]["version"], 1, "{same}");
+    assert_eq!(same["result"]["unchanged"], true, "{same}");
+    let second = publish(2).await;
+    assert_eq!(second["result"]["version"], 2, "{second}");
+    let listed = mcp_request(
+        &socket,
+        &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+    )
+    .await;
+    assert_eq!(listed["result"]["templates"][0]["name"], "cards/verdict");
+    assert_eq!(listed["result"]["templates"][0]["version"], 2);
+    assert_eq!(listed["result"]["templates"][0]["versions"], 2);
+    let fetched = mcp_request(
+        &socket,
+        &json!({ "tool": "figure_template_get", "identity": "identity-orch", "args": { "name": "cards/verdict", "version": 1 } }),
+    )
+    .await;
+    assert_eq!(fetched["result"]["version"], 1);
+    assert_eq!(fetched["result"]["example"]["title"], "Example 1");
+    assert_eq!(fetched["result"]["schema"]["required"][0], "title");
+
+    let template_figure = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": {
+                "id": "card_one",
+                "title": "Verdict",
+                "template": "cards/verdict",
+                "version": 1,
+                "data": { "title": "Green" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(template_figure["result"]["ok"], true, "{template_figure}");
+    assert_eq!(template_figure["result"]["ref"], "[patterm_figure:card_one]");
+    assert_eq!(template_figure["result"]["template"]["version"], 1);
+    let template_sha = template_figure["result"]["sha256"]
+        .as_str()
+        .expect("template sha")
+        .to_owned();
+    assert_eq!(template_sha.len(), 64);
+
+    let direct = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Direct", "script": script }
+        }),
+    )
+    .await;
+    assert_eq!(direct["result"]["ok"], true, "{direct}");
+    assert!(direct["result"]["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    let direct_sha = direct["result"]["sha256"].as_str().unwrap().to_owned();
+
+    let rejected = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Broken", "html": "<b>not native</b>" }
+        }),
+    )
+    .await;
+    assert!(
+        rejected["error"].as_str().is_some_and(|error| error.contains("figure_render"))
+            || rejected.to_string().contains("html"),
+        "legacy HTML key is rejected by figure_render: {rejected}"
+    );
+    let bad_data = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Bad", "template": "cards/verdict", "data": { "title": 7 } }
+        }),
+    )
+    .await;
+    assert!(
+        bad_data.to_string().contains("title") && bad_data.to_string().contains("not of type"),
+        "schema mismatch is refused: {bad_data}"
+    );
+
+    let execute_code = format!(
+        "return await patterm.figure_render({{ title: \"Inside\", script: {} }});",
+        serde_json::to_string(script).expect("script JSON")
+    );
+    let executed = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": execute_code }
+        }),
+    )
+    .await;
+    assert_eq!(executed["result"]["ok"], true, "{executed}");
+    let run_figures = executed["result"]["figures"]
+        .as_array()
+        .expect("execute figures");
+    assert_eq!(run_figures.len(), 1, "{executed}");
+    assert_eq!(run_figures[0]["kind"], "native");
+    let execute_sha = run_figures[0]["sha256"].as_str().expect("execute figure sha");
+    let executed_stored = server
+        .app
+        .get(format!("/api/native-figures/{execute_sha}"))
+        .header("host", HOST)
+        .await;
+    executed_stored.assert_ok();
+    assert_eq!(
+        executed_stored.json()["page"]["script"],
+        script,
+        "code-mode native figures are stored and readable"
+    );
+
+    let stored_template = server
+        .app
+        .get(format!("/api/native-figures/{template_sha}"))
+        .header("host", HOST)
+        .await;
+    stored_template.assert_ok();
+    let stored_template = stored_template.json();
+    assert_eq!(stored_template["page"]["template"], "cards/verdict");
+    assert_eq!(stored_template["page"]["data"]["title"], "Green");
+    assert_eq!(stored_template["template"]["version"], 1);
+    let stored_direct = server
+        .app
+        .get(format!("/api/native-figures/{direct_sha}"))
+        .header("host", HOST)
+        .await;
+    stored_direct.assert_ok();
+    assert_eq!(stored_direct.json()["page"]["script"], script);
+    server
+        .app
+        .get("/api/native-figures/not-a-hash")
+        .header("host", HOST)
+        .await
+        .assert_status(404);
+
+    let page = server
+        .app
+        .get("/api/native-figure-templates/page?name=cards%2Fverdict&version=1")
+        .header("host", HOST)
+        .await;
+    page.assert_ok();
+    let page = page.json();
+    assert_eq!(page["script"], script);
+    assert!(page["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    let history = server
+        .app
+        .get("/api/settings/native-figure-templates")
+        .header("host", HOST)
+        .await;
+    history.assert_ok();
+    let history = history.json();
+    assert_eq!(history["versions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(history["versions"][0]["version"], 2);
+    assert_eq!(history["versions"][0]["published_by"]["role"], "agent");
+    assert_eq!(history["versions"][0]["published_by"]["name"], "Orchestrator");
+
+    // Legacy HTML figures keep their own store and endpoint for Vue.
+    let legacy = mcp_request(
+        &socket,
+        &json!({
+            "tool": "html_render",
+            "identity": "identity-orch",
+            "args": { "title": "Legacy", "html": "<!doctype html><p>Still here</p>" }
+        }),
+    )
+    .await;
+    assert_eq!(legacy["result"]["ok"], true, "{legacy}");
+    let legacy_sha = legacy["result"]["sha256"].as_str().expect("legacy sha");
+    let legacy_stored = server
+        .app
+        .get(format!("/api/figures/{legacy_sha}"))
+        .header("host", HOST)
+        .await;
+    legacy_stored.assert_ok();
+    assert!(legacy_stored.json()["page"]["html"]
+        .as_str()
+        .is_some_and(|html| html.contains("Still here")));
+
+    // Turning figures off hides and refuses both HTML and native tools.
+    server
+        .app
+        .put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok();
+    patterm_server::figures::enabled(&server.app.db)
+        .await
+        .expect("reload figures switch");
+    for tool in ["figure_render", "html_render", "figure_template_list", "template_list"] {
+        let reply = mcp_request(
+            &socket,
+            &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),
+        )
+        .await;
+        assert!(
+            reply.to_string().contains("turned off in Patterm settings"),
             "{tool}: {reply}"
         );
     }

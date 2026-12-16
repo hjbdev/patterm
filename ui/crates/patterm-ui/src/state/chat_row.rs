@@ -625,7 +625,255 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         {
             row.is_quiet_memory = quiet_memory_output(&output);
         }
+        if status != Status::Failed && patterm_tool(target, &["figure_render", "figure.render"]) {
+            row.figure = figure_create_from_call(&call.args, &result, &state, &output);
+        }
+        if status != Status::Failed && patterm_tool(target, &["execute"]) {
+            row.execute_figures = executed_figures(&result, &state, &output);
+        }
     }
+}
+
+/// Parses a native `figure_render` call and its reply, mirroring Vue's
+/// `figurePage` / `figureTemplate` / `figureId` extraction for the wrapper
+/// shapes each harness uses.
+fn figure_create_from_call(
+    args: &Map<String, Value>,
+    result: &Value,
+    state: &Value,
+    output: &str,
+) -> Option<super::types::FigureCreate> {
+    use super::types::{FigureCreate, FigureSource};
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())?
+        .to_owned();
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| crate::figure::valid_figure_id(id))
+        .map(str::to_owned)
+        .or_else(|| {
+            find_reply_value(result, state, output, "ref", &|value| {
+                let reference = value.as_str()?;
+                let id = reference
+                    .strip_prefix("[patterm_figure:")?
+                    .strip_suffix(']')?;
+                crate::figure::valid_figure_id(id).then(|| id.to_owned())
+            })
+        })?;
+    let template = args
+        .get("template")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let script = args
+        .get("script")
+        .and_then(Value::as_str)
+        .filter(|script| !script.is_empty())
+        .map(str::to_owned);
+    if template.is_none() && script.is_none() {
+        return None;
+    }
+    let template_ref = find_reply_value(result, state, output, "template", &|value| {
+        let object = value.as_object()?;
+        let name = object.get("name")?.as_str()?;
+        let version = object
+            .get("version")?
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())?;
+        (version > 0 && !name.is_empty()).then(|| (name.to_owned(), version))
+    });
+    let source = if let Some(name) = template {
+        let version = template_ref
+            .filter(|(resolved, _)| *resolved == name)
+            .map(|(_, version)| version)
+            .or_else(|| {
+                args.get("version")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0)
+            });
+        FigureSource::Template {
+            name,
+            version,
+            data: args.get("data").cloned().unwrap_or(Value::Null),
+        }
+    } else {
+        FigureSource::Script {
+            script: script.unwrap_or_default(),
+        }
+    };
+    let sha256 = find_reply_value(result, state, output, "sha256", &|value| {
+        let hash = value.as_str()?;
+        super::figures::stored_hash(hash).then(|| hash.to_owned())
+    });
+    Some(FigureCreate {
+        id,
+        title,
+        source,
+        height: args.get("height").and_then(Value::as_i64),
+        sha256,
+    })
+}
+
+/// Figures a code-mode `execute` result listed, including the `kind: "native"`
+/// entries Rune renders natively.
+fn executed_figures(
+    result: &Value,
+    state: &Value,
+    output: &str,
+) -> Vec<super::types::FigureStoredRef> {
+    let mut candidates = vec![result.clone(), state.clone()];
+    if let Some(parsed) = parsed_output(output, state) {
+        candidates.push(parsed);
+    }
+    for value in candidates {
+        if let Some(found) = extract_execute_figures(&value, 0) {
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn extract_execute_figures(
+    value: &Value,
+    depth: usize,
+) -> Option<Vec<super::types::FigureStoredRef>> {
+    if depth > 8 || value.is_null() {
+        return None;
+    }
+    if let Value::String(text) = value {
+        if !text.contains("figures") {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        return extract_execute_figures(&parsed, depth + 1);
+    }
+    if let Value::Array(items) = value {
+        for item in items {
+            if let Some(found) = extract_execute_figures(item, depth + 1) {
+                if !found.is_empty() {
+                    return Some(found);
+                }
+            }
+        }
+        return None;
+    }
+    let object = value.as_object()?;
+    if object.get("ok").is_some_and(Value::is_boolean) {
+        let entries = object
+            .get("figures")?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        return Some(parse_execute_figure_refs(&entries));
+    }
+    for key in ["structuredContent", "content", "text", "result", "output"] {
+        if let Some(nested) = object.get(key) {
+            if let Some(found) = extract_execute_figures(nested, depth + 1) {
+                if !found.is_empty() {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_execute_figure_refs(entries: &[Value]) -> Vec<super::types::FigureStoredRef> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| crate::figure::valid_figure_id(id))
+        else {
+            continue;
+        };
+        let Some(sha256) = object
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|hash| super::figures::stored_hash(hash))
+        else {
+            continue;
+        };
+        out.push(super::types::FigureStoredRef {
+            id: id.to_owned(),
+            sha256: sha256.to_owned(),
+            native: object.get("kind").and_then(Value::as_str) == Some("native"),
+        });
+    }
+    out
+}
+
+fn find_reply_value<T>(
+    result: &Value,
+    state: &Value,
+    output: &str,
+    key: &str,
+    accept: &impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    if !result.is_null() {
+        if let Some(found) = find_in_reply(result, key, 0, accept) {
+            return Some(found);
+        }
+    }
+    if !state.is_null() {
+        if let Some(found) = find_in_reply(state, key, 0, accept) {
+            return Some(found);
+        }
+    }
+    parsed_output(output, state).and_then(|parsed| find_in_reply(&parsed, key, 0, accept))
+}
+
+/// Finds `key`'s accepted value in a tool reply, unwrapping JSON text, MCP
+/// content arrays and Codex's nested `result`/`output` wrappers.
+fn find_in_reply<T>(
+    value: &Value,
+    key: &str,
+    depth: usize,
+    accept: &impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    if depth > 8 || value.is_null() {
+        return None;
+    }
+    if let Value::String(text) = value {
+        if !text.contains(key) {
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(text).ok()?;
+        return find_in_reply(&parsed, key, depth + 1, accept);
+    }
+    if let Value::Array(items) = value {
+        for item in items {
+            if let Some(found) = find_in_reply(item, key, depth + 1, accept) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    let object = value.as_object()?;
+    if let Some(candidate) = object.get(key) {
+        if let Some(found) = accept(candidate) {
+            return Some(found);
+        }
+    }
+    for nested_key in ["structuredContent", "content", "text", "result", "output"] {
+        if let Some(nested) = object.get(nested_key) {
+            if let Some(found) = find_in_reply(nested, key, depth + 1, accept) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

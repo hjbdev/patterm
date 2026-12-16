@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
+pub mod figures;
 pub mod gallery;
 pub mod host_edit;
 pub mod launch;
@@ -4237,6 +4238,121 @@ mod verification {
         });
         settle(&mut rt);
         assert!(find_live(&rt, "sess-lead-status-sess_rune_spike-count").is_none());
+    }
+
+    #[test]
+    fn native_figures_render_in_transcript_by_token_and_send_answers() {
+        use crate::state::types::{ChatRow, FigureCreate, FigureSource};
+        use patterm_protocol::conversation::{MessageKind, Role};
+        let script = r#"
+const ui = require("@rune/ui");
+const patterm = require("patterm");
+module.exports = {
+  render() {
+    return ui.col({ key: "figure-root", pad: 8, gap: 6 }, [
+      ui.text("Native figure body", { key: "native-text", color: "text" }),
+      ui.row(
+        {
+          key: "native-pick",
+          role: "button",
+          px: 8,
+          py: 4,
+          onPress() { patterm.answer("pick", { label: "Yes", value: "yes" }); },
+        },
+        ["Pick Yes"]
+      ),
+    ]);
+  },
+};
+"#;
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.composer = TextEdit::new("keep this draft");
+        state.messages = vec![
+            ChatRow {
+                id: "fig_tool".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Render figure".into()),
+                text: String::new(),
+                figure: Some(FigureCreate {
+                    id: "fig_demo".into(),
+                    title: "Native choice".into(),
+                    source: FigureSource::Script {
+                        script: script.into(),
+                    },
+                    height: None,
+                    sha256: Some("f".repeat(64)),
+                }),
+                ..ChatRow::default()
+            },
+            ChatRow {
+                id: "fig_reply".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Text,
+                text: "Here is the choice:\n\n[patterm_figure:fig_demo]\n\nPick one.".into(),
+                ..ChatRow::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "figure-fig_demo-0").is_some(),
+            "native figure card renders at its [patterm_figure:id] token"
+        );
+        assert!(find_live(&rt, "figure-fig_demo-0:title").is_some());
+        assert!(find_live(&rt, "native-pick").is_some(), "figure script rendered");
+        assert!(
+            find_live(&rt, "conv-figures-unavailable").is_none(),
+            "native figures are not mistaken for legacy HTML figures"
+        );
+
+        click(&mut rt, "native-pick");
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        settle(&mut rt);
+        let answer = rt
+            .state
+            .messages
+            .iter()
+            .rev()
+            .find(|row| row.role == Role::User)
+            .map(|row| row.text.as_str());
+        assert_eq!(answer, Some("Answer to pick: Yes (yes)"));
+        assert_eq!(rt.state.composer.text, "keep this draft");
+
+        click(&mut rt, "figure-fig_demo-0:source-toggle");
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-fig_demo-0:source-view").is_some());
+
+        // Legacy HTML is never executed or turned into a native card.
+        rt.update(|s, _| {
+            s.messages = vec![ChatRow {
+                id: "html_tool".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Render figure".into()),
+                tool_name: Some("mcp__patterm__html_render".into()),
+                tool_target: Some("patterm: html_render".into()),
+                tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
+                text: serde_json::json!({
+                    "ok": true,
+                    "ref": "[patterm_figure:html_1]",
+                    "sha256": "a".repeat(64),
+                })
+                .to_string(),
+                ..ChatRow::default()
+            }];
+            s.figures.reset();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-html_1-0").is_none());
+        assert!(
+            find_live(&rt, "html_tool:canvas").is_none(),
+            "HTML is never drawn in Rune"
+        );
     }
 
     #[test]

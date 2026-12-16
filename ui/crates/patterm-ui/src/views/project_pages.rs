@@ -1857,6 +1857,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         TranscriptHooks {
             copied_key: s.shell.copied_key(),
             media: None,
+            cx: None,
             key_prefix: "history-",
             show_working_dot: false,
             bot_bubbles: false,

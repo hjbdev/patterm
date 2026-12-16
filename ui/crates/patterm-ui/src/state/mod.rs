@@ -7,6 +7,7 @@ pub mod context;
 pub mod conversation;
 pub mod diff;
 pub mod browser;
+pub mod figures;
 pub mod gallery;
 pub mod host_edit;
 pub mod hosts;
@@ -275,6 +276,8 @@ pub struct AppState {
     pub diff_review: diff::DiffReview,
 
     pub figure: FigureHost,
+    /// Native Rune figures in transcripts and their sandboxed VMs.
+    pub figures: figures::NativeFiguresState,
     /// Decoded project logos, bot pictures and faces, shared by content.
     pub images: rune::ImageCache,
     pub media: images::MediaStore,
@@ -450,6 +453,7 @@ impl AppState {
             diff_error: None,
             diff_review: diff::DiffReview::default(),
             figure: FigureHost::demo(),
+            figures: figures::NativeFiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -746,6 +750,7 @@ impl AppState {
             diff_error: None,
             diff_review,
             figure: FigureHost::demo(),
+            figures: figures::NativeFiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -807,6 +812,7 @@ impl AppState {
         self.poll_intent(tx);
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
+        changed |= self.figures_poll(now, tx);
         changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);
@@ -1382,6 +1388,7 @@ impl AppState {
                 self.clear_pending_closes();
                 self.palette_on_disconnect();
                 self.mcp_on_disconnect();
+                self.figures.reset();
                 self.startup = PhoneStartup::default();
                 #[cfg(target_os = "android")]
                 {
@@ -1443,6 +1450,7 @@ impl AppState {
                 self.retry_at = None;
                 self.workbench_rebind = true;
                 self.reset_mention_presets();
+                self.figures.reset();
                 self.request_workbench_sync(false);
                 self.settings_on_connected();
                 self.ensure_mention_host_data();
@@ -1477,6 +1485,7 @@ impl AppState {
                 self.close_project_action();
                 self.palette_on_disconnect();
                 self.mcp_on_disconnect();
+                self.figures.reset();
                 self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
@@ -1535,6 +1544,10 @@ impl AppState {
                 error,
             } => {
                 if self.import_notices_on_reply(&id, ok, result.as_ref()) {
+                    return;
+                }
+                if id.starts_with("figure:") {
+                    self.figures_on_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("preview:warm:") {
@@ -1940,6 +1953,7 @@ impl AppState {
         self.conversation_loading = false;
         self.conversation_error = None;
         self.conversation = ConversationUiState::default();
+        self.figures.reset();
         self.inline_figure_open = false;
         self.composer = TextEdit::new("");
         self.previews.clear();

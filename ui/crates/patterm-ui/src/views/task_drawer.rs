@@ -767,6 +767,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                 TranscriptHooks {
                     copied_key: s.shell.copied_key(),
                     media: None,
+                    cx: None,
                     key_prefix: "task-out-",
                     show_working_dot: active,
                     bot_bubbles: false,

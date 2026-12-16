@@ -167,7 +167,7 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
         let files = SessionFiles::create(config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
         let saved = saved_settings(&app.db, &plan, &launched.session_id).await?;
-        // Agents hear about html_render only while figures are on.
+        // Agents hear about figure rendering only while figures are on.
         let figures = crate::figures::enabled(&app.db).await?;
         let (context, mut instructions) = context_of(app, &plan, figures).await?;
         // The user's MCP servers, in this harness's form behind Patterm's

@@ -9,6 +9,7 @@
 pub mod history;
 pub mod usage;
 pub mod notifications;
+pub mod figures;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -94,6 +95,7 @@ pub enum SettingsSection {
     AutoSummaries,
     IdleCompaction,
     StatusLabels,
+    Figures,
     Notifications,
     History,
     Usage,
@@ -105,7 +107,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -114,6 +116,7 @@ impl SettingsSection {
         Self::AutoSummaries,
         Self::IdleCompaction,
         Self::StatusLabels,
+        Self::Figures,
         Self::Notifications,
         Self::History,
         Self::Usage,
@@ -134,6 +137,7 @@ impl SettingsSection {
             Self::AutoSummaries => "Auto-summaries",
             Self::IdleCompaction => "Idle compaction",
             Self::StatusLabels => "Status labels",
+            Self::Figures => "Figures",
             Self::Notifications => "Notifications",
             Self::History => "Conversation history",
             Self::Usage => "Usage",
@@ -153,7 +157,7 @@ impl SettingsSection {
             | Self::Bots
             | Self::AutoSummaries
             | Self::IdleCompaction
-            | Self::StatusLabels => "Agents",
+            | Self::StatusLabels | Self::Figures => "Agents",
             Self::Notifications | Self::History | Self::Usage => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
             Self::About | Self::Telemetry => "System",
@@ -170,6 +174,7 @@ impl SettingsSection {
             Self::AutoSummaries => "summaries",
             Self::IdleCompaction => "compaction",
             Self::StatusLabels => "status-labels",
+            Self::Figures => "figures",
             Self::Notifications => "notifications",
             Self::History => "history",
             Self::Usage => "usage",
@@ -207,6 +212,7 @@ impl SettingsSection {
                 "cache context compact compaction idle minutes claude codex opencode"
             }
             Self::StatusLabels => "add label status colour color waiting",
+            Self::Figures => "html charts templates native figures scripts rune",
             Self::Notifications => {
                 "alerts push toasts urgency subagent quiet routine turns sources permission bells"
             }
@@ -233,7 +239,7 @@ impl SettingsSection {
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
         matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage)
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage | Self::Figures)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -713,6 +719,9 @@ pub struct SettingsUiState {
     pub labels: Vec<StatusLabel>,
     pub label_editor: Option<LabelEditor>,
 
+    // Figures switch and native templates
+    pub figures: figures::FiguresSettingsState,
+
     // Bots
     pub bots: Vec<Bot>,
     pub remote_bots: Vec<Bot>,
@@ -805,6 +814,7 @@ impl SettingsUiState {
             terminal_font_custom: TextEdit::new(""),
             labels: Vec::new(),
             label_editor: None,
+            figures: figures::FiguresSettingsState::default(),
             bots: Vec::new(),
             remote_bots: Vec::new(),
             bot_user_name: None,
@@ -1884,6 +1894,7 @@ impl AppState {
         st.mcp_servers.clear();
         st.mcp_tests.clear();
         st.mcp_editor = None;
+        st.figures.reset();
         if matches!(st.confirm, Some(SettingsConfirm::RemoveMcp { .. })) {
             st.confirm = None;
         }
@@ -2066,6 +2077,7 @@ impl AppState {
         self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
+        self.settings_figures_read();
     }
 
     /// A new connection reads settings again.
@@ -2095,6 +2107,7 @@ impl AppState {
         self.settings.models_loaded = false;
         self.settings.models_refreshing = false;
         self.settings_notifications_reset_for_connection();
+        self.settings.figures.reset();
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         } else if self.settings_live() {
@@ -2198,7 +2211,7 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") || kind.starts_with("history_") || kind.starts_with("usage_plans")
+        } else if kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
             || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
@@ -2221,6 +2234,10 @@ impl AppState {
         }
         if kind == usage::USAGE_PLANS_ID || kind == usage::USAGE_SAVE_ID {
             self.settings_usage_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("figures") || kind.starts_with("figure_templates") {
+            self.figures_settings_on_net_reply(kind, ok, result, error);
             return;
         }
         let mut reload = false;
@@ -3909,6 +3926,7 @@ mod tests {
         }
         let pages = sections_for_host("", true);
         assert!(pages.contains(&SettingsSection::History));
+        assert!(pages.contains(&SettingsSection::Figures));
         assert!(pages.contains(&SettingsSection::McpServers));
         assert!(pages.contains(&SettingsSection::Harnesses));
         assert!(!pages.contains(&SettingsSection::RemoteAccess));
@@ -4312,7 +4330,8 @@ mod tests {
                 S::Bots,
                 S::AutoSummaries,
                 S::IdleCompaction,
-                S::StatusLabels
+                S::StatusLabels,
+                S::Figures
             ]
         );
         assert_eq!(group("Activity"), vec![S::Notifications, S::History, S::Usage]);

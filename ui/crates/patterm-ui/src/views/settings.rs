@@ -9,6 +9,7 @@
 
 mod history;
 mod usage;
+pub mod figures;
 
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
@@ -403,6 +404,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::AutoSummaries => &icons::SCROLL_TEXT,
         SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
         SettingsSection::StatusLabels => &icons::TAG,
+        SettingsSection::Figures => &icons::CHART_COLUMN,
         SettingsSection::Notifications => &icons::BELL,
         SettingsSection::History => &icons::HISTORY,
         SettingsSection::Usage => &icons::GAUGE,
@@ -619,6 +621,12 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "A status label says why an agent is waiting, such as for a review or for CI. Agents pin one on themselves while they wait, and you can pin one from an agent's menu.",
             None,
             label_sections(s, k, fit),
+        ),
+        SettingsSection::Figures => (
+            "Figures",
+            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files. Legacy HTML pages from html_render stay available in the web client.",
+            None,
+            figures::figure_sections(s, k, fit),
         ),
         SettingsSection::Bots => (
             "Bots",
@@ -4616,6 +4624,73 @@ mod verification {
                     assert!(rt.state.settings.updates.state.is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn figures_settings_show_switch_templates_and_toggle_offline() {
+        use crate::state::settings::figures::FigureTemplateRow;
+        use patterm_protocol::figures::{TemplatePublisher, TemplateVersion};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Figures);
+            s.settings.figures.enabled = Some(true);
+            s.settings.figures.templates = Some(vec![
+                FigureTemplateRow {
+                    version: TemplateVersion {
+                        name: "cards/verdict".into(),
+                        version: 2,
+                        description: "Latest card".into(),
+                        sha256: "b".repeat(64),
+                        published_by: TemplatePublisher {
+                            role: "agent".into(),
+                            name: Some("Builder".into()),
+                        },
+                        published_at: "2026-12-10T10:00:00Z".into(),
+                    },
+                    latest: true,
+                    count: 2,
+                },
+                FigureTemplateRow {
+                    version: TemplateVersion {
+                        name: "cards/verdict".into(),
+                        version: 1,
+                        description: "First card".into(),
+                        sha256: "a".repeat(64),
+                        published_by: TemplatePublisher {
+                            role: "assistant".into(),
+                            name: Some("Assistant".into()),
+                        },
+                        published_at: "2026-12-09T10:00:00Z".into(),
+                    },
+                    latest: false,
+                    count: 2,
+                },
+            ]);
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-figures-enabled", vw, vh);
+            within(&rt, "settings-section-figures-templates", vw, vh);
+            within(&rt, "settings-section-figures-agents", vw, vh);
+            let latest = find(&rt, "settings-figure-template-cards-verdict-2")
+                .expect("latest template listed");
+            let older = find(&rt, "settings-figure-template-cards-verdict-1")
+                .expect("older template listed");
+            assert!(latest.target[1] < older.target[1], "newest version first");
+            let text = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("cards/verdict"));
+            assert!(text.contains("v2") && text.contains("Latest"));
+            assert!(text.contains("Published by agent \"Builder\""));
+
+            let [x, y, w, h] = find(&rt, "settings-figures-enabled").unwrap().target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            assert_eq!(rt.state.settings.figures.enabled, Some(false));
         }
     }
 }

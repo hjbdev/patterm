@@ -13,14 +13,15 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::StreamExt as _;
 use patterm_protocol::figures::{
-    FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery,
+    FigureSettings, NativeTemplatePage, StoredFigure, StoredNativeFigure, TemplateHistory,
+    TemplatePage, TemplatePageQuery,
 };
 use tokio::io::AsyncReadExt as _;
 
 use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::figures::{self, TEMPLATE_NAME, templates};
+use crate::figures::{self, TEMPLATE_NAME, native, native_templates, templates};
 
 pub fn routes() -> ApiRouter {
     ApiRouter::new()
@@ -30,6 +31,9 @@ pub fn routes() -> ApiRouter {
         .get("/api/figures/{sha256}", stored)
         .get("/api/figure-templates/page", template_page)
         .get("/api/figure-video/{sha256}", video)
+        .get("/api/settings/native-figure-templates", native_history)
+        .get("/api/native-figures/{sha256}", native_stored)
+        .get("/api/native-figure-templates/page", native_template_page)
 }
 
 async fn settings(State(app): State<App>) -> AppResult<Json<FigureSettings>> {
@@ -81,6 +85,51 @@ async fn template_page(
                 StatusCode::NOT_FOUND,
                 format!(
                     "Template {} version {} is not saved on this host",
+                    query.name, query.version
+                ),
+            )
+        })
+}
+
+async fn native_history(State(app): State<App>) -> AppResult<Json<TemplateHistory>> {
+    Ok(Json(TemplateHistory {
+        versions: native_templates::history(&app.db).await?,
+    }))
+}
+
+async fn native_stored(
+    State(app): State<App>,
+    Path(sha256): Path<String>,
+) -> AppResult<Json<StoredNativeFigure>> {
+    native::stored(&app.db, &sha256)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                "This native figure is not saved on this host",
+            )
+        })
+}
+
+async fn native_template_page(
+    State(app): State<App>,
+    ApiQuery(query): ApiQuery<TemplatePageQuery>,
+) -> AppResult<Json<NativeTemplatePage>> {
+    if !TEMPLATE_NAME.is_match(&query.name) || query.version < 1 {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Name a saved native template and a version from 1",
+        ));
+    }
+    native_templates::page(&app.db, &query)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Native template {} version {} is not saved on this host",
                     query.name, query.version
                 ),
             )

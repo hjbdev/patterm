@@ -9,6 +9,8 @@
 //! `/figure-frame`.
 
 pub mod images;
+pub mod native;
+pub mod native_templates;
 pub mod page;
 pub mod templates;
 pub mod videos;

@@ -159,6 +159,9 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
             .map(|(_, value)| value.as_str())?;
         Some(match param {
             "project" => view.unqualify_project(value),
+            // Content hashes may be raw (with `?host=` naming the owning host)
+            // or qualified with a host prefix. Never add this host's prefix.
+            "sha256" if !value.contains(':') => value.to_owned(),
             param if is_record_segment(param) => view.unqualify_id(value),
             _ => value.to_owned(),
         })

@@ -1671,6 +1671,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         TranscriptHooks {
             copied_key: s.shell.copied_key(),
             media: None,
+            cx: None,
             key_prefix: "bot-",
             show_working_dot: false,
             bot_bubbles: false,

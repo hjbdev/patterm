@@ -12,7 +12,7 @@ use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
+    Align, Color, Cx, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
     rich, row, spacer, text,
 };
 use rune_kit::diff as kdiff;
@@ -49,6 +49,9 @@ pub struct TranscriptItem<'a> {
 pub struct TranscriptHooks<'a> {
     pub copied_key: Option<&'a str>,
     pub media: Option<(&'a AppState, &'a [MediaItem])>,
+    /// Window context for interactive surfaces embedded in replies, such as
+    /// native Rune figures. Absent in secondary/read-only transcript panes.
+    pub cx: Option<&'a Cx<AppState>>,
     pub key_prefix: &'static str,
     /// Kept for callers; Vue shows no extra "Working…" row under a streaming reply.
     pub show_working_dot: bool,
@@ -3049,44 +3052,109 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .wrap_anywhere(true)
         .render(ctx.md_style)
     };
-    // `Markdown.vue`'s `data-breakout`: top-level tables span the breakout column while the
-    // prose between them keeps to the prose column.
-    let parts = match ctx.hooks.prose_width {
-        Some(_) if !ctx.hooks.bot_bubbles => breakout_parts(&m.text),
+    let figure_parts = match (ctx.hooks.cx, ctx.hooks.media) {
+        (Some(_), Some(_)) if !ctx.hooks.bot_bubbles => {
+            crate::views::figures::split_figure_tokens(&m.text)
+        }
         _ => Vec::new(),
     };
-    let md = if parts.iter().any(|(_, wide)| *wide) {
-        let last = parts.len() - 1;
-        // One selection across the parts, as the unsplit reply is: each part gives up its own
-        // group so Cmd+A, drags and copies span the whole reply.
-        col()
-            .key(format!("{p}reply-parts-{}", m.id))
+    let md = if figure_parts
+        .iter()
+        .any(|part| matches!(part, crate::views::figures::ReplyFigurePart::Figure { .. }))
+    {
+        let cx = ctx.hooks.cx.expect("figure reply has a window context");
+        let state = ctx
+            .hooks
+            .media
+            .expect("figure reply has conversation state")
+            .0;
+        let registry = state.figure_registry();
+        let total = figure_parts.len();
+        let mut figure_index = 0usize;
+        let mut part_index = 0usize;
+        let mut column = col()
+            .key(format!("{p}reply-figures-{}", m.id))
             .w_full()
             .min_w(0.0)
-            .selection_group(true)
-            .children(parts.iter().enumerate().map(|(i, (source, wide))| {
-                // Selection tells texts apart by key, so each part names its blocks by part
-                // and line (`block_keys` ignores offsets no block starts at).
-                let keys = std::iter::once(0)
-                    .chain(source.match_indices('\n').map(|(at, _)| at + 1))
-                    .map(|at| (at, format!("p{i}-{at}")))
-                    .collect();
-                let part = markdown_keyed(source, m.streaming && i == last, keys)
-                    .selection_group(false)
-                    .key(format!("{p}reply-part-{}-{i}", m.id));
-                if !*wide {
-                    return prose(part.w_full(), ctx);
+            .gap(10.0);
+        for (index, part) in figure_parts.into_iter().enumerate() {
+            match part {
+                crate::views::figures::ReplyFigurePart::Text(source) => {
+                    if source.trim().is_empty() {
+                        continue;
+                    }
+                    let streaming = m.streaming && index + 1 == total;
+                    let keys = std::iter::once(0)
+                        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+                        .map(|at| (at, format!("f{part_index}-{at}")))
+                        .collect();
+                    let part = markdown_keyed(&source, streaming, keys)
+                        .key(format!("{p}reply-fig-text-{}-{part_index}", m.id))
+                        .w_full()
+                        .min_w(0.0);
+                    column = column.child(prose(part, ctx));
+                    part_index += 1;
                 }
-                // Each part trims its outer margins; restore `.markdown-table`'s 1.5em
-                // where the table meets prose, as the unsplit document collapses them.
-                let gap = em(21.0);
-                part.w_full()
-                    .mt(if i == 0 { 0.0 } else { gap })
-                    .mb(if i == last { 0.0 } else { gap })
-            }))
+                crate::views::figures::ReplyFigurePart::Figure { id } => {
+                    let token = format!("[patterm_figure:{id}]");
+                    let card = crate::views::figures::figure_ref(
+                        state,
+                        cx,
+                        ctx.mobile,
+                        registry.get(&id),
+                        &id,
+                        p,
+                        ctx.expanded,
+                        ctx.hooks.on_toggle_expand,
+                        figure_index,
+                        &token,
+                    );
+                    column = column.child(prose(card, ctx));
+                    figure_index += 1;
+                }
+            }
+        }
+        column
     } else {
-        let md = markdown_keyed(&m.text, m.streaming, Vec::new());
-        if ctx.hooks.bot_bubbles { md } else { prose(md, ctx) }
+        // `Markdown.vue`'s `data-breakout`: top-level tables span the breakout column while the
+        // prose between them keeps to the prose column.
+        let parts = match ctx.hooks.prose_width {
+            Some(_) if !ctx.hooks.bot_bubbles => breakout_parts(&m.text),
+            _ => Vec::new(),
+        };
+        if parts.iter().any(|(_, wide)| *wide) {
+            let last = parts.len() - 1;
+            // One selection across the parts, as the unsplit reply is: each part gives up its own
+            // group so Cmd+A, drags and copies span the whole reply.
+            col()
+                .key(format!("{p}reply-parts-{}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .selection_group(true)
+                .children(parts.iter().enumerate().map(|(i, (source, wide))| {
+                    // Selection tells texts apart by key, so each part names its blocks by part
+                    // and line (`block_keys` ignores offsets no block starts at).
+                    let keys = std::iter::once(0)
+                        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+                        .map(|at| (at, format!("p{i}-{at}")))
+                        .collect();
+                    let part = markdown_keyed(source, m.streaming && i == last, keys)
+                        .selection_group(false)
+                        .key(format!("{p}reply-part-{}-{i}", m.id));
+                    if !*wide {
+                        return prose(part.w_full(), ctx);
+                    }
+                    // Each part trims its outer margins; restore `.markdown-table`'s 1.5em
+                    // where the table meets prose, as the unsplit document collapses them.
+                    let gap = em(21.0);
+                    part.w_full()
+                        .mt(if i == 0 { 0.0 } else { gap })
+                        .mb(if i == last { 0.0 } else { gap })
+                }))
+        } else {
+            let md = markdown_keyed(&m.text, m.streaming, Vec::new());
+            if ctx.hooks.bot_bubbles { md } else { prose(md, ctx) }
+        }
     };
 
     let content = if ctx.hooks.bot_bubbles {
@@ -3458,6 +3526,7 @@ mod tests {
             TranscriptHooks {
                 copied_key: s.shell.copied_key(),
                 media: None,
+                cx: None,
                 key_prefix: "",
                 show_working_dot: true,
                 bot_bubbles: false,

@@ -110,8 +110,50 @@ pub struct TemplateVersion {
 
 /// `GET /api/settings/figure-templates`: every version, newest first within
 /// each name.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "figures.ts")]
 pub struct TemplateHistory {
     pub versions: Vec<TemplateVersion>,
+}
+
+/// A native Rune (`@rune/ui` PsychoScript) figure page: the agent's own
+/// module source, or a saved native template and the data it draws. Rune
+/// executes only this script format, never agent-authored HTML.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NativeFigurePage {
+    Script {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        title: String,
+        script: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<i64>,
+    },
+    Template {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        title: String,
+        template: String,
+        data: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<i64>,
+    },
+}
+
+/// `GET /api/native-figures/{sha256}`: a native figure stored when an agent
+/// rendered it, with the saved template version it drew, if any.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredNativeFigure {
+    pub page: NativeFigurePage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<FigureTemplateRef>,
+}
+
+/// `GET /api/native-figure-templates/page?name=&version=`: the PsychoScript
+/// module of one saved native template version.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeTemplatePage {
+    pub script: String,
+    pub sha256: String,
 }

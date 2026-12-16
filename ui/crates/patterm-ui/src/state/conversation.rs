@@ -98,6 +98,7 @@ impl AppState {
             return;
         }
         self.invalidate_attachment_picker();
+        self.figures.reset();
         // Leaving a thread keeps what streamed since the last checkpoint.
         #[cfg(target_os = "android")]
         self.checkpoint();
@@ -1801,6 +1802,29 @@ impl AppState {
                 "attachments": attachments,
             }),
         )
+    }
+
+    /// A native figure's `patterm.answer`: send the choice as an ordinary user
+    /// prompt through the same optimistic/delivery path as the composer,
+    /// without touching the draft. The caller gates controlling/ended/sending.
+    pub(super) fn send_figure_answer_prompt(&mut self, text: &str) -> bool {
+        if !self.conversation_controlling()
+            || self.conversation_ended()
+            || self.conversation.sending()
+        {
+            return false;
+        }
+        self.next_msg_seq += 1;
+        let message_id = uuid::new_v4();
+        let attachments = Value::Array(Vec::new());
+        self.messages.push(sent_row(&message_id, text, &attachments));
+        self.conversation
+            .optimistic
+            .insert(message_id.clone(), None);
+        if !self.send_prompt(&message_id, text, attachments) {
+            self.conversation.optimistic.remove(&message_id);
+        }
+        true
     }
 
     /// Send one agent write over the socket. Only a live, controlling client writes.

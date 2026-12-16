@@ -6,6 +6,7 @@ use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::tool_family::ToolFamily;
 use patterm_protocol::workbench::CloseRequestDto;
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
@@ -277,6 +278,37 @@ pub struct ChatAttachment {
     pub video: bool,
 }
 
+/// The source of a native Rune figure carried by a `figure_render` tool call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FigureSource {
+    Script { script: String },
+    Template {
+        name: String,
+        version: Option<u32>,
+        data: Value,
+    },
+}
+
+/// A native `figure_render` call in a transcript row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FigureCreate {
+    pub id: String,
+    pub title: String,
+    pub source: FigureSource,
+    pub height: Option<i64>,
+    /// The stored copy hash its reply recorded, when it was readable.
+    pub sha256: Option<String>,
+}
+
+/// A figure rendered by code-mode `execute`, addressed by its stored hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FigureStoredRef {
+    pub id: String,
+    pub sha256: String,
+    /// True for a native `figure_render` entry, false for legacy HTML.
+    pub native: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatRow {
     pub id: String,
@@ -327,6 +359,10 @@ pub struct ChatRow {
     pub notify_message: String,
     pub is_subagent: bool,
     pub is_quiet_memory: bool,
+    /// A native figure created by this `figure_render` row.
+    pub figure: Option<FigureCreate>,
+    /// Figures rendered inside a code-mode `execute` row.
+    pub execute_figures: Vec<FigureStoredRef>,
     /// Who wrote a user turn.
     pub sender: RowSender,
     pub attachments: Vec<ChatAttachment>,
@@ -370,6 +406,8 @@ impl Default for ChatRow {
             notify_message: String::new(),
             is_subagent: false,
             is_quiet_memory: false,
+            figure: None,
+            execute_figures: Vec::new(),
             sender: RowSender::User,
             attachments: Vec::new(),
         }
