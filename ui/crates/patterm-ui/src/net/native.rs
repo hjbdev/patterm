@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{
-    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
+    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, reject_unsent, ws_url_of,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -735,25 +735,6 @@ async fn run_loop(
             break;
         }
         backoff_ms = (backoff_ms * 2).min(5_000);
-    }
-}
-
-// Never carry input or commands across a socket boundary. Requests with
-// a waiting UI owner receive a definite rejection because nothing was sent.
-fn reject_unsent(cmd: NetCommand, sink: &EventSink) {
-    match cmd {
-        NetCommand::Rpc { id, .. }
-        | NetCommand::HttpGet { id, .. }
-        | NetCommand::HttpPost { id, .. }
-        | NetCommand::HttpPut { id, .. }
-        | NetCommand::HttpDelete { id, .. }
-        | NetCommand::HttpUpload { id, .. } => sink(NetEvent::RpcReply {
-            id,
-            ok: false,
-            result: None,
-            error: Some("Not sent. The connection changed.".into()),
-        }),
-        _ => {}
     }
 }
 

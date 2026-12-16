@@ -44,7 +44,7 @@ impl AppState {
         let Some(process) = self.conversation.snapshot_owner.take() else { return };
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
-        if self.conn != ConnState::Live
+        if (self.conn != ConnState::Live && !self.reconnecting())
             || !self.conversation.optimistic.is_empty()
             || self.conversation_error.is_some()
             || self.messages.is_empty()
@@ -77,8 +77,7 @@ impl AppState {
     }
 
     pub(crate) fn transcript_rows(&self) -> &[ChatRow] {
-        if self.conn == ConnState::Live
-            && self.conversation_loading
+        if ((self.conn == ConnState::Live && self.conversation_loading) || self.reconnecting())
             && self.conversation.snapshot.is_none()
             && self.messages.is_empty()
             && let Some(s) = self.active_session()
@@ -319,8 +318,16 @@ enum RestartWake {
     Requested,
 }
 
+/// Presentation only. Never put an unavailable agent back in the live session list.
+pub(crate) struct MissingPeer {
+    pub host: String,
+    pub host_id: String,
+    pub title: String,
+}
+
 #[derive(Default)]
 pub struct ConversationUiState {
+    pub(crate) missing_peer: Option<MissingPeer>,
     pub(crate) older: OlderRows,
     pub snapshot: Option<Snapshot>,
     pub(super) snapshot_owner: Option<String>,
@@ -2105,7 +2112,9 @@ impl AppState {
 
     /// This client may write to the agent (Vue `controlling`).
     pub fn conversation_controlling(&self) -> bool {
-        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.conversation.observing
+        self.can_mutate()
+            && self.conversation.missing_peer.is_none()
+            && !self.conversation.observing
     }
 
     /// Take control of the agent from another client.
@@ -2474,7 +2483,7 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.passive_library() {
+        if self.workbench_retrying() || self.passive_library() {
             return;
         }
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {

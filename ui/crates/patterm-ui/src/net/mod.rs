@@ -7,6 +7,7 @@ pub mod web;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -120,6 +121,25 @@ pub enum UploadFile {
     Web(rune::WebFile),
 }
 
+// Never carry input or commands across a socket boundary. Requests with
+// a waiting UI owner receive a definite rejection because nothing was sent.
+fn reject_unsent(cmd: NetCommand, sink: &EventSink) {
+    match cmd {
+        NetCommand::Rpc { id, .. }
+        | NetCommand::HttpGet { id, .. }
+        | NetCommand::HttpPost { id, .. }
+        | NetCommand::HttpPut { id, .. }
+        | NetCommand::HttpDelete { id, .. }
+        | NetCommand::HttpUpload { id, .. } => sink(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some("Not sent. The connection changed.".into()),
+        }),
+        _ => {}
+    }
+}
+
 fn reject_pending(pending: &mut HashMap<u64, String>, sink: &EventSink) {
     for (_, id) in pending.drain() {
         sink(NetEvent::RpcReply {
@@ -133,6 +153,8 @@ fn reject_pending(pending: &mut HashMap<u64, String>, sink: &EventSink) {
 
 #[derive(Clone)]
 pub struct NetClient {
+    blocked: Arc<AtomicBool>,
+    sink: EventSink,
     server_url: String,
     #[cfg(not(target_arch = "wasm32"))]
     inner: native::NativeNet,
@@ -144,13 +166,13 @@ impl NetClient {
     pub fn connect(server_url: String, sink: EventSink) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let inner = native::NativeNet::start(server_url.clone(), sink);
-            Self { server_url, inner }
+            let inner = native::NativeNet::start(server_url.clone(), sink.clone());
+            Self { server_url, inner, sink, blocked: Arc::default() }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let inner = web::WebNet::start(server_url.clone(), sink);
-            Self { server_url, inner }
+            let inner = web::WebNet::start(server_url.clone(), sink.clone());
+            Self { server_url, inner, sink, blocked: Arc::default() }
         }
     }
 
@@ -158,7 +180,21 @@ impl NetClient {
         &self.server_url
     }
 
+    pub fn block_writes(&self, blocked: bool) {
+        self.blocked.store(blocked, Ordering::Release);
+    }
+
     pub fn send(&self, cmd: NetCommand) {
+        // An offline workspace remains interactive. Refuse writes even if the
+        // transport has already opened a new socket ahead of the UI.
+        if self.blocked.load(Ordering::Acquire) {
+            match &cmd {
+                NetCommand::Reconnect | NetCommand::SignIn { .. } | NetCommand::HttpGet { .. } => {}
+                #[cfg(target_os = "android")]
+                NetCommand::SavePreview(..) | NetCommand::Cache { .. } => {}
+                _ => return reject_unsent(cmd, &self.sink),
+            }
+        }
         self.inner.send(cmd);
     }
 }

@@ -29,8 +29,6 @@ pub(super) fn connection_status(s: &AppState) -> El {
     let offline = s.conn == crate::state::ConnState::Disconnected;
     let status = if s.workbench_retrying() {
         "Workspace unavailable · Retrying…"
-    } else if s.startup.ready {
-        "Reconnecting… · Read only"
     } else if offline {
         "Offline · Retrying…"
     } else if s.startup.projects.is_empty() {
@@ -268,7 +266,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         && s.mobile_screen == MobileScreen::Detail
         && s.shell.mobile_section == MobileSection::Threads
         && matches!(s.tab, Tab::Conversation | Tab::Terminal | Tab::NewConversation)
-        && cx.keyboard_inset() <= safe[2] && !s.reconnecting() && !overlay_open(s)
+        && cx.keyboard_inset() <= safe[2] && !overlay_open(s)
         && !s.conversation.drawer.open && s.conversation.task_open.is_none()
         && !s.terminal_grid.ui.search.open && layer.is_empty()
         && s.active_mention_query().is_none() && s.active_slash_query().is_none();

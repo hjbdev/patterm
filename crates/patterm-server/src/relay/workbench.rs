@@ -66,11 +66,15 @@ pub async fn refresh(app: &App, host_id: &str) {
         match read(app, host_id).await {
             Ok(read) => changed |= read,
             Err(error) => {
-                tracing::debug!(
-                    host = host_id,
-                    ?error,
-                    "a paired host's workbench could not be read"
-                );
+                // Never log a remote error body or any workspace contents.
+                let cause = match error {
+                    crate::pairing::PeerError::Timeout => "timeout",
+                    crate::pairing::PeerError::Busy => "busy",
+                    crate::pairing::PeerError::Closed => "closed",
+                    crate::pairing::PeerError::NotConnected => "offline",
+                    crate::pairing::PeerError::Remote { .. } => "refused",
+                };
+                tracing::warn!(host = host_id, cause, "paired workbench refresh failed");
             }
         }
         let state = peers.relay();
@@ -115,13 +119,9 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
     let workbench = workbench?;
     let mut changed = match apply(peers, host_id, generation, &workbench) {
         Applied::Resync => {
-            {
-                let state = peers.relay();
-                let mut inner = state.lock();
-                if inner.current(host_id, generation) {
-                    inner.workbenches.hosts.remove(host_id);
-                }
-            }
+            // Keep the last complete projection while asking for a fresh base.
+            // Another local invalidation can merge it during the round trip. A
+            // real disconnect still calls forget, and apply fences late replies.
             let full = peers
                 .request_via(
                     host_id,

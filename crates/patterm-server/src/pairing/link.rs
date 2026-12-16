@@ -265,11 +265,16 @@ impl Peers {
 
         let mut closed = link.closed.subscribe();
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        // After a scheduler stall, a burst of overdue ticks could send a
+        // ping and immediately close the link before the pong had a chance.
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut alive = true;
+        let mut timed_out = false;
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
                     if !alive {
+                        timed_out = true;
                         link.terminate();
                         break;
                     }
@@ -327,6 +332,10 @@ impl Peers {
                     }
                 },
             }
+        }
+        if self.is_current(&link) && !self.stopping() {
+            tracing::warn!(host = %link.host_id, generation = link.generation,
+                code = ?end.code, timed_out, "paired transport closed");
         }
         let _ = transport.stop.send(true);
         self.uninstall(app, &link).await;

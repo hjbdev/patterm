@@ -133,6 +133,7 @@ fn composer_card(
     let state = conversation_cards::effective_status(s);
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
+    let offline = s.reconnecting() || s.workbench_retrying() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
     // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
     let busy = !ended
@@ -194,7 +195,7 @@ fn composer_card(
         // `max-h-44`.
         .max_height(176.0)
         // A stopped agent that can resume still takes `/restart` and `/resume`.
-        .read_only((ended && !restartable) || !controlling)
+        .read_only((ended && !restartable) || (!controlling && !offline))
         // `ComposerMention`: each chip drawn the way the sent message shows it.
         .pill_style(move |token| {
             pills.get(token).copied().unwrap_or_else(|| {
@@ -385,7 +386,7 @@ fn composer_card(
         });
     }
 
-    if !controlling && !s.reconnecting() && (!ended || s.active_session().is_some()) {
+    if !controlling && !offline && (!ended || s.active_session().is_some()) {
         toolbar = toolbar.child(
             row()
                 .key("conv-take-control")

@@ -353,7 +353,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     };
     let retry_unmaterialised =
         plan.harness == "codex" && matches!(plan.session_role.as_str(), "assistant" | "bot");
-    let info = match harnesses.start(supervisor, start.clone()).await {
+    let info = match harnesses.wake(supervisor, start.clone()).await {
         Ok(info) => info,
         Err(crate::hosts::HostError::StartRefused { reason, .. })
             if retry_unmaterialised && reason == REFUSED_UNMATERIALISED_CODEX_THREAD =>
