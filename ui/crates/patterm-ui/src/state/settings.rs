@@ -439,9 +439,20 @@ pub enum McpKind {
     Http,
 }
 
-/// The Add MCP server dialog.
+#[derive(Clone, Debug)]
+struct PendingMcpEdit {
+    token: String,
+    name: String,
+    target: String,
+    kind: McpKind,
+    delivery: McpDelivery,
+}
+
+/// The MCP server editor holds only the redacted original.
 #[derive(Clone, Debug)]
 pub struct McpEditor {
+    pub original: Option<McpServerView>,
+    pending: Option<PendingMcpEdit>,
     pub name: TextEdit,
     pub kind: McpKind,
     /// The command line (stdio) or URL (HTTP).
@@ -1470,6 +1481,70 @@ fn redact_mcp(mut server: McpServerView) -> McpServerView {
     server
 }
 
+fn edited_transport(kind: McpKind, target: &str) -> McpTransport {
+    match kind {
+        McpKind::Http => McpTransport::Http {
+            url: target.to_owned(),
+            headers: BTreeMap::new(),
+            auth: McpAuth::Oauth,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+        },
+        McpKind::Stdio => {
+            let mut parts = target.split_whitespace();
+            McpTransport::Stdio {
+                command: parts.next().unwrap_or_default().into(),
+                args: parts.map(str::to_owned).collect(),
+                env: BTreeMap::new(),
+            }
+        }
+    }
+}
+
+fn mcp_target(transport: &McpTransport) -> (McpKind, String) {
+    match transport {
+        McpTransport::Http { url, .. } => (McpKind::Http, url.clone()),
+        McpTransport::Stdio { command, args, .. } => (
+            McpKind::Stdio,
+            std::iter::once(command.as_str()).chain(args.iter().map(String::as_str))
+                .collect::<Vec<_>>().join(" "),
+        ),
+    }
+}
+
+// Read secrets only for the save itself. Never send them to a changed destination.
+fn edited_mcp(ed: &McpEditor, server: McpServerView) -> Result<SaveMcpServer, &'static str> {
+    let original = ed.original.as_ref().ok_or("No server selected.")?;
+    if redact_mcp(server.clone()) != *original {
+        return Err("The server changed elsewhere. Reload it before editing.");
+    }
+    let enabled = server.enabled;
+    let mut save = toggled_save(server, enabled);
+    save.name = ed.name.text.trim().to_owned();
+    save.delivery = ed.delivery;
+    let (kind, target) = mcp_target(&original.transport);
+    if kind != ed.kind || target != ed.target.text {
+        let protected = match &save.transport {
+            SaveMcpTransport::Stdio { env, .. } => !env.is_empty(),
+            SaveMcpTransport::Http { headers, oauth_client_secret, oauth_client_id, oauth_scopes, .. } =>
+                !headers.is_empty() || oauth_client_secret.is_some() || oauth_client_id.is_some()
+                    || oauth_scopes.is_some() || original.sign_in.as_ref().is_some_and(|s| s.signed_in),
+        };
+        if protected {
+            return Err("Change this destination in the browser to review its credentials first.");
+        }
+        let mut next = save_transport(&edited_transport(ed.kind, ed.target.text.trim()));
+        if let (SaveMcpTransport::Http { auth, .. }, SaveMcpTransport::Http { auth: next_auth, .. }) =
+            (&save.transport, &mut next)
+        {
+            *next_auth = *auth;
+        }
+        save.transport = next;
+    }
+    Ok(save)
+}
+
 /// A freshly read server saved back with only `enabled` changed.
 fn toggled_save(server: McpServerView, enabled: bool) -> SaveMcpServer {
     SaveMcpServer {
@@ -1537,6 +1612,12 @@ impl AppState {
         });
     }
 
+    pub(super) fn mcp_on_disconnect(&mut self) {
+        self.settings.host.refence();
+        self.settings_drop_host_data();
+        self.settings.loaded = false;
+    }
+
     fn settings_read_mcp(&self) {
         self.settings_send(mcp_read_command(&self.settings.host));
     }
@@ -1568,8 +1649,12 @@ impl AppState {
             return;
         }
         self.settings_drop_host_data();
+        if let Some(hosts) = &self.settings.hosts {
+            self.settings.host.observe(&hosts.peers);
+        }
         let remote = self.settings.host.selected().is_some();
         if remote {
+            self.settings.mobile_list_open = false;
             self.settings.search = TextEdit::new("");
             if !self.settings.section.follows_host() {
                 self.settings.section = SettingsSection::McpServers;
@@ -1577,6 +1662,19 @@ impl AppState {
             self.ensure_hosts_loaded();
         }
         self.settings_read_mcp();
+    }
+
+    fn settings_observe_peer(&mut self, peers: &[PeerHost]) {
+        let Some(name) = self.settings.host.selected() else { return };
+        let connected = peers.iter().any(|p| p.name == name && p.link.state == PeerLinkState::Connected);
+        let changed = self.host_connected(HostList::Connected, name) != connected;
+        if self.settings.host.observe(peers) || changed {
+            self.settings.host.refence();
+            self.settings_drop_host_data();
+            if connected && self.tab == Tab::Settings {
+                self.settings_read_mcp();
+            }
+        }
     }
 
     /// Forget what the chosen host's pages hold, MCP secrets included, and close their dialogs.
@@ -1595,6 +1693,7 @@ impl AppState {
     /// paired host's MCP servers; the next visit reads this host's settings again.
     pub(crate) fn settings_on_leave(&mut self) {
         self.host_edit_cancel_unlink();
+        self.settings_close_mcp_editor();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1698,6 +1797,7 @@ impl AppState {
         // Nothing sent before the drop may land. A paired host's page also forgets its servers
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
         self.settings.host.refence();
+        self.settings_close_mcp_editor();
         self.host_edit_on_connected();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
@@ -1830,6 +1930,16 @@ impl AppState {
             }
             kind
         };
+        if let Some(token) = kind.strip_prefix("mcp_edit:") {
+            let pending = self.settings.mcp_editor.as_ref().and_then(|ed| ed.pending.as_ref());
+            if !pending.is_some_and(|p| p.token == token) {
+                return;
+            }
+            let list = result.filter(|_| ok)
+                .and_then(|v| serde_json::from_value::<McpServerList>(v).ok());
+            self.settings_finish_mcp_edit(list);
+            return;
+        }
         if let Some(rest) = kind.strip_prefix("mcp_toggle:") {
             let (flag, server) = rest.split_once(':').unwrap_or(("", rest));
             if !ok {
@@ -1977,6 +2087,8 @@ impl AppState {
             "mcp" => {
                 if let Ok(list) = serde_json::from_value::<McpServerList>(val) {
                     st.mcp_servers = list.servers.into_iter().map(redact_mcp).collect();
+                } else {
+                    st.error = Some("Could not read the MCP server list.".into());
                 }
             }
             "mcp_save" => {
@@ -1992,7 +2104,8 @@ impl AppState {
             }
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
-                    st.hosts = Some(h);
+                    self.settings_observe_peer(&h.peers);
+                    self.settings.hosts = Some(h);
                     hosts_changed = true;
                 }
             }
@@ -3100,12 +3213,63 @@ impl AppState {
 
     pub fn settings_add_mcp(&mut self) {
         self.settings.mcp_editor = Some(McpEditor {
+            original: None,
+            pending: None,
             name: TextEdit::new(""),
             kind: McpKind::Http,
             target: TextEdit::new(""),
             delivery: McpDelivery::Codemode,
             error: None,
             pin: self.settings.host.pin(),
+        });
+    }
+
+    pub fn settings_edit_mcp(&mut self, id: &str) {
+        let Some(server) = self.settings.mcp_servers.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let (kind, target) = mcp_target(&server.transport);
+        self.settings.mcp_editor = Some(McpEditor {
+            original: Some(redact_mcp(server.clone())),
+            pending: None,
+            name: TextEdit::new(&server.name),
+            kind,
+            target: TextEdit::new(&target),
+            delivery: server.delivery,
+            error: None,
+            pin: self.settings.host.pin(),
+        });
+    }
+
+    fn settings_finish_mcp_edit(&mut self, list: Option<McpServerList>) {
+        let Some(ed) = self.settings.mcp_editor.as_mut() else { return };
+        let Some(pending) = ed.pending.take() else { return };
+        if pending.name != ed.name.text.trim() || pending.target != ed.target.text.trim()
+            || pending.kind != ed.kind || pending.delivery != ed.delivery
+        {
+            ed.error = Some("The form changed while saving. Review your edits and save again.".into());
+            return;
+        }
+        let Some(original) = &ed.original else { return };
+        let Some(server) = list.and_then(|l| l.servers.into_iter().find(|s| s.id == original.id))
+        else {
+            ed.error = Some("Could not reload this server. Nothing was changed.".into());
+            return;
+        };
+        let save = match edited_mcp(ed, server) {
+            Ok(save) => save,
+            Err(error) => {
+                ed.error = Some(error.into());
+                return;
+            }
+        };
+        let pin = ed.pin.clone();
+        self.settings_close_mcp_editor();
+        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else { return };
+        self.settings_send(NetCommand::HttpPost {
+            id: self.settings.host.fence("settings:mcp_save"),
+            path,
+            body: serde_json::to_value(save).ok(),
         });
     }
 
@@ -3130,52 +3294,47 @@ impl AppState {
             ed.error = Some("Use letters, numbers, - and _ in the name.".into());
             return;
         }
-        let (transport, view) = match ed.kind {
-            McpKind::Http => {
-                if !(target.starts_with("https://") || target.starts_with("http://")) {
-                    ed.error = Some("Enter the server's http(s) URL.".into());
-                    return;
+        if target.is_empty() || (ed.kind == McpKind::Http
+            && !(target.starts_with("https://") || target.starts_with("http://")))
+        {
+            ed.error = Some("Enter a command or a valid HTTP(S) URL.".into());
+            return;
+        }
+        if ed.pending.is_some() {
+            return;
+        }
+        if let Some(original) = &ed.original {
+            if !matches!(self.conn, ConnState::Demo | ConnState::Live) {
+                ed.error = Some("Reconnect before editing this server.".into());
+                return;
+            }
+            if self.conn == ConnState::Demo && ed.pin.host.is_none() {
+                if let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == original.id) {
+                    server.name = name;
+                    server.delivery = ed.delivery;
+                    server.transport = edited_transport(ed.kind, &target);
                 }
-                (
-                    SaveMcpTransport::Http {
-                        url: target.clone(),
-                        headers: BTreeMap::new(),
-                        auth: McpAuth::Oauth,
-                        oauth_client_id: None,
-                        oauth_client_secret: None,
-                        oauth_scopes: None,
-                    },
-                    McpTransport::Http {
-                        url: target,
-                        headers: BTreeMap::new(),
-                        auth: McpAuth::Oauth,
-                        oauth_client_id: None,
-                        oauth_client_secret: None,
-                        oauth_scopes: None,
-                    },
-                )
+                self.settings_close_mcp_editor();
+                return;
             }
-            McpKind::Stdio => {
-                let mut parts = target.split_whitespace().map(str::to_owned);
-                let Some(command) = parts.next() else {
-                    ed.error = Some("Enter the command that starts the server.".into());
-                    return;
-                };
-                let args: Vec<String> = parts.collect();
-                (
-                    SaveMcpTransport::Stdio {
-                        command: command.clone(),
-                        args: args.clone(),
-                        env: BTreeMap::new(),
-                    },
-                    McpTransport::Stdio {
-                        command,
-                        args,
-                        env: BTreeMap::new(),
-                    },
-                )
-            }
-        };
+            let token = uuid::new_v4().to_string();
+            ed.pending = Some(PendingMcpEdit {
+                token: token.clone(), name, target, kind: ed.kind, delivery: ed.delivery,
+            });
+            ed.error = None;
+            let pin = ed.pin.clone();
+            let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
+                self.settings_close_mcp_editor();
+                return;
+            };
+            self.settings_send(NetCommand::HttpGet {
+                id: self.settings.host.fence(&format!("settings:mcp_edit:{token}")),
+                path,
+            });
+            return;
+        }
+        let view = edited_transport(ed.kind, &target);
+        let transport = save_transport(&view);
         let delivery = ed.delivery;
         let pin = ed.pin.clone();
         let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
@@ -3504,6 +3663,42 @@ mod tests {
         s.settings.mcp_servers = vec![server("local_srv")];
         s.settings_toggle_mcp("local_srv");
         assert!(!s.settings.mcp_servers[0].enabled);
+    }
+
+    #[test]
+    fn editing_a_paired_server_keeps_credentials_at_their_original_destination() {
+        let mut s = AppState::demo();
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        let mut server = test_server("remote");
+        server.enabled = false;
+        server.transport = McpTransport::Stdio {
+            command: "example".into(),
+            args: vec!["two words".into()],
+            env: BTreeMap::from([("KEY".into(), "synthetic".into())]),
+        };
+        s.settings.mcp_servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("remote");
+        let ed = s.settings.mcp_editor.as_mut().unwrap();
+        assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        ed.name = TextEdit::new("renamed");
+        ed.delivery = McpDelivery::Direct;
+        let save = edited_mcp(ed, server.clone()).unwrap();
+        assert_eq!(save.id.as_deref(), Some("remote"));
+        assert_eq!(save.name, "renamed");
+        assert!(!save.enabled);
+        assert_eq!(save.delivery, McpDelivery::Direct);
+        assert_eq!(save.transport, save_transport(&server.transport));
+        ed.target = TextEdit::new("different");
+        assert!(edited_mcp(ed, server.clone()).is_err());
+        server.updated_at = "changed".into();
+        ed.target = TextEdit::new("example two words");
+        assert!(edited_mcp(ed, server).is_err());
+        let mut hosts = s.settings.hosts.clone().unwrap();
+        hosts.peers.iter_mut().find(|p| p.name == "mac-studio").unwrap().host_id = "replacement".into();
+        s.settings_on_net_reply("settings:hosts", true, Some(json!(hosts)), None);
+        assert!(s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp_servers.is_empty());
     }
 
     #[test]

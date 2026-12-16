@@ -710,7 +710,7 @@ impl AppState {
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
             return;
         };
-        for scope in [&mut self.usage.host, &mut self.routines.host, &mut self.settings.host] {
+        for scope in [&mut self.usage.host, &mut self.routines.host] {
             scope.observe(&peers);
         }
         self.mention_presets_observe_hosts();

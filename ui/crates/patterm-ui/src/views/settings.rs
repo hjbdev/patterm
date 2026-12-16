@@ -1900,6 +1900,7 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                     )
                 }));
             let (toggle_id, rm_id, rm_name) = (srv.id.clone(), srv.id.clone(), srv.name.clone());
+            let edit_id = srv.id.clone();
             let test_id = srv.id.clone();
             let test = s.settings.mcp_tests.get(&srv.id);
             let testing = matches!(test, Some(McpTestState::Running));
@@ -1926,6 +1927,12 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 title,
                 Some(target),
                 vec![
+                    forms::xs_ghost_button(
+                        "Edit",
+                        move |st: &mut AppState| st.settings_edit_mcp(&edit_id),
+                        k,
+                    )
+                    .key(format!("settings-mcp-edit-{}", srv.id)),
                     forms::xs_ghost_button(
                         if testing { "Testing…" } else { "Test" },
                         move |st: &mut AppState| st.settings_test_mcp(&test_id),
@@ -3305,20 +3312,21 @@ fn mcp_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             ),
         ))
         .children(error_line(&ed.error));
+    let editing = ed.original.is_some();
+    let title = if editing { "Edit MCP server" } else { "Add MCP server" };
     components::modal_dialog(
         "mcp-dialog",
-        // The host it saves to stays in view: the dialog is pinned to it.
         match ed.pin.host.as_deref() {
-            Some(host) => format!("Add MCP server to {host}"),
-            None => "Add MCP server".to_owned(),
+            Some(host) => format!("{title} on {host}"),
+            None => title.to_owned(),
         },
-        Some("Headers, environment and sign-in can be set once it is saved.".into()),
+        Some("Manage headers, environment variables and sign-in in the browser.".into()),
         true,
         dialog_width(mobile),
         body,
         Some(dialog_footer(
             |st| st.settings_close_mcp_editor(),
-            "Add server",
+            if editing { "Save changes" } else { "Add server" },
             |st| st.settings_apply_mcp_editor(),
             k,
         )),
@@ -3884,6 +3892,58 @@ mod verification {
         settle(&mut rt);
         within(&rt, "settings-preset-preset_codex_fast", 1280.0, 800.0);
         within(&rt, "settings-preset-preset_opus_high", 1280.0, 800.0);
+    }
+
+    #[test]
+    fn settings_host_picker_opens_remote_mcp_from_another_page() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::LookAndFeel);
+            s.settings.mobile_list_open = vw < 640.0;
+            s.conn = crate::state::ConnState::Live;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in ["settings-host-trigger", "settings-host-option-mac-studio"] {
+                within(&rt, key, vw, vh);
+                let [x, y, w, h] = find(&rt, key).unwrap().target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+            }
+            assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
+            within(&rt, "settings-panel-mcp", vw, vh);
+        }
+    }
+
+    #[test]
+    fn paired_host_opens_its_mcp_editor_on_desktop_and_phone() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let s = settings_state(SettingsSection::Hosts);
+            let server = s.settings.mcp_servers[0].clone();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in ["settings-peer-host_mac-mcp", "settings-mcp-edit-mcp_linear"] {
+                within(&rt, key, vw, vh);
+                let [x, y, w, h] = find(&rt, key).unwrap().target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
+                assert_eq!(rt.state.settings.section, SettingsSection::McpServers);
+                if key == "settings-peer-host_mac-mcp" {
+                    assert!(rt.state.settings.mcp_servers.is_empty());
+                    rt.update(|st, _| st.settings.mcp_servers = vec![server.clone()]);
+                    settle(&mut rt);
+                }
+            }
+            within(&rt, "mcp-editor", vw, vh);
+            let ed = rt.state.settings.mcp_editor.as_ref().unwrap();
+            assert_eq!(ed.name.text, "linear");
+            assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        }
     }
 
     #[test]

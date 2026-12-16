@@ -240,6 +240,22 @@ fn links_area(
                 .single_line(),
         );
 
+    let host = peer.name.clone();
+    let host_id = peer.host_id.clone();
+    let mcp = text_action(
+        format!("settings-peer-{host_id}-mcp"),
+        "MCP servers".into(),
+        format!("MCP servers on {host}"),
+        c.primary,
+        peer.link.state != PeerLinkState::Connected,
+        move |st: &mut AppState| {
+            if st.settings.hosts.as_ref().is_some_and(|h| h.peers.iter().any(|p| {
+                p.name == host && p.host_id == host_id && p.link.state == PeerLinkState::Connected
+            })) {
+                st.settings_choose_host(Some(host.clone()));
+            }
+        },
+    );
     let body = expanded.then(|| {
         links_body(
             overview,
@@ -260,8 +276,11 @@ fn links_area(
         .pr(14.0)
         .pb(12.0)
         .gap(2.0)
-        .opacity(if peer.show_agents { 1.0 } else { 0.6 })
-        .child(toggle)
+        .child(
+            row().w_full().center_y().flex_wrap().gap(4.0)
+                .child(toggle.opacity(if peer.show_agents { 1.0 } else { 0.6 }))
+                .child(mcp),
+        )
         .children(body)
 }
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open MCP servers directly from a connected machine in Rune’s Hosts settings. Edit a server’s name, delivery mode and command or URL. Changes to destinations with saved credentials still require the browser.
+
 ### Fixed
 
 - Opening a hibernated thread in Rune after a server restart now loads its conversation without needing to open it in the browser first.
