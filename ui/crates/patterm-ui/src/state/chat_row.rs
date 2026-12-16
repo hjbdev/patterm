@@ -628,6 +628,14 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         if status != Status::Failed && patterm_tool(target, &["figure_render", "figure.render"]) {
             row.figure = figure_create_from_call(&call.args, &result, &state, &output);
         }
+        if status == Status::Completed && !row.tool_failed
+            && patterm_tool(target, &["html_render", "html.render"])
+        {
+            row.html_figure_id = find_reply_value(&result, &state, &output, "ref", &|value| {
+                let id = value.as_str()?.strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
+                crate::figure::valid_figure_id(id).then(|| id.to_owned())
+            });
+        }
         if status != Status::Failed && patterm_tool(target, &["execute"]) {
             row.execute_figures = executed_figures(&result, &state, &output);
         }

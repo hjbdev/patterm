@@ -80,6 +80,16 @@ fn target<'n>(
     Ok(chosen)
 }
 
+fn client_reply(view: &View, path: &str, reply: Value) -> Value {
+    // Native pages and their examples contain arbitrary, schema-validated
+    // JSON. Even fields named project_id or sha256 belong to the figure.
+    match path {
+        "/api/native-figures/{sha256}" | "/api/native-figure-templates/page"
+        | "/api/native-figure-templates/example" | "/api/settings/native-figure-templates" => reply,
+        _ => view.qualify(reply),
+    }
+}
+
 /// Runs an allowed typed route on the paired host it names. Others pass.
 pub async fn routes(State(app): State<App>, request: Request, next: Next) -> AppResult<Response> {
     // A request `client.api` already relayed terminates at this host's owner
@@ -181,7 +191,7 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
         .await
         .map_err(|error| error.for_owner(name))?;
-    let mut response = axum::Json(view.qualify(reply)).into_response();
+    let mut response = axum::Json(client_reply(&view, route.path, reply)).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -808,6 +818,23 @@ pub async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_figure_data_is_opaque_to_record_qualification() {
+        let view = View {
+            peer: "peer".into(), me: "here".into(),
+            links: vec![("project_local".into(), "project_remote".into())],
+        };
+        let page = json!({"sha256": "a".repeat(64), "data": {
+            "project_id": "project_remote", "session_id": "session_1"
+        }});
+        for path in ["/api/native-figures/{sha256}", "/api/native-figure-templates/example"] {
+            assert_eq!(client_reply(&view, path, page.clone()), page);
+        }
+        let ordinary = client_reply(&view, "/api/projects", page);
+        assert_eq!(ordinary["data"]["project_id"], "project_local");
+        assert_eq!(ordinary["data"]["session_id"], "peer:session_1");
+    }
 
     #[test]
     fn ids_on_two_hosts_are_refused() {

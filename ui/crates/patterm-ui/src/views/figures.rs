@@ -104,11 +104,17 @@ pub(crate) fn figure_ref(
     let c = theme::c();
     let key = format!("{key_prefix}figure-{figure_id}-{index}");
     let Some(def) = def else {
+        let legacy = s.html_figure_ids().any(|id| id == figure_id);
+        let hint = if legacy {
+            "Open Patterm in a web browser to view this HTML figure.".to_owned()
+        } else {
+            format!("No page named {figure_id} in this conversation")
+        };
         return col().key(key).w_full().min_w(0.0).py(2.0).child(
-            text(token.to_owned())
+            text(if legacy { hint.clone() } else { token.to_owned() })
                 .font(crate::ds::ty::caption())
                 .color(c.text_muted)
-                .help(format!("No page named {figure_id} in this conversation"))
+                .help(hint)
                 .wrap(),
         );
     };

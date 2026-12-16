@@ -1662,11 +1662,21 @@ impl AppState {
         }
     }
 
+    pub(super) fn prompt_target_ready(&self) -> bool {
+        self.conversation_controlling()
+            && (self.conn != ConnState::Live
+                || (self.net.is_some() && self.active_agent_process_id().is_some()))
+    }
+
+    pub(super) fn prompt_pending(&self) -> bool {
+        self.conversation.sending()
+            || self.conversation.uncertain.is_some()
+            || self.conversation.restarting
+            || self.conversation.starting_new
+    }
+
     pub fn send_chat_message(&mut self) {
-        if !self.conversation_controlling()
-            || (self.conn == ConnState::Live
-                && (self.net.is_none() || self.active_agent_process_id().is_none()))
-        {
+        if !self.prompt_target_ready() {
             return;
         }
         if self.goal_mode() {
@@ -1681,11 +1691,7 @@ impl AppState {
         // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
         // the next send, so a repeated Enter cannot run anything twice. The uncertain card
         // offers the explicit way on.
-        if self.conversation.sending()
-            || self.conversation.uncertain.is_some()
-            || self.conversation.restarting
-            || self.conversation.starting_new
-        {
+        if self.prompt_pending() {
             return;
         }
         // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
@@ -1808,10 +1814,7 @@ impl AppState {
     /// prompt through the same optimistic/delivery path as the composer,
     /// without touching the draft. The caller gates controlling/ended/sending.
     pub(super) fn send_figure_answer_prompt(&mut self, text: &str) -> bool {
-        if !self.conversation_controlling()
-            || self.conversation_ended()
-            || self.conversation.sending()
-        {
+        if !self.figures_can_answer() {
             return false;
         }
         self.next_msg_seq += 1;

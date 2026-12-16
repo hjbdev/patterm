@@ -361,6 +361,7 @@ pub struct ChatRow {
     pub is_quiet_memory: bool,
     /// A native figure created by this `figure_render` row.
     pub figure: Option<FigureCreate>,
+    pub html_figure_id: Option<String>,
     /// Figures rendered inside a code-mode `execute` row.
     pub execute_figures: Vec<FigureStoredRef>,
     /// Who wrote a user turn.
@@ -407,6 +408,7 @@ impl Default for ChatRow {
             is_subagent: false,
             is_quiet_memory: false,
             figure: None,
+            html_figure_id: None,
             execute_figures: Vec::new(),
             sender: RowSender::User,
             attachments: Vec::new(),

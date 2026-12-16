@@ -245,9 +245,7 @@ impl AppState {
     }
 
     pub(crate) fn figures_can_answer(&self) -> bool {
-        self.conversation_controlling()
-            && !self.conversation_ended()
-            && !self.conversation.sending()
+        self.prompt_target_ready() && !self.conversation_ended() && !self.prompt_pending()
     }
 
     fn figures_identity(&self) -> Option<FigureIdentity> {
@@ -388,6 +386,14 @@ impl AppState {
         true
     }
 
+    pub(crate) fn html_figure_ids(&self) -> impl Iterator<Item = &str> {
+        self.conversation.older.rows.iter().chain(&self.messages)
+            .filter(|row| !row.tool_failed && !row.tool_running)
+            .flat_map(|row| row.html_figure_id.as_deref().into_iter().chain(
+                row.execute_figures.iter().filter(|entry| !entry.native).map(|entry| entry.id.as_str())
+            ))
+    }
+
     /// Every native figure defined in this transcript by id, latest row
     /// winning (an inline `figure_render` or a code-mode stored hash).
     pub(crate) fn figure_registry(&self) -> HashMap<String, FigureDef> {
@@ -399,6 +405,9 @@ impl AppState {
             .iter()
             .chain(self.messages.iter())
         {
+            if let Some(id) = &row.html_figure_id {
+                out.remove(id);
+            }
             if let Some(create) = &row.figure {
                 out.insert(create.id.clone(), FigureDef::Inline(create.clone()));
             }
@@ -918,7 +927,10 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         let mut execute = Tool::new("mcp__patterm__execute");
         execute.result = Some(serde_json::json!({
             "ok": true,
-            "figures": [{ "id": "fig_2", "sha256": "e".repeat(64), "kind": "native" }],
+            "figures": [
+                { "id": "fig_2", "sha256": "e".repeat(64), "kind": "native" },
+                { "id": "html_2", "sha256": "c".repeat(64) }
+            ],
         }));
         execute.state = Some(serde_json::json!("completed"));
         let executed = crate::state::chat_row::from_message(
@@ -928,11 +940,22 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             },
             false,
         );
-        assert_eq!(executed.execute_figures.len(), 1);
+        assert_eq!(executed.execute_figures.len(), 2);
         assert!(executed.execute_figures[0].native);
         let mut state = AppState::demo();
         state.messages.push(row);
         state.messages.push(executed);
+        let mut html = Tool::new("mcp__patterm__html_render");
+        html.result = Some(serde_json::json!({"ref": "[patterm_figure:html_1]"}));
+        html.state = Some(serde_json::json!("completed"));
+        state.conversation.older.rows.push(crate::state::chat_row::from_message(
+            Message { tool: Some(html.clone()), ..Message::new("old", Role::Assistant, MessageKind::Tool, "") }, false,
+        ));
+        html.state = Some(serde_json::json!("failed"));
+        state.messages.push(crate::state::chat_row::from_message(
+            Message { tool: Some(html), ..Message::new("failed", Role::Assistant, MessageKind::Tool, "") }, false,
+        ));
+        assert_eq!(state.html_figure_ids().collect::<Vec<_>>(), ["html_1", "html_2"]);
         let registry = state.figure_registry();
         assert!(matches!(registry.get("fig_1"), Some(FigureDef::Inline(_))));
         assert!(matches!(
@@ -1045,6 +1068,26 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         assert!(s.figure_stage_answer(h.clone(), request()));
         s.figures.reset();
         assert!(s.figure_answer_confirmation(&h).is_none());
+
+        for blocked in 0..4 {
+            assert!(s.figure_stage_answer(h.clone(), request()));
+            let token = s.figure_answer_confirmation(&h).unwrap().token;
+            match blocked {
+                0 => s.conversation.restarting = true,
+                1 => s.conversation.starting_new = true,
+                2 => s.conversation.uncertain = Some(crate::state::conversation::UncertainSend {
+                    message_id: "pending".into(), text: "prompt".into(),
+                    message: "Delivery unknown".into(), command: None,
+                }),
+                _ => s.conn = crate::state::ConnState::Live,
+            }
+            assert!(!s.figure_confirm_answer(token));
+            assert!(no_user_message(&s));
+            s.conversation.restarting = false;
+            s.conversation.starting_new = false;
+            s.conversation.uncertain = None;
+            s.conn = crate::state::ConnState::Demo;
+        }
 
         // Confirmation sends the exact text once; duplicates and stale tokens
         // are rejected.

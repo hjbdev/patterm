@@ -1293,7 +1293,7 @@ fn context_popover(
 }
 
 fn figure_notice(s: &AppState) -> Option<El> {
-    let figures = html_figure_count(s);
+    let figures = s.html_figure_ids().count();
     if figures == 0 {
         return None;
     }
@@ -1326,23 +1326,6 @@ fn figure_notice(s: &AppState) -> Option<El> {
                 .wrap(),
             ),
     )
-}
-
-/// `html_render` calls that produced a page, which this client will not execute.
-fn html_figure_count(s: &AppState) -> usize {
-    let Some(snapshot) = s.conversation.snapshot() else {
-        return 0;
-    };
-    snapshot
-        .messages
-        .iter()
-        .filter(|message| {
-            message.tool.as_ref().is_some_and(|tool| {
-                let name = tool.name.to_ascii_lowercase();
-                name.contains("html_render") || name.contains("html.render")
-            })
-        })
-        .count()
 }
 
 fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> Option<El> {
