@@ -52,6 +52,7 @@ use crate::net::NetCommand;
 
 pub mod telemetry;
 pub mod updates;
+pub mod access;
 
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
 pub const STATUS_LABEL_LIMIT: usize = 30;
@@ -774,8 +775,9 @@ pub struct SettingsUiState {
     pub idle_compaction: IdleCompactionSettings,
     pub idle_minutes: Option<IdleMinutes>,
 
-    // Remote access (read only here)
+    // Remote access view and Hosts/Remote access editors
     pub remote: Option<RemoteAccessView>,
+    pub access: access::AccessState,
 
     // About
     pub licence_open: bool,
@@ -847,6 +849,7 @@ impl SettingsUiState {
             idle_compaction: IdleCompactionSettings::default(),
             idle_minutes: None,
             remote: None,
+            access: access::AccessState::default(),
             licence_open: false,
             notices_page: None,
             updates: updates::UpdatesUiState::live(),
@@ -1265,6 +1268,7 @@ impl SettingsUiState {
         });
         st.updates = updates::UpdatesUiState::demo();
         st.telemetry = telemetry::TelemetryUiState::demo();
+        st.access = access::AccessState::demo(st.hosts.as_ref(), st.remote.as_ref());
         st
     }
 
@@ -1769,6 +1773,8 @@ impl AppState {
 
     pub(super) fn mcp_on_disconnect(&mut self) {
         self.settings.host.refence();
+        self.access_on_disconnect();
+        self.host_edit_on_disconnect();
         self.settings_drop_host_data();
         self.settings.notifications_ui.desktop_clear();
         self.settings.loaded = false;
@@ -1813,8 +1819,16 @@ impl AppState {
     /// previous host's MCP servers and test results, closes MCP dialogs pinned to it, clears the
     /// search and leaves a page that doesn't follow the host, then reads the new host's servers.
     pub fn settings_choose_host(&mut self, host: Option<String>) {
+        let next = host.as_deref().filter(|host| !host.is_empty()).map(str::to_owned);
+        let changed = next.as_deref() != self.settings.host.selected();
+        if changed {
+            self.access_on_leave();
+        }
         if !self.settings.host.select(host) {
             return;
+        }
+        if changed {
+            self.access_on_host_change();
         }
         self.settings_drop_host_data();
         if let Some(hosts) = &self.settings.hosts {
@@ -1912,6 +1926,7 @@ impl AppState {
         self.settings.updates.reset();
         self.settings.telemetry.reset();
         self.settings_usage_on_leave();
+        self.access_on_leave();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1932,7 +1947,7 @@ impl AppState {
             return false;
         }
         if self.settings.host.selected().is_none() {
-            let scoped = self.settings.updates.state.is_some()
+            let scoped = self.settings.access.has_page_state() || self.settings.updates.state.is_some()
                 || self.settings.updates.confirm.is_some()
                 || self.settings.updates.loaded
                 || self.settings.updates.loading
@@ -1943,6 +1958,7 @@ impl AppState {
                 || !self.settings.telemetry.saved.api_key.is_empty()
                 || !self.settings.telemetry.note.text.is_empty();
             if scoped {
+                self.access_on_leave();
                 self.settings.updates.reset();
                 self.settings.telemetry.reset();
             }
@@ -1954,6 +1970,10 @@ impl AppState {
 
     /// Open Settings on a page.
     pub fn open_settings(&mut self, section: SettingsSection) {
+        let previous = self.settings.section;
+        if self.tab == Tab::Settings && previous != section {
+            self.access_on_section_leave(previous);
+        }
         if !section.follows_host() {
             self.settings_choose_host(None);
         }
@@ -1970,6 +1990,8 @@ impl AppState {
         if section == SettingsSection::Notifications {
             self.ensure_notifications_page_loaded();
         }
+        self.access_load_all();
+        self.access_on_open_section(section);
     }
 
     /// Phone: open Settings on its section list.
@@ -1992,6 +2014,9 @@ impl AppState {
         {
             self.settings.telemetry.reset();
         }
+        if previous != section {
+            self.access_on_section_leave(previous);
+        }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
@@ -2011,6 +2036,9 @@ impl AppState {
         }
         if section == SettingsSection::Notifications {
             self.ensure_notifications_page_loaded();
+        }
+        if previous != section {
+            self.access_on_open_section(section);
         }
     }
 
@@ -2036,6 +2064,7 @@ impl AppState {
             || st.telemetry.api_key.focused
             || st.telemetry.note.focused
             || st.usage.any_focused()
+            || st.access.text_focused()
             || st.peer_edit.peers.values().any(|ui| {
                 ui.link_form.as_ref().is_some_and(|form| {
                     form.local_combo.is_open() || form.remote_combo.is_open()
@@ -2064,7 +2093,7 @@ impl AppState {
         self.settings_read_owner();
         self.settings_read_mcp();
         self.settings_get("hosts", "/api/hosts");
-        self.settings_get("remote", "/api/access/remote");
+        self.access_load_all();
     }
 
     fn settings_read_owner(&mut self) {
@@ -2090,6 +2119,7 @@ impl AppState {
         self.host_edit_on_connected();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        self.access_on_connected();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
@@ -2170,7 +2200,7 @@ impl AppState {
             self.read_appearance();
             self.settings_read_owner();
             self.settings_get("hosts", "/api/hosts");
-            self.settings_get("remote", "/api/access/remote");
+            self.access_reload_remote();
         }
         if mcp_changed && self.settings.host.selected().is_none() {
             self.settings_read_mcp();
@@ -2238,6 +2268,10 @@ impl AppState {
         }
         if kind.starts_with("figures") || kind.starts_with("figure_templates") {
             self.figures_settings_on_net_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("access:") {
+            self.access_on_reply(kind, ok, result, error);
             return;
         }
         let mut reload = false;
@@ -2354,6 +2388,8 @@ impl AppState {
             self.reset_mention_presets();
         }
         let local_launch = self.settings.host.selected().is_none() && self.launch_target_host().is_none();
+        let mut host_observation: Option<(Option<HostOverview>, HostOverview)> = None;
+        let mut remote_observation: Option<RemoteAccessView> = None;
         let st = &mut self.settings;
         match kind {
             "appearance" | "appearance_save" => {
@@ -2444,7 +2480,8 @@ impl AppState {
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
                     let peers_changed = self.settings_observe_peer(&h.peers);
-                    self.settings.hosts = Some(h);
+                    let previous = self.settings.hosts.replace(h.clone());
+                    host_observation = Some((previous, h));
                     if peers_changed && self.tab == Tab::Settings {
                         self.settings_ensure_scoped_data();
                         self.settings_read_owner();
@@ -2493,13 +2530,20 @@ impl AppState {
             }
             "remote" => {
                 if let Ok(r) = serde_json::from_value::<RemoteAccessView>(val) {
-                    st.remote = Some(r);
+                    st.remote = Some(r.clone());
+                    remote_observation = Some(r);
                 }
             }
             _ => {}
         }
         if hosts_changed {
             self.host_edit_sync_overview();
+        }
+        if let Some((previous, next)) = host_observation {
+            self.access_observe_hosts(previous.as_ref(), &next);
+        }
+        if let Some(view) = remote_observation {
+            self.settings.access.apply_remote_view(&view, false);
         }
     }
 
@@ -6480,5 +6524,530 @@ mod tests {
         u.usd_rate = TextEdit::new("1.1");
         u.currency = TextEdit::new("EU");
         assert!(u.draft().is_none());
+    }
+
+    #[test]
+    fn hosts_access_commands_and_workflows_are_fenced_pinned_and_reset() {
+        use crate::state::settings::access::{self, AccessOp};
+
+        match access::rename_command("settings:access:1#h0".into(), "desk") {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:access:1#h0");
+                assert_eq!(path, "/api/hosts/name");
+                assert_eq!(body, Some(json!({ "name": "desk" })));
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        match access::pair_command("id".into(), "https://other.ts.net", "ABCD-EFGH") {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/hosts/pair");
+                assert_eq!(body, Some(json!({ "url": "https://other.ts.net", "code": "ABCD-EFGH" })));
+            }
+            other => panic!("expected pair POST, got {other:?}"),
+        }
+        match access::create_code_command("id".into()) {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/hosts/pairing-code");
+                assert_eq!(body, None);
+            }
+            other => panic!("expected code POST, got {other:?}"),
+        }
+        match access::cancel_code_command("id".into()) {
+            NetCommand::HttpDelete { path, .. } => assert_eq!(path, "/api/hosts/pairing-code"),
+            other => panic!("expected code DELETE, got {other:?}"),
+        }
+        match access::load_session_command("id".into()) {
+            NetCommand::HttpGet { path, .. } => assert_eq!(path, "/api/session"),
+            other => panic!("expected session GET, got {other:?}"),
+        }
+        match access::load_remote_command("id".into()) {
+            NetCommand::HttpGet { path, .. } => assert_eq!(path, "/api/access/remote"),
+            other => panic!("expected remote GET, got {other:?}"),
+        }
+
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Hosts;
+        s.settings.access.host_name = TextEdit::new("desk");
+        s.access_save_name();
+        assert_eq!(s.settings.access.pending.len(), 1);
+        let (seq, pending) = s.settings.access.pending.iter().next().unwrap();
+        assert!(matches!(pending.op, AccessOp::RenameHost));
+        assert!(pending.pin.host.is_none());
+        let first_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+
+        // A host switch drops the pending edit and its late rename reply.
+        let mut renamed = s.settings.hosts.clone().unwrap();
+        renamed.identity.name = "desk".into();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.host_name.text.is_empty());
+        s.settings_on_net_reply(&first_id, true, Some(serde_json::to_value(&renamed).unwrap()), None);
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "workstation");
+
+        // A fresh edit on this host applies by host_id, then a failed edit stays typed.
+        s.settings_choose_host(None);
+        s.settings.access.host_name = TextEdit::new("desk");
+        s.access_save_name();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&renamed).unwrap()), None);
+        assert!(s.settings.access.pending.is_empty());
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "desk");
+        assert_eq!(s.settings.access.host_name.text, "desk");
+
+        s.settings.access.host_name = TextEdit::new("Bad Name");
+        s.access_save_name();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("Host names use 1–32 lowercase letters".into()));
+        assert!(s.settings.access.host_name_error.as_deref().unwrap().contains("Host names"));
+        assert_eq!(s.settings.access.host_name.text, "Bad Name");
+
+        // An offline app never queues a write, and auth/disconnect clears every typed secret.
+        s.conn = ConnState::Disconnected;
+        s.settings.access.host_name = TextEdit::new("another");
+        s.access_save_name();
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.host_name_error.is_some());
+        s.settings.access.editing_password = true;
+        s.settings.access.current_password = TextEdit::new("secret-current");
+        s.settings.access.new_password = TextEdit::new("secret-new");
+        s.settings.access.pair_url = TextEdit::new("https://secret.example");
+        s.mcp_on_disconnect();
+        assert!(s.settings.remote.is_none());
+        assert!(s.settings.access.host_name.text.is_empty());
+        assert!(!s.settings.access.editing_password);
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.pair_url.text.is_empty());
+
+        // The same stale reply cannot revive the edit in a live connection.
+        s.conn = ConnState::Live;
+        let mut stale = renamed.clone();
+        stale.identity.name = "stale".into();
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&stale).unwrap()), None);
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "desk");
+        assert!(s.settings.access.host_name.text.is_empty());
+    }
+
+    #[test]
+    fn hosts_pairing_code_pair_and_local_assistant_are_fenced() {
+        use crate::state::settings::access;
+        use patterm_protocol::hosts::{PeerDirection, PeerLinkState, PeerLinkStatus, PeerHost};
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Hosts;
+
+        s.access_show_pairing_code();
+        assert!(s.settings.access.code_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let expires = jiff::Timestamp::now().as_millisecond() + 600_000;
+        let expires_at = jiff::Timestamp::from_millisecond(expires).unwrap().to_string();
+        s.settings_on_net_reply(
+            &id,
+            true,
+            Some(json!({ "code": "WXYZ-2345", "expires_at": expires_at })),
+            None,
+        );
+        assert!(!s.settings.access.code_pending);
+        assert!(s.settings.access.pending.is_empty());
+        let code = s.settings.access.code.clone().expect("pairing code");
+        assert_eq!(code.code, "WXYZ-2345");
+        assert!(access::minutes_left(&code, code.expires_ms) >= 1);
+        assert_eq!(access::minutes_left(&code, code.expires_ms + 10), 1);
+        s.access_hide_code();
+        assert!(s.settings.access.code.is_none());
+        assert!(s.settings.access.pending.is_empty());
+
+        // Pair failure stays in the form and can be retried; a later success closes it.
+        s.access_open_pairing();
+        s.settings.access.pair_url = TextEdit::new("https://other.ts.net");
+        s.settings.access.pair_code = TextEdit::new("ABCD-EFGH");
+        s.access_pair();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let first = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&first, false, None, Some("The pairing code is incorrect.".into()));
+        assert_eq!(s.settings.access.pair_error.as_deref(), Some("The pairing code is incorrect."));
+        assert!(s.settings.access.pairing_open);
+        assert!(s.settings.access.pending.is_empty());
+
+        s.settings.access.code = Some(access::PairingCodeState {
+            code: "ABCD-EFGH".into(),
+            expires_at: expires_at.clone(),
+            expires_ms: expires,
+        });
+        s.settings.access.pair_error = None;
+        s.settings.access.pair_url = TextEdit::new("https://other.ts.net");
+        s.settings.access.pair_code = TextEdit::new("ABCD-EFGH");
+        s.access_pair();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let second = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let mut paired = s.settings.hosts.clone().unwrap();
+        paired.peers.push(PeerHost {
+            host_id: "host_new".into(),
+            name: "new-box".into(),
+            direction: PeerDirection::Outbound,
+            url: Some("https://other.ts.net".into()),
+            grant_id: None,
+            show_agents: true,
+            created_at: "2026-12-16T00:00:00Z".into(),
+            last_connected_at: None,
+            last_error: None,
+            link: PeerLinkStatus { state: PeerLinkState::Connecting, error: None, since: "2026-12-16T00:00:00Z".into() },
+            projects: Vec::new(),
+        });
+        s.settings_on_net_reply(&second, true, Some(serde_json::to_value(&paired).unwrap()), None);
+        assert!(!s.settings.access.pairing_pending && !s.settings.access.pairing_open);
+        assert!(s.settings.access.pair_url.text.is_empty() && s.settings.access.pair_code.text.is_empty());
+        assert!(s.settings.access.pair_error.is_none() && s.settings.access.pending.is_empty());
+        assert!(s.settings.access.code.is_none(), "a new paired host hides the code");
+        assert!(s.settings.hosts.as_ref().unwrap().peers.iter().any(|peer| peer.host_id == "host_new"));
+
+        // Local assistant optimistically saves the full bot list and reverts on failure.
+        let assistant = |s: &AppState| {
+            s.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID).unwrap().enabled
+        };
+        let before = assistant(&s);
+        s.access_toggle_local_assistant();
+        assert_eq!(assistant(&s), !before);
+        assert!(s.settings.access.assistant_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("Revision conflict".into()));
+        assert_eq!(assistant(&s), before);
+        assert_eq!(s.settings.access.assistant_error.as_deref(), Some("Revision conflict"));
+        assert!(!s.settings.access.assistant_pending && s.settings.access.pending.is_empty());
+
+        s.access_toggle_local_assistant();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let saved = json!({
+            "bots": s.settings.bots,
+            "userName": null,
+            "revision": "rev2",
+        });
+        s.settings_on_net_reply(&id, true, Some(saved), None);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("rev2"));
+        assert_eq!(assistant(&s), !before);
+        assert!(!s.settings.access.assistant_pending && s.settings.access.assistant_error.is_none());
+
+        // Switching host forgets a pending assistant save and ignores its late reply.
+        s.access_toggle_local_assistant();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let late = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty() && !s.settings.access.assistant_pending);
+        assert!(s.settings.bots.is_empty(), "local bots cleared on host switch");
+        s.settings_on_net_reply(&late, true, Some(json!({ "bots": [], "userName": null, "revision": "old" })), None);
+        assert!(s.settings.bots.is_empty());
+        assert_ne!(s.settings.bots_revision.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn remote_access_draft_apply_password_and_signout_are_pinned() {
+        use crate::state::settings::access::{
+            self, AccessOp, RemoteDraft, SessionState, draft_changed, leaves_host,
+        };
+        use patterm_protocol::remote::RemoteAccess;
+        use patterm_protocol::session::PasswordChange;
+
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::RemoteAccess;
+        let original = s.settings.remote.clone().unwrap();
+        assert!(!draft_changed(&original, &RemoteDraft::from_view(&original)));
+        assert_eq!(s.settings.access.session.as_ref().unwrap().password_set, true);
+        assert_eq!(s.settings.access.nav_hint(Some(&original)), Some("Tailscale"));
+
+        let tailscale = RemoteDraft {
+            mode: patterm_protocol::remote::RemoteAccessMode::Tailscale,
+            bind: None,
+            owner_login: None,
+        };
+        assert!(leaves_host("desk.example", &tailscale) && !leaves_host("box.ts.net", &tailscale));
+
+        // Draft changes and network applicability follow the server view and session.
+        let view = s.settings.remote.clone().unwrap();
+        s.access_set_remote_mode(patterm_protocol::remote::RemoteAccessMode::Network);
+        let draft = &s.settings.access.draft;
+        assert!(draft_changed(&view, draft));
+        assert!(!draft_changed(&view, &RemoteDraft::from_view(&view)));
+        assert_eq!(draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
+        assert!(!s.settings.access.remote_applicable(Some(&view)));
+        s.access_pick_remote_bind("192.0.2.1");
+        assert!(s.settings.access.draft.bind.is_none(), "unknown address ignored");
+        s.access_pick_remote_bind("100.64.0.7");
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+        assert!(s.settings.access.remote_applicable(Some(&view)));
+        s.settings.access.session.as_mut().unwrap().password_set = false;
+        assert!(!s.settings.access.remote_applicable(Some(&view)), "network needs a password");
+        s.settings.access.session.as_mut().unwrap().password_set = true;
+        let with_bind = s.settings.access.draft.clone();
+        assert!(leaves_host("192.0.2.4", &with_bind));
+        assert!(!leaves_host("100.64.0.7", &with_bind));
+        let mut other_net = with_bind;
+        other_net.bind = Some("192.0.2.4".into());
+        assert!(leaves_host("192.0.2.5", &other_net));
+
+        // Apply failure keeps the draft; success resets it and shows the restart notice.
+        s.access_apply_remote();
+        assert!(s.settings.access.applying_remote);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let first = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&first, false, None, Some("Choose one of this machine's addresses".into()));
+        assert_eq!(s.settings.access.remote_error.as_deref(), Some("Choose one of this machine's addresses"));
+        assert!(!s.settings.access.applying_remote && s.settings.access.pending.is_empty());
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+
+        s.access_apply_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let second = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let mut saved_view = view.clone();
+        saved_view.saved = Some(RemoteAccess {
+            mode: patterm_protocol::remote::RemoteAccessMode::Network,
+            bind: Some("100.64.0.7".into()),
+            owner_login: None,
+        });
+        let mut saved_json = serde_json::to_value(&saved_view).unwrap();
+        saved_json["restarting"] = json!(true);
+        s.settings_on_net_reply(&second, true, Some(saved_json), None);
+        assert!(s.settings.access.applying_remote == false && s.settings.access.pending.is_empty());
+        assert!(s.settings.access.remote_error.is_none());
+        assert!(s.settings.access.remote_notice.as_deref().unwrap().contains("Restarting"));
+        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
+        assert_eq!(s.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().bind.as_deref(), Some("100.64.0.7"));
+
+        // A background remote refresh keeps a dirty mode draft.
+        s.access_set_remote_mode(patterm_protocol::remote::RemoteAccessMode::Local);
+        s.access_reload_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let refresh = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&refresh, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Local);
+
+        // A host switch clears pending apply and remote editor state.
+        s.access_apply_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let stale = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty() && !s.settings.access.applying_remote);
+        assert!(s.settings.access.session.is_none() && s.settings.access.remote_notice.is_none());
+        assert!(s.settings.remote.is_none(), "a host switch drops the local access view");
+        let mut late_view = view.clone();
+        late_view.saved = Some(RemoteAccess {
+            mode: patterm_protocol::remote::RemoteAccessMode::Local,
+            bind: None,
+            owner_login: None,
+        });
+        s.settings_on_net_reply(&stale, true, Some(serde_json::to_value(&late_view).unwrap()), None);
+        assert!(s.settings.remote.is_none());
+        s.settings_choose_host(None);
+        s.settings.remote = Some(view.clone());
+        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+
+        // Password mismatch is caught locally; the request id never carries a secret.
+        match access::change_password_command(
+            "settings:access:9#h0".into(),
+            &PasswordChange { current: Some("old-secret".into()), password: None },
+        ) {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/access/password");
+                assert_eq!(body, Some(json!({ "current": "old-secret", "password": null })));
+            }
+            other => panic!("expected password POST, got {other:?}"),
+        }
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("first-password");
+        s.settings.access.repeat_password = TextEdit::new("second-password");
+        s.access_save_password();
+        assert_eq!(s.settings.access.password_error.as_deref(), Some("The new passwords are different"));
+        assert!(s.settings.access.pending.is_empty());
+
+        s.settings.access.current_password = TextEdit::new("old-secret");
+        s.settings.access.repeat_password = TextEdit::new("first-password");
+        s.access_save_password();
+        assert!(s.settings.access.password_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        assert!(!id.contains("old-secret") && !id.contains("first-password"));
+        let pending = &s.settings.access.pending[&seq];
+        assert_eq!(pending.op, AccessOp::ChangePassword);
+        assert!(pending.pin.host.is_none());
+        s.settings_on_net_reply(&id, false, None, Some("The current password is wrong".into()));
+        assert_eq!(s.settings.access.password_error.as_deref(), Some("The current password is wrong"));
+        assert!(s.settings.access.editing_password && !s.settings.access.password_pending);
+        assert_eq!(s.settings.access.current_password.text, "old-secret");
+
+        s.access_save_password();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": true })), None);
+        assert!(!s.settings.access.editing_password && s.settings.access.password_error.is_none());
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.repeat_password.text.is_empty());
+        assert!(s.settings.access.password_set());
+        assert!(s.settings.remote.as_ref().unwrap().password_set);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        assert!(matches!(s.settings.access.pending[&seq].op, AccessOp::LoadSession));
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        assert!(s.settings.access.pending.is_empty());
+
+        // Removing needs the current password and signs out the browser.
+        s.access_start_password_remove();
+        s.settings.access.current_password = TextEdit::new("first-password");
+        s.access_save_password();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let body = match access::change_password_command("id".into(), &PasswordChange {
+            current: Some("first-password".into()),
+            password: None,
+        }) {
+            NetCommand::HttpPost { body, .. } => body,
+            other => panic!("expected password POST, got {other:?}"),
+        };
+        assert_eq!(body, Some(json!({ "current": "first-password", "password": null })));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": false })), None);
+        assert!(!s.settings.access.password_set());
+        assert!(!s.settings.remote.as_ref().unwrap().password_set);
+        assert!(s.settings.access.current_password.text.is_empty());
+
+        // Switching host or leaving while editing clears typed secrets and pending replies.
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("typed-secret");
+        s.access_save_password();
+        assert!(!s.settings.access.pending.is_empty());
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty() && !s.settings.access.editing_password);
+
+        // Signing out clears every secret/editor and returns to the sign-in gate.
+        s.settings_choose_host(None);
+        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("another-secret");
+        s.access_sign_out();
+        assert!(s.settings.access.signing_out);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "signed_in": false })), None);
+        assert!(s.show_sign_in() && s.conn == ConnState::AuthRequired);
+        assert!(s.settings.access.session.is_none() && s.settings.remote.is_none());
+        assert!(!s.settings.access.editing_password);
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.pending.is_empty());
+        assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn remote_access_loads_are_fenced_and_dirty_drafts_survive_background_refresh() {
+        use crate::state::settings::access::{AccessOp, RemoteDraft};
+        use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.settings.loaded = false;
+        s.tab = Tab::Conversation;
+        s.open_settings(SettingsSection::RemoteAccess);
+        let ops: Vec<AccessOp> = s.settings.access.pending.values().map(|p| p.op.clone()).collect();
+        assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadSession)).count(), 1);
+        assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadRemote { .. })).count(), 1);
+        assert_eq!(ops.len(), 2);
+
+        let mut view = s.settings.remote.clone().unwrap();
+        view.saved = Some(RemoteAccess {
+            mode: RemoteAccessMode::Local,
+            bind: None,
+            owner_login: None,
+        });
+        let seq = *s
+            .settings
+            .access
+            .pending
+            .iter()
+            .find_map(|(seq, pending)| matches!(pending.op, AccessOp::LoadRemote { .. }).then_some(seq))
+            .unwrap();
+        let remote_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let seq = *s
+            .settings
+            .access
+            .pending
+            .iter()
+            .find_map(|(seq, pending)| matches!(pending.op, AccessOp::LoadSession).then_some(seq))
+            .unwrap();
+        let session_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+
+        s.settings_on_net_reply(&remote_id, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Local);
+        assert!(s.settings.access.session.is_none());
+
+        // A host switch (or leaving Settings) drops the session load so no first-session
+        // password state can paint a later page.
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        s.tab = Tab::Conversation;
+        s.settings_left_behind();
+        s.settings_on_net_reply(&session_id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        assert!(s.settings.access.session.is_none());
+
+        // Settle the initial reads on entering Remote access.
+        s.open_settings(SettingsSection::RemoteAccess);
+        let pending: Vec<(u64, AccessOp)> = s
+            .settings
+            .access
+            .pending
+            .iter()
+            .map(|(seq, pending)| (*seq, pending.op.clone()))
+            .collect();
+        assert_eq!(pending.len(), 2);
+        for (seq, op) in pending {
+            let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+            let result = match op {
+                AccessOp::LoadRemote { .. } => serde_json::to_value(&view).unwrap(),
+                AccessOp::LoadSession => json!({ "password_set": true, "signed_in": true, "tailnet": true }),
+                other => panic!("unexpected access load {other:?}"),
+            };
+            s.settings_on_net_reply(&id, true, Some(result), None);
+        }
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Local);
+        assert!(s.settings.access.session.is_some());
+
+        // Background remote refresh keeps a dirty draft; a clean draft follows the server.
+        s.settings.access.draft = RemoteDraft {
+            mode: RemoteAccessMode::Network,
+            bind: Some("100.64.0.7".into()),
+            owner_login: None,
+        };
+        s.access_reload_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Network);
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+
+        // Leaving Settings clears typed passwords and the dirty draft/reset state.
+        s.settings.access.session = Some(crate::state::settings::access::SessionState {
+            password_set: true,
+            signed_in: true,
+            tailnet: true,
+        });
+        s.access_start_password_edit();
+        s.settings.access.current_password = TextEdit::new("secret");
+        s.settings.access.new_password = TextEdit::new("newsecret");
+        s.tab = Tab::Conversation;
+        assert!(s.settings_left_behind());
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.draft == s.settings.access.baseline);
+        assert!(s.settings.access.pending.is_empty());
     }
 }

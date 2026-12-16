@@ -860,6 +860,7 @@ impl AppState {
         changed |= self.settings_left_behind();
         self.settings_updates_poll(now, tx);
         changed |= self.settings_usage_poll(now, tx);
+        changed |= self.access_poll(tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);

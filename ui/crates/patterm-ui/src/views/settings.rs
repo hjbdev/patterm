@@ -31,14 +31,15 @@ use crate::state::settings::{
     BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
     LICENCE_TEXT, McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
-    idle_minutes_for, purview_label, remote_mode_label, sections_for_host, source_level,
-    tailscale_url, wire_name,
+    idle_minutes_for, purview_label, sections_for_host, source_level,
+    wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
 mod telemetry;
 mod updates;
 mod notifications;
+mod access;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -509,6 +510,10 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
         {
             Some("Update".into())
         }
+        SettingsSection::RemoteAccess => st
+            .access
+            .nav_hint(st.remote.as_ref())
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -614,7 +619,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Remote access",
             "Who can open Patterm in a browser. Only your account on this machine can connect; other accounts here are refused.",
             None,
-            remote_sections(s, fit),
+            access::remote_sections(s, fit, k, layer),
         ),
         SettingsSection::StatusLabels => (
             "Status labels",
@@ -670,9 +675,9 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
         ),
         SettingsSection::Hosts => (
             "Hosts",
-            "Paired hosts share agents across machines in linked projects.",
-            None,
-            host_sections(s, fit, k, layer),
+            "Pair Patterm on another machine to see all of its projects and agents here. Optionally link matching repositories to combine them into one project and let agents message across machines.",
+            access::host_actions(s, k),
+            access::host_sections(s, fit, k, layer),
         ),
         SettingsSection::Notifications => (
             "Notifications",
@@ -2062,193 +2067,6 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     )]
 }
 
-// ── Hosts & access ────────────────────────────────────────────────────────
-
-fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    let c = ds::c();
-    let Some(h) = s.settings.hosts.as_ref() else {
-        return vec![settings_section(
-            "hosts",
-            "Paired hosts",
-            None,
-            None,
-            settings_list(
-                "hosts",
-                Vec::new(),
-                "Host details load when Patterm is connected.",
-            ),
-            fit,
-        )];
-    };
-    let peers: Vec<El> = h
-        .peers
-        .iter()
-        .map(|p| {
-            super::host_edit::peer_item(s, h, p, fit.roomy, fit.mobile, k, layer)
-        })
-        .collect();
-
-    let this_host = col()
-        .w_full()
-        .gap(20.0)
-        .child(settings_row(
-            "Name",
-            Some("How paired hosts and host badges show this machine.".into()),
-            text(h.identity.name.clone())
-                .font(ty::mono())
-                .color(c.primary)
-                .single_line(),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Pairing",
-            Some(h.pairing_blocked.clone().unwrap_or_else(|| {
-                if h.accepts_pairing {
-                    "This host can show a pairing code for another host to enter.".into()
-                } else {
-                    "Pairing is unavailable on this host.".into()
-                }
-            })),
-            status_text(if h.accepts_pairing && h.pairing_blocked.is_none() {
-                "Ready"
-            } else {
-                "Unavailable"
-            }),
-            false,
-            fit,
-        ));
-
-    vec![
-        settings_section("this-host", "This host", None, None, this_host, fit),
-        settings_section(
-            "peers",
-            "Paired hosts",
-            Some(
-                "Agents on a paired host show in linked projects. Unpairing removes the link on both hosts.",
-            ),
-            None,
-            settings_list("peers", peers, "No paired hosts."),
-            fit,
-        ),
-    ]
-}
-
-// ── Remote access ─────────────────────────────────────────────────────────
-
-fn remote_sections(s: &AppState, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let Some(view) = s.settings.remote.as_ref() else {
-        return vec![settings_section(
-            "access-reach",
-            "Reach",
-            Some("Where browsers can open Patterm from."),
-            None,
-            settings_list(
-                "remote",
-                Vec::new(),
-                "Remote access loads when Patterm is connected.",
-            ),
-            fit,
-        )];
-    };
-    let mode = view.running.mode;
-    let mode_desc = match mode {
-        patterm_protocol::remote::RemoteAccessMode::Local => "Only browsers on this machine.",
-        patterm_protocol::remote::RemoteAccessMode::Tailscale => {
-            "Your devices on your tailnet, through Tailscale Serve. Funnel is always refused."
-        }
-        patterm_protocol::remote::RemoteAccessMode::Network => {
-            "Browsers on a network this machine is on. The connection is not encrypted."
-        }
-    };
-    let mut reach = col().w_full().gap(20.0).child(settings_row(
-        "Open from",
-        Some(mode_desc.into()),
-        status_text(remote_mode_label(mode)).key("settings-remote-mode"),
-        false,
-        fit,
-    ));
-    if let Some(url) = tailscale_url(view) {
-        reach = reach.child(settings_row(
-            "Address",
-            Some("Patterm adds only its own route to Tailscale Serve.".into()),
-            text(url)
-                .key("settings-remote-url")
-                .font(ty::mono())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-            false,
-            fit,
-        ));
-    } else if let patterm_protocol::remote::TailscaleView::Unavailable { error } = &view.tailscale {
-        if mode == patterm_protocol::remote::RemoteAccessMode::Tailscale {
-            reach = reach.child(
-                text(error.clone())
-                    .font(ty::caption())
-                    .color(c.warning)
-                    .wrap(),
-            );
-        }
-    }
-    if mode != patterm_protocol::remote::RemoteAccessMode::Tailscale {
-        reach = reach.child(settings_row(
-            "Origin",
-            Some("The address this server answers on now.".into()),
-            text(view.running.origin.clone())
-                .font(ty::mono())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-            false,
-            fit,
-        ));
-    }
-    for warning in &view.running.warnings {
-        reach = reach.child(
-            text(warning.clone())
-                .font(ty::caption())
-                .color(c.warning)
-                .wrap(),
-        );
-    }
-    let password = settings_row(
-        "Password",
-        Some(if view.password_set {
-            "Set. Changing or removing it signs out every browser.".into()
-        } else {
-            "Not set. Anyone who can reach this server can use it.".into()
-        }),
-        status_text(if view.password_set { "Set" } else { "Not set" })
-            .key("settings-remote-password"),
-        false,
-        fit,
-    );
-    vec![
-        settings_section(
-            "access-reach",
-            "Reach",
-            Some(
-                "Where browsers can open Patterm from. Applying a change restarts Patterm's web server; agents and terminals keep running.",
-            ),
-            None,
-            reach,
-            fit,
-        ),
-        settings_section(
-            "access-password",
-            "Password",
-            Some(
-                "Optional. With a password, every browser signs in once and stays signed in for a year.",
-            ),
-            None,
-            password,
-            fit,
-        ),
-    ]
-}
-
 // ── Auto-summaries ────────────────────────────────────────────────────────
 
 fn summary_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -2431,13 +2249,6 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         rows,
         fit,
     )]
-}
-
-fn status_text(label: &str) -> El {
-    text(label.to_owned())
-        .font(ty::compact())
-        .color(ds::c().text_soft)
-        .single_line()
 }
 
 // ── Notifications ─────────────────────────────────────────────────────────
@@ -3449,7 +3260,7 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         ),
         SettingsConfirm::Unpair { name, .. } => (
             format!("Unpair {name}?"),
-            "Its agents stop showing here, and project links between the hosts are removed on both.".to_owned(),
+            format!("Both hosts forget each other. If {name} is offline, it can no longer connect, and you can remove it there later. To pair again, you need a new code."),
             "Unpair",
         ),
         SettingsConfirm::RemoveMcp { name, pin, .. } => (
@@ -4691,6 +4502,191 @@ mod verification {
             rt.pointer_up(x + w * 0.5, y + h * 0.5);
             settle(&mut rt);
             assert_eq!(rt.state.settings.figures.enabled, Some(false));
+        }
+    }
+
+    #[test]
+    fn hosts_pairing_and_remote_access_controls_work_at_desktop_and_phone_sizes() {
+        use patterm_protocol::bots::ASSISTANT_BOT_ID;
+        use patterm_protocol::remote::RemoteAccessMode;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let tap = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key.to_owned()));
+                settle(rt);
+                let [x, y, w, h] = find(rt, key)
+                    .unwrap_or_else(|| panic!("{key} not mounted at {vw}x{vh}"))
+                    .target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(rt);
+            };
+            let escape = |rt: &mut Runtime<AppState>| {
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                settle(rt);
+            };
+
+            // Hosts: actions, pairing code, pair form and local assistant.
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::Hosts),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "settings-hosts-name",
+                "settings-hosts-show-code",
+                "settings-hosts-pair-toggle",
+                "settings-hosts-local-assistant",
+                "settings-peer-host_mac",
+                "settings-hosts-empty",
+            ] {
+                if key == "settings-hosts-empty" {
+                    assert!(find(&rt, key).is_none());
+                    continue;
+                }
+                within(&rt, key, vw, vh);
+            }
+            tap(&mut rt, "settings-hosts-show-code");
+            within(&rt, "settings-hosts-pairing-code", vw, vh);
+            within(&rt, "settings-hosts-code-done", vw, vh);
+            assert!(rt.state.settings.access.code.is_some());
+            tap(&mut rt, "settings-hosts-code-done");
+            assert!(rt.state.settings.access.code.is_none());
+            assert!(find(&rt, "settings-hosts-pairing-code").is_none());
+
+            tap(&mut rt, "settings-hosts-pair-toggle");
+            for key in [
+                "settings-hosts-pair-form",
+                "settings-hosts-pair-url",
+                "settings-hosts-pair-code",
+                "settings-hosts-pair-submit",
+                "settings-hosts-pair-cancel",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings.access.pair_url = rune::TextEdit::new("https://other.ts.net");
+                st.settings.access.pair_code = rune::TextEdit::new("ABCD-EFGH");
+            });
+            settle(&mut rt);
+            tap(&mut rt, "settings-hosts-pair-submit");
+            within(&rt, "settings-hosts-pair-error", vw, vh);
+            assert!(rt.state.settings.access.pairing_open);
+            tap(&mut rt, "settings-hosts-pair-cancel");
+            assert!(find(&rt, "settings-hosts-pair-form").is_none());
+
+            let before_assistant = rt
+                .state
+                .settings
+                .bots
+                .iter()
+                .find(|bot| bot.id == ASSISTANT_BOT_ID)
+                .unwrap()
+                .enabled;
+            tap(&mut rt, "settings-hosts-local-assistant");
+            let after_assistant = rt
+                .state
+                .settings
+                .bots
+                .iter()
+                .find(|bot| bot.id == ASSISTANT_BOT_ID)
+                .unwrap()
+                .enabled;
+            assert_eq!(after_assistant, !before_assistant);
+
+            // Remote access: mode, Tailscale owner, network bind, password form and sign out.
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::RemoteAccess),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "settings-remote-mode",
+                "settings-remote-url",
+                "settings-remote-owner",
+                "settings-remote-password",
+                "settings-remote-password-edit",
+                "settings-remote-password-remove",
+                "settings-remote-signout",
+                "settings-section-access-reach",
+                "settings-section-access-password",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            tap(&mut rt, "settings-remote-password-edit");
+            for key in [
+                "settings-remote-password-form",
+                "settings-remote-current-password",
+                "settings-remote-new-password",
+                "settings-remote-repeat-password",
+                "settings-remote-password-submit",
+                "settings-remote-password-cancel",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(rt.state.settings.access.editing_password);
+            tap(&mut rt, "settings-remote-password-cancel");
+            assert!(!rt.state.settings.access.editing_password);
+            assert!(find(&rt, "settings-remote-password-form").is_none());
+
+            rt.update(|st, _| st.access_toggle_remote_owner());
+            assert!(rt.state.settings.access.draft.owner_login.is_none());
+            rt.update(|st, _| st.access_toggle_remote_owner());
+            assert_eq!(rt.state.settings.access.draft.owner_login.as_deref(), Some("me@example.com"));
+
+            // Press Network, the right-hand third of the segmented control.
+            rt.update(|_, tx| tx.scroll_into_view("settings-remote-mode"));
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "settings-remote-mode").unwrap().target;
+            rt.pointer_move(x + w * 5.0 / 6.0, y + h * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(x + w * 5.0 / 6.0, y + h * 0.5);
+            rt.pointer_up(x + w * 5.0 / 6.0, y + h * 0.5);
+            settle(&mut rt);
+            assert_eq!(rt.state.settings.access.draft.mode, RemoteAccessMode::Network);
+            within(&rt, "settings-remote-network-warning", vw, vh);
+            within(&rt, "settings-remote-bind-trigger", vw, vh);
+
+            tap(&mut rt, "settings-remote-bind-trigger");
+            let layer_key = if vw < 640.0 {
+                assert!(find(&rt, "settings-remote-bind-content").is_none());
+                "settings-remote-bind-sheet"
+            } else {
+                assert!(find(&rt, "settings-remote-bind-sheet").is_none());
+                "settings-remote-bind-content"
+            };
+            within(&rt, layer_key, vw, vh);
+            let option_key = "settings-remote-bind-option-100.64.0.7";
+            within(&rt, option_key, vw, vh);
+            tap(&mut rt, option_key);
+            assert_eq!(rt.state.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+            assert!(find(&rt, layer_key).is_none());
+
+            rt.update(|_, tx| tx.scroll_into_view("settings-remote-apply"));
+            settle(&mut rt);
+            within(&rt, "settings-remote-apply", vw, vh);
+            within(&rt, "settings-remote-cancel", vw, vh);
+            tap(&mut rt, "settings-remote-apply");
+            assert_eq!(
+                rt.state.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().mode,
+                RemoteAccessMode::Network
+            );
+            within(&rt, "settings-remote-notice", vw, vh);
+            assert!(find(&rt, "settings-remote-apply").is_none());
+
+            // Escape still closes the picker remnants after the page flow.
+            escape(&mut rt);
         }
     }
 }
