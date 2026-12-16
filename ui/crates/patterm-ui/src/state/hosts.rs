@@ -841,6 +841,7 @@ mod tests {
         let chip = s.mention_chip(&selected.token).expect("launch chip");
         assert_eq!(chip.name, "Remote Opus");
         assert_eq!(chip.tone, ChipTone::Launch);
+        assert_eq!(chip.harness.as_deref(), Some("claude"));
 
         // A local thread keeps this host's presets.
         s.select_session("sess_rune_spike");
@@ -856,6 +857,8 @@ mod tests {
         assert_eq!(local_opus.id, "preset:preset_opus_high");
         assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
 
+        assert_eq!(s.mention_chip(&local_opus.token).unwrap().harness.as_deref(), Some("claude"));
+
         // The new-agent composer uses the chosen remote project's host.
         s.selected_project_id = Some("proj_rune".into());
         s.tab = Tab::NewConversation;
@@ -864,6 +867,7 @@ mod tests {
         s.shell.launch_prompt.anchor = 1;
         s.shell.launch_prompt.focus = 1;
         s.on_composer_changed();
+        assert!(s.mention_chip(&local_opus.token).unwrap().harness.is_none());
         let hero = s.mention_candidates();
         assert!(hero.iter().any(|c| c.id == "preset:preset_remote_opus"));
         assert!(hero.iter().any(|c| c.token == "[patterm_harness:claude]"));

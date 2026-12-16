@@ -2535,6 +2535,39 @@ mod tests {
     }
 
     #[test]
+    fn enter_keeps_the_preset_harness_in_the_draft_and_sent_message() {
+        use crate::state::conversation::{MentionKind, outgoing_text};
+        use patterm_protocol::harnesses::HarnessId;
+        let mut rt = desk();
+        let mut workhorse = rt.state.settings.presets.presets[0].clone();
+        workhorse.id = "workhorse".into();
+        workhorse.name = "Workhorse".into();
+        workhorse.harness = HarnessId::OpenCode;
+        rt.state.settings.presets.presets.push(workhorse.clone());
+        draft(&mut rt, "@work");
+        let choice = rt.state.mention_candidates().remove(0);
+        assert_eq!(choice.kind, MentionKind::Preset("opencode".into()));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        let token = "[patterm_preset:Workhorse]";
+        assert_eq!(outgoing_text(&rt.state.composer), token);
+        assert_eq!(rt.state.mention_chip(token).unwrap().harness.as_deref(), Some("opencode"));
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+        let message = &rt.state.messages.last().unwrap().text;
+        assert_eq!(message, token);
+        let sent = rt.state.mention_display(message);
+        assert_eq!(sent.chips[0].1.harness.as_deref(), Some("opencode"));
+
+        workhorse.harness = HarnessId::Agy;
+        workhorse.name = "workhorse".into();
+        rt.state.settings.presets.presets.push(workhorse);
+        assert!(rt.state.mention_chip(token).unwrap().harness.is_none());
+        let qualified = rt.state.mention_chip("[patterm_preset:opencode/Workhorse]").unwrap();
+        assert_eq!(qualified.harness.as_deref(), Some("opencode"));
+    }
+
+    #[test]
     fn working_shows_label_ring_and_stop_instead_of_send() {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;

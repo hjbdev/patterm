@@ -2173,7 +2173,7 @@ fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextSty
 fn chip_glyph(chip: &crate::state::conversation::MentionChip) -> &'static rune::Icon {
     match (&chip.harness, chip.agent) {
         (Some(harness), _) => ds::icons::harness_icon(harness),
-        (None, true) => ds::icons::harness_icon(""),
+        (None, true) => &ds::icons::ROCKET,
         (None, false) => &ds::icons::SQUARE_TERMINAL,
     }
 }

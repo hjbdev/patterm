@@ -680,22 +680,6 @@ fn complete_mention_in(edit: &mut TextEdit, token: &str, label: &str) {
     edit.anchor = edit.focus;
 }
 
-/// `launchPart`: a harness token shows its label; a preset shows its name, and the harness
-/// a shared name was qualified with.
-fn launch_chip(kind: &str, value: &str) -> MentionChip {
-    use patterm_protocol::harnesses::HarnessId;
-    let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
-    let (name, harness) = if kind == "harness" {
-        (parse(value).map_or_else(|| value.to_owned(), |h| harness_label(h).to_owned()), Some(value.to_owned()))
-    } else {
-        match value.split_once('/').and_then(|(h, name)| parse(h).map(|h| (h, name))) {
-            Some((h, name)) => (name.to_owned(), Some(h.as_str().to_owned())),
-            None => (value.to_owned(), None),
-        }
-    };
-    MentionChip { name, tone: ChipTone::Launch, harness, agent: true }
-}
-
 /// A token `splitProcessMentions` finds in message text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MentionToken<'a> {
@@ -1497,6 +1481,35 @@ impl AppState {
         entries
     }
 
+    // Unique preset tokens omit the harness. Resolve them on the same host as
+    // the menu without changing the token sent to the agent or fetching data.
+    fn launch_chip(&self, kind: &str, value: &str) -> MentionChip {
+        use patterm_protocol::harnesses::HarnessId;
+        let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
+        let (name, harness) = if kind == "harness" {
+            let harness = parse(value);
+            (harness.map(harness_label).unwrap_or(value), harness)
+        } else if let Some((harness, name)) = value.split_once('/')
+            && let Some(harness) = parse(harness)
+        {
+            (name, Some(harness))
+        } else {
+            let host = self.mention_target_host();
+            let name = value.to_lowercase();
+            let mut matching = self.mention_presets_for(host.as_deref()).iter()
+                .filter(|p| p.name.to_lowercase() == name);
+            let first = matching.next();
+            let unique = first.filter(|_| matching.next().is_none());
+            (value, unique.map(|p| p.harness))
+        };
+        MentionChip {
+            name: name.to_owned(),
+            tone: ChipTone::Launch,
+            harness: harness.map(|h| h.as_str().to_owned()),
+            agent: true,
+        }
+    }
+
     /// Each pill in `edit`, by token, styled the way its message chip will be.
     pub fn pill_styles(&self, edit: &TextEdit) -> HashMap<String, rune::PillStyle> {
         edit.pills()
@@ -1513,7 +1526,7 @@ impl AppState {
     pub fn mention_chip(&self, token: &str) -> Option<MentionChip> {
         match find_mention_tokens(token).as_slice() {
             [(range, MentionToken::Launch { kind, value })] if range.len() == token.len() => {
-                Some(launch_chip(kind, value))
+                Some(self.launch_chip(kind, value))
             }
             // A composer pill already names its process, whatever its ID looks like.
             _ => self.process_chip(token),
@@ -1565,7 +1578,7 @@ impl AppState {
         let mut last = 0;
         for (range, token) in find_mention_tokens(text) {
             let chip = match token {
-                MentionToken::Launch { kind, value } => Some(launch_chip(kind, value)),
+                MentionToken::Launch { kind, value } => Some(self.launch_chip(kind, value)),
                 MentionToken::Process(id) => self.process_chip(id),
             };
             let Some(chip) = chip.filter(|chip| !chip.name.is_empty()) else {
