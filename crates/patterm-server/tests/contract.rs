@@ -6590,6 +6590,33 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     assert_eq!(history["versions"][0]["version"], 2);
     assert_eq!(history["versions"][0]["published_by"]["role"], "agent");
     assert_eq!(history["versions"][0]["published_by"]["name"], "Orchestrator");
+    let example = server
+        .app
+        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=1")
+        .header("host", HOST)
+        .await;
+    example.assert_ok();
+    let example = example.json();
+    assert_eq!(example["name"], "cards/verdict");
+    assert_eq!(example["version"], 1);
+    assert_eq!(example["script"], script);
+    assert!(example["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert_eq!(example["data"]["title"], "Example 1");
+    server
+        .app
+        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=99")
+        .header("host", HOST)
+        .await
+        .assert_status(404);
+    assert_eq!(
+        mcp_request(
+            &socket,
+            &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+        )
+        .await["result"]["templates"][0]["version"],
+        2,
+        "reading an example never changes saved template versions"
+    );
 
     // Legacy HTML figures keep their own store and endpoint for Vue.
     let legacy = mcp_request(

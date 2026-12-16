@@ -175,6 +175,11 @@ pub const ROUTES: &[Route] = &[
         "/api/native-figure-templates/page",
         "native_figure_template_page",
     ),
+    route(
+        "GET",
+        "/api/native-figure-templates/example",
+        "native_figure_template_example",
+    ),
     route("GET", "/api/native-figures/{sha256}", "native_figure_get"),
     // BROWSER_TOOLS via patterm:mcp:call: the hidden integrated_image tool,
     // with `sha256` in ID_KEYS. Stored transcript images and a figure's

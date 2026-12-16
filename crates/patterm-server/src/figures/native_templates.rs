@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use patterm_protocol::figures::{
-    NativeTemplatePage, TemplatePageQuery, TemplatePublisher, TemplateVersion,
+    NativeTemplateExample, NativeTemplatePage, TemplatePageQuery, TemplatePublisher,
+    TemplateVersion,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -217,6 +218,25 @@ pub async fn page(
             script: row.script,
             sha256: row.sha256,
         }))
+}
+
+/// One version's saved example data and the page that draws it, for the
+/// read-only Settings preview.
+pub async fn example(
+    db: &Database,
+    name: &str,
+    version: u32,
+) -> AppResult<Option<NativeTemplateExample>> {
+    let Some(row) = row(db, name, Some(i64::from(version))).await? else {
+        return Ok(None);
+    };
+    Ok(Some(NativeTemplateExample {
+        name: row.name.clone(),
+        version: u32::try_from(row.version).unwrap_or_default(),
+        script: row.script,
+        sha256: row.sha256,
+        data: serde_json::from_str(&row.example_json)?,
+    }))
 }
 
 /// Checks data against a version's schema and says which version it was.

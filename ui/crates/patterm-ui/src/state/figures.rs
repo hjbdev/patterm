@@ -119,6 +119,12 @@ impl NativeFiguresState {
         *self.waker.borrow_mut() = Some(waker);
     }
 
+    pub(crate) fn attach_waker(&self, host: &NativeFigureHost) {
+        if let Some(waker) = self.waker.borrow().clone() {
+            host.set_waker(waker);
+        }
+    }
+
     /// Drop every VM and cached host response, and prevent replies owed to
     /// earlier requests from landing after a thread switch or reconnect.
     pub(crate) fn reset(&self) {

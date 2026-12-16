@@ -157,3 +157,15 @@ pub struct NativeTemplatePage {
     pub script: String,
     pub sha256: String,
 }
+
+/// `GET /api/native-figure-templates/example?name=&version=`: one saved native
+/// template version's example data with the page that draws it, for the
+/// read-only Settings preview.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeTemplateExample {
+    pub name: String,
+    pub version: u32,
+    pub script: String,
+    pub sha256: String,
+    pub data: Value,
+}

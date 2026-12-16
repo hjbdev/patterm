@@ -813,6 +813,7 @@ impl AppState {
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
         changed |= self.figures_poll(now, tx);
+        changed |= self.settings_figures_example_poll(now, tx);
         changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);

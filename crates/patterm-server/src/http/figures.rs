@@ -13,8 +13,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures_util::StreamExt as _;
 use patterm_protocol::figures::{
-    FigureSettings, NativeTemplatePage, StoredFigure, StoredNativeFigure, TemplateHistory,
-    TemplatePage, TemplatePageQuery,
+    FigureSettings, NativeTemplateExample, NativeTemplatePage, StoredFigure, StoredNativeFigure,
+    TemplateHistory, TemplatePage, TemplatePageQuery,
 };
 use tokio::io::AsyncReadExt as _;
 
@@ -34,6 +34,7 @@ pub fn routes() -> ApiRouter {
         .get("/api/settings/native-figure-templates", native_history)
         .get("/api/native-figures/{sha256}", native_stored)
         .get("/api/native-figure-templates/page", native_template_page)
+        .get("/api/native-figure-templates/example", native_template_example)
 }
 
 async fn settings(State(app): State<App>) -> AppResult<Json<FigureSettings>> {
@@ -123,6 +124,30 @@ async fn native_template_page(
         ));
     }
     native_templates::page(&app.db, &query)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Native template {} version {} is not saved on this host",
+                    query.name, query.version
+                ),
+            )
+        })
+}
+
+async fn native_template_example(
+    State(app): State<App>,
+    ApiQuery(query): ApiQuery<TemplatePageQuery>,
+) -> AppResult<Json<NativeTemplateExample>> {
+    if !TEMPLATE_NAME.is_match(&query.name) || query.version < 1 {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Name a saved native template and a version from 1",
+        ));
+    }
+    native_templates::example(&app.db, &query.name, query.version)
         .await?
         .map(Json)
         .ok_or_else(|| {

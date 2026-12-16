@@ -1607,6 +1607,7 @@ impl AppState {
         self.settings.telemetry.reset();
         self.settings_usage_on_leave();
         self.access_on_leave();
+        self.settings.figures.close_example();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1628,6 +1629,7 @@ impl AppState {
         }
         if self.settings.host.selected().is_none() {
             let scoped = self.settings.access.has_page_state()
+                || self.settings.figures.example.is_some()
                 || self.settings.bot_editor.is_some()
                 || self.settings.bots_ui.has_modal_open()
                 || self.settings.mcp.has_modal_open()
@@ -1644,6 +1646,7 @@ impl AppState {
                 || !self.settings.telemetry.saved.api_key.is_empty()
                 || !self.settings.telemetry.note.text.is_empty();
             if scoped {
+                self.settings.figures.close_example();
                 if self.settings.bot_editor.is_some() || self.settings.bots_ui.has_modal_open() {
                     self.settings_bots_on_leave();
                 }
