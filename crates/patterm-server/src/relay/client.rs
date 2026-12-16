@@ -14,7 +14,7 @@
 //! IDs are unqualified for the other host and its reply's are qualified
 //! again (`ids`). Failures follow PEER-V3's status mapping.
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
@@ -900,130 +900,10 @@ pub async fn upload_stream(
         id: id.clone(),
         armed: true,
     };
-    let mut stream = body.into_data_stream();
-    let total_deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
-    let mut last_body = Instant::now();
-    let mut pending = Vec::with_capacity(RELAY_CHUNK_BYTES);
-    let mut flush_at: Option<Instant> = None;
-    enum Next {
-        Chunk(Bytes),
-        Flush,
-        End,
-        Error,
-        Idle,
-    }
-    loop {
-        let now = Instant::now();
-        if now >= total_deadline {
-            abort_remote(app, peer, &id).await;
-            guard.armed = false;
-            return Err(timeout_error());
-        }
-        if !pending.is_empty() && pending.len() >= RELAY_CHUNK_BYTES {
-            if let Err(error) = flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
-            {
-                abort_remote(app, peer, &id).await;
-                guard.armed = false;
-                return Err(error);
-            }
-            continue;
-        }
-        if !pending.is_empty() && flush_at.is_some_and(|at| now >= at) {
-            if let Err(error) = flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
-            {
-                abort_remote(app, peer, &id).await;
-                guard.armed = false;
-                return Err(error);
-            }
-            continue;
-        }
-        let idle_deadline = last_body + UPLOAD_IDLE_TIMEOUT;
-        let body_deadline = idle_deadline.min(total_deadline);
-        if now >= body_deadline {
-            abort_remote(app, peer, &id).await;
-            guard.armed = false;
-            return Err(timeout_error());
-        }
-        let next = if pending.is_empty() {
-            match tokio::time::timeout_at(body_deadline, stream.next()).await {
-                Err(_) => Next::Idle,
-                Ok(None) => Next::End,
-                Ok(Some(Err(_))) => Next::Error,
-                Ok(Some(Ok(chunk))) => Next::Chunk(chunk),
-            }
-        } else if let Some(flush_at) = flush_at.filter(|at| *at <= body_deadline) {
-            tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(flush_at) => Next::Flush,
-                next = stream.next() => match next {
-                    None => Next::End,
-                    Some(Err(_)) => Next::Error,
-                    Some(Ok(chunk)) => Next::Chunk(chunk),
-                },
-            }
-        } else {
-            match tokio::time::timeout_at(body_deadline, stream.next()).await {
-                Err(_) => Next::Idle,
-                Ok(None) => Next::End,
-                Ok(Some(Err(_))) => Next::Error,
-                Ok(Some(Ok(chunk))) => Next::Chunk(chunk),
-            }
-        };
-        match next {
-            Next::Flush => {
-                if let Err(error) =
-                    flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
-                {
-                    abort_remote(app, peer, &id).await;
-                    guard.armed = false;
-                    return Err(error);
-                }
-            }
-            Next::Idle => {
-                abort_remote(app, peer, &id).await;
-                guard.armed = false;
-                return Err(timeout_error());
-            }
-            Next::End => {
-                if let Err(error) =
-                    flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
-                {
-                    abort_remote(app, peer, &id).await;
-                    guard.armed = false;
-                    return Err(error);
-                }
-                break;
-            }
-            Next::Error => {
-                abort_remote(app, peer, &id).await;
-                guard.armed = false;
-                return Err(AppError::http(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Request body is too large",
-                ));
-            }
-            Next::Chunk(chunk) => {
-                last_body = Instant::now();
-                let mut offset = 0;
-                while offset < chunk.len() {
-                    if pending.is_empty() {
-                        flush_at = Some(Instant::now() + RELAY_FLUSH_INTERVAL);
-                    }
-                    let take = (RELAY_CHUNK_BYTES - pending.len()).min(chunk.len() - offset);
-                    pending.extend_from_slice(&chunk[offset..offset + take]);
-                    offset += take;
-                    if pending.len() >= RELAY_CHUNK_BYTES {
-                        if let Err(error) =
-                            flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
-                        {
-                            abort_remote(app, peer, &id).await;
-                            guard.armed = false;
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-        }
+    if let Err(error) = forward_upload_body(app, peer, &id, body).await {
+        abort_remote(app, peer, &id).await;
+        guard.armed = false;
+        return Err(error);
     }
     match app
         .peers
@@ -1081,21 +961,60 @@ async fn send_relay_chunk(
         .map_err(|error| error.for_owner(&peer.name))
 }
 
-async fn flush_pending(
+/// One round trip per full block rather than per incoming HTTP frame.
+/// Flush a partial block after a second, even if the next frame is delayed.
+async fn forward_upload_body(
     app: &App,
     peer: &UploadPeer,
     id: &str,
-    pending: &mut Vec<u8>,
-    flush_at: &mut Option<Instant>,
+    body: Body,
 ) -> AppResult<()> {
-    if pending.is_empty() {
-        *flush_at = None;
-        return Ok(());
+    let mut stream = body.into_data_stream();
+    let mut pending = Vec::with_capacity(RELAY_CHUNK_BYTES);
+    let total_deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let mut idle_deadline = Instant::now() + UPLOAD_IDLE_TIMEOUT;
+    let mut flush_at = total_deadline;
+    loop {
+        let deadline = idle_deadline.min(total_deadline);
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(timeout_error());
+        }
+        if now >= flush_at {
+            send_relay_chunk(app, peer, id, &pending).await?;
+            pending.clear();
+            flush_at = total_deadline;
+            continue;
+        }
+        let mut frame = match tokio::time::timeout_at(deadline.min(flush_at), stream.next()).await {
+            Err(_) => continue, // Check which deadline expired above.
+            Ok(None) => break,
+            Ok(Some(Err(_))) => {
+                return Err(AppError::http(
+                    StatusCode::BAD_REQUEST,
+                    "The upload was interrupted.",
+                ));
+            }
+            Ok(Some(Ok(frame))) => frame,
+        };
+        while !frame.is_empty() {
+            if pending.is_empty() {
+                flush_at = Instant::now() + RELAY_FLUSH_INTERVAL;
+            }
+            let take = (RELAY_CHUNK_BYTES - pending.len()).min(frame.len());
+            pending.extend_from_slice(&frame.split_to(take));
+            if pending.len() == RELAY_CHUNK_BYTES {
+                send_relay_chunk(app, peer, id, &pending).await?;
+                pending.clear();
+                flush_at = total_deadline;
+            }
+        }
+        idle_deadline = Instant::now() + UPLOAD_IDLE_TIMEOUT;
     }
-    let result = send_relay_chunk(app, peer, id, pending).await;
-    pending.clear();
-    *flush_at = None;
-    result
+    if !pending.is_empty() {
+        send_relay_chunk(app, peer, id, &pending).await?;
+    }
+    Ok(())
 }
 
 /// A paired host from before streamed uploads takes only a small legacy

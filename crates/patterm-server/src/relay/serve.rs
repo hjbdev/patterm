@@ -1053,7 +1053,7 @@ mod tests {
             (data, app, port, origin, server)
         };
 
-        let (data_a, app_a, _port_a, _origin_a, server_a) = boot().await;
+        let (data_a, app_a, _port_a, origin_a, server_a) = boot().await;
         let (data_b, app_b, _port_b, origin_b, server_b) = boot().await;
         crate::pairing::actions::rename(&app_a, "laptop")
             .await
@@ -1108,24 +1108,36 @@ mod tests {
 
         // Many small HTTP frames coalesce over the real paired link, and
         // the bytes on the agent host match exactly.
-        let total = 3 * 1024 * 1024 + 17_321;
-        let synthetic: Vec<u8> = (0..total)
-            .map(|i: usize| ((i.wrapping_mul(131).wrapping_add(i >> 7) ^ (i >> 13)) & 0xff) as u8)
-            .collect();
+        use std::io::{Cursor, Write as _};
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file(
+            "source.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        ).unwrap();
+        for n in 0..177 {
+            archive.write_all(&[n; 64 * 1024]).unwrap();
+        }
+        let synthetic = archive.finish().unwrap().into_inner();
+        assert!(synthetic.len() > crate::uploads::MAX_INLINE_BYTES);
         let chunks: Vec<Result<Bytes, std::io::Error>> = synthetic
             .chunks(8 * 1024)
             .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
             .collect();
-        let body = Body::from_stream(futures_util::stream::iter(chunks));
-        let path = upload_stream(
-            &app_a,
-            &peer,
-            "Bundle.zip",
-            Some(synthetic.len() as u64),
-            body,
-        )
-        .await
-        .expect("paired upload");
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("{origin_a}/api/upload?name=Bundle.zip&process_id=workstation%3Anew-conversation"))
+            .header("Origin", &origin_a)
+            .header("Content-Type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
+            .send().await.unwrap();
+        let status = response.status();
+        let reply = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let path = reply["path"].as_str().unwrap();
+        let file = app_b.uploads.describe(path, Some("Bundle.zip")).await.unwrap();
+        assert_eq!(file.mime, "application/zip");
+        assert_eq!(file.size, synthetic.len() as u64);
         assert!(
             path.starts_with(uploads_b.to_str().expect("UTF-8")),
             "{path}"
@@ -1143,20 +1155,13 @@ mod tests {
             .copied()
             .collect();
         let first_len = first.len() as u64;
-        let stream = futures_util::stream::unfold(0u8, move |state| {
-            let first = first.clone();
-            let rest = rest.clone();
-            async move {
-                match state {
-                    0 => Some((Ok::<_, std::io::Error>(first), 1)),
-                    1 => {
-                        tokio::time::sleep(Duration::from_millis(1_500)).await;
-                        Some((Ok(rest), 2))
-                    }
-                    _ => None,
-                }
-            }
-        });
+        use futures_util::StreamExt as _;
+        let (resume, paused) = tokio::sync::oneshot::channel::<()>();
+        let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+            .chain(futures_util::stream::once(async move {
+                paused.await.unwrap();
+                Ok(rest)
+            }));
         let slow_peer = peer.clone();
         let slow_app = app_a.clone();
         let slow_total = all.len() as u64;
@@ -1186,6 +1191,7 @@ mod tests {
         .await
         .unwrap_or(false);
         assert!(flushed, "partial chunk should flush before the slow body ends");
+        resume.send(()).unwrap();
         let path = task
             .await
             .expect("join slow upload")
