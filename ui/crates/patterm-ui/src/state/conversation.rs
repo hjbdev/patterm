@@ -4090,7 +4090,7 @@ pub fn attachment_too_large(size: Option<u64>) -> bool {
 }
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
-pub const ATTACHMENT_TOO_LARGE: &str = "Files must be at most 256 MiB";
+pub const ATTACHMENT_TOO_LARGE: &str = "Files must be at most 256 MiB, or 10 MiB for images";
 
 /// Allow a minute plus transfer time at about 1 Mbit/s.
 pub fn upload_timeout_ms(size: u64) -> u64 {
@@ -4163,7 +4163,11 @@ impl ComposerAttachment {
                     .size
                     .map(format_bytes)
                     .unwrap_or_else(|| "Ready".into());
-                if is_video_mime(&self.mime) {
+                if is_video_mime(&self.mime)
+                    || self.size.is_some_and(|bytes| bytes > 10 * 1024 * 1024)
+                    || self.mime == "application/zip"
+                    || self.name.to_ascii_lowercase().ends_with(".zip")
+                {
                     format!("{size} · agent gets its file path")
                 } else {
                     size
@@ -4184,8 +4188,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// A MIME type from the file name, for the send payload (`MIME_BY_EXTENSION`). Any file
-/// can be attached: the server reads its content and refuses, with a reason, anything that
-/// isn't text, a supported image, a PDF, a document or an MP4, QuickTime or WebM video.
+/// can be attached. The server checks its content before deciding how to deliver it.
 pub fn attachment_mime(name: &str) -> String {
     // `fileExtension`: a leading dot (`.env`) is not an extension.
     let ext = match name.rfind('.') {
@@ -4209,6 +4212,7 @@ pub fn attachment_mime(name: &str) -> String {
         "m4v" | "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "zip" => "application/zip",
         "yaml" | "yml" => "application/yaml",
         _ => "application/octet-stream",
     }
@@ -5654,7 +5658,15 @@ mod upload_tests {
     }
 
     #[test]
-    fn video_chips_say_the_agent_gets_the_path() {
+    fn file_chips_say_when_the_agent_gets_the_path() {
+        assert_eq!(
+            chip("bundle.ZIP", Some(2048)).subtitle(false),
+            "2 KiB · agent gets its file path"
+        );
+        assert_eq!(
+            chip("big.pdf", Some(11 * 1024 * 1024)).subtitle(false),
+            "11.0 MiB · agent gets its file path"
+        );
         assert_eq!(
             chip("clip.mp4", Some(2 * 1024 * 1024)).subtitle(false),
             "2.0 MiB · agent gets its file path"

@@ -1883,6 +1883,16 @@ mod tests {
             assert_eq!(row.attachments[0].detail.as_deref(), Some("Video · 18 KiB"));
         }
 
+        let archive = r#"[Attached file "source.zip" (application/zip, 27.1 MiB) is saved at /data/uploads/0123abcd-0123-4abc-8abc-0123456789ab-source.zip. Patterm can't pass this file to you directly, so open that file with your own tools.]"#;
+        let row = from_message(user(&format!("inspect {archive} {note}")), false);
+        assert_eq!(row.text, "inspect");
+        assert_eq!(row.attachments.len(), 2);
+        assert_eq!(row.attachments[0].name, "source.zip");
+        assert!(!row.attachments[0].video);
+        assert_eq!(row.attachments[0].detail.as_deref(), Some("File · 27.1 MiB"));
+        let quoted = format!("what does {archive} mean?");
+        assert_eq!(from_message(user(&quoted), false).text, quoted);
+
         // The harness named the video too: one attachment.
         let mut both = user(&format!("watch this {note}"));
         let video = json!({ "type": "file", "name": "clip.mp4", "mime": "video/mp4" });

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Choose an auto-summary model and reasoning level, test the connection and create a harness profile even when no profiles remain.
 - Choose a paired machine in Rune Settings to manage its harness presets, bots, summaries, idle compaction, status labels and notifications.
 - Rune on desktop remembers the sidebar width and can read ahead on nearby conversations. Choose Automatic, Always or Never under Conversations.
 - Upload a project logo in native Rune. The app resizes the image locally before sending it.
@@ -20,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Import conversation history and manage the semantic search model and index from Rune. History search shows previews of matching conversations.
 - Rune displays interactive figures and previews saved templates. Review the exact answer before sending it to the agent. Existing HTML figures remain available in the browser.
 - Linux desktop notifications and browser push settings are available in Rune. Set the start of the workday and send a test notification from Settings.
+
+### Changed
+
+- Attach files up to 256 MiB in Rune. Images still have a 10 MiB limit. ZIPs and other large files go to the agent as a path on its own machine.
 
 ### Fixed
 
