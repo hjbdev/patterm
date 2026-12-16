@@ -8,6 +8,17 @@
 //! as it came, for the transcript projection; the driver only interprets the
 //! ones that change that state.
 
+/// Keep launch discovery and live controls in sync with Codex 0.177's
+/// bundled Astra catalogue when a cached list still stops at Ultra.
+pub fn complete_reasoning_efforts(model: &str, levels: &mut Vec<String>) {
+    if model == "gpt-6.3-astra"
+        && levels.last().is_some_and(|level| level == "ultra")
+        && !levels.iter().any(|level| level == "persistent")
+    {
+        levels.push("persistent".into());
+    }
+}
+
 mod answers;
 mod controls;
 mod projection;

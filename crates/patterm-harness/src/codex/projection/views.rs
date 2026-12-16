@@ -282,13 +282,22 @@ pub(super) fn controls(
         .unwrap_or_default();
     let selected = list
         .iter()
-        .find(|candidate| id(candidate).as_deref() == Some(model.as_str()));
+        .find(|candidate| id(candidate).as_deref() == Some(model.as_str()))
+        .or_else(|| list.iter().find(|candidate| candidate["model"] == model));
     let field = |key: &str| selected.map_or(&Value::Null, |model| &model[key]);
-    let efforts: Vec<ControlOption> = field("supportedReasoningEfforts")
+    let mut levels = field("supportedReasoningEfforts")
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|option| option["reasoningEffort"].as_str())
+        .map(str::to_owned)
+        .collect();
+    crate::codex::complete_reasoning_efforts(
+        field("model").as_str().unwrap_or(&model),
+        &mut levels,
+    );
+    let efforts: Vec<ControlOption> = levels
+        .iter()
         .map(|effort| option(effort, &capitalised(effort)))
         .collect();
     let tiers: Vec<ControlOption> = field("serviceTiers")

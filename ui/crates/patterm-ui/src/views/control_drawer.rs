@@ -602,6 +602,26 @@ mod tests {
         assert!(live(&rt, "drawer-default-reasoning").is_some());
         assert!(rt.state.conversation.drawer.open);
 
+        // A Codex list can extend beyond Max. The last stop must commit its wire ID.
+        rt.update(|s, _| {
+            let controls = &mut s.conversation.snapshot.as_mut().unwrap().controls;
+            let effort = controls.selectors.iter_mut().find(|s| s.id == "reasoning").unwrap();
+            effort.id = "effort".into();
+            effort.options.remove(0);
+            for (value, label) in [("ultra", "Ultra"), ("persistent", "Persistent")] {
+                let mut level = effort.options[0].clone();
+                level.value = value.into();
+                level.label = label.into();
+                effort.options.push(level);
+            }
+            effort.value = "ultra".into();
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "drawer-slider-effort").is_some());
+        rt.update(|s, _| s.drawer_set_level("effort", 6, true));
+        settle(&mut rt);
+        assert_eq!(selector_value(&rt, "effort"), "persistent");
+
         escape(&mut rt);
         assert!(!rt.state.conversation.drawer.open);
     }

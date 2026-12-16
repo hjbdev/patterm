@@ -127,6 +127,23 @@ async fn start_applies_controls() {
     );
     assert!(set.contains(&(json!("mode"), json!("auto"))), "{set:?}");
     assert_eq!(driver.snapshot().session_id.as_deref(), Some(SESSION));
+    driver
+        .configure(patterm_harness::acp::AcpSetting::Option {
+            id: "thought_level".into(),
+            value: "xhigh".into(),
+        })
+        .await
+        .unwrap();
+    let mut projection = patterm_harness::acp::projection::AcpProjection::new(None, vec![]);
+    let snapshot = projection.snapshot(&driver.snapshot());
+    let level = snapshot
+        .controls
+        .selectors
+        .iter()
+        .find(|s| s.id == "thought_level")
+        .unwrap();
+    assert_eq!(level.value, "xhigh");
+    assert_eq!(level.options.last().unwrap().label, "XHigh");
     driver.stop().await;
 }
 
@@ -199,6 +216,35 @@ async fn resume_reapplies_saved_controls() {
         "{set:?}"
     );
     driver.stop().await;
+
+    // Older hosts saved the display name returned by agy. The next load
+    // should restore the offered ID and keep it for subsequent restarts.
+    let path = std::fs::read_dir(scratch.0.join("settings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["reasoning"] = json!("extra");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    for _ in 0..2 {
+        let mut resumed = launch(&scratch, Some(SESSION));
+        resumed.model = None;
+        resumed.reasoning = None;
+        let (driver, _events) = start(resumed).await;
+        let snapshot = driver.snapshot();
+        let level = snapshot
+            .controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "thought_level")
+            .unwrap();
+        assert_eq!(level["currentValue"], "xhigh");
+        driver.stop().await;
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["reasoning"], "xhigh");
+    }
 }
 
 /// The fake agent: ACP JSON-RPC on stdio, scripted by prompt text. It
@@ -230,7 +276,8 @@ fn fake() {
         { "id": "model", "name": "Model", "type": "select", "currentValue": "slow",
           "options": [{ "value": "slow", "name": "Slow" }, { "value": "fast", "name": "Fast" }] },
         { "id": "thought_level", "name": "Thinking", "type": "select", "currentValue": "high",
-          "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }] },
+          "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" },
+                      { "value": "xhigh", "name": "Extra" }] },
         { "id": "mode", "name": "Mode", "type": "select", "currentValue": "default",
           "options": [{ "value": "default", "name": "Default" }, { "value": "auto", "name": "Auto" }] },
     ]);
@@ -256,7 +303,11 @@ fn fake() {
                 record(params);
                 for option in options.as_array_mut().unwrap() {
                     if option["id"] == params["configId"] {
-                        option["currentValue"] = params["value"].clone();
+                        option["currentValue"] = if params["value"] == "xhigh" {
+                            json!("extra")
+                        } else {
+                            params["value"].clone()
+                        };
                     }
                 }
                 send(reply(json!({ "configOptions": options })));

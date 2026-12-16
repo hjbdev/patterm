@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GPT-6.3 Astra offers Persistent after Ultra in the effort switcher and model presets.
+- Antigravity keeps the XHigh label when it reports the selected effort as Extra.
 - Rune keeps output from older commands inside the tool row when a live update arrives before the row loads.
 - Pasting an MCP sign-in callback into a Rune composer or terminal keeps it out of the message or shell. Use the sign-in field in Settings for a paired machine.
 - Transcript images now open centred in Rune’s lightbox, with space for the previous and next buttons.

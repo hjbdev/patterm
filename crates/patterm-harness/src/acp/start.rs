@@ -2,6 +2,29 @@
 
 use super::*;
 
+pub(super) fn is_xhigh(value: &str) -> bool {
+    ["xhigh", "extra_high", "extra-high", "extra high"]
+        .iter()
+        .any(|alias| value.eq_ignore_ascii_case(alias))
+}
+
+// Older sessions may have saved a display name. Exact IDs win even if
+// another option uses the same label. Never guess between two matches.
+fn reasoning_id<'a>(level: &'a Value, wanted: &str) -> Option<&'a str> {
+    if let Some(id) = option_values(level).find(|id| *id == wanted) {
+        return Some(id);
+    }
+    let mut matches = option_entries(level).filter_map(|entry| {
+        let id = entry["value"].as_str()?;
+        let named = entry["name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+        (named || (is_xhigh(wanted) && is_xhigh(id))).then_some(id)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 impl State {
     pub(super) fn option(&self, id: &str) -> Option<&Value> {
         self.options
@@ -12,6 +35,13 @@ impl State {
     pub(super) fn take_options(&mut self, result: &Value) {
         if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
             self.options.clone_from(options);
+            if let Some(level) = self.options.iter_mut().find(|o| o["id"] == "thought_level")
+                && let Some(current) = current_value(level)
+                && let Some(id) = reasoning_id(level, current)
+                && id != current
+            {
+                level["currentValue"] = Value::String(id.to_owned());
+            }
         }
     }
 
@@ -152,11 +182,8 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             return Err(RpcFailure::agent("ACP agent returned no session id"));
         };
         state.session_id.clone_from(&session_id);
-        state.options = session
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        state.options.clear();
+        state.take_options(&session);
         state.model = session
             .pointer("/models/currentModelId")
             .and_then(Value::as_str)
@@ -241,13 +268,17 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             }
         }
     }
-    if let Some(wanted) = wanted_reasoning {
+    if let Some(mut wanted) = wanted_reasoning {
         let (current, offered) = {
             let state = lock(shared);
             let option = state.option("thought_level");
+            let resolved = option.and_then(|level| reasoning_id(level, &wanted));
+            if let Some(id) = resolved {
+                wanted = id.to_owned();
+            }
             (
                 option.and_then(current_value).map(str::to_owned),
-                option.is_none_or(|option| option_values(option).any(|value| value == wanted)),
+                option.is_none() || resolved.is_some(),
             )
         };
         if current.as_deref() != Some(&wanted) {
@@ -336,16 +367,18 @@ pub(super) fn current_value(option: &Value) -> Option<&str> {
 
 // Option values, flattening grouped options.
 pub(super) fn option_values(option: &Value) -> impl Iterator<Item = &str> {
+    option_entries(option).filter_map(|entry| entry["value"].as_str())
+}
+
+pub(super) fn option_entries(option: &Value) -> impl Iterator<Item = &Value> {
     option
         .get("options")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .flat_map(
-            |entry| match entry.get("options").and_then(Value::as_array) {
-                Some(group) => group.iter().collect::<Vec<_>>(),
-                None => vec![entry],
-            },
-        )
-        .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+        .flat_map(|entry| {
+            entry["options"]
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(entry), Vec::as_slice)
+        })
 }
