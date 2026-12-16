@@ -55,6 +55,9 @@ struct SessionState {
     /// Streamed uploads not yet finished, one per slot.
     sessions: Mutex<HashMap<String, Partial>>,
     slots: Arc<Semaphore>,
+    // Independent of incoming slots so simultaneous transfers in opposite
+    // directions never hold the permits needed by each other's receivers.
+    outbound: Semaphore,
 }
 
 struct Partial {
@@ -166,6 +169,7 @@ impl Uploads {
             state: Arc::new(SessionState {
                 sessions: Mutex::new(HashMap::new()),
                 slots: Arc::new(Semaphore::new(MAX_PARTIAL_SESSIONS)),
+                outbound: Semaphore::new(MAX_PARTIAL_SESSIONS),
             }),
         }
     }
@@ -213,6 +217,17 @@ impl Uploads {
         Ok(filename)
     }
 
+    /// Queue the batch here, before opening a peer RPC or reading its body.
+    pub(crate) async fn outbound_slot(
+        &self,
+        deadline: Instant,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, UploadError> {
+        tokio::time::timeout_at(deadline, self.state.outbound.acquire())
+            .await
+            .map_err(|_| UploadError::TimedOut)?
+            .map_err(|_| UploadError::Busy)
+    }
+
     /// Streams a request body into a new upload, bounded in size and time.
     pub async fn save_stream(
         &self,
@@ -220,13 +235,13 @@ impl Uploads {
         declared_size: Option<u64>,
         body: axum::body::Body,
     ) -> Result<PathBuf, UploadError> {
+        let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
         let id = self.begin_upload(name, declared_size).await?;
         let mut guard = AbortGuard {
             uploads: Some(self.clone()),
             id: id.clone(),
         };
         let mut stream = body.into_data_stream();
-        let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -289,15 +304,18 @@ impl Uploads {
             return Err(UploadError::TooLarge);
         }
         self.expire_sessions().await;
-        // Backpressure a burst of attachments before reading their bodies.
-        // Leave time for the response inside the peer's 60-second RPC deadline.
-        let slot = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.state.slots.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| UploadError::Busy)?
-        .map_err(|_| UploadError::Busy)?;
+        // A local HTTP batch can queue for its transfer budget. Peer batches
+        // queue on the sender too. If a different sender occupies this store,
+        // leave time to reply before the 120 second peer request expires.
+        let wait = if owner.is_some() {
+            Duration::from_secs(110)
+        } else {
+            UPLOAD_TOTAL_TIMEOUT
+        };
+        let slot = tokio::time::timeout(wait, self.state.slots.clone().acquire_owned())
+            .await
+            .map_err(|_| UploadError::Busy)?
+            .map_err(|_| UploadError::Busy)?;
         tokio::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

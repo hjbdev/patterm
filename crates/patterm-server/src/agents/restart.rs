@@ -50,6 +50,7 @@ pub struct Restarts {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 struct Source {
+    rune_figures: bool,
     session_id: String,
     project_id: String,
     harness: String,
@@ -198,7 +199,7 @@ async fn restart(
                 crate::processes::stop(app, process_id).await?;
             }
             let restore_saved_settings = live.model.is_none() && live.reasoning.is_none();
-            start::start(
+            start::start_with_display(
                 app,
                 Request {
                     harness: HarnessId::parse(&source.harness),
@@ -226,6 +227,7 @@ async fn restart(
                         restart_activity_at: Some(current.activity_at),
                     }),
                 },
+                source.rune_figures,
             )
             .await
         }
@@ -307,6 +309,7 @@ async fn source_row(
         "select sessions.id as session_id, sessions.project_id, sessions.harness,
            sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
            sessions.worktree_id, sessions.resume_id, sessions.session_role,
+           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures,
            sessions.title_set_by_user, sessions.display_name, sessions.last_title,
            processes.activity, processes.status, ",
         activity_at!(),

@@ -266,13 +266,15 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         display_name: Option<String>,
         parent_process_id: Option<String>,
         saved: Option<String>,
+        rune_figures: bool,
     }
     let row = sqlx::query_as::<_, Row>(
         "select sessions.process_id, sessions.project_id, sessions.harness, sessions.model,
            sessions.reasoning, sessions.service_tier, sessions.cwd, processes.cwd as process_cwd,
            sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
            sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
-           json_extract(sessions.runtime_state, '$.saved') as saved
+           json_extract(sessions.runtime_state, '$.saved') as saved,
+           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures
          from sessions join processes on processes.id = sessions.process_id
          where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
     )
@@ -307,7 +309,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         actor_id: None,
         parent_process_id: row.parent_process_id,
         session_role: row.session_role,
-        rune_figures: false,
+        rune_figures: row.rune_figures,
         bot_id: row.bot_id,
         name: row.display_name,
         resume: Some(Resume {
@@ -743,6 +745,15 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
             process_id
         }
     };
+    // Keep the display preference outside the harness-owned saved settings.
+    // Whether figures are enabled is still checked afresh on every wake.
+    let mut runtime = serde_json::Map::new();
+    if plan.rune_figures {
+        runtime.insert("runeFigures".into(), json!(true));
+    }
+    if let Some(at) = plan.resume.as_ref().and_then(|r| r.restart_activity_at.as_ref()) {
+        runtime.insert("restartActivityAt".into(), json!(at));
+    }
     sqlx::query(
         "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
            session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
@@ -773,12 +784,7 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
             .as_ref()
             .and_then(|resume| resume.source_session_id.as_deref()),
     )
-    .bind(
-        plan.resume
-            .as_ref()
-            .and_then(|r| r.restart_activity_at.as_ref())
-            .map(|at| json!({"restartActivityAt": at}).to_string()),
-    )
+    .bind((!runtime.is_empty()).then(|| serde_json::Value::Object(runtime).to_string()))
     .execute(&mut *tx)
     .await?;
     let predecessor = match &plan.resume {

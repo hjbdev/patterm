@@ -44,8 +44,8 @@ use crate::uploads::{
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
-/// A streamed upload's finish commits under the store lock and checks disk.
-const UPLOAD_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Begin may wait for a free slot, finish commits under the store lock.
+const UPLOAD_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Best-effort abort after a failed or cancelled upload.
 const UPLOAD_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Small HTTP body frames coalesce into ~1 MiB relayed chunks, bounded by
@@ -871,6 +871,12 @@ pub async fn upload_stream(
     declared_size: Option<u64>,
     body: Body,
 ) -> AppResult<String> {
+    let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let _slot = app
+        .uploads
+        .outbound_slot(deadline)
+        .await
+        .map_err(UploadError::into_app_error)?;
     let mut params = json!({ "name": name });
     if let Some(size) = declared_size {
         params["size"] = json!(size);
@@ -882,14 +888,14 @@ pub async fn upload_stream(
             peer.generation,
             "client.upload.begin",
             Some(params),
-            UPLOAD_TIMEOUT,
+            UPLOAD_COMMIT_TIMEOUT,
         )
         .await;
     let id = match begin {
         Ok(Value::String(id)) => id,
         Ok(_) => return Err(bad_gateway(peer)),
         Err(error) if peer_lacks_upload_method(&error) => {
-            return upload_legacy_stream(app, peer, name, declared_size, body).await;
+            return upload_legacy_stream(app, peer, name, declared_size, body, deadline).await;
         }
         Err(error) => return Err(error.for_owner(&peer.name)),
     };
@@ -900,7 +906,7 @@ pub async fn upload_stream(
         id: id.clone(),
         armed: true,
     };
-    if let Err(error) = forward_upload_body(app, peer, &id, body).await {
+    if let Err(error) = forward_upload_body(app, peer, &id, body, deadline).await {
         abort_remote(app, peer, &id).await;
         guard.armed = false;
         return Err(error);
@@ -912,7 +918,7 @@ pub async fn upload_stream(
             peer.generation,
             "client.upload.finish",
             Some(json!({ "id": id })),
-            UPLOAD_FINISH_TIMEOUT,
+            UPLOAD_COMMIT_TIMEOUT,
         )
         .await
     {
@@ -968,10 +974,10 @@ async fn forward_upload_body(
     peer: &UploadPeer,
     id: &str,
     body: Body,
+    total_deadline: Instant,
 ) -> AppResult<()> {
     let mut stream = body.into_data_stream();
     let mut pending = Vec::with_capacity(RELAY_CHUNK_BYTES);
-    let total_deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
     let mut idle_deadline = Instant::now() + UPLOAD_IDLE_TIMEOUT;
     let mut flush_at = total_deadline;
     loop {
@@ -1026,6 +1032,7 @@ async fn upload_legacy_stream(
     name: &str,
     declared_size: Option<u64>,
     body: Body,
+    deadline: Instant,
 ) -> AppResult<String> {
     if declared_size.is_some_and(|size| size > crate::uploads::MAX_LEGACY_UPLOAD_BYTES as u64) {
         return Err(AppError::http(
@@ -1037,7 +1044,6 @@ async fn upload_legacy_stream(
         ));
     }
     let mut stream = body.into_data_stream();
-    let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
     let mut bytes = Vec::new();
     loop {
         let now = Instant::now();

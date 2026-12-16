@@ -792,6 +792,17 @@ mod tests {
         let fifth = app.uploads.begin_upload("fifth.zip", None);
         tokio::pin!(fifth);
         assert!(futures_util::poll!(&mut fifth).is_pending());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut sending = Vec::new();
+        for _ in 0..4 {
+            sending.push(app.uploads.outbound_slot(deadline).await.unwrap());
+        }
+        let outbound = app.uploads.outbound_slot(deadline);
+        tokio::pin!(outbound);
+        assert!(futures_util::poll!(&mut outbound).is_pending());
+        sending.pop();
+        drop(outbound.await.unwrap());
+        drop(sending);
         app.uploads.abort_upload(&batch.pop().unwrap()).await;
         batch.push(fifth.await.unwrap());
         for id in batch {

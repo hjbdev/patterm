@@ -20,12 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Edit a bot’s profile, projects, model, memory, voice and restart options in Rune. Manage Discord connections on the local host.
 - Configure plan prices, currency and runaway alerts in Rune Settings. Usage telemetry is opt-in and reports counts and time spent on pages to the connected server.
 - Import conversation history and manage the semantic search model and index from Rune. History search shows previews of matching conversations.
-- Rune displays interactive figures and previews saved templates. Review the exact answer before sending it to the agent. Existing HTML figures remain available in the browser.
+- Rune displays interactive figures and previews saved templates. Agents started in Rune keep using native figures after waking or restarting. Review the exact answer before sending it to the agent. Existing HTML figures remain available in the browser.
 - Linux desktop notifications and browser push settings are available in Rune. Set the start of the workday and send a test notification from Settings.
 
 ### Changed
 
-- Attach files up to 256 MiB in Rune. Images still have a 10 MiB limit. ZIPs and other large files go to the agent as a path on its own machine.
+- Attach files up to 256 MiB in Rune. Images still have a 10 MiB limit. ZIPs and other large files go to the agent as a path on its own machine. Extra files queue when four uploads are in progress.
 
 ### Fixed
 
