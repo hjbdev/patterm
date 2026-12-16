@@ -11,14 +11,14 @@
 //! "No longer stored" tile rather than a broken frame.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use patterm_protocol::conversation::{Message, Tool};
 use rune::Image;
 use serde_json::Value;
 
 use super::{AppState, ConnState};
-use crate::net::NetCommand;
+use crate::net::{NetClient, NetCommand};
 
 /// The image types a project logo or bot picture may carry (`projects/logo.rs`,
 /// `app/Bots/BotAvatar.ts`).
@@ -101,30 +101,64 @@ impl AppState {
     /// hash that is not a stored image's.
     pub fn transcript_image(&self, sha256: &str, _name: Option<&str>) -> Option<Image> {
         if !valid_image_hash(sha256) {
-            return None;
+            // Inline files reach the viewer only after the Markdown image has loaded.
+            return sha256
+                .starts_with("inline:")
+                .then(|| self.media.ready(sha256))
+                .flatten();
         }
-        if let Some(image) = self.media.ready(sha256) {
-            if image.error().is_none() {
-                return Some(image);
-            }
-            self.media.fail(sha256, "This image could not be decoded");
-            return None;
-        }
-        let live = self.conn == ConnState::Live;
-        if self.media.should_request(sha256, live) {
-            match (&self.net, self.conn) {
-                (Some(net), ConnState::Live) => {
-                    net.send(NetCommand::HttpGet {
-                        id: format!("media:{}:{sha256}", self.media.generation),
-                        path: format!("/api/transcript-images/{sha256}"),
-                    });
-                    self.media.mark_requested(sha256);
+        let net = self.net.as_ref().filter(|_| self.conn == ConnState::Live);
+        self.media
+            .load_image(net, sha256, || format!("/api/transcript-images/{sha256}"))
+    }
+
+    pub(crate) fn reply_images(&self, md: rune_kit::Markdown, tile: &str) -> rune_kit::Markdown {
+        let Some(session) = self.active_session().filter(|s| s.host.is_none()) else {
+            return md;
+        };
+        let process = session.process_id.clone();
+        let media = self.media.clone();
+        let tile = tile.to_owned();
+        let net = self.net.clone().filter(|_| self.conn == ConnState::Live);
+        let owner = process.clone();
+        md.images(move |src| {
+            let (key, path) = reply_image_route(&owner, src)?;
+            let near = {
+                let mut inner = media.lock();
+                if let Some(keys) = inner.near.get_mut(&tile) {
+                    keys.insert(key.clone());
+                    true
+                } else {
+                    false
                 }
-                // Offline, or the offline demo: there is nothing to ask. Say so once.
-                _ => self.media.fail_offline(sha256),
+            };
+            if near {
+                media.load_image(net.as_ref(), &key, || path)
+            } else {
+                media.peek(&key)
             }
-        }
-        None
+        })
+        .image_frame(move |el, frame| {
+            let Some((key, _)) = reply_image_route(&process, frame.src) else {
+                return el;
+            };
+            let name = frame.alt.to_owned();
+            let owner = process.clone();
+            el.on_press(move |st: &mut AppState, _: &mut rune::Tx| {
+                if st.active_agent_process_id() == Some(owner.as_str()) {
+                    st.open_media_viewer(
+                        vec![MediaItem {
+                            sha256: key.clone(),
+                            name: Some(name.clone()),
+                            width: None,
+                            height: None,
+                            caption: None,
+                        }],
+                        0,
+                    );
+                }
+            })
+        })
     }
 
     /// How a stored transcript image stands: loading, ready, or no longer stored.
@@ -193,7 +227,9 @@ impl AppState {
     }
 
     fn on_media_reply(&self, sha256: &str, ok: bool, result: Option<&Value>, error: Option<&str>) {
-        if !valid_image_hash(sha256) {
+        if !valid_image_hash(sha256)
+            && !(sha256.starts_with("inline:") && self.media.lock().entries.contains_key(sha256))
+        {
             return;
         }
         if !ok {
@@ -344,9 +380,10 @@ pub enum MediaStatus {
 
 /// Tracks which transcript images have been asked for and which decoded, plus the open
 /// lightbox. `ImageCache` owns the pixels; this owns only the request bookkeeping.
+#[derive(Clone)]
 pub struct MediaStore {
     generation: String,
-    inner: Mutex<MediaInner>,
+    inner: Arc<Mutex<MediaInner>>,
 }
 
 #[derive(Default)]
@@ -356,7 +393,7 @@ struct MediaInner {
     viewer_owner: Option<String>,
     /// Transcript tiles near the viewport and the image each shows, for the session
     /// `near_owner`, whose transcript they are mounted in.
-    near: HashMap<String, String>,
+    near: HashMap<String, HashSet<String>>,
     near_owner: Option<String>,
     /// Sizes of images decoded so far. They outlive the pixels, so a tile keeps its shape.
     sizes: HashMap<String, [u32; 2]>,
@@ -386,7 +423,7 @@ impl Default for MediaStore {
     fn default() -> Self {
         Self {
             generation: super::uuid::new_v4(),
-            inner: Mutex::new(MediaInner::default()),
+            inner: Arc::default(),
         }
     }
 }
@@ -397,11 +434,11 @@ impl MediaStore {
     pub(super) fn emptied(&self) -> Self {
         let inner = self.lock();
         Self {
-            inner: Mutex::new(MediaInner {
+            inner: Arc::new(Mutex::new(MediaInner {
                 near: inner.near.clone(),
                 near_owner: inner.near_owner.clone(),
                 ..MediaInner::default()
-            }),
+            })),
             ..Self::default()
         }
     }
@@ -410,6 +447,33 @@ impl MediaStore {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn load_image(
+        &self,
+        net: Option<&NetClient>,
+        key: &str,
+        path: impl FnOnce() -> String,
+    ) -> Option<Image> {
+        if let Some(image) = self.ready(key) {
+            if image.error().is_none() {
+                return Some(image);
+            }
+            self.fail(key, "This image could not be decoded");
+            return None;
+        }
+        if self.should_request(key, net.is_some()) {
+            if let Some(net) = net {
+                self.mark_requested(key);
+                net.send(NetCommand::HttpGet {
+                    id: format!("media:{}:{key}", self.generation),
+                    path: path(),
+                });
+            } else {
+                self.fail_offline(key);
+            }
+        }
+        None
     }
 
     fn ready(&self, sha256: &str) -> Option<Image> {
@@ -446,7 +510,12 @@ impl MediaStore {
             inner.near_owner = owner.map(str::to_owned);
         }
         if near {
-            inner.near.insert(tile.to_owned(), sha256.to_owned());
+            // One Markdown row can contain several images.
+            let keys = inner.near.entry(tile.to_owned()).or_default();
+            if !sha256.is_empty() {
+                keys.clear();
+                keys.insert(sha256.to_owned());
+            }
         } else {
             inner.near.remove(tile);
             inner.trim();
@@ -637,6 +706,7 @@ impl MediaInner {
         let keep: HashSet<&str> = self
             .near
             .values()
+            .flatten()
             .map(String::as_str)
             .chain(viewed.map(|item| item.sha256.as_str()))
             .collect();
@@ -656,6 +726,38 @@ impl MediaInner {
             total -= size;
         }
     }
+}
+
+/// Markdown never opens a desktop file or an external URL. The owning
+/// server resolves paths inside the agent's working directory.
+fn reply_image_route(process: &str, src: &str) -> Option<(String, String)> {
+    use super::url_encode_component;
+    if src.len() > 4096 || process.is_empty() || process.contains(':') {
+        return None;
+    }
+    let raw = src.split(['?', '#']).next()?;
+    let path = String::from_utf8(percent_decode(raw)).ok()?;
+    if let Some(hash) = path.strip_prefix("/api/transcript-images/") {
+        return valid_sha256(hash).then(|| (hash.to_owned(), path.clone()));
+    }
+    let path = path
+        .strip_prefix("file://")
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or(&path);
+    if path.is_empty()
+        || path.starts_with("//")
+        || path.contains([':', '\\'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|p| p == "..")
+    {
+        return None;
+    }
+    let process = url_encode_component(process);
+    let path = url_encode_component(path);
+    Some((
+        format!("inline:{process}:{path}"),
+        format!("/api/agents/{process}/image?path={path}"),
+    ))
 }
 
 /// A stored image's SHA-256, exactly as Patterm stores it: lowercase hex, 64 digits.
@@ -966,6 +1068,96 @@ mod tests {
             assert!(w > 0. && (w - h * 2.).abs() <= 1., "w={w}, h={h}");
             assert!((x + w / 2. - width / 2.).abs() <= 1., "width {width}, count {count}, x={x}, w={w}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn markdown_images_resolve_in_the_active_worktree_and_replace_the_placeholder() {
+        let mut s = AppState::demo();
+        s.tab = crate::state::Tab::Conversation;
+        let process = s.active_agent_process_id().unwrap().to_owned();
+        let (key, path) = reply_image_route(&process, "shots/ridge%20one.png").unwrap();
+        assert_eq!(
+            path,
+            format!("/api/agents/{process}/image?path=shots%2Fridge%20one.png")
+        );
+        assert_ne!(
+            key,
+            reply_image_route("another", "shots/ridge%20one.png")
+                .unwrap()
+                .0
+        );
+        assert!(reply_image_route("peer:process", "shot.png").is_none());
+        for src in [
+            "https://example.invalid/x.png",
+            "//example.invalid/x.png",
+            "file://host/x.png",
+            "a/%2e%2e/b.png",
+            "data:image/svg+xml,bad",
+            "/api/transcript-images/invalid",
+        ] {
+            assert!(reply_image_route(&process, src).is_none(), "{src}");
+        }
+        assert_eq!(
+            reply_image_route(&process, "file:///work/shot.png"),
+            reply_image_route(&process, "/work/shot.png")
+        );
+        assert_eq!(
+            reply_image_route(&process, &format!("/api/transcript-images/{IMAGE_SHA}"))
+                .unwrap()
+                .0,
+            IMAGE_SHA
+        );
+        s.messages = vec![crate::state::ChatRow {
+            id: "image".into(),
+            text: "Before\n\n![Mountain pass](shots/ridge%20one.png)\n\nAfter".into(),
+            ..Default::default()
+        }];
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::views::view,
+            (1280., 800.),
+            rune::Env::new(true, 1.),
+        );
+        for _ in 0..5 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.state.media.is_near("reply-images-image"));
+        assert!(rt.state.media.lock().entries.contains_key(&key));
+        use base64::Engine;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(240, 120)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        rt.update(|st, _| {
+            st.media_response(
+                &format!("{}:{key}", st.media.generation),
+                true,
+                Some(&json!({"mime":"image/png","data":data})),
+                None,
+            );
+            st.transcript_image(&key, None).unwrap().wait().unwrap();
+            st.poll_media();
+        });
+        rt.settle_all();
+        rt.frame(1. / 60.);
+        let [x, y, w, h] = rt
+            .elements()
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Mountain pass") && e.target[2] == 240.)
+            .unwrap()
+            .target;
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Mountain pass"))
+        );
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        rt.frame(1. / 60.);
+        assert!(rt.state.viewing_image(&key), "{x} {y} {w} {h}");
     }
 
     #[test]

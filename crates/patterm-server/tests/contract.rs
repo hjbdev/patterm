@@ -8459,6 +8459,41 @@ async fn agent_files_search_and_resolve_prompt_files() {
         listed,
         json!([{ "path": "src/main.rs", "name": "main.rs" }])
     );
+    write("shots/ridge one.png", b"\x89PNG\r\n\x1a\n");
+    std::fs::write(folders.path().join("outside.png"), b"\x89PNG\r\n\x1a\n").expect("image");
+    std::os::unix::fs::symlink(folders.path().join("outside.png"), root.join("escape.png"))
+        .expect("link");
+    for path in [
+        "shots/ridge%20one.png".to_owned(),
+        format!("{cwd}/shots/ridge%20one.png"),
+    ] {
+        let reply: serde_json::Value = get(&format!("/api/agents/process_files/image?path={path}"))
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(reply["mime"], "image/png");
+        assert_eq!(reply["data"], "iVBORw0KGgo=");
+    }
+    write("large.png", b"\x89PNG\r\n\x1a\n");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("large.png"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024 + 1)
+        .unwrap();
+    for path in [
+        "large.png",
+        "../outside.png",
+        "escape.png",
+        "README.md",
+        "shots",
+        "/unavailable/outside.png",
+    ] {
+        get(&format!("/api/agents/process_files/image?path={path}"))
+            .await
+            .assert_status(404);
+    }
+
     get("/api/agents/process_files/files?limit=51")
         .await
         .assert_status(422);
