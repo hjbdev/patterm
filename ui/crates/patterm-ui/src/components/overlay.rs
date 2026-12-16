@@ -223,10 +223,20 @@ pub fn message_text(body: &str, mobile: bool) -> El {
     }
 }
 
-fn open_link(_: &mut AppState, url: &str, tx: &mut Tx) {
+fn open_link(st: &mut AppState, url: &str, tx: &mut Tx) {
     // Rune refuses anything but HTTP(S) and mail links, and opens them in a new tab without
     // an opener or referrer on the web, or in the default browser natively.
-    let _ = tx.open_url(url);
+    let failed = |st: &mut AppState| {
+        st.shell.feedback = Some((
+            crate::state::shell::Feedback::ActionFailed("Couldn’t open this link. Check your default browser or mail app.".into()),
+            None,
+        ));
+    };
+    if tx.open_url_redacted_then(url, move |st: &mut AppState, result, _| {
+        if result.is_err() { failed(st); }
+    }).is_err() {
+        failed(st);
+    }
 }
 
 fn show_link(st: &mut AppState, url: &str, _: PointerPress, _: &mut Tx) {

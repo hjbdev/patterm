@@ -9,9 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Choose a paired machine in Rune Settings to manage its harness presets, bots, summaries, idle compaction, status labels and notifications.
+- Rune on desktop remembers the sidebar width and can read ahead on nearby conversations. Choose Automatic, Always or Never under Conversations.
+- Upload a project logo in native Rune. The app resizes the image locally before sending it.
+
 - Open MCP servers directly from a connected machine in Rune’s Hosts settings. Edit a server’s name, delivery mode and command or URL. Changes to destinations with saved credentials still require the browser.
 
 ### Fixed
+
+- Rune saves custom fonts when you leave the field and previews conversation sizing in Settings.
+- Rune tells you if a link cannot open.
 
 - Preset mentions in Rune keep the correct harness icon after selection and in sent messages. Unknown or ambiguous presets show a generic launch icon.
 - Opening a hibernated thread in Rune after a server restart now loads its conversation without needing to open it in the browser first.

@@ -104,8 +104,10 @@ which interface opens.
 
 The native app doesn't do everything the web window did yet. It shows no system
 notifications and no unread badge on its icon, so use the browser if you rely on
-alerts. It also has no voice calls or project logo upload, forgets the sidebar
-width when it closes, and says nothing if a link can't open.
+alerts. Voice calls still require the browser. The app remembers your sidebar
+width and can upload PNG and JPEG project logos. Under Settings → Conversations,
+Automatic reads ahead only when the server is on this machine. Choose Always to
+allow read-ahead on a remote server or Never to turn it off.
 
 For Antigravity, install the [official CLI](https://antigravity.google/docs/install/)
 and run `agy acp --login` on the machine hosting Patterm, then choose
