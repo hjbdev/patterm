@@ -167,9 +167,13 @@ or 11 are attached to each [release](https://github.com/hjbdev/patterm/releases)
 They haven't had hands-on testing with agent CLIs yet, and have no background
 service.
 
-Agents can render HTML figures in replies with `html_render`; saved templates
-let them fill a versioned page with data. Manage figures and inspect template
-versions in Settings › Figures. Local agents can use `stay_quiet` to finish a
+Agents can use `figure_render` to show sandboxed, interactive `@rune/ui` figures
+in Rune. Saved templates keep their original version when an agent publishes
+a new one. Manage figures and inspect versions in Settings › Figures. The web
+client still supports `html_render` and existing HTML templates. Rune never
+executes HTML from a transcript.
+
+Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.
 
 ### Rolling back an update
