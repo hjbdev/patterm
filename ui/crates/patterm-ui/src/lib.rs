@@ -429,7 +429,7 @@ fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 /// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
 /// open) first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.reconnecting() || s.starting() || (s.workbench_retrying() && !s.startup.ready) {
+    if s.reconnecting() || s.starting() || s.workbench_retrying() {
         if s.startup.licences && ev.key == Key::Escape {
             s.startup.licences = false;
             return true;

@@ -63,26 +63,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.sheet_bottom
         .set(cx.safe_area()[2].max(cx.keyboard_inset()));
     let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
-    if waiting && (mobile || cfg!(target_os = "android")) {
-        if !s.startup.ready || s.startup.licences {
+    let phone = mobile || cfg!(target_os = "android");
+    if waiting && (!s.startup.ready || s.startup.licences) {
+        if phone {
             return inset_page(mobile::startup(s, kit), cx);
         }
-        // Keep the existing layout and drafts, but never let disconnected input reach a
-        // live command handler. Do not mount floating menus or dialogs over the notice.
-        let mut layer = Vec::new();
-        let page = if mobile {
-            mobile::view(s, kit, cx, &mut layer)
-        } else if s.tab.is_standalone() {
-            inset_page(standalone_page(s, kit, cx, &mut layer), cx)
-        } else {
-            inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
-        };
-        return col().w_full().h_full()
-            .child(page.inert())
-            .child(mobile::connection_status(s).absolute(0.0, cx.safe_area()[0]).w_full());
-    }
-
-    if waiting {
         let c = theme::c();
         return inset_page(
             col()
@@ -123,7 +108,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     #[cfg(target_arch = "wasm32")]
-    crate::history::sync_location(s);
+    if !waiting {
+        crate::history::sync_location(s);
+    }
     let mut layer: Vec<El> = Vec::new();
     let root = if mobile {
         mobile::view(s, kit, cx, &mut layer)
@@ -132,6 +119,32 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
     };
+
+    if waiting {
+        // Preserve the live root and scroll identities. Only the status layer is
+        // interactive while the socket or the workbench is unavailable.
+        let status = if phone {
+            mobile::connection_status(s).absolute(0.0, cx.safe_area()[0]).w_full()
+        } else {
+            let c = theme::c();
+            let label = if s.workbench_retrying() {
+                "Retrying workspace… · Read only"
+            } else {
+                "Reconnecting… · Read only"
+            };
+            row()
+                .key("connection-status")
+                .role("status")
+                .label(label)
+                .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
+                .radius(r::FULL)
+                .fill(c.popover)
+                .border(1.0, c.border)
+                .px(12.0).py(6.0)
+                .child(text(label).font(ty::compact()).color(c.primary))
+        };
+        return rune_kit::root(root.inert(), vec![status]);
+    }
 
     launch::mount_new_project(s, kit, mobile, &mut layer);
     launch::mount_new_agent(s, kit, mobile, &mut layer);
@@ -3124,6 +3137,54 @@ mod verification {
         });
         settle(&mut rt);
         assert!(rt.state.startup.projects.is_empty());
+        assert!(find_live(&rt, "conv-transcript-col").is_none());
+    }
+
+    #[test]
+    fn desktop_reconnect_keeps_the_workspace_until_sign_in_is_required() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| {
+            s.startup.ready = true;
+            s.composer = TextEdit::new("keep this draft");
+            for i in 0..60 {
+                s.messages.push(crate::state::ChatRow {
+                    id: format!("reply-{i}"),
+                    text: format!("Reading message {i}"),
+                    ..Default::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        let scroll = "conv-transcript-scroll";
+        rt.update(|_, tx| tx.scroll_to_y(scroll, 320.0));
+        settle(&mut rt);
+        let offset = rt.scroll_offset_f64(scroll).unwrap().1;
+        assert!(offset > 0. && rt.state.nav.transcript_far);
+        let before = find_live(&rt, "conv-transcript-col").unwrap().target;
+        let selected = rt.state.selected_session_id.clone();
+        let count = rt.state.messages.len();
+        rt.update(|s, tx| {
+            s.on_net_event(NetEvent::Disconnected { reason: "interrupted".into() }, tx);
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "connection-status").is_some());
+        assert!(find_live(&rt, "settings-notices-toggle").is_none());
+        assert_eq!(find_live(&rt, "conv-transcript-col").unwrap().target, before);
+        assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+        assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
+        assert!(!rt.state.conversation_controlling());
+        assert_eq!(rt.state.selected_session_id, selected);
+        assert_eq!(rt.state.messages.len(), count);
+        assert_eq!(rt.state.composer.text, "keep this draft");
+        rt.update(|s, _| s.conn = crate::state::ConnState::Demo);
+        settle(&mut rt);
+        assert!(find_live(&rt, "connection-status").is_none());
+        assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
+        assert!(find_live(&rt, "conv-transcript-col").is_some());
+        rt.update(|s, tx| s.on_net_event(NetEvent::AuthRequired { detail: String::new() }, tx));
+        settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_none());
     }
 

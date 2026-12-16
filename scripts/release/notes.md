@@ -1,5 +1,9 @@
 ## Patterm 0.9.0-beta.9
 
+If the connection drops, Rune desktop keeps your workspace on screen with
+a small reconnect notice. The workspace stays read-only while disconnected.
+Drafts stay in place and pending messages are never resent automatically.
+
 Rune now shows Markdown images in local agent replies. Click an image to
 open it in the viewer. Update both the server and the Rune client for this fix.
 

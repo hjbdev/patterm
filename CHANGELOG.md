@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune desktop keeps the workspace visible and read-only during reconnects, with a small status notice.
 - Rune now displays Markdown images in local agent replies when the files are inside the agent’s working directory. Click an image to open it in the viewer.
 
 ## [0.9.0-beta.8] - 2026-12-16

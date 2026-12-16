@@ -385,7 +385,7 @@ fn composer_card(
         });
     }
 
-    if !controlling && (!ended || s.active_session().is_some()) {
+    if !controlling && !s.reconnecting() && (!ended || s.active_session().is_some()) {
         toolbar = toolbar.child(
             row()
                 .key("conv-take-control")

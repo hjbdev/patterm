@@ -429,6 +429,12 @@ impl Default for MediaStore {
 }
 
 impl MediaStore {
+    /// Keep decoded pictures in place. Old HTTP replies cannot fill a new request.
+    pub(super) fn disconnect(&mut self) {
+        self.generation = super::uuid::new_v4();
+        self.lock().entries.retain(|_, entry| entry.image.is_some());
+    }
+
     /// A new connection's store. Tiles still mounted won't report coming near again, so it
     /// remembers which are.
     pub(super) fn emptied(&self) -> Self {
