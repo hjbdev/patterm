@@ -2934,12 +2934,28 @@ mod tests {
             "an untyped append for an unseen row asks for the authoritative window"
         );
 
+        // A burst during the read is covered by the returned revision.
+        let read = app.conversation_read;
+        for revision in 12..=43 {
+            app.apply_conversation_events(serde_json::from_value(serde_json::json!({
+                "processId": process, "epoch": "origin", "resync": false,
+                "events": [{
+                    "revision": revision, "kind": "append", "id": "cmd-blender",
+                    "delta": "more output"
+                }]
+            })).unwrap());
+        }
+        assert_eq!(app.conversation_read, read);
+
         // The authoritative window restores the row with its real kind.
         app.conversation.reading = false;
         let mut restored = snapshot;
-        restored.revision = 12;
+        restored.revision = 43;
         restored.messages = vec![prose, blender];
         app.apply_conversation(conversation(restored));
+        app.finish_conversation_read();
+        assert_eq!(app.conversation_read, read);
+        assert!(!app.conversation.reading);
         let row = app
             .messages
             .iter()
@@ -2961,7 +2977,7 @@ mod tests {
         let typed: ConversationEvents = serde_json::from_value(serde_json::json!({
             "processId": process, "epoch": "origin", "resync": false,
             "events": [{
-                "revision": 13, "kind": "append", "id": "child-note",
+                "revision": 44, "kind": "append", "id": "child-note",
                 "delta": "A genuine streamed reply", "messageKind": "reasoning",
                 "parentId": "cmd-blender"
             }]

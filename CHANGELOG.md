@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune keeps output from older commands inside the tool row when a live update arrives before the row loads.
+- Pasting an MCP sign-in callback into a Rune composer or terminal keeps it out of the message or shell. Use the sign-in field in Settings for a paired machine.
 - Transcript images now open centred in Rune’s lightbox, with space for the previous and next buttons.
 - Rune saves custom fonts when you leave the field and previews conversation sizing in Settings.
 - Rune tells you if a link cannot open.
