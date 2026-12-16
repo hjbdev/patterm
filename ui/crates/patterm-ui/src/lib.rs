@@ -564,6 +564,7 @@ pub fn run_native() {
             if !rune::is_headless() {
                 let mut state = AppState::live();
                 state.load_prefetch_choice();
+                state.load_sidebar_width();
                 return state;
             }
             AppState::live()

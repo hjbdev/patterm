@@ -242,18 +242,9 @@ impl AppState {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-fn preference_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-        .map(|dir| dir.join("patterm-shell/prefetch"))
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 impl AppState {
     pub(crate) fn load_prefetch_choice(&mut self) {
-        self.desktop_prefetch = match preference_path().and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
+        self.desktop_prefetch = match super::preference_path("prefetch").and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
             Some("always") => 1,
             Some("never") => 2,
             _ => 0,
@@ -272,7 +263,7 @@ impl AppState {
             self.previews.retain(|p| !self.warm.filled.iter().any(|(s, id)| s == &p.session && id == &p.process));
             self.warm.filled.clear();
         }
-        if self.net.is_some() && !preference_path().is_some_and(|path| {
+        if self.net.is_some() && !super::preference_path("prefetch").is_some_and(|path| {
             path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
                 && std::fs::write(path, value).is_ok()
         }) {

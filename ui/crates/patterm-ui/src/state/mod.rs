@@ -149,6 +149,15 @@ impl AppState {
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(super) fn preference_path(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .map(|dir| dir.join("patterm-shell").join(key))
+}
+
 #[derive(Default)]
 pub struct PhoneStartup {
     pub phone: std::cell::Cell<Option<bool>>,

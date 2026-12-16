@@ -129,6 +129,8 @@ fn resize_drag(st: &mut AppState, d: &mut Drag, tx: &mut Tx, window_w: f32) {
                 }
             } else if d.clicks >= 2 && d.dx.abs() < 4.0 {
                 st.set_sidebar_width(sz::SIDEBAR_W, window_w);
+            } else if dragging {
+                st.remember_sidebar_width();
             }
         }
     }
