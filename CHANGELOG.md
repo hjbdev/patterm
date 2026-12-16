@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.9] - 2026-12-16
+
 ### Fixed
 
 - Rune now displays Markdown images in local agent replies when the files are inside the agent’s working directory. Click an image to open it in the viewer.
