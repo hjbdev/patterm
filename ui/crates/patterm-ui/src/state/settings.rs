@@ -204,7 +204,8 @@ impl SettingsSection {
     /// chosen, only these pages are offered (Vue hides `remote: false` pages; a page Rune has not
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
-        matches!(self, Self::McpServers)
+        matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -620,6 +621,35 @@ pub fn remote_mode_label(mode: RemoteAccessMode) -> &'static str {
     }
 }
 
+/// The composer and sidebar must continue using this machine's configuration
+/// even while Settings is inspecting a peer.
+struct LocalRuntime {
+    presets: HarnessPresetSettings,
+    catalog: HarnessModelCatalog,
+    notifications: NotificationSettings,
+}
+
+fn scoped_setting(kind: &str) -> bool {
+    matches!(kind, "labels" | "label_save" | "label_delete" | "bots" | "bots_save"
+        | "harnesses" | "presets" | "presets_save" | "models" | "models_refresh"
+        | "notifications" | "notifications_save" | "auto_summaries" | "auto_summaries_save"
+        | "idle_compaction" | "idle_compaction_save")
+}
+
+/// Route reads and writes together. Even local replies carry a fence so a
+/// request that spans a round trip through another host cannot overwrite it.
+fn scope_setting(cmd: &mut NetCommand, scope: &HostScope) {
+    let (id, path) = match cmd {
+        NetCommand::HttpGet { id, path } | NetCommand::HttpDelete { id, path }
+        | NetCommand::HttpPost { id, path, .. } | NetCommand::HttpPut { id, path, .. } => (id, path),
+        _ => return,
+    };
+    if id.strip_prefix("settings:").is_some_and(scoped_setting) {
+        *id = scope.fence(id);
+        *path = scope.path(path);
+    }
+}
+
 /// Settings state held on `AppState`.
 pub struct SettingsUiState {
     pub section: SettingsSection,
@@ -671,6 +701,7 @@ pub struct SettingsUiState {
 
     /// The host whose settings are shown (`SettingsPage.vue`'s Host select); see `state::hosts`.
     pub host: HostScope,
+    local_runtime: Option<Box<LocalRuntime>>,
 
     // MCP servers
     pub mcp_servers: Vec<McpServerView>,
@@ -747,6 +778,7 @@ impl SettingsUiState {
             models_refreshing: false,
             models_loaded: false,
             host: HostScope::default(),
+            local_runtime: None,
             mcp_servers: Vec::new(),
             mcp_editor: None,
             mcp_tests: HashMap::new(),
@@ -764,6 +796,58 @@ impl SettingsUiState {
             notices_page: None,
             confirm: None,
         }
+    }
+
+    pub(crate) fn local_presets(&self) -> &HarnessPresetSettings {
+        self.local_runtime.as_ref().map_or(&self.presets, |v| &v.presets)
+    }
+
+    pub(crate) fn local_catalog(&self) -> &HarnessModelCatalog {
+        self.local_runtime.as_ref().map_or(&self.catalog, |v| &v.catalog)
+    }
+
+    pub(crate) fn local_notifications(&self) -> &NotificationSettings {
+        self.local_runtime.as_ref().map_or(&self.notifications, |v| &v.notifications)
+    }
+
+    fn reset_owner(&mut self) {
+        if self.host.selected().is_some() {
+            let previous = LocalRuntime {
+                presets: std::mem::replace(&mut self.presets, HarnessPresetSettings {
+                    presets: Vec::new(), default_preset_id_by_harness: Default::default(),
+                }),
+                catalog: std::mem::take(&mut self.catalog),
+                notifications: std::mem::take(&mut self.notifications),
+            };
+            self.local_runtime.get_or_insert_with(|| Box::new(previous));
+        } else if let Some(local) = self.local_runtime.take() {
+            self.presets = local.presets;
+            self.catalog = local.catalog;
+            self.notifications = local.notifications;
+        }
+        self.labels.clear();
+        self.label_editor = None;
+        self.bots.clear();
+        self.remote_bots.clear();
+        self.bots_revision = None;
+        self.bot_user_name = None;
+        self.bot_editor = None;
+        self.bots_loaded = false;
+        self.harnesses.clear();
+        self.preset_editor = None;
+        self.presets_loaded = false;
+        self.models_loaded = false;
+        self.models_refreshing = false;
+        self.notifications_loaded = false;
+        self.auto_summaries = AutoSummarySettings::default();
+        self.auto_summaries_loaded = false;
+        self.summary_providers.clear();
+        self.summary_model = TextEdit::new("");
+        self.summary_last_error = None;
+        self.idle_compaction_loaded = false;
+        self.idle_compaction = IdleCompactionSettings::default();
+        self.idle_minutes = None;
+        self.confirm = None;
     }
 
     /// True when any settings editor dialog or confirmation modal is open.
@@ -1584,11 +1668,20 @@ impl AppState {
         self.conn == ConnState::Live && self.net.is_some()
     }
 
-    fn settings_send(&self, cmd: NetCommand) {
+    fn settings_send(&self, mut cmd: NetCommand) {
         if self.conn != ConnState::Live {
             return;
         }
         if let Some(net) = &self.net {
+            scope_setting(&mut cmd, &self.settings.host);
+            if let Some(host) = self.settings.host.selected()
+                && matches!(&cmd, NetCommand::HttpGet { id, .. } | NetCommand::HttpPost { id, .. }
+                    | NetCommand::HttpPut { id, .. } | NetCommand::HttpDelete { id, .. }
+                    if id.contains("#h"))
+                && !self.host_connected(HostList::Connected, host)
+            {
+                return;
+            }
             net.send(cmd);
         }
     }
@@ -1661,25 +1754,26 @@ impl AppState {
             }
             self.ensure_hosts_loaded();
         }
+        self.settings_read_owner();
         self.settings_read_mcp();
     }
 
-    fn settings_observe_peer(&mut self, peers: &[PeerHost]) {
-        let Some(name) = self.settings.host.selected() else { return };
+    fn settings_observe_peer(&mut self, peers: &[PeerHost]) -> bool {
+        let Some(name) = self.settings.host.selected() else { return false };
         let connected = peers.iter().any(|p| p.name == name && p.link.state == PeerLinkState::Connected);
         let changed = self.host_connected(HostList::Connected, name) != connected;
         if self.settings.host.observe(peers) || changed {
             self.settings.host.refence();
             self.settings_drop_host_data();
-            if connected && self.tab == Tab::Settings {
-                self.settings_read_mcp();
-            }
+            return connected;
         }
+        false
     }
 
     /// Forget what the chosen host's pages hold, MCP secrets included, and close their dialogs.
     fn settings_drop_host_data(&mut self) {
         let st = &mut self.settings;
+        st.reset_owner();
         st.mcp_servers.clear();
         st.mcp_tests.clear();
         st.mcp_editor = None;
@@ -1698,6 +1792,10 @@ impl AppState {
             self.settings.host.select(None);
             self.settings_drop_host_data();
             self.settings.loaded = false;
+            if self.settings_live() {
+                self.ensure_launch_profiles();
+                self.settings_get("notifications", "/api/settings/notifications");
+            }
         }
     }
 
@@ -1779,17 +1877,21 @@ impl AppState {
         self.settings.loaded = true;
         self.settings.error = None;
         self.read_appearance();
+        self.settings_read_owner();
+        self.settings_read_mcp();
+        self.settings_get("hosts", "/api/hosts");
+        self.settings_get("remote", "/api/access/remote");
+    }
+
+    fn settings_read_owner(&self) {
         self.settings_get("labels", "/api/settings/status-labels");
         self.settings_get("bots", "/api/settings/bots");
         self.settings_get("harnesses", "/api/harnesses");
         self.settings_get("presets", "/api/settings/harness-presets");
         self.settings_get("models", "/api/harnesses/models");
-        self.settings_read_mcp();
-        self.settings_get("hosts", "/api/hosts");
         self.settings_get("notifications", "/api/settings/notifications");
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
-        self.settings_get("remote", "/api/access/remote");
     }
 
     /// A new connection reads settings again.
@@ -1863,15 +1965,8 @@ impl AppState {
         }
         if settings_changed {
             self.read_appearance();
-            self.settings_get("labels", "/api/settings/status-labels");
-            self.settings_get("bots", "/api/settings/bots");
-            self.settings_get("harnesses", "/api/harnesses");
-            self.settings_get("presets", "/api/settings/harness-presets");
-            self.settings_get("models", "/api/harnesses/models");
+            self.settings_read_owner();
             self.settings_get("hosts", "/api/hosts");
-            self.settings_get("notifications", "/api/settings/notifications");
-            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
-            self.settings_get("idle_compaction", "/api/settings/idle-compaction");
             self.settings_get("remote", "/api/access/remote");
         }
         // This host's change event says nothing about a paired host's servers.
@@ -1899,7 +1994,7 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") {
+        } else if kind.starts_with("mcp") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
             kind
@@ -2014,7 +2109,10 @@ impl AppState {
         }
         let val = result.unwrap_or(Value::Null);
         let mut hosts_changed = false;
-        let local_launch = self.launch_target_host().is_none();
+        if self.settings.host.selected().is_some() && matches!(kind, "presets_save" | "models_refresh") {
+            self.reset_mention_presets();
+        }
+        let local_launch = self.settings.host.selected().is_none() && self.launch_target_host().is_none();
         let st = &mut self.settings;
         match kind {
             "appearance" | "appearance_save" => {
@@ -2104,8 +2202,12 @@ impl AppState {
             }
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
-                    self.settings_observe_peer(&h.peers);
+                    let peers_changed = self.settings_observe_peer(&h.peers);
                     self.settings.hosts = Some(h);
+                    if peers_changed && self.tab == Tab::Settings {
+                        self.settings_read_owner();
+                        self.settings_read_mcp();
+                    }
                     hosts_changed = true;
                 }
             }
@@ -3522,6 +3624,37 @@ mod tests {
     }
 
     #[test]
+    fn peer_settings_dont_replace_local_launch_data_or_accept_old_replies() {
+        let mut s = AppState::demo();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Harnesses;
+        let local = s.settings.presets.presets[0].id.clone();
+        let data = serde_json::to_value(&s.settings.presets).unwrap();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.section, SettingsSection::Harnesses);
+        assert!(s.settings.presets.presets.is_empty());
+        assert_eq!(s.launch_host_presets(None).unwrap().presets[0].id, local);
+        s.settings_on_net_reply("settings:presets#h0", true, Some(data.clone()), None);
+        assert!(s.settings.presets.presets.is_empty());
+        let mut save = NetCommand::HttpPut {
+            id: "settings:presets_save".into(),
+            path: "/api/settings/harness-presets".into(),
+            body: Some(data.clone()),
+        };
+        scope_setting(&mut save, &s.settings.host);
+        let NetCommand::HttpPut { id, path, .. } = save else { unreachable!() };
+        assert_eq!(path, "/api/settings/harness-presets?host=mac-studio");
+        let mut peer = data;
+        peer["presets"][0]["id"] = json!("peer");
+        s.settings_on_net_reply(&id, true, Some(peer.clone()), None);
+        assert_eq!(s.settings.presets.presets[0].id, "peer");
+        assert_eq!(s.launch_host_presets(None).unwrap().presets[0].id, local);
+        s.settings_choose_host(None);
+        s.settings_on_net_reply(&id, true, Some(peer), None);
+        assert_eq!(s.settings.presets.presets[0].id, local);
+    }
+
+    #[test]
     fn mcp_servers_follow_the_chosen_host_and_drop_stale_replies() {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
@@ -3559,10 +3692,10 @@ mod tests {
             }
             other => panic!("expected a GET, got {other:?}"),
         }
-        assert_eq!(
-            sections_for_host("", true),
-            vec![SettingsSection::McpServers]
-        );
+        let pages = sections_for_host("", true);
+        assert!(pages.contains(&SettingsSection::McpServers));
+        assert!(pages.contains(&SettingsSection::Harnesses));
+        assert!(!pages.contains(&SettingsSection::RemoteAccess));
         assert_eq!(sections_for_host("", false), SettingsSection::ALL.to_vec());
 
         // A late reply for this host, fenced or not, never lands on the paired host's page.

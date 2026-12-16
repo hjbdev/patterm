@@ -547,6 +547,11 @@ const TERMINAL_DESCRIPTION: &str = "Fonts are bundled with Patterm. A browser ca
 // ── Panel primitives ──────────────────────────────────────────────────────
 
 fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+    if let Some(host) = s.settings.host.selected()
+        && !s.host_connected(HostList::Connected, host)
+    {
+        return settings_panel(section, section.label(), &format!("{host} is offline. Reconnect to edit these settings."), None, None, vec![], fit);
+    }
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
         SettingsSection::LookAndFeel => (
             "Look & feel",

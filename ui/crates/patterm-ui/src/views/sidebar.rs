@@ -622,7 +622,7 @@ fn snooze_dialog(
     let now = crate::state::shell::project_now();
     let one_hour = jiff::Timestamp::from_second(now.as_second() + 3_600).ok();
     let four_hours = jiff::Timestamp::from_second(now.as_second() + 4 * 3_600).ok();
-    let next_workday = next_workday_start(&s.settings.notifications.workday_start);
+    let next_workday = next_workday_start(&s.settings.local_notifications().workday_start);
     let choice = |key: &'static str, label: &'static str, until: jiff::Timestamp| {
         row()
             .key(key)

@@ -1804,7 +1804,7 @@ impl AppState {
 
     pub fn snooze_project_next_workday(&mut self) {
         self.snooze_project_until(next_workday_start(
-            &self.settings.notifications.workday_start,
+            &self.settings.local_notifications().workday_start,
         ));
     }
 

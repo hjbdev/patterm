@@ -312,7 +312,7 @@ impl AppState {
     /// presets, or a connected paired host's loaded presets. Never this host's for a peer.
     pub(crate) fn mention_presets_for(&self, host: Option<&str>) -> &[HarnessPreset] {
         match host {
-            None => &self.settings.presets.presets,
+            None => &self.settings.local_presets().presets,
             Some(host) => self
                 .mention_host_entry(host)
                 .and_then(|entry| entry.presets.as_ref())
@@ -535,7 +535,7 @@ impl AppState {
     /// means local settings; a paired host with no loaded data offers none of its own.
     pub(crate) fn launch_host_presets(&self, host: Option<&str>) -> Option<&HarnessPresetSettings> {
         match host {
-            None => Some(&self.settings.presets),
+            None => Some(self.settings.local_presets()),
             Some(host) => self
                 .mention_host_entry(host)
                 .and_then(|entry| entry.presets.as_ref()),
@@ -544,7 +544,7 @@ impl AppState {
 
     pub(crate) fn launch_host_catalog(&self, host: Option<&str>) -> Option<&HarnessModelCatalog> {
         match host {
-            None => Some(&self.settings.catalog),
+            None => Some(self.settings.local_catalog()),
             Some(host) => self
                 .mention_host_entry(host)
                 .and_then(|entry| entry.catalog.as_ref()),

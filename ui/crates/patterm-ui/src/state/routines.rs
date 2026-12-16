@@ -540,7 +540,8 @@ impl AppState {
     /// The editor's models for `harness` from the page's host's catalogue.
     pub fn routine_models(&self, harness: HarnessId) -> &[patterm_protocol::harnesses::HarnessModel] {
         if self.routines.host.selected().is_none() {
-            return self.settings.models_for(harness);
+            return self.settings.local_catalog().providers.get(harness)
+                .map(|p| p.models.as_slice()).unwrap_or_default();
         }
         self.routines
             .host_models
