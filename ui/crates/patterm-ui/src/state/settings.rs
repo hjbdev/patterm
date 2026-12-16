@@ -6,6 +6,8 @@
 //! demo the local change is the whole story. Demo fixtures exist only in
 //! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
 
+pub mod history;
+
 use std::collections::{BTreeMap, HashMap};
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
@@ -88,6 +90,7 @@ pub enum SettingsSection {
     IdleCompaction,
     StatusLabels,
     Notifications,
+    History,
     McpServers,
     Hosts,
     RemoteAccess,
@@ -95,7 +98,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -105,6 +108,7 @@ impl SettingsSection {
         Self::IdleCompaction,
         Self::StatusLabels,
         Self::Notifications,
+        Self::History,
         Self::McpServers,
         Self::Hosts,
         Self::RemoteAccess,
@@ -122,6 +126,7 @@ impl SettingsSection {
             Self::IdleCompaction => "Idle compaction",
             Self::StatusLabels => "Status labels",
             Self::Notifications => "Notifications",
+            Self::History => "Conversation history",
             Self::McpServers => "MCP servers",
             Self::Hosts => "Hosts",
             Self::RemoteAccess => "Remote access",
@@ -138,7 +143,7 @@ impl SettingsSection {
             | Self::AutoSummaries
             | Self::IdleCompaction
             | Self::StatusLabels => "Agents",
-            Self::Notifications => "Activity",
+            Self::Notifications | Self::History => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
             Self::About => "System",
         }
@@ -155,6 +160,7 @@ impl SettingsSection {
             Self::IdleCompaction => "compaction",
             Self::StatusLabels => "status-labels",
             Self::Notifications => "notifications",
+            Self::History => "history",
             Self::McpServers => "mcp",
             Self::Hosts => "hosts",
             Self::RemoteAccess => "access",
@@ -191,6 +197,9 @@ impl SettingsSection {
             Self::Notifications => {
                 "alerts push toasts urgency subagent quiet routine turns sources permission bells"
             }
+            Self::History => {
+                "import resume semantic search embedding model index imports reset re-import"
+            }
             Self::McpServers => "tools integrations add server import stdio http code mode",
             Self::Hosts => "pair pairing machines peers unpair host name",
             Self::RemoteAccess => {
@@ -205,7 +214,7 @@ impl SettingsSection {
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
         matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction)
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -470,6 +479,9 @@ pub enum SettingsConfirm {
     DeletePreset { id: String, name: String },
     Unpair { host_id: String, name: String },
     RemoveMcp { id: String, name: String, pin: HostPin },
+    ResetHistoryImports { pin: HostPin },
+    RemoveHistoryModel { pin: HostPin },
+    RebuildHistoryIndex { pin: HostPin },
 }
 
 /// `GET`/`PUT /api/settings/bots`: the list and the revision the next save sends back.
@@ -717,6 +729,9 @@ pub struct SettingsUiState {
     // Notifications
     pub notifications: NotificationSettings,
 
+    // Conversation history
+    pub history: history::HistorySettingsState,
+
     // Auto-summaries
     pub auto_summaries: AutoSummarySettings,
     pub summary_providers: Vec<SummaryProviderState>,
@@ -785,6 +800,7 @@ impl SettingsUiState {
             hosts: None,
             peer_edit: super::host_edit::PeerEditState::default(),
             notifications: NotificationSettings::default(),
+            history: history::HistorySettingsState::live(),
             auto_summaries: AutoSummarySettings::default(),
             summary_providers: Vec::new(),
             summary_last_error: None,
@@ -1012,6 +1028,7 @@ impl SettingsUiState {
         st.notifications_loaded = true;
         st.auto_summaries_loaded = true;
         st.idle_compaction_loaded = true;
+        st.history = history::HistorySettingsState::demo();
         st.mobile_list_open = false;
         st.appearance.ui_font.preset = UiFontPreset::Custom;
         st.appearance.ui_font.custom_family = font_family("Aptos, ui-sans-serif, system-ui");
@@ -1753,6 +1770,8 @@ impl AppState {
                 self.settings.section = SettingsSection::McpServers;
             }
             self.ensure_hosts_loaded();
+        } else if self.tab == Tab::Settings && self.settings.section == SettingsSection::History {
+            self.settings_history_enter();
         }
         self.settings_read_owner();
         self.settings_read_mcp();
@@ -1781,6 +1800,7 @@ impl AppState {
             st.confirm = None;
         }
         st.error = None;
+        self.history_settings_reset();
     }
 
     /// Leaving Settings returns it to this host, as Vue's page does when unmounted, and drops a
@@ -1797,6 +1817,7 @@ impl AppState {
                 self.settings_get("notifications", "/api/settings/notifications");
             }
         }
+        self.history_settings_reset();
     }
 
     /// Some navigation sets `tab` without `open_tab`; each poll drops a paired host's MCP
@@ -1814,6 +1835,10 @@ impl AppState {
         if !section.follows_host() {
             self.settings_choose_host(None);
         }
+        let previous = self.settings.section;
+        if previous == SettingsSection::History && section != SettingsSection::History {
+            self.history_settings_reset();
+        }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.open_tab(Tab::Settings);
@@ -1829,6 +1854,10 @@ impl AppState {
     }
 
     pub fn settings_select(&mut self, section: SettingsSection) {
+        let previous = self.settings.section;
+        if previous == SettingsSection::History && section != SettingsSection::History {
+            self.history_settings_reset();
+        }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
@@ -1837,6 +1866,9 @@ impl AppState {
         self.settings.search = TextEdit::new("");
         if section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
+        }
+        if section == SettingsSection::History && previous != SettingsSection::History {
+            self.settings_history_enter();
         }
     }
 
@@ -1871,6 +1903,9 @@ impl AppState {
         if self.settings.section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
         }
+        if self.settings.section == SettingsSection::History {
+            self.settings_history_enter();
+        }
         if self.settings.loaded || !self.settings_live() {
             return;
         }
@@ -1904,6 +1939,7 @@ impl AppState {
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
+        self.history_settings_reset();
         self.settings.loaded = false;
         self.settings.appearance_loaded = false;
         self.settings.appearance_saving = false;
@@ -1948,7 +1984,8 @@ impl AppState {
         let topics: Vec<ChangeTopic> = serde_json::from_value(topics.clone()).unwrap_or_default();
         let settings_changed = topics.contains(&ChangeTopic::Settings);
         let mcp_changed = topics.contains(&ChangeTopic::McpServers);
-        if !settings_changed && !mcp_changed {
+        let semantic_changed = topics.contains(&ChangeTopic::SemanticSearch);
+        if !settings_changed && !mcp_changed && !semantic_changed {
             return;
         }
         if self.tab != Tab::Settings {
@@ -1957,7 +1994,9 @@ impl AppState {
                 self.ensure_launch_profiles();
                 self.settings_get("notifications", "/api/settings/notifications");
             }
-            self.settings.loaded = false;
+            if settings_changed || mcp_changed {
+                self.settings.loaded = false;
+            }
             return;
         }
         if !self.settings_live() {
@@ -1972,6 +2011,12 @@ impl AppState {
         // This host's change event says nothing about a paired host's servers.
         if mcp_changed && self.settings.host.selected().is_none() {
             self.settings_read_mcp();
+        }
+        if semantic_changed
+            && self.settings.section == SettingsSection::History
+            && self.settings.host.selected().is_none()
+        {
+            self.settings_history_on_semantic_changed();
         }
     }
 
@@ -1994,11 +2039,14 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
+        } else if kind.starts_with("mcp") || kind.starts_with("history_") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
             kind
         };
+        if self.settings_history_on_reply(kind, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
         let mut reload = false;
         let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
             kind.split_once(':')
@@ -3513,6 +3561,15 @@ impl AppState {
                     path,
                 });
             }
+            Some(SettingsConfirm::ResetHistoryImports { pin }) => {
+                self.settings_history_reset_imports(&pin)
+            }
+            Some(SettingsConfirm::RemoveHistoryModel { pin }) => {
+                self.settings_history_remove_model(&pin)
+            }
+            Some(SettingsConfirm::RebuildHistoryIndex { pin }) => {
+                self.settings_history_rebuild_index(&pin)
+            }
             None => {}
         }
     }
@@ -3698,6 +3755,7 @@ mod tests {
             other => panic!("expected a GET, got {other:?}"),
         }
         let pages = sections_for_host("", true);
+        assert!(pages.contains(&SettingsSection::History));
         assert!(pages.contains(&SettingsSection::McpServers));
         assert!(pages.contains(&SettingsSection::Harnesses));
         assert!(!pages.contains(&SettingsSection::RemoteAccess));
@@ -4086,7 +4144,7 @@ mod tests {
                 S::StatusLabels
             ]
         );
-        assert_eq!(group("Activity"), vec![S::Notifications]);
+        assert_eq!(group("Activity"), vec![S::Notifications, S::History]);
         assert_eq!(
             group("Connections"),
             vec![S::McpServers, S::Hosts, S::RemoteAccess]
@@ -4761,5 +4819,348 @@ mod tests {
                 .reasoning_levels(HarnessId::OpenCode, Some("zen/opus")),
             vec!["low".to_owned(), "high".to_owned()]
         );
+    }
+
+    #[test]
+    fn history_commands_stay_local_and_carry_host_and_session_fences() {
+        let scope = HostScope::default();
+        match history::history_import_status_command(&scope, 2, 5) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:history_import_status:2:5#h0");
+                assert_eq!(path, "/api/history/import-status");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+        match history::history_import_command(&scope, 2) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:history_import:2#h0");
+                assert_eq!(path, "/api/history/import");
+                assert_eq!(body, Some(json!({ "trigger": "manual" })));
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+        match history::history_reset_imports_command(&scope, 2) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:history_reset:2#h0");
+                assert_eq!(path, "/api/history/reset-imports");
+                assert_eq!(body, Some(json!({ "reimport": true })));
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+        match history::history_semantic_read_command(&scope, 2, 5) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:history_semantic_read:2:5#h0");
+                assert_eq!(path, "/api/settings/semantic-search");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+        for (command, method, suffix, body) in [
+            (
+                history::history_semantic_install_command(&scope, 2),
+                "POST",
+                "install",
+                json!({}),
+            ),
+            (
+                history::history_semantic_cancel_command(&scope, 2),
+                "POST",
+                "cancel",
+                json!({}),
+            ),
+            (
+                history::history_semantic_rebuild_command(&scope, 2),
+                "POST",
+                "rebuild",
+                json!({}),
+            ),
+            (
+                history::history_semantic_remove_command(&scope, 2),
+                "POST",
+                "remove",
+                json!({ "confirmed": true }),
+            ),
+            (
+                history::history_semantic_update_command(&scope, 2, true),
+                "PUT",
+                "enable",
+                json!({ "enabled": true }),
+            ),
+            (
+                history::history_semantic_update_command(&scope, 2, false),
+                "PUT",
+                "disable",
+                json!({ "enabled": false }),
+            ),
+        ] {
+            let (id, path, actual, got_body) = match command {
+                NetCommand::HttpPost { id, path, body } => (id, path, "POST", body),
+                NetCommand::HttpPut { id, path, body } => (id, path, "PUT", body),
+                other => panic!("expected a POST or PUT, got {other:?}"),
+            };
+            assert_eq!(actual, method);
+            assert_eq!(id, format!("settings:history_semantic_write:2:{suffix}#h0"));
+            let expected_path = if method == "PUT" {
+                "/api/settings/semantic-search".to_owned()
+            } else {
+                format!("/api/settings/semantic-search/{suffix}")
+            };
+            assert_eq!(path, expected_path);
+            assert_eq!(got_body, Some(body));
+        }
+        let mut paired = HostScope::default();
+        paired.select(Some("mac-studio".into()));
+        match history::history_import_command(&paired, 2) {
+            NetCommand::HttpPost { id, path, .. } => {
+                assert_eq!(id, "settings:history_import:2#h1");
+                assert_eq!(path, "/api/history/import", "local-only path has no ?host=");
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_imports_semantic_lifecycle_pins_and_resets_work_together() {
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::History;
+        s.settings_history_enter();
+        assert_eq!(s.settings.history.session, 0);
+        assert_eq!(s.settings.history.import_seq, 1);
+        assert_eq!(s.settings.history.semantic_seq, 1);
+
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:1#h0",
+            true,
+            Some(json!({
+                "batches": [{ "id": "b1", "status": "succeeded", "conversationsImported": 4, "errorCount": 0 }],
+                "files": [{ "id": "f1", "status": "imported", "path": "/tmp/session.jsonl" }]
+            })),
+            None,
+        );
+        assert_eq!(s.settings.history.status.batches[0].conversations_imported, 4);
+        assert_eq!(s.settings.history.status.files[0].path, "/tmp/session.jsonl");
+
+        let absent = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "absent" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:1#h0",
+            true,
+            Some(absent),
+            None,
+        );
+        assert_eq!(
+            s.settings.history.model_description(),
+            "Downloads EmbeddingGemma 2 (Q8_0, Apache-2.0) from Hugging Face: 310 MB. Nothing is sent to an external service when you search."
+        );
+        assert!(!s.settings.history.can_toggle());
+
+        s.settings_history_model_action();
+        assert!(s.settings.history.semantic_busy);
+        let downloading = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512,
+                "install": { "status": "downloading", "receivedBytes": 154927728, "totalBytes": 309855456 }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:install#h0",
+            true,
+            Some(downloading),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+        assert_eq!(s.settings.history.percent(), 50);
+        assert!(s.settings.history.model_description().contains("Downloading EmbeddingGemma 2 (Q8_0, Apache-2.0): 155 MB of 310 MB"));
+
+        let mut tx = rune::Tx::default();
+        assert!(!s.history_settings_poll(1.0, &mut tx));
+        assert_eq!(s.settings.history.semantic_seq, 3);
+        let installed_off = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "installed" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:3#h0",
+            true,
+            Some(installed_off),
+            None,
+        );
+        assert!(s.settings.history.installed() && s.settings.history.can_toggle());
+        assert_eq!(
+            s.settings.history.model_description(),
+            "EmbeddingGemma 2 (Q8_0, Apache-2.0), 310 MB on this host."
+        );
+
+        let waiting = json!({
+            "enabled": true,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "installed" }
+            },
+            "index": {
+                "state": "waiting",
+                "counts": { "conversations": 12, "indexed": 3, "pending": 9, "failed": 1, "passages": 10, "lastError": null },
+                "error": null
+            },
+            "threads": 2
+        });
+        s.settings_history_toggle_semantic();
+        assert!(s.settings.history.semantic_busy);
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:enable#h0",
+            true,
+            Some(waiting.clone()),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+        assert!(s.settings.history.enabled());
+        assert_eq!(
+            s.settings.history.index_description(),
+            "3 of 12 conversations indexed · 9 queued · 1 failed, retrying later. Waiting for imports to finish."
+        );
+        assert!(s.settings.history.ready_to_rebuild());
+
+        s.settings_ask(SettingsConfirm::RebuildHistoryIndex {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.semantic_busy);
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:rebuild#h0",
+            true,
+            Some(waiting.clone()),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+
+        s.settings_ask(SettingsConfirm::RemoveHistoryModel {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.semantic_busy);
+        let removed = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "absent" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:remove#h0",
+            true,
+            Some(removed),
+            None,
+        );
+        assert!(!s.settings.history.installed() && !s.settings.history.semantic_busy);
+
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        s.settings_on_net_reply(
+            "settings:history_import:0#h0",
+            true,
+            Some(json!({ "jobId": "j1", "status": "queued", "position": 1, "queue_depth": 1 })),
+            None,
+        );
+        assert_eq!(s.settings.history.import_seq, 2);
+        assert!(s.settings.history.import_busy(), "busy until status reloads");
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:2#h0",
+            true,
+            Some(json!({ "batches": [], "files": [] })),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.batches.is_empty());
+
+        s.settings_ask(SettingsConfirm::ResetHistoryImports {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.import_busy());
+        s.settings_on_net_reply(
+            "settings:history_reset:0#h0",
+            true,
+            Some(json!({ "jobId": "j2", "status": "queued", "position": 1, "queue_depth": 1 })),
+            None,
+        );
+        assert_eq!(s.settings.history.import_seq, 3);
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:3#h0",
+            true,
+            Some(json!({
+                "batches": [{ "id": "b2", "status": "running", "conversationsImported": 0, "errorCount": 0 }],
+                "files": []
+            })),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert_eq!(s.settings.history.status.batches[0].id, "b2");
+
+        let local_pin = s.settings.host.pin();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.history.status.files.is_empty());
+        assert!(s.settings.history.semantic.is_none());
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:3#h0",
+            true,
+            Some(waiting),
+            None,
+        );
+        assert!(s.settings.history.semantic.is_none(), "late reply dropped on paired page");
+        s.settings.confirm = Some(SettingsConfirm::ResetHistoryImports { pin: local_pin });
+        s.settings_run_confirm();
+        assert!(
+            s.settings
+                .history
+                .import_error
+                .as_deref()
+                .is_some_and(|error| error.contains("another host")),
+            "a local write refused after host change"
+        );
+
+        s.settings_choose_host(None);
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        let old_session = s.settings.history.session;
+        s.settings_on_connected();
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
+        s.settings_on_net_reply(
+            &format!("settings:history_import:{old_session}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
+
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        s.mcp_on_disconnect();
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
     }
 }

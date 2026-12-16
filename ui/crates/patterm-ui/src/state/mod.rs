@@ -834,6 +834,8 @@ impl AppState {
         changed |= self.poll_media();
         changed |= self.typefaces_poll(tx);
         self.import_notices_poll(now, tx);
+        changed |= self.history_search_poll(now, tx);
+        changed |= self.history_settings_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
             if now >= until {

@@ -7,6 +7,8 @@
 //! - a "Search settings" field atop the rail that filters its sections by title, group and
 //!   keywords and stacks the matching pages, as `SettingsPage.vue` does.
 
+mod history;
+
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
 use patterm_protocol::mcp_servers::{McpDelivery, McpTransport};
@@ -395,6 +397,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
         SettingsSection::StatusLabels => &icons::TAG,
         SettingsSection::Notifications => &icons::BELL,
+        SettingsSection::History => &icons::HISTORY,
         SettingsSection::McpServers => &icons::PLUG,
         SettingsSection::Hosts => &icons::SERVER,
         SettingsSection::RemoteAccess => &icons::KEY_ROUND,
@@ -646,6 +649,12 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Which events reach you, and how far each goes: only in the app, or also on the desktop and subscribed phones.",
             None,
             notification_sections(s, k, fit),
+        ),
+        SettingsSection::History => (
+            "Conversation history",
+            "Patterm imports conversations from every agent CLI it finds on this host, so you can search and resume them. New conversations import automatically.",
+            None,
+            history::sections(s, k, fit, layer),
         ),
         SettingsSection::About => (
             "About",
@@ -3388,6 +3397,21 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Agents launched from now on can't reach it. Its saved sign-in and tool permissions are deleted.".to_owned(),
             "Remove",
         ),
+        SettingsConfirm::ResetHistoryImports { .. } => (
+            "Reset imported history?".to_owned(),
+            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched.".to_owned(),
+            "Reset and re-import",
+        ),
+        SettingsConfirm::RemoveHistoryModel { .. } => (
+            "Remove the embedding model?".to_owned(),
+            "Remove the embedding model and the semantic index from this host? Imported conversation history is not affected.".to_owned(),
+            "Remove",
+        ),
+        SettingsConfirm::RebuildHistoryIndex { .. } => (
+            "Rebuild the semantic index?".to_owned(),
+            "Discard the semantic index and embed all conversation history again? This runs in the background and can take hours on large histories.".to_owned(),
+            "Rebuild",
+        ),
     };
     components::confirm_dialog(
         "settings-confirm",
@@ -4103,6 +4127,56 @@ mod verification {
             settle(&mut rt);
             within(&rt, "settings-peer-host_laptop", vw, vh);
             assert!(find(&rt, "settings-peer-host_laptop-link-start").is_none());
+        }
+    }
+
+    #[test]
+    fn history_page_shows_import_semantic_controls_and_remote_explanation() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::History);
+            s.settings.history.recent_open = true;
+            if let Some(status) = s.settings.history.semantic.as_mut() {
+                status.model.install =
+                    crate::state::settings::history::SemanticModelInstall::Downloading {
+                        received_bytes: 50,
+                        total_bytes: 100,
+                    };
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-section-history-import",
+                "settings-section-history-semantic",
+                "settings-history-import-now",
+                "settings-history-import-toasts",
+                "settings-history-reset",
+                "settings-history-model-action",
+                "settings-history-model-progress",
+                "settings-history-model-progress-fill",
+                "settings-history-enabled",
+                "settings-history-rebuild",
+                "settings-history-recent",
+                "settings-history-recent-list",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            let track = find(&rt, "settings-history-model-progress").unwrap().target;
+            let fill = find(&rt, "settings-history-model-progress-fill").unwrap().target;
+            assert!(
+                fill[2] > track[2] * 0.45 && fill[2] < track[2] * 0.55,
+                "half downloaded fills half the bar: {fill:?} in {track:?}"
+            );
+
+            let mut remote = settings_state(SettingsSection::History);
+            remote.settings_choose_host(Some("mac-studio".into()));
+            let mut rt = Runtime::new(remote, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-panel-history", vw, vh);
+            within(&rt, "settings-history-remote-import-note", vw, vh);
+            within(&rt, "settings-history-remote-semantic-note", vw, vh);
+            assert!(find(&rt, "settings-history-import-now").is_none());
+            assert!(find(&rt, "settings-history-enabled").is_none());
+            assert!(find(&rt, "settings-history-model-action").is_none());
         }
     }
 }

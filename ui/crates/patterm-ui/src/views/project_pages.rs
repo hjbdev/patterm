@@ -200,6 +200,24 @@ fn search_field(
         .min_w(0.0)
 }
 
+/// The history search field runs the server's hybrid keyword + semantic
+/// search after a short debounce, as Vue's `HistorySearchField` does.
+fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
+    TextInput::new(value)
+        .placeholder("Search history")
+        .label("Search history")
+        .leading_icon(&icons::SEARCH)
+        .leading_icon_size(14.0)
+        .width(None)
+        .height(sz::BTN_SM)
+        .on_edit(|st: &mut AppState| &mut st.context.history_query)
+        .on_change(|st: &mut AppState, tx| st.history_query_changed(tx))
+        .on_submit(|st: &mut AppState, _| st.history_search_now())
+        .build(k)
+        .key("history-search-field")
+        .min_w(0.0)
+}
+
 // ---------------------------------------------------------------------------
 // Todos
 // ---------------------------------------------------------------------------
@@ -1481,16 +1499,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
     let groups = s.context.history_groups(today);
     let mut rows = col().key("history-groups").w_full().px(6.0).pb(16.0);
     if s.conn == crate::state::ConnState::Live && !s.context.history_query.text.trim().is_empty() {
-        if s.context.pending_lists.contains("search") {
+        if s.context.history_search_pending() {
             rows = rows.child(text("Searching…").font(ty::caption()));
         } else if s.context.showing_search() {
             rows = rows.child(text("Project search · up to 50 results").font(ty::caption()));
-        } else {
-            rows = rows.child(components::forms::xs_ghost_button(
-                "Search whole project",
-                |st: &mut AppState| st.more_context("search"),
-                k,
-            ));
         }
     }
     rows = rows.children(error_line(s));
@@ -1579,14 +1591,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .px(if mobile { 4.0 } else { 8.0 })
                 .pt(8.0)
                 .pb(6.0)
-                .child(search_field(
-                    &s.context.history_query,
-                    "Search history",
-                    None,
-                    sz::BTN_SM,
-                    |st| &mut st.context.history_query,
-                    k,
-                )),
+                .child(history_search_field(&s.context.history_query, k)),
         )
         .child(
             col()
@@ -1616,7 +1621,42 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         entry.provider.as_str()
     };
     let title = entry.display_title();
-    row()
+    let preview = entry.preview().map(|preview| {
+        if entry.is_semantic() {
+            format!("Related · {preview}")
+        } else {
+            preview.to_owned()
+        }
+    });
+    let has_preview = preview.is_some();
+    let mut body = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(title.clone())
+                .font(ty::ui_row())
+                .color(if active {
+                    c.primary
+                } else {
+                    c.primary.alpha(0.85)
+                })
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(preview) = preview {
+        body = body.child(
+            text(preview)
+                .key(format!("history-preview-{}", entry.id))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    let base = row()
         .key(format!("history-{}", entry.id))
         .role("button")
         .focusable(true)
@@ -1625,11 +1665,15 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         .a11y_selected(active)
         .w_full()
         .min_w(0.0)
-        .h(34.0)
         .pl(8.0)
         .pr(6.0)
-        .gap(10.0)
-        .radius(r::TAB)
+        .gap(10.0);
+    let base = if has_preview {
+        base.min_h(34.0).py(5.0)
+    } else {
+        base.h(34.0)
+    };
+    base.radius(r::TAB)
         .center_y()
         .hover_group()
         .fill(if active {
@@ -1644,18 +1688,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         })
         .on_press(move |st: &mut AppState| st.open_history(&id))
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
-        .child(
-            text(title)
-                .font(ty::ui_row())
-                .color(if active {
-                    c.primary
-                } else {
-                    c.primary.alpha(0.85)
-                })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(body)
         .child(
             el().key("corner")
                 .min_w(38.0)
