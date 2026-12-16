@@ -13,7 +13,6 @@ pub mod figures;
 
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
-use patterm_protocol::mcp_servers::{McpDelivery, McpTransport};
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
 use patterm_protocol::settings::{DiffViewer, TerminalFontPreset, UiFontPreset};
 use patterm_protocol::status_labels::StatusLabelColor;
@@ -29,7 +28,7 @@ use rune::{Key, KeyEvent, Tx};
 use crate::state::hosts::HostList;
 use crate::state::settings::{
     BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
-    LICENCE_TEXT, McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
+    LICENCE_TEXT, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
     idle_minutes_for, purview_label, sections_for_host, source_level,
     wire_name,
@@ -40,6 +39,7 @@ mod telemetry;
 mod updates;
 mod notifications;
 mod access;
+mod mcp;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -492,8 +492,8 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
     match section {
         SettingsSection::StatusLabels if !st.labels.is_empty() => Some(st.labels.len().to_string()),
         SettingsSection::Bots if !st.bots.is_empty() => Some(st.bots.len().to_string()),
-        SettingsSection::McpServers if !st.mcp_servers.is_empty() => {
-            Some(st.mcp_servers.len().to_string())
+        SettingsSection::McpServers if !st.mcp.servers.is_empty() => {
+            Some(st.mcp.servers.len().to_string())
         }
         SettingsSection::Hosts => st
             .hosts
@@ -664,14 +664,9 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
         ),
         SettingsSection::McpServers => (
             "MCP servers",
-            "External tools agents can reach. Harnesses without their own code mode call them through Patterm's execute namespaces.",
-            Some(forms::compact_outline_button(
-                "Add server",
-                false,
-                |st: &mut AppState| st.settings_add_mcp(),
-                k,
-            )),
-            mcp_sections(s, k, fit),
+            "Servers added here are given to every agent Patterm starts, in addition to the agents’ own configuration. Changes apply to agents started afterwards.",
+            mcp::panel_actions(s, k),
+            mcp::sections(s, k, fit),
         ),
         SettingsSection::Hosts => (
             "Hosts",
@@ -1954,118 +1949,7 @@ fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     out
 }
 
-// ── MCP servers ───────────────────────────────────────────────────────────
 
-fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let items: Vec<El> = s
-        .settings
-        .mcp_servers
-        .iter()
-        .map(|srv| {
-            let (kind, target) = match &srv.transport {
-                McpTransport::Stdio { command, args, .. } => (
-                    "stdio",
-                    std::iter::once(command.as_str())
-                        .chain(args.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                McpTransport::Http { url, .. } => ("http", url.clone()),
-            };
-            let delivery = match srv.delivery {
-                McpDelivery::Codemode => "code mode",
-                McpDelivery::Direct => "direct",
-            };
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(item_title(srv.name.clone()))
-                .child(subtle_badge(kind, k))
-                .child(subtle_badge(delivery, k))
-                .children(srv.sign_in.as_ref().map(|si| {
-                    subtle_badge(
-                        if si.signed_in {
-                            "Signed in"
-                        } else {
-                            "Signed out"
-                        },
-                        k,
-                    )
-                }));
-            let (toggle_id, rm_id, rm_name) = (srv.id.clone(), srv.id.clone(), srv.name.clone());
-            let edit_id = srv.id.clone();
-            let test_id = srv.id.clone();
-            let test = s.settings.mcp_tests.get(&srv.id);
-            let testing = matches!(test, Some(McpTestState::Running));
-            // `McpServerSettings.vue`: `N tools` muted, or the error in red, tools on hover.
-            let result = test.and_then(|t| t.summary()).map(|(ok, line)| {
-                let mut el = text(line)
-                    .key(format!("settings-mcp-test-result-{}", srv.id))
-                    .font(ty::caption())
-                    .color(if ok {
-                        ds::c().text_muted
-                    } else {
-                        ds::c().danger
-                    })
-                    .min_w(0.0)
-                    .truncate();
-                if let Some(hover) = test.and_then(McpTestState::title).filter(|t| !t.is_empty()) {
-                    el = el.help(hover);
-                }
-                el
-            });
-            let title = col().min_w(0.0).gap(2.0).child(title).children(result);
-            settings_item(
-                format!("settings-mcp-{}", srv.id),
-                title,
-                Some(target),
-                vec![
-                    forms::xs_ghost_button(
-                        "Edit",
-                        move |st: &mut AppState| st.settings_edit_mcp(&edit_id),
-                        k,
-                    )
-                    .key(format!("settings-mcp-edit-{}", srv.id)),
-                    forms::xs_ghost_button(
-                        if testing { "Testing…" } else { "Test" },
-                        move |st: &mut AppState| st.settings_test_mcp(&test_id),
-                        k,
-                    )
-                    .key(format!("settings-mcp-test-{}", srv.id)),
-                    forms::xs_ghost_danger_button("Remove", move |st: &mut AppState| {
-                        let pin = st.settings.host.pin();
-                        st.settings_ask(SettingsConfirm::RemoveMcp {
-                            id: rm_id.clone(),
-                            name: rm_name.clone(),
-                            pin,
-                        })
-                    }),
-                ],
-                Some(forms::switch_only(
-                    srv.enabled,
-                    format!("Enable {}", srv.name),
-                    move |st: &mut AppState| st.settings_toggle_mcp(&toggle_id),
-                    k,
-                )),
-                fit,
-            )
-        })
-        .collect();
-    vec![settings_section(
-        "servers",
-        "Servers",
-        Some("Turned off, a server stays saved but no agent can reach it."),
-        None,
-        settings_list(
-            "mcp",
-            items,
-            "No MCP servers. Add one, or import them from your harnesses.",
-        ),
-        fit,
-    )]
-}
 
 // ── Auto-summaries ────────────────────────────────────────────────────────
 
@@ -2516,7 +2400,7 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     label_dialog(s, k, mobile, layer);
     bot_dialog(s, k, mobile, layer);
     preset_dialog(s, k, mobile, layer);
-    mcp_dialog(s, k, mobile, layer);
+    mcp::mount_dialogs(s, k, mobile, layer);
     updates::mount_dialog(s, k, mobile, layer);
     confirm(s, k, mobile, layer);
     super::host_edit::mount_modals(s, k, mobile, layer);
@@ -3140,114 +3024,6 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     layer.extend(picker_layer);
 }
 
-fn mcp_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.mcp_editor.as_ref() else {
-        return;
-    };
-    let (target_label, target_placeholder) = match ed.kind {
-        McpKind::Http => ("URL", "https://mcp.example.com/mcp"),
-        McpKind::Stdio => (
-            "Command",
-            "npx -y @modelcontextprotocol/server-filesystem ~/Dev",
-        ),
-    };
-    let body = col()
-        .key("mcp-editor")
-        .w_full()
-        .gap(14.0)
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("linear")
-                .label("Server name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.mcp_editor.as_mut().expect("mcp editor").name
-                })
-                .build(k),
-        ))
-        .child(field(
-            "Transport",
-            forms::segmented(
-                &["HTTP", "stdio"],
-                None,
-                Some(if ed.kind == McpKind::Http { 0 } else { 1 }),
-                "Transport",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.mcp_editor.as_mut() {
-                        ed.kind = if i == 0 {
-                            McpKind::Http
-                        } else {
-                            McpKind::Stdio
-                        };
-                    }
-                },
-                k,
-            ),
-        ))
-        .child(field(
-            target_label,
-            TextInput::new(&ed.target)
-                .placeholder(target_placeholder)
-                .label(target_label)
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.mcp_editor.as_mut().expect("mcp editor").target
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_mcp_editor())
-                .build(k),
-        ))
-        .child(field(
-            "Delivery",
-            forms::segmented(
-                &["Code mode", "Direct"],
-                None,
-                Some(if ed.delivery == McpDelivery::Codemode {
-                    0
-                } else {
-                    1
-                }),
-                "Delivery",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.mcp_editor.as_mut() {
-                        ed.delivery = if i == 0 {
-                            McpDelivery::Codemode
-                        } else {
-                            McpDelivery::Direct
-                        };
-                    }
-                },
-                k,
-            ),
-        ))
-        .children(error_line(&ed.error));
-    let editing = ed.original.is_some();
-    let title = if editing { "Edit MCP server" } else { "Add MCP server" };
-    components::modal_dialog(
-        "mcp-dialog",
-        match ed.pin.host.as_deref() {
-            Some(host) => format!("{title} on {host}"),
-            None => title.to_owned(),
-        },
-        Some("Manage headers, environment variables and sign-in in the browser.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(dialog_footer(
-            |st| st.settings_close_mcp_editor(),
-            if editing { "Save changes" } else { "Add server" },
-            |st| st.settings_apply_mcp_editor(),
-            k,
-        )),
-        |st: &mut AppState| st.settings_close_mcp_editor(),
-        k,
-        layer,
-    );
-}
-
 fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(confirm) = s.settings.confirm.as_ref() else {
         return;
@@ -3265,11 +3041,11 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         ),
         SettingsConfirm::RemoveMcp { name, pin, .. } => (
             match pin.host.as_deref() {
-                Some(host) => format!("Remove {name} from {host}?"),
-                None => format!("Remove {name}?"),
+                Some(host) => format!("Delete {name} from {host}?"),
+                None => format!("Delete {name}?"),
             },
-            "Agents launched from now on can't reach it. Its saved sign-in and tool permissions are deleted.".to_owned(),
-            "Remove",
+            "Agents that are already running keep it until they restart. Its saved sign-in and tool permissions are deleted.".to_owned(),
+            "Delete",
         ),
         SettingsConfirm::ResetHistoryImports { .. } => (
             "Reset imported history?".to_owned(),
@@ -3518,7 +3294,7 @@ mod verification {
             for section in SettingsSection::ALL {
                 let mut s = AppState::live();
                 assert!(s.settings.labels.is_empty() && s.settings.bots.is_empty());
-                assert!(s.settings.mcp_servers.is_empty() && s.settings.hosts.is_none());
+                assert!(s.settings.mcp.servers.is_empty() && s.settings.hosts.is_none());
                 s.tab = Tab::Settings;
                 s.mobile_screen = MobileScreen::Detail;
                 s.settings.section = section;
@@ -3946,6 +3722,24 @@ mod verification {
             );
             assert!(find(&rt, "preset-model-select-sheet").is_none());
             assert!(find(&rt, "preset-model-select-content").is_none());
+
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.settings.mobile_list_open = false;
+            s.settings_add_mcp();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "mcp-server-auth-trigger");
+            if mobile {
+                within(&rt, "mcp-server-auth-sheet", vw, vh);
+                assert!(find(&rt, "mcp-server-auth-content").is_none());
+            } else {
+                within(&rt, "mcp-server-auth-content", vw, vh);
+                assert!(find(&rt, "mcp-server-auth-sheet").is_none());
+            }
+            escape(&mut rt);
+            assert!(find(&rt, "mcp-server-auth-sheet").is_none());
+            assert!(find(&rt, "mcp-server-auth-content").is_none());
         }
     }
 
@@ -3965,7 +3759,7 @@ mod verification {
         assert!(st.labels.is_empty(), "demo labels leaked");
         assert!(st.bots.is_empty(), "demo bots leaked");
         assert!(st.harnesses.is_empty() && st.presets.presets.is_empty());
-        assert!(st.mcp_servers.is_empty(), "demo MCP servers leaked");
+        assert!(st.mcp.servers.is_empty(), "demo MCP servers leaked");
         assert!(st.hosts.is_none(), "demo hosts leaked");
         assert!(st.ui_font_custom.text.is_empty(), "demo custom font leaked");
         assert!(st.remote.is_none(), "demo remote access leaked");
@@ -4054,7 +3848,7 @@ mod verification {
     fn paired_host_opens_its_mcp_editor_on_desktop_and_phone() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let s = settings_state(SettingsSection::Hosts);
-            let server = s.settings.mcp_servers[0].clone();
+            let server = s.settings.mcp.servers[0].clone();
             let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             for key in ["settings-peer-host_mac-mcp", "settings-mcp-edit-mcp_linear"] {
@@ -4068,15 +3862,237 @@ mod verification {
                 assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
                 assert_eq!(rt.state.settings.section, SettingsSection::McpServers);
                 if key == "settings-peer-host_mac-mcp" {
-                    assert!(rt.state.settings.mcp_servers.is_empty());
-                    rt.update(|st, _| st.settings.mcp_servers = vec![server.clone()]);
+                    assert!(rt.state.settings.mcp.servers.is_empty());
+                    rt.update(|st, _| st.settings.mcp.servers = vec![server.clone()]);
                     settle(&mut rt);
                 }
             }
             within(&rt, "mcp-editor", vw, vh);
-            let ed = rt.state.settings.mcp_editor.as_ref().unwrap();
+            let ed = rt.state.settings.mcp.editor.as_ref().unwrap();
             assert_eq!(ed.name.text, "linear");
             assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        }
+    }
+
+    #[test]
+    fn mcp_editor_shows_credentials_arguments_and_destination_review() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.settings_add_mcp();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-panel-mcp",
+                "settings-mcp-import",
+                "settings-mcp-add",
+                "settings-mcp-edit-mcp_linear",
+                "settings-mcp-test-mcp_linear",
+                "settings-mcp-delete-mcp_linear",
+                "settings-mcp-patterm-tools",
+                "settings-mcp-patterm-permissions",
+                "mcp-editor",
+                "mcp-server-name",
+                "mcp-server-transport",
+                "mcp-server-url",
+                "mcp-server-auth-trigger",
+                "mcp-add-header",
+                "mcp-advanced-toggle",
+                "mcp-server-delivery",
+                "mcp-enabled",
+                "mcp-editor-cancel",
+                "mcp-editor-submit",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings_mcp_editor_add_header();
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.headers[0].key = rune::TextEdit::new("Authorization");
+                ed.headers[0].value = rune::TextEdit::new("Bearer synthetic");
+                st.settings_mcp_editor_toggle_advanced();
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-header-key-1",
+                "mcp-header-value-1",
+                "mcp-header-remove-1",
+                "mcp-server-client-id",
+                "mcp-server-client-secret",
+                "mcp-server-scopes",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings_mcp_editor_set_kind(crate::state::settings::McpKind::Stdio);
+                st.settings_mcp_editor_add_env();
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.env[0].key = rune::TextEdit::new("TOKEN");
+                ed.env[0].value = rune::TextEdit::new("synthetic");
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-server-command",
+                "mcp-server-args",
+                "mcp-env-key-1",
+                "mcp-env-value-1",
+                "mcp-add-env",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "mcp-advanced-toggle").is_none());
+            assert!(find(&rt, "mcp-server-url").is_none());
+
+            rt.update(|st, _| {
+                st.settings_mcp_editor_set_kind(crate::state::settings::McpKind::Http);
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.destination_review = Some(
+                    crate::state::settings::mcp::DestinationReview {
+                        old: "headers (Authorization); OAuth client ID, client secret; saved sign-in"
+                            .into(),
+                        current: "headers (Authorization)".into(),
+                    },
+                );
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-destination-review",
+                "mcp-destination-back",
+                "mcp-destination-remove",
+                "mcp-destination-keep",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(
+                rt.state
+                    .settings
+                    .mcp
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .destination_review
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_permissions_dialog_filters_and_uses_a_phone_bottom_drawer() {
+        use patterm_protocol::mcp_servers::{
+            McpToolAnnotations, McpToolPermission, McpToolPolicy,
+        };
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mobile = vw < 640.0;
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.mcp_open_permissions("mcp_linear", "linear");
+            {
+                let perms = s.settings.mcp.permissions.as_mut().unwrap();
+                perms.tools = vec![
+                    McpToolPermission {
+                        name: "search".into(),
+                        description: "Search issues".into(),
+                        annotations: Some(McpToolAnnotations {
+                            read_only_hint: Some(true),
+                            destructive_hint: Some(false),
+                            idempotent_hint: None,
+                            open_world_hint: None,
+                        }),
+                        default_policy: McpToolPolicy::Allow,
+                        override_policy: None,
+                        effective_policy: McpToolPolicy::Allow,
+                    },
+                    McpToolPermission {
+                        name: "write_tool".into(),
+                        description: "Change an issue".into(),
+                        annotations: None,
+                        default_policy: McpToolPolicy::Ask,
+                        override_policy: None,
+                        effective_policy: McpToolPolicy::Ask,
+                    },
+                ];
+                perms.selects.entry("search".into()).or_default();
+                perms.selects.entry("write_tool".into()).or_default();
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "mcp-permissions-editor",
+                "mcp-permissions-filter",
+                "mcp-permissions-refresh",
+                "mcp-permission-search",
+                "mcp-permission-write_tool",
+                "mcp-permission-policy-search-trigger",
+                "mcp-permission-policy-write_tool-trigger",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            rt.update(|st, _| {
+                st.settings
+                    .mcp
+                    .permissions
+                    .as_mut()
+                    .unwrap()
+                    .filter = rune::TextEdit::new("write");
+            });
+            settle(&mut rt);
+            assert!(find(&rt, "mcp-permission-search").is_none());
+            within(&rt, "mcp-permission-write_tool", vw, vh);
+            rt.update(|st, _| {
+                st.settings
+                    .mcp
+                    .permissions
+                    .as_mut()
+                    .unwrap()
+                    .filter = rune::TextEdit::new("");
+            });
+            settle(&mut rt);
+
+            let [x, y, w, h] = find(&rt, "mcp-permission-policy-search-trigger")
+                .expect("policy trigger")
+                .target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            if mobile {
+                within(&rt, "mcp-permission-policy-search-sheet", vw, vh);
+                assert!(find(&rt, "mcp-permission-policy-search-content").is_none());
+            } else {
+                within(&rt, "mcp-permission-policy-search-content", vw, vh);
+                assert!(find(&rt, "mcp-permission-policy-search-sheet").is_none());
+            }
+            let option_key = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.key)
+                .find(|key| key.ends_with("-option-deny"))
+                .expect("deny option");
+            assert!(option_key.starts_with("mcp-permission-policy-search-option-"), "{option_key}");
+            let [ox, oy, ow, oh] = find(&rt, &option_key).unwrap().target;
+            rt.pointer_move(ox + ow * 0.5, oy + oh * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(ox + ow * 0.5, oy + oh * 0.5);
+            rt.pointer_up(ox + ow * 0.5, oy + oh * 0.5);
+            settle(&mut rt);
+            assert!(
+                rt.state
+                    .settings
+                    .mcp
+                    .permissions
+                    .as_ref()
+                    .unwrap()
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "search")
+                    .unwrap()
+                    .override_policy
+                    == Some(McpToolPolicy::Deny)
+            );
+            assert!(find(&rt, "mcp-permission-policy-search-sheet").is_none());
+            assert!(find(&rt, "mcp-permission-policy-search-content").is_none());
         }
     }
 

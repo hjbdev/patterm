@@ -11,7 +11,6 @@ pub mod usage;
 pub mod notifications;
 pub mod figures;
 
-use std::collections::{BTreeMap, HashMap};
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
@@ -25,10 +24,6 @@ use patterm_protocol::harnesses::{
 };
 use patterm_protocol::hosts::{
     HostIdentity, HostOverview, PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus, ProjectLink,
-};
-use patterm_protocol::mcp_servers::{
-    McpAuth, McpDelivery, McpServerList, McpServerView, McpTestResult, McpTransport, SaveMcpServer,
-    SaveMcpTransport,
 };
 use patterm_protocol::notifications::{DeliveryLevel, NotificationSettings, NotificationUrgency};
 use patterm_protocol::remote::{
@@ -53,6 +48,8 @@ use crate::net::NetCommand;
 pub mod telemetry;
 pub mod updates;
 pub mod access;
+pub mod mcp;
+pub use mcp::{McpEditor, McpKind, McpTestState};
 
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
 pub const STATUS_LABEL_LIMIT: usize = 30;
@@ -427,78 +424,6 @@ pub struct PresetEditor {
     pub error: Option<String>,
 }
 
-/// A server's Settings test: under way, or its result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum McpTestState {
-    Running,
-    Done(McpTestResult),
-}
-
-impl McpTestState {
-    /// The line under a tested server: `N tools`, or the error (`testSummary`).
-    pub fn summary(&self) -> Option<(bool, String)> {
-        let Self::Done(r) = self else {
-            return None;
-        };
-        if !r.ok {
-            return Some((
-                false,
-                r.error
-                    .clone()
-                    .unwrap_or_else(|| "Could not connect".into()),
-            ));
-        }
-        let n = r.tools.len();
-        Some((
-            true,
-            format!("OK · {n} {}", if n == 1 { "tool" } else { "tools" }),
-        ))
-    }
-
-    /// Hover detail: the tools' names, or the error (`testTitle`).
-    pub fn title(&self) -> Option<String> {
-        let Self::Done(r) = self else {
-            return None;
-        };
-        Some(if r.ok {
-            r.tools.join(", ")
-        } else {
-            r.error.clone().unwrap_or_default()
-        })
-    }
-}
-
-/// How a new MCP server is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McpKind {
-    Stdio,
-    Http,
-}
-
-#[derive(Clone, Debug)]
-struct PendingMcpEdit {
-    token: String,
-    name: String,
-    target: String,
-    kind: McpKind,
-    delivery: McpDelivery,
-}
-
-/// The MCP server editor holds only the redacted original.
-#[derive(Clone, Debug)]
-pub struct McpEditor {
-    pub original: Option<McpServerView>,
-    pending: Option<PendingMcpEdit>,
-    pub name: TextEdit,
-    pub kind: McpKind,
-    /// The command line (stdio) or URL (HTTP).
-    pub target: TextEdit,
-    pub delivery: McpDelivery,
-    pub error: Option<String>,
-    /// The host the dialog was opened for; its save goes there or nowhere.
-    pub pin: HostPin,
-}
-
 /// A destructive action waiting on the owner's confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsConfirm {
@@ -748,10 +673,7 @@ pub struct SettingsUiState {
     pub usage: usage::UsagePlanUiState,
 
     // MCP servers
-    pub mcp_servers: Vec<McpServerView>,
-    pub mcp_editor: Option<McpEditor>,
-    /// Each server's last Test, by server ID (`tests` in `McpServerSettings.vue`).
-    pub mcp_tests: HashMap<String, McpTestState>,
+    pub mcp: mcp::McpSettings,
 
     // Hosts & access
     pub hosts: Option<HostOverview>,
@@ -834,9 +756,7 @@ impl SettingsUiState {
             host: HostScope::default(),
             local_runtime: None,
             usage: usage::UsagePlanUiState::default(),
-            mcp_servers: Vec::new(),
-            mcp_editor: None,
-            mcp_tests: HashMap::new(),
+            mcp: mcp::McpSettings::default(),
             hosts: None,
             peer_edit: super::host_edit::PeerEditState::default(),
             notifications: NotificationSettings::default(),
@@ -915,7 +835,7 @@ impl SettingsUiState {
         self.label_editor.is_some()
             || self.bot_editor.is_some()
             || self.preset_editor.is_some()
-            || self.mcp_editor.is_some()
+            || self.mcp.has_modal_open()
             || self.confirm.is_some()
             || self.updates.confirm.is_some()
             || self.peer_edit.confirm_unlink.is_some()
@@ -1168,50 +1088,7 @@ impl SettingsUiState {
         st.catalog = demo_catalog();
         st.models_loaded = true;
 
-        st.mcp_servers = vec![
-            demo_mcp(
-                "mcp_linear",
-                "linear",
-                true,
-                McpDelivery::Codemode,
-                McpTransport::Http {
-                    url: "https://mcp.linear.app/mcp".into(),
-                    headers: BTreeMap::new(),
-                    auth: McpAuth::Oauth,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: None,
-                },
-            ),
-            demo_mcp(
-                "mcp_fs",
-                "filesystem",
-                true,
-                McpDelivery::Direct,
-                McpTransport::Stdio {
-                    command: "npx".into(),
-                    args: vec![
-                        "-y".into(),
-                        "@modelcontextprotocol/server-filesystem".into(),
-                    ],
-                    env: BTreeMap::new(),
-                },
-            ),
-            demo_mcp(
-                "mcp_sentry",
-                "sentry",
-                false,
-                McpDelivery::Codemode,
-                McpTransport::Http {
-                    url: "https://mcp.sentry.dev/mcp".into(),
-                    headers: BTreeMap::new(),
-                    auth: McpAuth::None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: None,
-                },
-            ),
-        ];
+        st.mcp = mcp::McpSettings::demo();
 
         st.hosts = Some(HostOverview {
             identity: HostIdentity {
@@ -1412,26 +1289,6 @@ fn demo_harness(
     }
 }
 
-fn demo_mcp(
-    id: &str,
-    name: &str,
-    enabled: bool,
-    delivery: McpDelivery,
-    transport: McpTransport,
-) -> McpServerView {
-    McpServerView {
-        id: id.into(),
-        name: name.into(),
-        enabled,
-        delivery,
-        transport,
-        override_count: 0,
-        created_at: "2026-12-01T10:00:00Z".into(),
-        updated_at: "2026-12-09T10:00:00Z".into(),
-        sign_in: None,
-    }
-}
-
 fn demo_peer(id: &str, name: &str, state: PeerLinkState, links: usize) -> PeerHost {
     PeerHost {
         host_id: id.into(),
@@ -1587,148 +1444,6 @@ fn set_source_level(n: &mut NotificationSettings, key: &str, level: DeliveryLeve
     *slot = level;
 }
 
-/// The request a server's Test sends to `path` (from [`AppState::host_write_path`]); its reply
-/// comes back as `settings:mcp_test:{id}`, fenced to the host choice.
-fn mcp_test_command(scope: &HostScope, id: &str, path: String) -> NetCommand {
-    NetCommand::HttpPost {
-        id: scope.fence(&format!("settings:mcp_test:{id}")),
-        path,
-        body: Some(json!({})),
-    }
-}
-
-/// `/api/mcp-servers/{id}/test` for a server.
-fn mcp_test_path(id: &str) -> String {
-    format!("/api/mcp-servers/{}/test", url_encode_component(id))
-}
-
-/// The MCP server list of the host Settings shows (`useMcpServers(host)`), fenced to that
-/// choice so a reply from an earlier host never lands. The reply carries server env, headers
-/// and OAuth settings: it is held only in `mcp_servers`, never logged or saved, and is dropped
-/// when the host changes or Settings is left.
-fn mcp_read_command(scope: &HostScope) -> NetCommand {
-    NetCommand::HttpGet {
-        id: scope.fence("settings:mcp"),
-        path: scope.path("/api/mcp-servers"),
-    }
-}
-
-/// A server as Settings keeps it: without env values, headers or the OAuth client secret,
-/// which `GET /api/mcp-servers` returns in the clear and no Settings view shows. A save that
-/// needs them reads them fresh ([`AppState::settings_toggle_mcp`]) and doesn't keep them.
-fn redact_mcp(mut server: McpServerView) -> McpServerView {
-    match &mut server.transport {
-        McpTransport::Stdio { env, .. } => env.clear(),
-        McpTransport::Http {
-            headers,
-            oauth_client_secret,
-            ..
-        } => {
-            headers.clear();
-            *oauth_client_secret = None;
-        }
-    }
-    server
-}
-
-fn edited_transport(kind: McpKind, target: &str) -> McpTransport {
-    match kind {
-        McpKind::Http => McpTransport::Http {
-            url: target.to_owned(),
-            headers: BTreeMap::new(),
-            auth: McpAuth::Oauth,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-            oauth_scopes: None,
-        },
-        McpKind::Stdio => {
-            let mut parts = target.split_whitespace();
-            McpTransport::Stdio {
-                command: parts.next().unwrap_or_default().into(),
-                args: parts.map(str::to_owned).collect(),
-                env: BTreeMap::new(),
-            }
-        }
-    }
-}
-
-fn mcp_target(transport: &McpTransport) -> (McpKind, String) {
-    match transport {
-        McpTransport::Http { url, .. } => (McpKind::Http, url.clone()),
-        McpTransport::Stdio { command, args, .. } => (
-            McpKind::Stdio,
-            std::iter::once(command.as_str()).chain(args.iter().map(String::as_str))
-                .collect::<Vec<_>>().join(" "),
-        ),
-    }
-}
-
-// Read secrets only for the save itself. Never send them to a changed destination.
-fn edited_mcp(ed: &McpEditor, server: McpServerView) -> Result<SaveMcpServer, &'static str> {
-    let original = ed.original.as_ref().ok_or("No server selected.")?;
-    if redact_mcp(server.clone()) != *original {
-        return Err("The server changed elsewhere. Reload it before editing.");
-    }
-    let enabled = server.enabled;
-    let mut save = toggled_save(server, enabled);
-    save.name = ed.name.text.trim().to_owned();
-    save.delivery = ed.delivery;
-    let (kind, target) = mcp_target(&original.transport);
-    if kind != ed.kind || target != ed.target.text {
-        let protected = match &save.transport {
-            SaveMcpTransport::Stdio { env, .. } => !env.is_empty(),
-            SaveMcpTransport::Http { headers, oauth_client_secret, oauth_client_id, oauth_scopes, .. } =>
-                !headers.is_empty() || oauth_client_secret.is_some() || oauth_client_id.is_some()
-                    || oauth_scopes.is_some() || original.sign_in.as_ref().is_some_and(|s| s.signed_in),
-        };
-        if protected {
-            return Err("Change this destination in the browser to review its credentials first.");
-        }
-        let mut next = save_transport(&edited_transport(ed.kind, ed.target.text.trim()));
-        if let (SaveMcpTransport::Http { auth, .. }, SaveMcpTransport::Http { auth: next_auth, .. }) =
-            (&save.transport, &mut next)
-        {
-            *next_auth = *auth;
-        }
-        save.transport = next;
-    }
-    Ok(save)
-}
-
-/// A freshly read server saved back with only `enabled` changed.
-fn toggled_save(server: McpServerView, enabled: bool) -> SaveMcpServer {
-    SaveMcpServer {
-        id: Some(server.id),
-        name: server.name,
-        enabled,
-        delivery: server.delivery,
-        transport: save_transport(&server.transport),
-    }
-}
-
-fn save_transport(transport: &McpTransport) -> SaveMcpTransport {
-    match transport.clone() {
-        McpTransport::Stdio { command, args, env } => {
-            SaveMcpTransport::Stdio { command, args, env }
-        }
-        McpTransport::Http {
-            url,
-            headers,
-            auth,
-            oauth_client_id,
-            oauth_client_secret,
-            oauth_scopes,
-        } => SaveMcpTransport::Http {
-            url,
-            headers,
-            auth,
-            oauth_client_id,
-            oauth_client_secret,
-            oauth_scopes,
-        },
-    }
-}
-
 impl AppState {
     fn settings_live(&self) -> bool {
         self.conn == ConnState::Live && self.net.is_some()
@@ -1780,10 +1495,6 @@ impl AppState {
         self.settings.loaded = false;
     }
 
-    fn settings_read_mcp(&self) {
-        self.settings_send(mcp_read_command(&self.settings.host));
-    }
-
     /// Where a write opened for `pin` goes, or why it is refused: the page moved to another
     /// host since, or the pinned paired host (or this connection) is down. A refused write
     /// never falls back to this host and leaves what the page shows untouched.
@@ -1801,18 +1512,6 @@ impl AppState {
                 }
                 _ => "Settings moved to another host, so nothing was changed.".into(),
             })
-    }
-
-    /// Where an MCP write opened for `pin` goes, or `None` after refusing it. A refused write
-    /// sets the page's error and leaves what the page shows untouched.
-    fn settings_mcp_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
-        match self.settings_host_write_path(pin, path) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                self.settings.error = Some(error);
-                None
-            }
-        }
     }
 
     /// Choose the host Settings shows (`SettingsPage.vue` `selectHost`). A change drops the
@@ -1846,7 +1545,7 @@ impl AppState {
             self.settings_history_enter();
         }
         self.settings_read_owner();
-        self.settings_read_mcp();
+        self.mcp_reload_list();
         self.settings_ensure_scoped_data();
     }
 
@@ -1905,9 +1604,7 @@ impl AppState {
         let st = &mut self.settings;
         st.reset_owner();
         st.usage.reset();
-        st.mcp_servers.clear();
-        st.mcp_tests.clear();
-        st.mcp_editor = None;
+        st.mcp.reset_host();
         st.figures.reset();
         if matches!(st.confirm, Some(SettingsConfirm::RemoveMcp { .. })) {
             st.confirm = None;
@@ -1922,7 +1619,7 @@ impl AppState {
     /// settings again.
     pub(crate) fn settings_on_leave(&mut self) {
         self.host_edit_cancel_unlink();
-        self.settings_close_mcp_editor();
+        self.mcp_on_leave();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
         self.settings_usage_on_leave();
@@ -1947,7 +1644,11 @@ impl AppState {
             return false;
         }
         if self.settings.host.selected().is_none() {
-            let scoped = self.settings.access.has_page_state() || self.settings.updates.state.is_some()
+            let scoped = self.settings.access.has_page_state()
+                || self.settings.mcp.has_modal_open()
+                || !self.settings.mcp.pasted.is_empty()
+                || self.settings.mcp.import_result.is_some()
+                || self.settings.updates.state.is_some()
                 || self.settings.updates.confirm.is_some()
                 || self.settings.updates.loaded
                 || self.settings.updates.loading
@@ -1958,6 +1659,7 @@ impl AppState {
                 || !self.settings.telemetry.saved.api_key.is_empty()
                 || !self.settings.telemetry.note.text.is_empty();
             if scoped {
+                self.mcp_on_leave();
                 self.access_on_leave();
                 self.settings.updates.reset();
                 self.settings.telemetry.reset();
@@ -2091,7 +1793,7 @@ impl AppState {
         self.settings.error = None;
         self.read_appearance();
         self.settings_read_owner();
-        self.settings_read_mcp();
+        self.mcp_reload_list();
         self.settings_get("hosts", "/api/hosts");
         self.access_load_all();
     }
@@ -2115,7 +1817,6 @@ impl AppState {
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
         self.settings.host.refence();
         self.settings_usage_on_connected();
-        self.settings_close_mcp_editor();
         self.host_edit_on_connected();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
@@ -2124,6 +1825,7 @@ impl AppState {
             self.settings_drop_host_data();
         }
         self.history_settings_reset();
+        self.mcp_on_connected();
         self.settings.loaded = false;
         self.settings.appearance_loaded = false;
         self.settings.appearance_saving = false;
@@ -2203,7 +1905,7 @@ impl AppState {
             self.access_reload_remote();
         }
         if mcp_changed && self.settings.host.selected().is_none() {
-            self.settings_read_mcp();
+            self.mcp_reload_list();
         }
         if semantic_changed
             && self.settings.section == SettingsSection::History
@@ -2300,41 +2002,8 @@ impl AppState {
             }
             kind
         };
-        if let Some(token) = kind.strip_prefix("mcp_edit:") {
-            let pending = self.settings.mcp_editor.as_ref().and_then(|ed| ed.pending.as_ref());
-            if !pending.is_some_and(|p| p.token == token) {
-                return;
-            }
-            let list = result.filter(|_| ok)
-                .and_then(|v| serde_json::from_value::<McpServerList>(v).ok());
-            self.settings_finish_mcp_edit(list);
-            return;
-        }
-        if let Some(rest) = kind.strip_prefix("mcp_toggle:") {
-            let (flag, server) = rest.split_once(':').unwrap_or(("", rest));
-            if !ok {
-                self.settings.error =
-                    Some(error.unwrap_or_else(|| "Settings request failed".into()));
-                self.settings_read_mcp();
-                return;
-            }
-            let list = result.and_then(|v| serde_json::from_value::<McpServerList>(v).ok());
-            self.settings_finish_toggle(flag == "1", server, list);
-            return;
-        }
-        if let Some(server) = kind.strip_prefix("mcp_test:") {
-            // A failed test shows on its row, never as the page's error.
-            let parsed = result
-                .filter(|_| ok)
-                .and_then(|v| serde_json::from_value::<McpTestResult>(v).ok());
-            let outcome = parsed.unwrap_or_else(|| McpTestResult {
-                ok: false,
-                tools: Vec::new(),
-                error: Some(error.unwrap_or_else(|| "Could not connect".into())),
-            });
-            self.settings
-                .mcp_tests
-                .insert(server.to_owned(), McpTestState::Done(outcome));
+        if kind.starts_with("mcp") {
+            self.mcp_on_reply(kind, ok, result, error);
             return;
         }
         if !ok {
@@ -2346,7 +2015,7 @@ impl AppState {
             // A failed write reloads the page's records so local state matches the server.
             // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
-                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models" | "mcp"
+                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models"
                 | "hosts" | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
                     self.settings.loaded = false;
                 }
@@ -2359,7 +2028,6 @@ impl AppState {
                 }
                 "bots_save" => self.settings_get("bots", "/api/settings/bots"),
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
-                "mcp_save" | "mcp_delete" => self.settings_read_mcp(),
                 "unpair" => self.settings_get("hosts", "/api/hosts"),
                 "appearance_save" => self.read_appearance(),
                 "notifications_save" => {
@@ -2373,10 +2041,6 @@ impl AppState {
                 }
                 _ => {}
             }
-            return;
-        }
-        if kind == "mcp_delete" {
-            self.settings_read_mcp();
             return;
         }
         if ok && kind.ends_with("_save") && self.tab == super::Tab::Settings {
@@ -2459,24 +2123,6 @@ impl AppState {
                     Err(_) => st.error = Some("Invalid model catalogue".into()),
                 }
             }
-            "mcp" => {
-                if let Ok(list) = serde_json::from_value::<McpServerList>(val) {
-                    st.mcp_servers = list.servers.into_iter().map(redact_mcp).collect();
-                } else {
-                    st.error = Some("Could not read the MCP server list.".into());
-                }
-            }
-            "mcp_save" => {
-                if let Ok(view) = serde_json::from_value::<McpServerView>(val) {
-                    let view = redact_mcp(view);
-                    if let Some(slot) = st.mcp_servers.iter_mut().find(|s| s.id == view.id) {
-                        *slot = view;
-                    } else {
-                        st.mcp_servers.retain(|s| !s.id.starts_with("pending_"));
-                        st.mcp_servers.push(view);
-                    }
-                }
-            }
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
                     let peers_changed = self.settings_observe_peer(&h.peers);
@@ -2485,7 +2131,7 @@ impl AppState {
                     if peers_changed && self.tab == Tab::Settings {
                         self.settings_ensure_scoped_data();
                         self.settings_read_owner();
-                        self.settings_read_mcp();
+                        self.mcp_reload_list();
                     }
                     hosts_changed = true;
                 }
@@ -3506,265 +3152,6 @@ impl AppState {
         self.settings_save_presets();
     }
 
-    // ── MCP servers ────────────────────────────────────────────────────────
-
-    /// Turn a server on or off. Saving replaces the whole record, secrets included, and
-    /// Settings doesn't keep them, so the save waits on a fresh read of the pinned host's
-    /// servers (`settings:mcp_toggle:{0|1}:{id}`) and sends that record back with only
-    /// `enabled` changed: never stale or blank secrets.
-    pub fn settings_toggle_mcp(&mut self, id: &str) {
-        let Some(enabled) = self
-            .settings
-            .mcp_servers
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| !s.enabled)
-        else {
-            return;
-        };
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            return;
-        };
-        if let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
-            server.enabled = enabled;
-        }
-        let flag = u8::from(enabled);
-        self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp_toggle:{flag}:{id}")),
-            path,
-        });
-    }
-
-    /// The fresh read behind a toggle: save the server as read, with `enabled` set. The reply
-    /// was admitted, so the page still shows the host the toggle was pressed on.
-    fn settings_finish_toggle(&mut self, enabled: bool, id: &str, list: Option<McpServerList>) {
-        let Some(server) = list.and_then(|l| l.servers.into_iter().find(|s| s.id == id)) else {
-            self.settings.error = Some("That server is gone; nothing was changed.".into());
-            self.settings_read_mcp();
-            return;
-        };
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            self.settings_read_mcp();
-            return;
-        };
-        let save = toggled_save(server, enabled);
-        self.settings_send(NetCommand::HttpPost {
-            id: self.settings.host.fence("settings:mcp_save"),
-            path,
-            body: serde_json::to_value(save).ok(),
-        });
-    }
-
-    /// Settings › MCP servers Test: connects, lists the server's tools and, when they've
-    /// changed, refreshes what agents see (`POST /api/mcp-servers/{id}/test`).
-    pub fn settings_test_mcp(&mut self, id: &str) {
-        if matches!(self.settings.mcp_tests.get(id), Some(McpTestState::Running)) {
-            return;
-        }
-        if self.conn != ConnState::Live {
-            // Offline demo: an enabled server answers with a few tools, a disabled one
-            // can't be reached.
-            let Some(server) = self.settings.mcp_servers.iter().find(|s| s.id == id) else {
-                return;
-            };
-            let result = if server.enabled {
-                let stem = server.name.to_lowercase().replace(' ', "_");
-                McpTestResult {
-                    ok: true,
-                    tools: ["search", "get", "list"]
-                        .iter()
-                        .map(|t| format!("{stem}_{t}"))
-                        .collect(),
-                    error: None,
-                }
-            } else {
-                McpTestResult {
-                    ok: false,
-                    tools: Vec::new(),
-                    error: Some("Server is turned off".into()),
-                }
-            };
-            self.settings
-                .mcp_tests
-                .insert(id.to_owned(), McpTestState::Done(result));
-            return;
-        }
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, &mcp_test_path(id)) else {
-            return;
-        };
-        self.settings
-            .mcp_tests
-            .insert(id.to_owned(), McpTestState::Running);
-        self.settings_send(mcp_test_command(&self.settings.host, id, path));
-    }
-
-    pub fn settings_add_mcp(&mut self) {
-        self.settings.mcp_editor = Some(McpEditor {
-            original: None,
-            pending: None,
-            name: TextEdit::new(""),
-            kind: McpKind::Http,
-            target: TextEdit::new(""),
-            delivery: McpDelivery::Codemode,
-            error: None,
-            pin: self.settings.host.pin(),
-        });
-    }
-
-    pub fn settings_edit_mcp(&mut self, id: &str) {
-        let Some(server) = self.settings.mcp_servers.iter().find(|s| s.id == id) else {
-            return;
-        };
-        let (kind, target) = mcp_target(&server.transport);
-        self.settings.mcp_editor = Some(McpEditor {
-            original: Some(redact_mcp(server.clone())),
-            pending: None,
-            name: TextEdit::new(&server.name),
-            kind,
-            target: TextEdit::new(&target),
-            delivery: server.delivery,
-            error: None,
-            pin: self.settings.host.pin(),
-        });
-    }
-
-    fn settings_finish_mcp_edit(&mut self, list: Option<McpServerList>) {
-        let Some(ed) = self.settings.mcp_editor.as_mut() else { return };
-        let Some(pending) = ed.pending.take() else { return };
-        if pending.name != ed.name.text.trim() || pending.target != ed.target.text.trim()
-            || pending.kind != ed.kind || pending.delivery != ed.delivery
-        {
-            ed.error = Some("The form changed while saving. Review your edits and save again.".into());
-            return;
-        }
-        let Some(original) = &ed.original else { return };
-        let Some(server) = list.and_then(|l| l.servers.into_iter().find(|s| s.id == original.id))
-        else {
-            ed.error = Some("Could not reload this server. Nothing was changed.".into());
-            return;
-        };
-        let save = match edited_mcp(ed, server) {
-            Ok(save) => save,
-            Err(error) => {
-                ed.error = Some(error.into());
-                return;
-            }
-        };
-        let pin = ed.pin.clone();
-        self.settings_close_mcp_editor();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else { return };
-        self.settings_send(NetCommand::HttpPost {
-            id: self.settings.host.fence("settings:mcp_save"),
-            path,
-            body: serde_json::to_value(save).ok(),
-        });
-    }
-
-    pub fn settings_close_mcp_editor(&mut self) {
-        self.settings.mcp_editor = None;
-    }
-
-    pub fn settings_apply_mcp_editor(&mut self) {
-        let Some(ed) = self.settings.mcp_editor.as_mut() else {
-            return;
-        };
-        let name = ed.name.text.trim().to_owned();
-        let target = ed.target.text.trim().to_owned();
-        if name.is_empty() {
-            ed.error = Some("Give the server a name.".into());
-            return;
-        }
-        if !name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        {
-            ed.error = Some("Use letters, numbers, - and _ in the name.".into());
-            return;
-        }
-        if target.is_empty() || (ed.kind == McpKind::Http
-            && !(target.starts_with("https://") || target.starts_with("http://")))
-        {
-            ed.error = Some("Enter a command or a valid HTTP(S) URL.".into());
-            return;
-        }
-        if ed.pending.is_some() {
-            return;
-        }
-        if let Some(original) = &ed.original {
-            if !matches!(self.conn, ConnState::Demo | ConnState::Live) {
-                ed.error = Some("Reconnect before editing this server.".into());
-                return;
-            }
-            if self.conn == ConnState::Demo && ed.pin.host.is_none() {
-                if let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == original.id) {
-                    server.name = name;
-                    server.delivery = ed.delivery;
-                    server.transport = edited_transport(ed.kind, &target);
-                }
-                self.settings_close_mcp_editor();
-                return;
-            }
-            let token = uuid::new_v4().to_string();
-            ed.pending = Some(PendingMcpEdit {
-                token: token.clone(), name, target, kind: ed.kind, delivery: ed.delivery,
-            });
-            ed.error = None;
-            let pin = ed.pin.clone();
-            let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-                self.settings_close_mcp_editor();
-                return;
-            };
-            self.settings_send(NetCommand::HttpGet {
-                id: self.settings.host.fence(&format!("settings:mcp_edit:{token}")),
-                path,
-            });
-            return;
-        }
-        let view = edited_transport(ed.kind, &target);
-        let transport = save_transport(&view);
-        let delivery = ed.delivery;
-        let pin = ed.pin.clone();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            self.settings.mcp_editor = None;
-            return;
-        };
-        self.settings.mcp_editor = None;
-        let pending_id = if self.settings_live() {
-            format!("pending_{}", uuid::new_v4())
-        } else {
-            format!("mcp_{}", uuid::new_v4())
-        };
-        self.settings.mcp_servers.push(McpServerView {
-            id: pending_id,
-            name: name.clone(),
-            enabled: true,
-            delivery,
-            transport: view,
-            override_count: 0,
-            created_at: String::new(),
-            updated_at: String::new(),
-            sign_in: None,
-        });
-        let save = SaveMcpServer {
-            id: None,
-            name,
-            enabled: true,
-            delivery,
-            transport,
-        };
-        self.settings_send(NetCommand::HttpPost {
-            id: self.settings.host.fence("settings:mcp_save"),
-            path,
-            body: serde_json::to_value(save).ok(),
-        });
-    }
-
     // ── Hosts & confirmations ──────────────────────────────────────────────
 
     pub fn settings_ask(&mut self, confirm: SettingsConfirm) {
@@ -3788,17 +3175,7 @@ impl AppState {
                     path: format!("/api/hosts/peers/{}", url_encode_component(&host_id)),
                 });
             }
-            Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => {
-                let path = format!("/api/mcp-servers/{}", url_encode_component(&id));
-                let Some(path) = self.settings_mcp_write_path(&pin, &path) else {
-                    return;
-                };
-                self.settings.mcp_servers.retain(|s| s.id != id);
-                self.settings_send(NetCommand::HttpDelete {
-                    id: self.settings.host.fence("settings:mcp_delete"),
-                    path,
-                });
-            }
+            Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => self.mcp_delete(id, pin),
             Some(SettingsConfirm::ResetHistoryImports { pin }) => {
                 self.settings_history_reset_imports(&pin)
             }
@@ -3829,6 +3206,18 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use patterm_protocol::mcp_servers::{
+        McpAuth, McpDelivery, McpImportAdded, McpImportResult, McpImportSkipped, McpRedirect,
+        McpServerList, McpServerView, McpSignInPending, McpSignInStart, McpSignInState,
+        McpSignInVia, McpSignedIn, McpTestResult, McpToolAnnotations, McpToolPermission,
+        McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpTransport,
+    };
+    use super::mcp::{
+        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, mcp_list_command,
+        mcp_test_command, mcp_test_path, redact_mcp,
+    };
     use super::*;
 
     #[test]
@@ -3846,12 +3235,13 @@ mod tests {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
         s.settings
-            .mcp_tests
+            .mcp
+            .tests
             .insert("mcp_linear".into(), McpTestState::Running);
         // While running, a second press sends nothing new and keeps the state.
         s.settings_test_mcp("mcp_linear");
         assert_eq!(
-            s.settings.mcp_tests.get("mcp_linear"),
+            s.settings.mcp.tests.get("mcp_linear"),
             Some(&McpTestState::Running)
         );
 
@@ -3861,7 +3251,7 @@ mod tests {
             Some(json!({ "ok": true, "tools": ["list_issues", "get_issue"], "error": null })),
             None,
         );
-        let done = s.settings.mcp_tests.get("mcp_linear").unwrap();
+        let done = s.settings.mcp.tests.get("mcp_linear").unwrap();
         assert_eq!(done.summary(), Some((true, "OK · 2 tools".into())));
         assert_eq!(done.title().as_deref(), Some("list_issues, get_issue"));
 
@@ -3872,7 +3262,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            s.settings.mcp_tests["mcp_fs"].summary(),
+            s.settings.mcp.tests["mcp_fs"].summary(),
             Some((false, "spawn npx ENOENT".into()))
         );
 
@@ -3884,7 +3274,7 @@ mod tests {
             Some("HTTP 502".into()),
         );
         assert_eq!(
-            s.settings.mcp_tests["mcp_sentry"].summary(),
+            s.settings.mcp.tests["mcp_sentry"].summary(),
             Some((false, "HTTP 502".into()))
         );
         assert!(s.settings.error.is_none());
@@ -3937,33 +3327,45 @@ mod tests {
         s.tab = Tab::Settings;
         let list = test_server_list;
 
-        // This host: no ?host=, and the read is fenced to the first generation.
-        match mcp_read_command(&s.settings.host) {
+        // This host: no ?host=, and the read is fenced to the first connection epoch.
+        match mcp_list_command(&s.settings.host, 1) {
             NetCommand::HttpGet { id, path } => {
-                assert_eq!(id, "settings:mcp#h0");
+                assert_eq!(id, "settings:mcp:list:1#h0");
                 assert_eq!(path, "/api/mcp-servers");
             }
             other => panic!("expected a GET, got {other:?}"),
         }
+        s.mcp_reload_list();
+        assert_eq!(s.settings.mcp.list_seq, 1);
+        assert_eq!(s.settings.mcp.list_in_flight, Some(1));
+        s.settings_on_net_reply(
+            "settings:mcp:list:1#h0",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
+        assert_eq!(s.settings.mcp.servers.len(), 1);
+        assert_eq!(s.settings.mcp.list_in_flight, None);
 
         // Choosing a paired host drops this host's servers, tests and MCP dialogs, clears the
         // search and leaves a page that doesn't follow the host.
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
-        assert_eq!(s.settings.mcp_servers.len(), 1);
         s.settings
-            .mcp_tests
+            .mcp
+            .tests
             .insert("local_srv".into(), McpTestState::Running);
         s.settings_add_mcp();
         s.settings.section = SettingsSection::LookAndFeel;
         s.settings.search = TextEdit::new("font");
         s.settings_choose_host(Some("mac-studio".into()));
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
-        assert!(s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        assert!(s.settings.mcp.editor.is_none());
         assert_eq!(s.settings.section, SettingsSection::McpServers);
         assert!(s.settings.search.text.is_empty());
-        match mcp_read_command(&s.settings.host) {
+        let seq = s.settings.mcp.list_seq;
+        assert!(seq > 1 && s.settings.mcp.list_in_flight == Some(seq));
+        match mcp_list_command(&s.settings.host, seq) {
             NetCommand::HttpGet { id, path } => {
-                assert_eq!(id, "settings:mcp#h1");
+                assert_eq!(id, format!("settings:mcp:list:{seq}#h1"));
                 assert_eq!(path, "/api/mcp-servers?host=mac-studio");
             }
             other => panic!("expected a GET, got {other:?}"),
@@ -3977,24 +3379,42 @@ mod tests {
         assert_eq!(sections_for_host("", false), SettingsSection::ALL.to_vec());
 
         // A late reply for this host, fenced or not, never lands on the paired host's page.
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
-        s.settings_on_net_reply("settings:mcp", true, Some(list("local_srv")), None);
+        s.settings_on_net_reply(
+            "settings:mcp:list:1#h0",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:mcp",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
         s.settings_on_net_reply("settings:mcp_test:local_srv#h0", true, None, None);
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
-        s.settings_on_net_reply("settings:mcp#h1", true, Some(list("mac_srv")), None);
-        assert_eq!(s.settings.mcp_servers[0].id, "mac_srv");
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        s.settings_on_net_reply(
+            &format!("settings:mcp:list:{seq}#h1"),
+            true,
+            Some(list("mac_srv")),
+            None,
+        );
+        assert_eq!(s.settings.mcp.servers[0].id, "mac_srv");
 
         // Leaving Settings returns it to this host and forgets the paired host's servers.
         s.open_tab(Tab::Conversation);
         assert_eq!(s.settings.host.selected(), None);
-        assert!(s.settings.mcp_servers.is_empty() && !s.settings.loaded);
+        assert!(s.settings.mcp.servers.is_empty() && !s.settings.mcp.loaded);
+        assert!(!s.settings.loaded);
 
         // So does navigation that sets the tab directly, at the next poll; the editor goes too.
         s.tab = Tab::Settings;
         s.settings_choose_host(Some("mac-studio".into()));
-        s.settings_on_net_reply("settings:mcp#h3", true, Some(list("mac_srv")), None);
+        let seq = s.settings.mcp.list_seq;
+        let list_id = s.settings.host.fence(&format!("settings:mcp:list:{seq}"));
+        s.settings_on_net_reply(&list_id, true, Some(list("mac_srv")), None);
         s.settings_add_mcp();
-        assert!(!s.settings.mcp_servers.is_empty());
+        assert!(!s.settings.mcp.servers.is_empty());
         assert!(
             !s.settings_left_behind(),
             "nothing to drop while Settings shows"
@@ -4002,7 +3422,7 @@ mod tests {
         s.tab = Tab::Conversation;
         assert!(s.settings_left_behind());
         assert_eq!(s.settings.host.selected(), None);
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
         assert!(!s.settings_left_behind());
     }
 
@@ -4013,7 +3433,7 @@ mod tests {
         let server = test_server;
 
         // A dialog pinned before a host change refuses its write; nothing changes locally.
-        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings.mcp.servers = vec![server("local_srv")];
         s.settings_ask(SettingsConfirm::RemoveMcp {
             id: "local_srv".into(),
             name: "local".into(),
@@ -4025,91 +3445,402 @@ mod tests {
             s.settings.confirm.is_none(),
             "a host change closes the dialog"
         );
-        s.settings.mcp_servers = vec![server("mac_srv")];
+        s.settings.mcp.servers = vec![server("mac_srv")];
         s.settings.confirm = stale;
         s.settings_run_confirm();
-        assert_eq!(s.settings.mcp_servers.len(), 1);
+        assert_eq!(s.settings.mcp.servers.len(), 1);
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("another host"), "{error}");
 
         // An editor opened for mac-studio and saved after the host changed adds nothing.
         s.settings.error = None;
         s.settings_add_mcp();
-        let editor = s.settings.mcp_editor.take();
+        let editor = s.settings.mcp.editor.take();
         s.settings_choose_host(None);
-        s.settings.mcp_editor = editor;
-        if let Some(ed) = s.settings.mcp_editor.as_mut() {
+        s.settings.mcp.editor = editor;
+        if let Some(ed) = s.settings.mcp.editor.as_mut() {
             ed.name = TextEdit::new("late");
-            ed.target = TextEdit::new("https://example.invalid/mcp");
+            ed.url = TextEdit::new("https://example.invalid/mcp");
         }
         s.settings_apply_mcp_editor();
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
         assert!(s.settings.error.is_some());
 
         // An offline paired host refuses toggle and Test rather than falling back to this host.
         s.settings_choose_host(Some("travel-laptop".into()));
-        s.settings.mcp_servers = vec![server("laptop_srv")];
+        s.settings.mcp.servers = vec![server("laptop_srv")];
         s.settings_toggle_mcp("laptop_srv");
         assert!(
-            s.settings.mcp_servers[0].enabled,
+            s.settings.mcp.servers[0].enabled,
             "the toggle is not applied"
         );
+        assert!(s.settings.mcp.busy.is_empty());
         s.settings_test_mcp("laptop_srv");
-        assert!(s.settings.mcp_tests.is_empty());
+        assert!(s.settings.mcp.tests.is_empty());
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("travel-laptop isn't connected"), "{error}");
 
         // A reconnect keeps the host but voids replies from before it, forgets the host's
         // servers and closes its MCP dialogs.
-        let before = s.settings.host.fence("settings:mcp");
+        let before = s.settings.host.fence("settings:mcp:list:1");
         s.settings_add_mcp();
         s.settings_on_connected();
         assert_eq!(s.settings.host.selected(), Some("travel-laptop"));
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
+        s.settings.error = None;
         s.settings_on_net_reply(&before, true, Some(test_server_list("old")), None);
-        assert!(s.settings.mcp_servers.is_empty());
+        assert!(s.settings.mcp.servers.is_empty());
 
         // This host still writes as before.
         s.settings_choose_host(None);
-        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings.mcp.servers = vec![server("local_srv")];
         s.settings_toggle_mcp("local_srv");
-        assert!(!s.settings.mcp_servers[0].enabled);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.busy.contains("local_srv"));
+        assert_eq!(s.settings.mcp.pending_toggles.len(), 1);
     }
 
     #[test]
     fn editing_a_paired_server_keeps_credentials_at_their_original_destination() {
         let mut s = AppState::demo();
+        s.conn = ConnState::Live;
         s.tab = Tab::Settings;
         s.settings_choose_host(Some("mac-studio".into()));
-        let mut server = test_server("remote");
-        server.enabled = false;
-        server.transport = McpTransport::Stdio {
-            command: "example".into(),
-            args: vec!["two words".into()],
-            env: BTreeMap::from([("KEY".into(), "synthetic".into())]),
+        let server = McpServerView {
+            id: "remote".into(),
+            name: "remote".into(),
+            enabled: false,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Stdio {
+                command: "example".into(),
+                args: vec!["two words".into()],
+                env: BTreeMap::from([("KEY".into(), "synthetic".into())]),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t0".into(),
+            sign_in: None,
         };
-        s.settings.mcp_servers = vec![redact_mcp(server.clone())];
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
         s.settings_edit_mcp("remote");
-        let ed = s.settings.mcp_editor.as_mut().unwrap();
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("edit opens by loading fresh credentials"),
+        };
+        let load_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_load:{token}"));
+        assert!(load_id.ends_with("#h1"), "oped on the chosen paired host");
+        assert!(s.settings.mcp.editor.as_ref().unwrap().loading);
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&load_id, true, Some(list.clone()), None);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
         assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
-        ed.name = TextEdit::new("renamed");
-        ed.delivery = McpDelivery::Direct;
-        let save = edited_mcp(ed, server.clone()).unwrap();
-        assert_eq!(save.id.as_deref(), Some("remote"));
-        assert_eq!(save.name, "renamed");
-        assert!(!save.enabled);
-        assert_eq!(save.delivery, McpDelivery::Direct);
-        assert_eq!(save.transport, save_transport(&server.transport));
-        ed.target = TextEdit::new("different");
-        assert!(edited_mcp(ed, server.clone()).is_err());
-        server.updated_at = "changed".into();
-        ed.target = TextEdit::new("example two words");
-        assert!(edited_mcp(ed, server).is_err());
-        let mut hosts = s.settings.hosts.clone().unwrap();
-        hosts.peers.iter_mut().find(|p| p.name == "mac-studio").unwrap().host_id = "replacement".into();
-        s.settings_on_net_reply("settings:hosts", true, Some(json!(hosts)), None);
-        assert!(s.settings.mcp_editor.is_none());
-        assert!(s.settings.mcp_servers.is_empty());
+        assert!(ed.loaded && !ed.loading && !ed.busy);
+        assert_eq!(ed.args.text, "two words");
+        assert_eq!(ed.env.len(), 1);
+        assert_eq!(ed.env[0].key.text, "KEY");
+        assert_eq!(ed.env[0].value.text, "synthetic");
+        let payload = editor_payload(ed);
+        assert_eq!(payload.id.as_deref(), Some("remote"));
+        assert!(!payload.enabled);
+        match &payload.transport {
+            SaveMcpTransport::Stdio { command, args, env } => {
+                assert_eq!(command, "example");
+                assert_eq!(args, &vec!["two words".to_owned()]);
+                assert_eq!(env.get("KEY").map(String::as_str), Some("synthetic"));
+            }
+            other => panic!("expected stdio, got {other:?}"),
+        }
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("synthetic"), "{kept}");
+
+        // Renaming does not change the destination; save verifies fresh, then sends the record.
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            ed.name = TextEdit::new("renamed");
+            ed.delivery = McpDelivery::Direct;
+        }
+        s.settings_apply_mcp_editor();
+        let verify_token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("existing edits verify before saving"),
+        };
+        assert!(s.settings.mcp.editor.as_ref().unwrap().busy);
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        let verify_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list), None);
+        let post_token = s
+            .settings
+            .mcp
+            .pending_edit_save
+            .as_ref()
+            .expect("a verified edit posts")
+            .token
+            .clone();
+        assert!(matches!(
+            s.settings.mcp.editor.as_ref().unwrap().pending,
+            Some(PendingEdit::Submitting { .. })
+        ));
+        let mut saved = server;
+        saved.name = "renamed".into();
+        saved.delivery = McpDelivery::Direct;
+        saved.updated_at = "t1".into();
+        let save_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_save:{post_token}"));
+        s.settings_on_net_reply(&save_id, true, Some(serde_json::to_value(saved).unwrap()), None);
+        assert!(s.settings.mcp.editor.is_none());
+        assert_eq!(s.settings.mcp.servers[0].name, "renamed");
+        assert_eq!(s.settings.mcp.servers[0].delivery, McpDelivery::Direct);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("synthetic"), "{kept}");
+    }
+
+    #[test]
+    fn mcp_destination_change_review_keeps_or_removes_credentials() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let server = McpServerView {
+            id: "http_srv".into(),
+            name: "http_srv".into(),
+            enabled: true,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Http {
+                url: "https://old.example/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+                auth: McpAuth::Oauth,
+                oauth_client_id: Some("client".into()),
+                oauth_client_secret: Some("shh-client-secret".into()),
+                oauth_scopes: Some("read write".into()),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t0".into(),
+            sign_in: Some(McpSignInState {
+                signed_in: true,
+                expires_at: None,
+                pending: None,
+            }),
+        };
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+
+        // Load the HTTP server's credentials into the editor.
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(&load_id, true, Some(list.clone()), None);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert_eq!(ed.headers[0].value.text, "Bearer sk-secret");
+        assert_eq!(ed.oauth_client_secret.text, "shh-client-secret");
+        assert_eq!(ed.oauth_scopes.text, "read write");
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("sk-secret") && !kept.contains("shh-client"), "{kept}");
+
+        // A new URL with saved credentials asks before sending them, and sends nothing yet.
+        s.settings.mcp.editor.as_mut().unwrap().url = TextEdit::new("https://new.example/mcp");
+        s.settings_apply_mcp_editor();
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        let review = ed.destination_review.as_ref().expect("explicit review");
+        assert!(review.old.contains("Authorization"), "{review:?}");
+        assert!(review.old.contains("OAuth client ID"), "{review:?}");
+        assert!(review.old.contains("saved sign-in"), "{review:?}");
+        assert!(review.current.contains("Authorization"), "{review:?}");
+        assert!(ed.pending.is_none() && !ed.busy, "no request before the choice");
+        s.settings_mcp_editor_cancel_destination_review();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_none());
+
+        // Keeping credentials explicitly confirms the new destination and preserves the values.
+        s.settings_apply_mcp_editor();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_some());
+        s.settings_mcp_editor_resolve_destination(false);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(ed.destination_review.is_none() && ed.busy);
+        match editor_payload(ed).transport {
+            SaveMcpTransport::Http {
+                url,
+                headers,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(url, "https://new.example/mcp");
+                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(oauth_client_id.as_deref(), Some("client"));
+                assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
+                assert_eq!(oauth_scopes.as_deref(), Some("read write"));
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        let verify_token = match &ed.pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let verify_id = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list.clone()), None);
+        let post_token = s.settings.mcp.pending_edit_save.as_ref().unwrap().token.clone();
+        let save_id = s.settings.host.fence(&format!("settings:mcp:edit_save:{post_token}"));
+        let mut saved = server.clone();
+        saved.transport = McpTransport::Http {
+            url: "https://new.example/mcp".into(),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+            auth: McpAuth::Oauth,
+            oauth_client_id: Some("client".into()),
+            oauth_client_secret: Some("shh-client-secret".into()),
+            oauth_scopes: Some("read write".into()),
+        };
+        saved.updated_at = "t1".into();
+        s.settings_on_net_reply(&save_id, true, Some(serde_json::to_value(saved).unwrap()), None);
+        assert!(s.settings.mcp.editor.is_none());
+
+        // Removing credentials clears headers and OAuth settings before the verified save.
+        let mut server2 = server;
+        server2.updated_at = "t2".into();
+        let list2 = serde_json::to_value(McpServerList {
+            servers: vec![server2.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings.mcp.servers = vec![redact_mcp(server2.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(&load_id, true, Some(list2.clone()), None);
+        s.settings.mcp.editor.as_mut().unwrap().url = TextEdit::new("https://third.example/mcp");
+        s.settings_apply_mcp_editor();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_some());
+        s.settings_mcp_editor_resolve_destination(true);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(ed.headers.is_empty() && ed.oauth_client_id.text.is_empty());
+        assert!(ed.oauth_client_secret.text.is_empty() && ed.oauth_scopes.text.is_empty());
+        match editor_payload(ed).transport {
+            SaveMcpTransport::Http {
+                url,
+                headers,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(url, "https://third.example/mcp");
+                assert!(headers.is_empty());
+                assert_eq!(oauth_client_id, None);
+                assert_eq!(oauth_client_secret, None);
+                assert_eq!(oauth_scopes, None);
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        let verify_token = match &ed.pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let verify_id = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list2), None);
+        assert!(s.settings.mcp.pending_edit_save.is_some());
+    }
+
+    #[test]
+    fn mcp_stale_edit_and_disconnect_do_not_replay_writes() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let server = test_server("local_srv");
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("local_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&load_id, true, Some(list), None);
+        s.settings.mcp.editor.as_mut().unwrap().name = TextEdit::new("renamed");
+        s.settings_apply_mcp_editor();
+        let verify_token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let old_verify = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+
+        // A stale verify read refuses and sends no write.
+        let mut changed = server.clone();
+        changed.updated_at = "later".into();
+        s.settings_on_net_reply(
+            &old_verify,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![changed.clone()],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(!ed.busy && ed.pending.is_none());
+        assert!(ed.error.as_deref().unwrap_or_default().contains("changed elsewhere"));
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+
+        // A reconnect closes the editor, drops callback codes and permissions, and invalidates
+        // replies owed by the old connection. An old verify reply cannot trigger a save.
+        s.settings.mcp.pasted.insert("local_srv".into(), TextEdit::new("http://127.0.0.1/cb?code=old"));
+        s.settings.mcp.tests.insert("local_srv".into(), McpTestState::Running);
+        s.mcp_open_permissions("local_srv", "local");
+        let before = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_connected();
+        assert!(s.settings.mcp.editor.is_none() && s.settings.mcp.permissions.is_none());
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.busy.is_empty());
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        s.settings_on_net_reply(&before, true, Some(test_server_list("local_srv")), None);
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        assert_eq!(s.settings.mcp.servers[0].name, "local_srv");
+
+        // Losing the connection or auth forgets everything held for the host, including
+        // secrets, pending tests, callback codes and import state.
+        s.settings_add_mcp();
+        s.settings.mcp.pasted.insert("local_srv".into(), TextEdit::new("code=secret"));
+        s.settings.mcp.import_busy = true;
+        s.settings.mcp.import_result = Some(McpImportResult::default());
+        s.mcp_open_permissions("local_srv", "local");
+        s.settings.mcp.busy.insert("local_srv".into());
+        s.mcp_on_disconnect();
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        assert!(s.settings.mcp.editor.is_none() && s.settings.mcp.permissions.is_none());
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.import_result.is_none());
+        assert!(!s.settings.mcp.import_busy && s.settings.mcp.busy.is_empty());
+        assert!(s.settings.mcp.pending_actions.is_empty() && s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.pending_perm_sets.is_empty() && s.settings.mcp.actions.is_empty());
+        assert!(!s.settings.loaded);
     }
 
     #[test]
@@ -4144,29 +3875,31 @@ mod tests {
                 stdio
             }],
             patterm_override_count: 0,
-            redirect: patterm_protocol::mcp_servers::McpRedirect::Origin,
+            redirect: McpRedirect::Origin,
         })
         .unwrap();
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list.clone()), None);
-        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
+        s.mcp_reload_list();
+        let seq = s.settings.mcp.list_seq;
+        s.settings_on_net_reply(
+            &format!("settings:mcp:list:{seq}#h0"),
+            true,
+            Some(list.clone()),
+            None,
+        );
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
         assert!(
             !kept.contains("sk-secret") && !kept.contains("shh-client"),
             "{kept}"
         );
-        assert_eq!(s.settings.mcp_servers.len(), 2);
-        s.settings_on_net_reply(
-            "settings:mcp_save#h0",
-            true,
-            Some(serde_json::to_value(secret("http_srv")).unwrap()),
-            None,
-        );
-        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
-        assert!(!kept.contains("shh-client"), "{kept}");
+        assert_eq!(s.settings.mcp.servers.len(), 2);
 
-        // A toggle shows at once; its save carries the freshly read record, secrets intact.
+        // A toggle shows at once; its fresh read carries secrets to the save intact.
         s.settings_toggle_mcp("http_srv");
-        assert!(!s.settings.mcp_servers[0].enabled);
-        let save = toggled_save(secret("http_srv"), false);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.busy.contains("http_srv"));
+        let toggle_token = s.settings.mcp.pending_toggles.keys().next().unwrap().clone();
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        let save = AppState::toggled_save(secret("http_srv"), false);
         assert!(!save.enabled && save.id.as_deref() == Some("http_srv"));
         match save.transport {
             SaveMcpTransport::Http {
@@ -4179,10 +3912,509 @@ mod tests {
             }
             other => panic!("expected HTTP, got {other:?}"),
         }
-        // The fresh read is fenced like every MCP reply, and a vanished server saves nothing.
-        s.settings_on_net_reply("settings:mcp_toggle:0:gone#h0", true, Some(list), None);
+        let read_id = format!("settings:mcp:toggle_read:{toggle_token}#h0");
+        s.settings_on_net_reply(&read_id, true, Some(list), None);
+        assert!(s.settings.mcp.pending_toggles.contains_key(&toggle_token));
+        let mut saved = secret("http_srv");
+        saved.enabled = false;
+        let save_id = format!("settings:mcp:toggle_save:{toggle_token}#h0");
+        let mut saved_json = serde_json::to_value(&saved).unwrap();
+        saved_json["updated_at"] = json!("t2");
+        s.settings_on_net_reply(&save_id, true, Some(saved_json), None);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("sk-secret") && !kept.contains("shh-client"), "{kept}");
+
+        // A vanished server in the fresh read saves nothing and restores from the list read.
+        s.settings_toggle_mcp("http_srv");
+        let token = s.settings.mcp.pending_toggles.keys().next().unwrap().clone();
+        let read_id = format!("settings:mcp:toggle_read:{token}#h0");
+        let surviving = serde_json::to_value(McpServerList {
+            servers: vec![test_server("other")],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&read_id, true, Some(surviving), None);
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("gone"), "{error}");
+        assert!(s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+    }
+
+    #[test]
+    fn mcp_oauth_sign_in_lifecycle_opens_and_completes() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let mut server = test_server("http_srv");
+        server.transport = McpTransport::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            auth: McpAuth::Oauth,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+        };
+        server.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: None,
+        });
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        let auth_url = "https://auth.example/authorize?state=synthetic&code_challenge=abc";
+        s.mcp_start_sign_in("http_srv", McpSignInVia::Auto);
+        assert!(s.settings.mcp.busy.contains("http_srv"));
+        let action_token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&action_token].kind, ServerActionKind::SignIn);
+        s.settings.error = None;
+        let start = serde_json::to_value(McpSignInStart {
+            server_id: "http_srv".into(),
+            authorization_url: Some(auth_url.into()),
+            redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+            loopback: false,
+            signed_in: false,
+        })
+        .unwrap();
+        let reply_id = format!("settings:mcp:sign_in:{action_token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(start), None);
+        assert!(s.settings.mcp.busy.is_empty());
+        assert!(matches!(
+            s.settings.mcp.actions.first(),
+            Some(McpAction::OpenUrl(url)) if url.as_str() == auth_url
+        ));
+        let seq = s.settings.mcp.list_seq;
+        assert!(s.settings.mcp.list_in_flight == Some(seq));
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|st, tx| st.mcp_flush_actions(tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![auth_url.to_owned()]);
+        let mut s = rt.state;
+
+        // The pending panel shows the server's sign-in address and a pasted callback completes.
+        let mut pending = server.clone();
+        pending.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: Some(McpSignInPending {
+                authorization_url: auth_url.into(),
+                redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+                loopback: false,
+            }),
+        });
+        let seq = s.settings.mcp.list_seq;
+        s.settings_on_net_reply(
+            &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![pending.clone()],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().pending.is_some());
+        s.settings.mcp.pasted.insert(
+            "http_srv".into(),
+            TextEdit::new(" http://127.0.0.1:1234/callback?code=abc&state=xyz "),
+        );
+        s.mcp_complete_sign_in("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(
+            s.settings.mcp.pending_actions[&token].kind,
+            ServerActionKind::CompleteSignIn
+        );
+        let done = serde_json::to_value(McpSignedIn {
+            server_id: "http_srv".into(),
+            name: "Example".into(),
+        })
+        .unwrap();
+        let reply_id = format!("settings:mcp:complete_sign_in:{token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(done), None);
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.busy.is_empty());
+        let seq = s.settings.mcp.list_seq;
+        let mut signed = server.clone();
+        signed.sign_in = Some(McpSignInState {
+            signed_in: true,
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+            pending: None,
+        });
+        s.settings_on_net_reply(
+            &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![signed],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().signed_in);
+
+        // Sign out and cancel clear their pending operation through fresh list reads.
+        s.mcp_sign_out("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::SignOut);
+        s.settings_on_net_reply(&format!("settings:mcp:sign_out:{token}#h0"), true, Some(json!({})), None);
+        assert!(s.settings.mcp.busy.is_empty());
+
+        s.settings.mcp.pasted.insert("http_srv".into(), TextEdit::new("code=xyz"));
+        s.mcp_cancel_sign_in("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::CancelSignIn);
+        s.settings_on_net_reply(&format!("settings:mcp:cancel_sign_in:{token}#h0"), true, Some(json!({})), None);
+        assert!(s.settings.mcp.pasted.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+    }
+
+    #[test]
+    fn mcp_import_and_tool_permissions_round_trip() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.mcp_import();
+        assert!(s.settings.mcp.import_busy);
+        let token = s.settings.mcp.import_token.clone().unwrap();
+        let result = McpImportResult {
+            added: vec![McpImportAdded {
+                name: "linear".into(),
+                from: vec!["claude".into(), "codex".into()],
+            }],
+            skipped: vec![McpImportSkipped {
+                harness: Some("codex".into()),
+                name: "other".into(),
+                reason: "Already in Patterm".into(),
+            }],
+        };
+        let reply_id = format!("settings:mcp:import:{token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(serde_json::to_value(&result).unwrap()), None);
+        assert!(!s.settings.mcp.import_busy);
+        let imported = s.settings.mcp.import_result.as_ref().unwrap();
+        assert_eq!(imported.added[0].name, "linear");
+        assert_eq!(imported.skipped[0].reason, "Already in Patterm");
+        assert!(s.settings.mcp.list_in_flight == Some(s.settings.mcp.list_seq));
+        s.mcp_dismiss_import_result();
+        assert!(s.settings.mcp.import_result.is_none());
+
+        // A failed import reports the error and leaves the button usable again.
+        s.mcp_import();
+        let token = s.settings.mcp.import_token.clone().unwrap();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:import:{token}#h0"),
+            false,
+            None,
+            Some("No home directory to import from".into()),
+        );
+        assert!(!s.settings.mcp.import_busy);
+        assert_eq!(
+            s.settings.error.as_deref(),
+            Some("No home directory to import from")
+        );
+
+        // Tool permissions load, refresh, filter client-side, and save one tool policy.
+        s.settings.error = None;
+        s.mcp_open_permissions("http_srv", "Example");
+        let token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        let tools = McpToolPermissions {
+            server_key: "http_srv".into(),
+            server_name: "Example".into(),
+            tools: vec![
+                McpToolPermission {
+                    name: "search".into(),
+                    description: "Read issues".into(),
+                    annotations: Some(McpToolAnnotations {
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                        idempotent_hint: None,
+                        open_world_hint: None,
+                    }),
+                    default_policy: McpToolPolicy::Allow,
+                    override_policy: None,
+                    effective_policy: McpToolPolicy::Allow,
+                },
+                McpToolPermission {
+                    name: "write_tool".into(),
+                    description: "Change an issue".into(),
+                    annotations: None,
+                    default_policy: McpToolPolicy::Ask,
+                    override_policy: None,
+                    effective_policy: McpToolPolicy::Ask,
+                },
+            ],
+            error: Some("Discovery used cached tools".into()),
+        };
+        let load_id = format!("settings:mcp:perm_load:{token}#h0");
+        s.settings_on_net_reply(&load_id, true, Some(serde_json::to_value(&tools).unwrap()), None);
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        assert!(!perms.loading);
+        assert_eq!(perms.tools.len(), 2);
+        assert_eq!(perms.error.as_deref(), Some("Discovery used cached tools"));
+        assert!(perms.selects.contains_key("search") && perms.selects.contains_key("write_tool"));
+
+        // Refresh sends a new load; an older load reply is ignored.
+        let old_token = token;
+        s.mcp_refresh_permissions();
+        let new_token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        assert_ne!(old_token, new_token);
+        let mut refreshed = tools.clone();
+        refreshed.tools[0].description = "Refreshed".into();
+        refreshed.error = None;
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{old_token}#h0"),
+            true,
+            Some(serde_json::to_value(&refreshed).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.permissions.as_ref().unwrap().loading);
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{new_token}#h0"),
+            true,
+            Some(serde_json::to_value(&refreshed).unwrap()),
+            None,
+        );
+        assert!(!s.settings.mcp.permissions.as_ref().unwrap().loading);
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].description, "Refreshed");
+
+        // Same policy sends nothing.
+        s.mcp_set_tool_policy("search", "default");
+        assert!(s.settings.mcp.pending_perm_sets.is_empty());
+        // Saving a policy waits for the PUT and refreshes list counts on success.
+        s.mcp_set_tool_policy("write_tool", "deny");
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().saving.as_deref(), Some("write_tool"));
+        assert_eq!(s.settings.mcp.pending_perm_sets.len(), 1);
+        let token = s.settings.mcp.pending_perm_sets[0].token.clone();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_set:{token}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        let tool = perms.tools.iter().find(|t| t.name == "write_tool").unwrap();
+        assert_eq!(tool.override_policy, Some(McpToolPolicy::Deny));
+        assert_eq!(tool.effective_policy, McpToolPolicy::Deny);
+        assert!(perms.saving.is_none() && s.settings.mcp.pending_perm_sets.is_empty());
+        assert!(s.settings.mcp.list_in_flight == Some(s.settings.mcp.list_seq));
+
+        // A failed policy save shows in the dialog and does not reload the list.
+        s.mcp_set_tool_policy("write_tool", "allow");
+        let token = s.settings.mcp.pending_perm_sets[0].token.clone();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_set:{token}#h0"),
+            false,
+            None,
+            Some("Permission store unavailable".into()),
+        );
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        assert_eq!(perms.error.as_deref(), Some("Permission store unavailable"));
+        assert!(perms.saving.is_none());
+        s.mcp_close_permissions();
+        assert!(s.settings.mcp.permissions.is_none());
+
+        // Patterm's own tools load the same way and have no refresh.
+        s.mcp_open_permissions("patterm", "Patterm");
+        let token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        let patterm = McpToolPermissions {
+            server_key: "patterm".into(),
+            server_name: "Patterm".into(),
+            tools: vec![McpToolPermission {
+                name: "todo_list".into(),
+                description: "List todos".into(),
+                annotations: None,
+                default_policy: McpToolPolicy::Allow,
+                override_policy: None,
+                effective_policy: McpToolPolicy::Allow,
+            }],
+            error: None,
+        };
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{token}#h0"),
+            true,
+            Some(serde_json::to_value(patterm).unwrap()),
+            None,
+        );
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].name, "todo_list");
+        let before = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone();
+        s.mcp_refresh_permissions();
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().load_token, before);
+    }
+
+    #[test]
+    fn editing_arguments_and_auth_modes_serialises_payload() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let mut server = test_server("local_srv");
+        server.transport = McpTransport::Stdio {
+            command: "npx".into(),
+            args: vec!["-y".into(), "@scope/pkg".into()],
+            env: BTreeMap::from([("TOKEN".into(), "secret".into())]),
+        };
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("local_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(
+            &load_id,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![server],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            ed.command = TextEdit::new("  npx  ");
+            ed.args = TextEdit::new("--flag\n  two words  \n\n");
+        }
+        s.settings_mcp_editor_add_env();
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            let row = ed.env.last_mut().unwrap();
+            row.key = TextEdit::new(" NEW_KEY ");
+            row.value = TextEdit::new(" value with spaces ");
+        }
+        s.settings_mcp_editor_remove_env(0);
+        let payload = editor_payload(s.settings.mcp.editor.as_ref().unwrap());
+        match payload.transport {
+            SaveMcpTransport::Stdio { command, args, env } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, vec!["--flag".to_owned(), "  two words  ".to_owned()]);
+                assert_eq!(env.len(), 1);
+                assert_eq!(env.get("NEW_KEY").map(String::as_str), Some(" value with spaces "));
+            }
+            other => panic!("expected stdio, got {other:?}"),
+        }
+
+        // HTTP auth mode None omits OAuth fields from the payload without losing the draft.
+        s.settings_close_mcp_editor();
+        let mut http = McpServerView {
+            id: "http_srv".into(),
+            name: "http_srv".into(),
+            enabled: true,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Http {
+                url: "https://old.example/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+                auth: McpAuth::Oauth,
+                oauth_client_id: Some("client".into()),
+                oauth_client_secret: Some("shh-client-secret".into()),
+                oauth_scopes: Some("read write".into()),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t3".into(),
+            sign_in: Some(McpSignInState {
+                signed_in: true,
+                expires_at: None,
+                pending: None,
+            }),
+        };
+        http.updated_at = "t3".into();
+        s.settings.mcp.servers = vec![redact_mcp(http.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(
+            &load_id,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![http],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        s.settings_mcp_editor_set_auth("none");
+        match editor_payload(s.settings.mcp.editor.as_ref().unwrap()).transport {
+            SaveMcpTransport::Http {
+                headers,
+                auth,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(auth, McpAuth::None);
+                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(oauth_client_id, None);
+                assert_eq!(oauth_client_secret, None);
+                assert_eq!(oauth_scopes, None);
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        s.settings_mcp_editor_set_auth("oauth");
+        match editor_payload(s.settings.mcp.editor.as_ref().unwrap()).transport {
+            SaveMcpTransport::Http { oauth_client_secret, .. } => {
+                assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn paired_pending_sign_in_polls_its_host_list() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        let mut server = test_server("http_srv");
+        server.transport = McpTransport::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            auth: McpAuth::Oauth,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+        };
+        server.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: Some(McpSignInPending {
+                authorization_url: "https://auth.example/authorize?state=poll".into(),
+                redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+                loopback: false,
+            }),
+        });
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|st, tx| {
+            st.settings.mcp.list_in_flight = None;
+            let seq = st.settings.mcp.list_seq;
+            assert!(!st.mcp_poll(0.0, tx));
+            assert_eq!(st.settings.mcp.poll_at, Some(2.0));
+            assert_eq!(st.settings.mcp.list_seq, seq);
+            assert!(!st.mcp_poll(1.9, tx));
+            assert_eq!(st.settings.mcp.list_seq, seq);
+            assert!(!st.mcp_poll(2.0, tx));
+            assert_eq!(st.settings.mcp.list_seq, seq + 1);
+            assert_eq!(st.settings.mcp.list_in_flight, Some(seq + 1));
+            assert_eq!(st.settings.mcp.poll_at, Some(4.0));
+            // Without a pending sign-in there is nothing to poll.
+            st.settings.mcp.servers.clear();
+            assert!(!st.mcp_poll(4.0, tx));
+            assert_eq!(st.settings.mcp.poll_at, None);
+        });
     }
 
     fn test_server(id: &str) -> McpServerView {
@@ -4216,7 +4448,7 @@ mod tests {
         assert!(live.bots.is_empty());
         assert!(live.harnesses.is_empty());
         assert!(live.presets.presets.is_empty());
-        assert!(live.mcp_servers.is_empty());
+        assert!(live.mcp.servers.is_empty());
         assert!(live.hosts.is_none());
         assert!(live.label_editor.is_none());
         assert!(live.ui_font_custom.text.is_empty());
@@ -4233,7 +4465,7 @@ mod tests {
                 .iter()
                 .any(|l| l.created_by == StatusLabelCreator::Agent)
         );
-        assert!(!demo.bots.is_empty() && !demo.mcp_servers.is_empty());
+        assert!(!demo.bots.is_empty() && !demo.mcp.servers.is_empty());
         assert!(demo.hosts.as_ref().is_some_and(|h| !h.peers.is_empty()));
         assert!(
             demo.updates

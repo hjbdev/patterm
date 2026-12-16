@@ -861,6 +861,7 @@ impl AppState {
         self.settings_updates_poll(now, tx);
         changed |= self.settings_usage_poll(now, tx);
         changed |= self.access_poll(tx);
+        changed |= self.mcp_poll(now, tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
@@ -1664,6 +1665,7 @@ impl AppState {
                     if hosts {
                         self.hosts_on_reply();
                     }
+                    self.mcp_flush_actions(tx);
                     return;
                 }
                 if id.starts_with("bot_") || id.starts_with("voice_") {
