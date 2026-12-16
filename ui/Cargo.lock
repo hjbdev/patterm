@@ -2835,10 +2835,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
+ "bytes",
  "fontdue",
  "fontique",
  "futures-util",
  "getrandom 0.2.17",
+ "http-body",
+ "http-body-util",
  "image",
  "jiff",
  "jni 0.21.1",

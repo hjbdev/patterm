@@ -414,38 +414,49 @@ async fn http_upload(
 ) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
-    let read = match file {
-        super::UploadFile::Handle(file) => file.read().await,
-        super::UploadFile::Web(file) => {
-            let max = usize::try_from(crate::state::conversation::MAX_ATTACHMENT_BYTES)
-                .unwrap_or(usize::MAX);
-            file.read(max)
-                .await
-                .ok_or_else(|| std::io::Error::other("the browser could not read it"))
-        }
+    use crate::state::conversation::{ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES};
+    // Keep picked and dropped Files in the browser, outside the WASM heap.
+    let (size, blob) = match &file {
+        super::UploadFile::Handle(f) => (f.size(), f.js_file()),
+        super::UploadFile::Web(f) => (Some(f.size()), f.js_file()),
     };
-    let bytes = match read {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let body = if size.is_some_and(|n| n > MAX_ATTACHMENT_BYTES) {
+        Err(ATTACHMENT_TOO_LARGE)
+    } else if let Some(blob) = blob {
+        Ok(blob)
+    } else if let super::UploadFile::Handle(f) = &file {
+        // Clipboard data can be an in-memory handle without a browser File.
+        match f.read_range(0, MAX_ATTACHMENT_BYTES as usize + 1).await {
+            Ok(bytes) if bytes.len() as u64 <= MAX_ATTACHMENT_BYTES => {
+                Ok(js_sys::Uint8Array::from(bytes.as_slice()).into())
+            }
+            Ok(_) => Err(ATTACHMENT_TOO_LARGE),
+            Err(_) => Err("Could not read the file"),
+        }
+    } else {
+        Err("Could not read the file")
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(message) => {
             (sink)(NetEvent::RpcReply {
                 id,
                 ok: false,
                 result: None,
-                error: Some(format!("Could not read the file: {err}")),
+                error: Some(message.into()),
             });
             return;
         }
     };
     let url = api_url(&server_url, &path);
-    let timeout = upload_timeout_ms(bytes.len() as u64);
-    let body = js_sys::Uint8Array::from(bytes.as_slice());
+    let timeout = upload_timeout_ms(size.unwrap_or(MAX_ATTACHMENT_BYTES));
     report_post(
         &sink,
         id,
         fetch_with_init(
             "POST",
             &url,
-            Some(("application/octet-stream", body.into())),
+            Some(("application/octet-stream", body)),
             Some(timeout),
         )
         .await,

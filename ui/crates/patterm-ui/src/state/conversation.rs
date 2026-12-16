@@ -4084,22 +4084,15 @@ impl AppState {
 // Attachments (`POST /api/upload?name=&process_id=`)
 // ---------------------------------------------------------------------------
 
-/// Whether a file is over the client's cap; the server checks the 10 MiB cap for
-/// anything but a video.
+/// The server separately checks whether the file can be included inline.
 pub fn attachment_too_large(size: Option<u64>) -> bool {
     size.is_some_and(|bytes| bytes > MAX_ATTACHMENT_BYTES)
 }
 
-/// The largest file the client will try: the server applies 10 MiB to anything but an
-/// MP4, QuickTime or WebM video (`patterm-server` `MAX_UPLOAD_BYTES`/`MAX_VIDEO_BYTES`).
-pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const ATTACHMENT_TOO_LARGE: &str = "Files must be at most 256 MiB";
 
-/// Shown on a chip whose file is over `MAX_ATTACHMENT_BYTES` (`browser.ts` `uploadFile`).
-pub const ATTACHMENT_TOO_LARGE: &str =
-    "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video";
-
-/// How long an upload of `size` bytes may take: a minute, plus time for a large video on
-/// a slow phone uplink (about 1 Mbit/s).
+/// Allow a minute plus transfer time at about 1 Mbit/s.
 pub fn upload_timeout_ms(size: u64) -> u64 {
     60_000 + size.div_ceil(128 * 1024) * 1000
 }
@@ -5630,15 +5623,12 @@ mod upload_tests {
     }
 
     #[test]
-    fn videos_up_to_100_mib_are_tried() {
+    fn large_file_upload_limits_and_timeout() {
         assert!(!attachment_too_large(None));
         assert!(!attachment_too_large(Some(11 * 1024 * 1024)));
-        assert!(!attachment_too_large(Some(100 * 1024 * 1024)));
-        assert!(attachment_too_large(Some(100 * 1024 * 1024 + 1)));
-        assert_eq!(
-            ATTACHMENT_TOO_LARGE,
-            "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video"
-        );
+        assert!(!attachment_too_large(Some(256 * 1024 * 1024)));
+        assert!(attachment_too_large(Some(256 * 1024 * 1024 + 1)));
+        assert_eq!(upload_timeout_ms(MAX_ATTACHMENT_BYTES), 2_108_000);
         assert_eq!(upload_timeout_ms(0), 60_000);
         assert_eq!(upload_timeout_ms(1), 61_000);
         assert_eq!(upload_timeout_ms(128 * 1024), 61_000);

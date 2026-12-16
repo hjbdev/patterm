@@ -928,15 +928,54 @@ async fn http_send(
     report_post(shared, id, req, trusted, sent.as_deref()).await;
 }
 
-/// Reads a picked file on a blocking worker, then posts its bytes.
+fn upload_body(reader: Box<dyn std::io::Read + Send>, size: Option<u64>) -> reqwest::Body {
+    use crate::state::conversation::MAX_ATTACHMENT_BYTES;
+    use std::io::{Error, Read};
+    // reqwest requires a Sync body. The stream owns this reader exclusively.
+    let blocks = futures_util::stream::try_unfold(
+        (Mutex::new(reader), 0u64),
+        move |(mut reader, total)| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0; 128 * 1024];
+                let n = reader.get_mut().unwrap().read(&mut buf)?;
+                if n == 0 {
+                    if size.is_some_and(|expected| expected != total) {
+                        return Err(Error::other("File size changed during upload"));
+                    }
+                    return Ok(None);
+                }
+                let total = total + n as u64;
+                if total > MAX_ATTACHMENT_BYTES || size.is_some_and(|expected| total > expected) {
+                    return Err(Error::other("File grew during upload"));
+                }
+                buf.truncate(n);
+                let block = http_body::Frame::data(bytes::Bytes::from(buf));
+                Ok(Some((block, (reader, total))))
+            })
+            .await
+            .map_err(Error::other)?
+        },
+    );
+    reqwest::Body::wrap(http_body_util::StreamBody::new(blocks))
+}
+
+/// Open and read on blocking workers. Only read another block when HTTP is
+/// ready for it. Dropping the request also stops the next disk read.
 async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super::UploadFile) {
-    let read = move || match file {
-        super::UploadFile::Handle(file) => file.read_bytes(),
-        // Only a browser page lists these.
-        super::UploadFile::Web(_) => Err(std::io::Error::other("not a native file")),
+    use crate::state::conversation::{ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES};
+    use std::io::Error;
+    let open = move || {
+        let super::UploadFile::Handle(file) = file else {
+            return Err(Error::other("not a native file"));
+        };
+        let size = file.size();
+        if size.is_some_and(|n| n > MAX_ATTACHMENT_BYTES) {
+            return Err(Error::other(ATTACHMENT_TOO_LARGE));
+        }
+        Ok((file.reader()?, size))
     };
-    let bytes = match tokio::task::spawn_blocking(read).await {
-        Ok(Ok(bytes)) => bytes,
+    let (reader, size) = match tokio::task::spawn_blocking(open).await {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             (shared.sink)(NetEvent::RpcReply {
                 id,
@@ -958,7 +997,8 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     };
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let timeout = upload_timeout_ms(bytes.len() as u64);
+    let timeout = upload_timeout_ms(size.unwrap_or(MAX_ATTACHMENT_BYTES));
+    let body = upload_body(reader, size);
     let mut req = shared
         .http
         .post(&url)
@@ -969,7 +1009,7 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     if let Some(cookie) = sent.as_deref() {
         req = req.header(COOKIE, cookie);
     }
-    report_post(shared, id, req.body(bytes), trusted, sent.as_deref()).await;
+    report_post(shared, id, req.body(body), trusted, sent.as_deref()).await;
 }
 
 fn absolute_url(shared: &SharedHttp, path: String) -> String {
@@ -1367,6 +1407,32 @@ mod tests {
             shared.cookie_header().as_deref(),
             Some("patterm_session=login")
         );
+    }
+
+    #[test]
+    fn upload_stream_preserves_large_files_and_rejects_size_changes() {
+        use http_body_util::BodyExt;
+        use std::io::{Cursor, Read};
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let size = 11 * 1024 * 1024 + 17;
+                let reader = std::io::repeat(0x5a).take(size);
+                let mut body = upload_body(Box::new(reader), Some(size));
+                let mut total = 0;
+                while let Some(frame) = body.frame().await {
+                    let bytes = frame.unwrap().into_data().unwrap();
+                    assert!(bytes.len() <= 128 * 1024);
+                    assert!(bytes.iter().all(|&b| b == 0x5a));
+                    total += bytes.len() as u64;
+                }
+                assert_eq!(total, size);
+                for expected in [1, 3] {
+                    let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
+                    assert!(body.collect().await.is_err());
+                }
+            });
     }
 
     #[test]
