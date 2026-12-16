@@ -11,7 +11,9 @@ use crate::app::App;
 use crate::error::{AppError, AppResult};
 
 pub fn routes() -> ApiRouter {
-    ApiRouter::new().get("/api/agents/{process}/files", files)
+    ApiRouter::new()
+        .get("/api/agents/{process}/files", files)
+        .get("/api/agents/{process}/image", image)
 }
 
 async fn files(
@@ -37,4 +39,26 @@ async fn files(
             .search(&app.db, &process_id, &text, query.limit)
             .await?,
     ))
+}
+
+#[derive(serde::Deserialize)]
+struct ImageQuery {
+    path: String,
+}
+
+async fn image(
+    State(app): State<App>,
+    Path(process_id): Path<String>,
+    ApiQuery(query): ApiQuery<ImageQuery>,
+) -> AppResult<Json<patterm_protocol::harnesses::TranscriptImage>> {
+    let root = crate::agents::files::root(&app.db, &process_id).await?;
+    crate::transcript_images::worktree_image(&root, &query.path)
+        .await
+        .map(Json)
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                "Image unavailable in this working directory",
+            )
+        })
 }

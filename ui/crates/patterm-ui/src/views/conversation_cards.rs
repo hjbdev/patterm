@@ -57,7 +57,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
             out.push(list);
         }
     }
-    if s.conn == ConnState::Connecting && s.conversation.snapshot.is_some() {
+    if !s.startup.ready && s.conn == ConnState::Connecting && s.conversation.snapshot.is_some() {
         out.push(
             text("Reconnecting to the native agent…")
                 .key("conv-reconnecting")

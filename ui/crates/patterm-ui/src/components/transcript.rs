@@ -3040,13 +3040,20 @@ fn render_agent_message(
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
+    let inline = ctx.hooks.media.filter(|_| p.is_empty() && !ctx.hooks.bot_bubbles
+        && m.text.contains("!["));
+    let tile = inline.map(|_| format!("reply-images-{}", m.id));
     let markdown_keyed = |source: &str, streaming: bool, keys: Vec<(usize, String)>| {
-        with_mentions(
+        let md = with_mentions(
             crate::components::overlay::markdown(source, ctx.mobile).block_keys(keys),
             source,
             ctx.hooks.media.map(|(state, _)| state),
-        )
-        .streaming(streaming)
+        );
+        let md = match (inline, &tile) {
+            (Some((s, _)), Some(tile)) => s.reply_images(md, tile),
+            _ => md,
+        };
+        md.streaming(streaming)
         .selectable(true)
         .scroll_wide(true)
         .wrap_anywhere(true)
@@ -3178,6 +3185,14 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .hover_group()
         .streaming(m.streaming)
         .child(content);
+    if let Some(tile) = tile {
+        body = body.on_intersection(
+            IntersectionSpec::new()
+                .root(TRANSCRIPT_SCROLL)
+                .root_margin([MEDIA_LOOKAHEAD, 0.0, MEDIA_LOOKAHEAD, 0.0]),
+            move |st: &mut AppState, entry, _| st.media_tile_near(&tile, "", entry.is_intersecting),
+        );
+    }
     if !m.streaming && m.kind == MessageKind::Text && !m.text.trim().is_empty() {
         let duration = ctx
             .turn_ms

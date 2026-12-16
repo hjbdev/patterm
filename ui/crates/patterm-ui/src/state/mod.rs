@@ -1514,8 +1514,9 @@ impl AppState {
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
-                self.media = self.media.emptied();
-                self.conversation.older = Default::default();
+                self.media.disconnect();
+                // The next snapshot invalidates previous pages if its epoch changed.
+                self.conversation.older.pending = None;
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);
                 self.terminal_controlling = false;

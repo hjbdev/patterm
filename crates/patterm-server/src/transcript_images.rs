@@ -62,6 +62,55 @@ pub async fn read(directory: &Path, sha256: &str) -> Option<TranscriptImage> {
     None
 }
 
+/// A Markdown image belongs to the agent's checkout. Verify the opened
+/// descriptor too, so swapping a directory for a symlink cannot escape it.
+pub async fn worktree_image(root: &Path, path: &str) -> Option<TranscriptImage> {
+    use std::os::fd::AsRawFd as _;
+    use tokio::io::AsyncReadExt as _;
+
+    if path.is_empty() || path.len() > 4096 || root.parent().is_none() {
+        return None;
+    }
+    let file = root.join(path);
+    let relative = file.strip_prefix(root).ok()?;
+    if relative
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let file = tokio::fs::canonicalize(file).await.ok()?;
+    if !file.starts_with(root) {
+        return None;
+    }
+    let handle = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&file)
+        .await
+        .ok()?;
+    let opened = tokio::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+        .await
+        .ok()?;
+    let meta = handle.metadata().await.ok()?;
+    if opened != file || !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    handle
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some(TranscriptImage {
+        mime: image_mime(&bytes)?.to_owned(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
 /// The image type its first bytes say, as uploads are sniffed.
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
