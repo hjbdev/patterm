@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening a hibernated thread in Rune after a server restart now loads its conversation without needing to open it in the browser first.
+
 ## [0.9.0-beta.7] - 2026-12-15
 
 ### Fixed

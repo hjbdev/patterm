@@ -1561,8 +1561,8 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
-                        self.land_first_window(tx);
-                        self.apply_conversation(conv);
+                        self.receive_window(conv, tx);
+                        return;
                     } else {
                         self.conversation_loading = false;
                         self.conversation_error =
@@ -1585,9 +1585,7 @@ impl AppState {
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
-                            self.land_first_window(tx);
-                            self.apply_conversation(conv);
-                            self.finish_conversation_read();
+                            self.receive_window(conv, tx);
                         } else {
                             // Legacy servers, paired agents, evictions and oversized payloads.
                             self.refresh_conversation();
@@ -2837,6 +2835,95 @@ mod tests {
         assert!(app.bots.composer.text.is_empty());
         app.select_bot("assistant");
         assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn opening_a_thread_recovers_the_empty_window_after_server_restart() {
+        for process in ["process_7", "peer:process_7"] {
+            let mut s = AppState::demo();
+            s.attach_net(NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = ConnState::Live;
+            s.sessions[0].process_id = process.into();
+            let id = s.sessions[0].id.clone();
+            s.select_session(&id);
+            let mut tx = rune::Tx::default();
+            let first = format!("agent_sub:{}", s.conversation.subscription);
+            let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+            snapshot.messages.clear();
+            snapshot.revision = 0;
+            snapshot.history_cursor = None;
+            let mut window = AgentConversation {
+                process_id: process.into(),
+                epoch: String::new(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            };
+            let empty = serde_json::json!({"controlling":true,"conversation":window});
+            s.on_net_event(NetEvent::RpcReply {
+                id: first.clone(), ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(s.conversation.reading, "the sleeping thread needs a live snapshot");
+            let wake = format!("agent_sub:{}", s.conversation.subscription);
+            assert_ne!(wake, first);
+            s.on_net_event(NetEvent::RpcReply {
+                id: first, ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(s.conversation.reading, "late passive reply ignored");
+            window.epoch = "awake".into();
+            window.snapshot.messages.push(patterm_protocol::conversation::Message::new(
+                "row", Role::Assistant, MessageKind::Text, "restored reply",
+            ));
+            s.on_net_event(NetEvent::RpcReply {
+                id: wake, ok: true,
+                result: Some(serde_json::json!({"controlling":true,"conversation":window})),
+                error: None,
+            }, &mut tx);
+            assert_eq!(s.messages[0].text, "restored reply");
+            assert!(!s.conversation.reading);
+
+            // A real empty conversation has its own epoch. No second read is needed.
+            window.snapshot.messages.clear();
+            s.refresh_conversation();
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true, result: Some(serde_json::json!(window)), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            assert!(s.messages.is_empty());
+
+            // HTTP fallback while another tab is showing must wait for the user.
+            s.open_tab(Tab::Settings);
+            s.refresh_conversation();
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true, result: Some(empty["conversation"].clone()), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            s.open_tab(Tab::Conversation);
+            assert!(s.conversation.reading);
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("agent_sub:{}", s.conversation.subscription),
+                ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            assert!(s.conversation_error.is_some());
+
+            // A second restart with an unsuccessful wake must stop after one attempt.
+            s.unsubscribe_agent();
+            s.select_session(&id);
+            for _ in 0..2 {
+                s.on_net_event(NetEvent::RpcReply {
+                    id: format!("agent_sub:{}", s.conversation.subscription),
+                    ok: true, result: Some(empty.clone()), error: None,
+                }, &mut tx);
+            }
+            assert!(!s.conversation.reading);
+            assert!(s.conversation_error.is_some());
+        }
     }
 
     #[test]

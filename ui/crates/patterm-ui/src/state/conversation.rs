@@ -311,6 +311,14 @@ fn sent_row(id: &str, text: &str, attachments: &Value) -> ChatRow {
 /// the queue, usage, tasks, the goal, composer selectors, and draft answers.
 ///
 /// The snapshot is authoritative; drafts only hold what the owner is typing.
+#[derive(Default, PartialEq)]
+enum RestartWake {
+    #[default]
+    None,
+    Deferred,
+    Requested,
+}
+
 #[derive(Default)]
 pub struct ConversationUiState {
     pub(crate) older: OlderRows,
@@ -320,6 +328,7 @@ pub struct ConversationUiState {
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
     epoch: Option<String>,
+    restart_wake: RestartWake,
     buffered: Vec<ConversationEvents>,
     refresh_again: bool,
     /// Chosen labels per `request:question` key (radio choice or checked boxes).
@@ -2426,7 +2435,16 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.passive_library() || self.subscribed_agent_process.as_deref() == Some(proc_id) {
+        if self.passive_library() {
+            return;
+        }
+        if self.subscribed_agent_process.as_deref() == Some(proc_id) {
+            if self.conversation.restart_wake == RestartWake::Deferred
+                && self.tab == super::Tab::Conversation
+                && !self.conversation.reading
+            {
+                self.subscribe_window(net, proc_id, true);
+            }
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -2434,9 +2452,6 @@ impl AppState {
         #[cfg(target_os = "android")]
         self.read_cached_thread(proc_id);
         self.check_unconfirmed(proc_id);
-        // Session switches already reset the transcript. A reconnect keeps unresolved sends.
-        self.conversation_loading = true;
-        self.conversation_error = None;
         self.unsubscribe_agent();
         self.subscribed_agent_process = Some(proc_id.to_owned());
         if self
@@ -2454,30 +2469,66 @@ impl AppState {
             ui.older = OlderRows::default();
             self.messages.retain(|row| ui.optimistic.contains_key(&row.id));
         }
-        // Subscribe first so a delta cannot fall between the snapshot and the subscription.
-        // snapshot=false keeps sleeping agents asleep, including on legacy servers.
-        // A reconnect syncs against the last immutable base too. `apply_conversation` keeps
-        // unresolved prompts and refuses a window older than the one already shown.
+        self.conversation.control_seen = false;
+        self.conversation.observing = true;
+        self.conversation.reset_read();
+        self.subscribe_window(net, proc_id, false);
+    }
+
+    fn subscribe_window(&mut self, net: NetClient, proc_id: &str, wake: bool) {
+        // Keep the existing subscription, control and buffered events during a wake.
+        // A fresh serial fences off late replies from the passive read.
+        self.conversation_loading = true;
+        self.conversation_error = None;
         let sync = self.wire.token(proc_id);
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
-        ui.observing = true;
-        ui.control_seen = false;
+        ui.restart_wake = if wake { RestartWake::Requested } else { RestartWake::None };
         ui.reading = true;
-        ui.refresh_again = false;
-        ui.buffered.clear();
         net.send(NetCommand::Rpc {
             id: format!("agent_sub:{}", ui.subscription),
             tool: "patterm:agent:subscribe".into(),
             arguments: serde_json::json!({
                 "process_id": proc_id,
                 "subscribed": true,
-                "snapshot": false,
+                "snapshot": wake,
                 "sync": sync,
                 "text_deltas": true,
             }),
         });
+    }
+
+    /// The server restores a hibernated process after restart with an empty
+    /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
+    /// reads passive, including paired deltas, and wake only a visible thread.
+    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+        if conv.epoch.is_empty()
+            && conv.snapshot.revision == 0
+            && conv.snapshot.messages.is_empty()
+            && conv.snapshot.history_cursor.is_none()
+            && self.subscribed_agent_process.as_ref() == Some(&conv.process_id)
+        {
+            if self.conversation.restart_wake == RestartWake::Requested {
+                self.conversation_loading = false;
+                self.conversation_error = Some(
+                    "Could not wake this thread. Switch threads and come back to try again.".into(),
+                );
+            } else if self.tab == super::Tab::Conversation && !self.passive_library()
+                && let Some(net) = self.net.clone()
+            {
+                self.subscribe_window(net, &conv.process_id, true);
+                return;
+            } else {
+                self.conversation.restart_wake = RestartWake::Deferred;
+                self.conversation_loading = false;
+            }
+        } else {
+            self.conversation.restart_wake = RestartWake::None;
+            self.land_first_window(tx);
+            self.apply_conversation(conv);
+        }
+        self.finish_conversation_read();
     }
 
     /// A thread's first live window replaces its saved tail in one step, rather than growing in.
