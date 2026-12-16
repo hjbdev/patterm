@@ -4248,8 +4248,13 @@ mod verification {
         let script = r#"
 const ui = require("@rune/ui");
 const patterm = require("patterm");
+let booted = false;
 module.exports = {
   render() {
+    if (!booted) {
+      booted = true;
+      patterm.answer("boot", { label: "Auto", value: "auto" });
+    }
     return ui.col({ key: "figure-root", pad: 8, gap: 6 }, [
       ui.text("Native figure body", { key: "native-text", color: "text" }),
       ui.row(
@@ -4261,6 +4266,10 @@ module.exports = {
           onPress() { patterm.answer("pick", { label: "Yes", value: "yes" }); },
         },
         ["Pick Yes"]
+      ),
+      ui.row(
+        { key: "native-fake-confirm", role: "button", px: 8, py: 4 },
+        ["Send answer"]
       ),
     ]);
   },
@@ -4309,10 +4318,49 @@ module.exports = {
             "native figures are not mistaken for legacy HTML figures"
         );
 
+        // An unsolicited answer on load is staged for explicit host
+        // confirmation, never sent on its own.
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        settle(&mut rt);
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a script's on-load answer must not send a prompt"
+        );
+        assert_eq!(
+            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
+                .and_then(|el| el.text)
+                .as_deref(),
+            Some("Answer to boot: Auto (auto)"),
+            "host confirmation shows the exact plain text"
+        );
+        click(&mut rt, "native-fake-confirm");
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a script-rendered button cannot send the staged answer"
+        );
+        click(&mut rt, "figure-fig_demo-0:answer-confirm:cancel");
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
+        assert!(rt.state.messages.iter().all(|row| row.role != Role::User));
+
         click(&mut rt, "native-pick");
         rt.update(|s, tx| {
             s.poll(0.1, tx);
         });
+        settle(&mut rt);
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a figure click stages an answer for confirmation"
+        );
+        assert_eq!(
+            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
+                .and_then(|el| el.text)
+                .as_deref(),
+            Some("Answer to pick: Yes (yes)")
+        );
+        click(&mut rt, "figure-fig_demo-0:answer-confirm:send");
         settle(&mut rt);
         let answer = rt
             .state
@@ -4323,6 +4371,7 @@ module.exports = {
             .map(|row| row.text.as_str());
         assert_eq!(answer, Some("Answer to pick: Yes (yes)"));
         assert_eq!(rt.state.composer.text, "keep this draft");
+        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
 
         click(&mut rt, "figure-fig_demo-0:source-toggle");
         settle(&mut rt);

@@ -1,6 +1,7 @@
 //! Native Rune figures in transcripts: resolving inline scripts, paired-host
 //! stored pages and template versions, sandbox instances, and interactive
-//! `patterm.answer` prompts sent through the ordinary conversation path.
+//! `patterm.answer` choices. A script's answer is staged for explicit
+//! host-rendered confirmation before it can be sent as an ordinary user prompt.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -43,14 +44,43 @@ enum Pending {
     Stored(String),
 }
 
+/// The session, agent process, and host a staged answer belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FigureIdentity {
+    session_id: String,
+    process_id: String,
+    host: Option<String>,
+}
+
+/// A figure's answer request held for explicit host-rendered confirmation.
+struct StagedFigureAnswer {
+    token: u64,
+    host: Rc<NativeFigureHost>,
+    answer_id: String,
+    text: String,
+    identity: FigureIdentity,
+}
+
+/// Host-generated confirmation text shown beside a figure before sending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FigureAnswerConfirmation {
+    pub token: u64,
+    pub text: String,
+}
+
 #[derive(Default)]
 struct FiguresInner {
     epoch: u64,
     next_request: u64,
+    next_stage: u64,
     pending: HashMap<String, Pending>,
     templates: HashMap<String, Fetch<NativeTemplatePage>>,
     stored: HashMap<String, Fetch<StoredNativeFigure>>,
     instances: VecDeque<(String, Rc<NativeFigureHost>)>,
+    staged: Option<StagedFigureAnswer>,
+    /// Answers the user cancelled, suppressed until the next pointer press so
+    /// a script's timer cannot reopen the confirmation on its own.
+    dismissed: Vec<(usize, String)>,
 }
 
 impl FiguresInner {
@@ -98,6 +128,8 @@ impl NativeFiguresState {
         inner.templates.clear();
         inner.stored.clear();
         inner.instances.clear();
+        inner.staged = None;
+        inner.dismissed.clear();
     }
 }
 
@@ -212,6 +244,173 @@ impl AppState {
         self.conversation_controlling()
             && !self.conversation_ended()
             && !self.conversation.sending()
+    }
+
+    fn figures_identity(&self) -> Option<FigureIdentity> {
+        let session = self.active_session()?;
+        if session.id.is_empty() || session.process_id.is_empty() {
+            return None;
+        }
+        Some(FigureIdentity {
+            session_id: session.id.clone(),
+            process_id: session.process_id.clone(),
+            host: session.host.clone().filter(|host| !host.is_empty()),
+        })
+    }
+
+    /// The host-rendered confirmation for a staged answer belonging to `host`.
+    pub(crate) fn figure_answer_confirmation(
+        &self,
+        host: &Rc<NativeFigureHost>,
+    ) -> Option<FigureAnswerConfirmation> {
+        if !self.figures_can_answer() {
+            return None;
+        }
+        let identity = self.figures_identity()?;
+        let inner = self.figures.inner.borrow();
+        let staged = inner.staged.as_ref()?;
+        if !Rc::ptr_eq(&staged.host, host) || staged.identity != identity {
+            return None;
+        }
+        Some(FigureAnswerConfirmation {
+            token: staged.token,
+            text: staged.text.clone(),
+        })
+    }
+
+    /// Whether this figure had a cancelled confirmation awaiting a fresh
+    /// pointer gesture. Used to attach a passive press observer.
+    pub(crate) fn figure_answer_dismissed(&self, host: &Rc<NativeFigureHost>) -> bool {
+        let ptr = Rc::as_ptr(host) as usize;
+        self.figures
+            .inner
+            .borrow()
+            .dismissed
+            .iter()
+            .any(|(dismissed, _)| *dismissed == ptr)
+    }
+
+    /// A new pointer press re-arms a cancelled answer for an intentional retry.
+    pub(crate) fn figures_clear_dismissed(&mut self) {
+        let mut inner = self.figures.inner.borrow_mut();
+        inner.dismissed.clear();
+    }
+
+    fn figure_stage_answer(
+        &mut self,
+        host: Rc<NativeFigureHost>,
+        request: FigureAnswerRequest,
+    ) -> bool {
+        if !self.figures_can_answer() || !valid_figure_id(&request.id) || request.picks.is_empty() {
+            return false;
+        }
+        let Some(identity) = self.figures_identity() else {
+            return false;
+        };
+        if self.figure_answers().contains_key(&request.id) {
+            return false;
+        }
+        let text = answer_text(&request);
+        let ptr = Rc::as_ptr(&host) as usize;
+        let signature = format!("{}\0{}", request.id, text);
+        {
+            let mut inner = self.figures.inner.borrow_mut();
+            if inner.staged.is_some()
+                || inner
+                    .dismissed
+                    .iter()
+                    .any(|(dismissed, seen)| *dismissed == ptr && *seen == signature)
+            {
+                return false;
+            }
+            inner.next_stage = inner.next_stage.wrapping_add(1);
+            inner.staged = Some(StagedFigureAnswer {
+                token: inner.next_stage,
+                host,
+                answer_id: request.id,
+                text,
+                identity,
+            });
+        }
+        true
+    }
+
+    /// Explicit user confirmation of a staged answer: send its exact plain
+    /// text as an ordinary prompt, unless the stage is stale, duplicate or
+    /// pinned to a different session/process/host.
+    pub(crate) fn figure_confirm_answer(&mut self, token: u64) -> bool {
+        let matches = self
+            .figures
+            .inner
+            .borrow()
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.token == token);
+        if !matches {
+            return false;
+        }
+        let Some(staged) = self.figures.inner.borrow_mut().staged.take() else {
+            return false;
+        };
+        if !self.figures_can_answer()
+            || self.figures_identity().as_ref() != Some(&staged.identity)
+            || self.figure_answers().contains_key(&staged.answer_id)
+        {
+            return false;
+        }
+        self.send_figure_answer_prompt(&staged.text)
+    }
+
+    /// Cancel a staged answer. The same answer stays suppressed until a new
+    /// pointer gesture so an unsolicited script loop cannot reopen it.
+    pub(crate) fn figure_cancel_answer(&mut self, token: u64) -> bool {
+        let matches = self
+            .figures
+            .inner
+            .borrow()
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.token == token);
+        if !matches {
+            return false;
+        }
+        let mut inner = self.figures.inner.borrow_mut();
+        let Some(staged) = inner.staged.take() else {
+            return false;
+        };
+        let ptr = Rc::as_ptr(&staged.host) as usize;
+        let signature = format!("{}\0{}", staged.answer_id, staged.text);
+        inner
+            .dismissed
+            .retain(|(dismissed, seen)| !(*dismissed == ptr && *seen == signature));
+        inner.dismissed.push((ptr, signature));
+        if inner.dismissed.len() > 16 {
+            inner.dismissed.remove(0);
+        }
+        true
+    }
+
+    /// Drop a staged answer for a thread or host that moved on, or whose
+    /// answer was already sent. Returns whether state changed.
+    fn figures_prune_staged(&mut self) -> bool {
+        let keep = {
+            let inner = self.figures.inner.borrow();
+            let Some(staged) = inner.staged.as_ref() else {
+                return false;
+            };
+            self.figures_can_answer()
+                && self.figures_identity().as_ref() == Some(&staged.identity)
+                && !self.figure_answers().contains_key(&staged.answer_id)
+                && inner
+                    .instances
+                    .iter()
+                    .any(|(_, host)| Rc::ptr_eq(host, &staged.host))
+        };
+        if keep {
+            return false;
+        }
+        self.figures.inner.borrow_mut().staged = None;
+        true
     }
 
     /// Every native figure defined in this transcript by id, latest row
@@ -530,8 +729,8 @@ impl AppState {
         }
     }
 
-    /// Poll running figure VMs and deliver any `patterm.answer` choices as
-    /// ordinary user prompts. Returns whether state changed for redraw.
+    /// Poll running figure VMs and stage any `patterm.answer` choices for
+    /// explicit host confirmation. Returns whether state changed for redraw.
     pub(crate) fn figures_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let hosts: Vec<Rc<NativeFigureHost>> = self
             .figures
@@ -547,21 +746,16 @@ impl AppState {
         }
         let mut requests = Vec::new();
         for host in hosts {
-            requests.extend(host.take_pending());
+            for request in host.take_pending() {
+                requests.push((host.clone(), request));
+            }
         }
-        for request in requests {
-            if !self.figures_can_answer() {
-                continue;
-            }
-            let answers = self.figure_answers();
-            if answers.contains_key(&request.id) {
-                continue;
-            }
-            let text = answer_text(&request);
-            if self.send_figure_answer_prompt(&text) {
+        for (host, request) in requests {
+            if self.figure_stage_answer(host, request) {
                 changed = true;
             }
         }
+        changed |= self.figures_prune_staged();
         changed
     }
 }
@@ -770,6 +964,130 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             registry.get("fig_2"),
             Some(FigureDef::Stored { .. })
         ));
+    }
+
+    #[test]
+    fn figure_answers_stage_pin_identity_and_require_explicit_confirmation() {
+        let host = || {
+            Rc::new(NativeFigureHost::new(
+                "Native choice",
+                "module.exports = { render() { return require(\"@rune/ui\").text(\"ok\"); } };",
+                &serde_json::Value::Null,
+                "source".into(),
+                HashMap::new(),
+                true,
+            ))
+        };
+        let request = || FigureAnswerRequest {
+            id: "pick".into(),
+            picks: vec![FigureAnswerPick {
+                item: None,
+                label: "Yes".into(),
+                value: "yes".into(),
+            }],
+        };
+        let no_user_message = |s: &AppState| {
+            s.messages.iter().all(|row| {
+                row.role != patterm_protocol::conversation::Role::User
+                    || !row.text.starts_with("Answer to ")
+            })
+        };
+        let mut s = AppState::demo();
+
+        let h = host();
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s
+            .figure_answer_confirmation(&h)
+            .expect("staged for its host");
+        assert_eq!(confirmation.text, "Answer to pick: Yes (yes)");
+        assert!(
+            no_user_message(&s),
+            "staging never sends before confirmation"
+        );
+        assert!(!s.figure_confirm_answer(confirmation.token + 1));
+        assert!(s.figure_answer_confirmation(&h).is_some());
+
+        // Cancel clears it, and the same script answer cannot reopen until a
+        // fresh pointer press re-arms the figure.
+        assert!(s.figure_cancel_answer(confirmation.token));
+        assert!(s.figure_answer_confirmation(&h).is_none());
+        assert!(s.figure_answer_dismissed(&h));
+        assert!(!s.figure_stage_answer(h.clone(), request()));
+        assert!(s.figure_answer_confirmation(&h).is_none());
+        s.figures_clear_dismissed();
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s.figure_answer_confirmation(&h).expect("staged again");
+        assert!(no_user_message(&s));
+
+        // A changed session, process, or host makes the stage stale.
+        s.selected_session_id = Some("sess_review".into());
+        assert!(!s.figure_confirm_answer(confirmation.token));
+        assert!(no_user_message(&s));
+        assert!(s.figure_answer_confirmation(&h).is_none());
+        s.selected_session_id = Some("sess_rune_spike".into());
+
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s.figure_answer_confirmation(&h).expect("staged");
+        let process_before = s.active_session().unwrap().process_id.clone();
+        s.sessions
+            .iter_mut()
+            .find(|session| session.id == "sess_rune_spike")
+            .unwrap()
+            .process_id = "agent_other".into();
+        assert!(!s.figure_confirm_answer(confirmation.token));
+        assert!(no_user_message(&s));
+        s.sessions
+            .iter_mut()
+            .find(|session| session.id == "sess_rune_spike")
+            .unwrap()
+            .process_id = process_before;
+
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s.figure_answer_confirmation(&h).expect("staged");
+        s.sessions
+            .iter_mut()
+            .find(|session| session.id == "sess_rune_spike")
+            .unwrap()
+            .host = Some("mac-studio".into());
+        assert!(!s.figure_confirm_answer(confirmation.token));
+        assert!(no_user_message(&s));
+        s.sessions
+            .iter_mut()
+            .find(|session| session.id == "sess_rune_spike")
+            .unwrap()
+            .host = None;
+
+        // Clearing on switch/disconnect drops the stage without sending.
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        s.figures.reset();
+        assert!(s.figure_answer_confirmation(&h).is_none());
+
+        // Confirmation sends the exact text once; duplicates and stale tokens
+        // are rejected.
+        s.composer = crate::state::TextEdit::new("keep this draft");
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s.figure_answer_confirmation(&h).expect("staged");
+        assert!(s.figure_confirm_answer(confirmation.token));
+        let answer = s
+            .messages
+            .iter()
+            .rev()
+            .find(|row| row.role == patterm_protocol::conversation::Role::User)
+            .map(|row| row.text.clone());
+        assert_eq!(answer.as_deref(), Some("Answer to pick: Yes (yes)"));
+        assert_eq!(s.composer.text, "keep this draft");
+        assert!(!s.figure_confirm_answer(confirmation.token));
+        assert!(!s.figure_stage_answer(h.clone(), request()));
+        assert_eq!(
+            s.messages
+                .iter()
+                .filter(|row| {
+                    row.role == patterm_protocol::conversation::Role::User
+                        && row.text.starts_with("Answer to ")
+                })
+                .count(),
+            1
+        );
     }
 
     #[test]

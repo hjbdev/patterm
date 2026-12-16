@@ -4,10 +4,11 @@ use std::collections::HashSet;
 
 use rune::{Cx, El, TextStyle, col, row, text};
 
+use crate::components::forms;
 use crate::ds::r;
 use crate::figure::valid_figure_id;
 use crate::state::AppState;
-use crate::state::figures::{FigureCardData, FigureDef};
+use crate::state::figures::{FigureAnswerConfirmation, FigureCardData, FigureDef};
 use crate::theme;
 
 /// One reply part split at top-level `[patterm_figure:id]` lines.
@@ -115,7 +116,8 @@ pub(crate) fn figure_ref(
         FigureDef::Inline(create) => create.title.clone(),
         FigureDef::Stored { .. } => "Figure".to_owned(),
     };
-    let (title, content, source) = match s.figure_card(def) {
+    let mut dismissed = false;
+    let (title, content, source, confirmation) = match s.figure_card(def) {
         FigureCardData::Loading => (
             title,
             row()
@@ -132,14 +134,22 @@ pub(crate) fn figure_ref(
                         .color(c.text_muted),
                 ),
             None,
+            None,
         ),
         FigureCardData::Error(message) => {
             let title = title;
-            (title, error_card(format!("{key}:error"), &message), None)
+            (
+                title,
+                error_card(format!("{key}:error"), &message),
+                None,
+                None,
+            )
         }
         FigureCardData::Ready(host) => {
             let title = host.title().to_owned();
             let source = Some(host.source().to_owned());
+            let confirmation = s.figure_answer_confirmation(&host);
+            dismissed = s.figure_answer_dismissed(&host);
             let body = if let Some(error) = host.error() {
                 error_card(format!("{key}:stopped"), &error)
             } else {
@@ -149,7 +159,7 @@ pub(crate) fn figure_ref(
                     .min_w(0.0)
                     .child(host.view(cx))
             };
-            (title, body, source)
+            (title, body, source, confirmation)
         }
     };
     let source_key = format!("{key}:source-toggle");
@@ -233,7 +243,82 @@ pub(crate) fn figure_ref(
     } else {
         card = card.child(content);
     }
+    if let Some(confirmation) = confirmation {
+        card = card.child(answer_confirmation(
+            format!("{key}:answer-confirm"),
+            confirmation,
+        ));
+    }
+    if dismissed {
+        card = card.on_any_press(|st: &mut AppState, _, _, _| {
+            st.figures_clear_dismissed();
+        });
+    }
     card
+}
+
+/// Host-rendered confirmation for a figure's staged answer. The exact plain
+/// text comes from Patterm, never from the sandboxed script, and only these
+/// host buttons can send or cancel it.
+fn answer_confirmation(key: String, confirmation: FigureAnswerConfirmation) -> El {
+    let c = theme::c();
+    let k = theme::patterm_kit();
+    let token = confirmation.token;
+    col()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .padding(10.0)
+        .radius(r::MD)
+        .fill(c.composer_bg)
+        .border(1.0, c.border_strong)
+        .child(
+            text("Send this answer to the agent?")
+                .font(crate::ds::ty::tool_row_medium())
+                .color(c.primary),
+        )
+        .child(
+            text(confirmation.text)
+                .key(format!("{key}:text"))
+                .font(crate::ds::ty::body())
+                .color(c.primary)
+                .wrap_anywhere()
+                .selectable(true),
+        )
+        .child(
+            text("This sends the exact message above as you.")
+                .font(crate::ds::ty::caption())
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    forms::xs_secondary_button(
+                        "Cancel",
+                        false,
+                        move |st: &mut AppState| {
+                            st.figure_cancel_answer(token);
+                        },
+                        k,
+                    )
+                    .key(format!("{key}:cancel")),
+                )
+                .child(
+                    forms::xs_primary_button(
+                        "Send answer",
+                        false,
+                        move |st: &mut AppState| {
+                            st.figure_confirm_answer(token);
+                        },
+                        k,
+                    )
+                    .key(format!("{key}:send")),
+                ),
+        )
 }
 
 fn error_card(key: String, message: &str) -> El {

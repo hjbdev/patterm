@@ -106,7 +106,8 @@ pub struct FigureAnswerPick {
     pub value: String,
 }
 
-/// A native figure's pending answer, drained by the transcript after a click.
+/// A native figure's pending answer, staged by the host for explicit
+/// confirmation before it can be sent as a user prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FigureAnswerRequest {
     pub id: String,
@@ -171,7 +172,7 @@ impl NativeFigureHost {
                         return Err(ctx.error("Already answered."));
                     }
                     if !bridge.pending.is_empty() {
-                        return Err(ctx.error("Patterm is still sending the last answer."));
+                        return Err(ctx.error("Patterm is already preparing an answer."));
                     }
                     bridge.pending.push(FigureAnswerRequest { id, picks });
                 }
