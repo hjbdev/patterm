@@ -1291,6 +1291,7 @@ impl AppState {
 
     pub fn reconnect(&mut self) {
         if let Some(net) = &self.net {
+            net.block_writes(true);
             self.conn = ConnState::Connecting;
             self.conn_detail = "Reconnecting...".into();
             net.send(NetCommand::Reconnect);
@@ -1414,6 +1415,7 @@ impl AppState {
             #[cfg(target_os = "android")]
             NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
+                if let Some(net) = &self.net { net.block_writes(true); }
                 self.invalidate_attachment_picker();
                 self.link_menu = None;
                 self.clear_pending_closes();
@@ -1459,6 +1461,7 @@ impl AppState {
                 };
             }
             NetEvent::Connected => {
+                if let Some(net) = &self.net { net.block_writes(false); }
                 self.startup.licences = false;
                 self.clear_pending_closes();
                 self.conn = ConnState::Live;
@@ -1497,6 +1500,7 @@ impl AppState {
                 self.browser_on_connected();
             }
             NetEvent::Disconnected { reason } => {
+                if let Some(net) = &self.net { net.block_writes(true); }
                 if self.conn == ConnState::AuthRequired { return; }
                 self.invalidate_attachment_picker();
                 self.clear_pending_closes();
@@ -1728,6 +1732,7 @@ impl AppState {
                             self.request_workbench_sync(true);
                             return;
                         }
+                        if let Some(net) = &self.net { net.block_writes(true); }
                         self.workbench_failures = self.workbench_failures.saturating_add(1);
                         return;
                     };
@@ -1737,10 +1742,12 @@ impl AppState {
                         if !full {
                             self.request_workbench_sync(true);
                         } else {
+                            if let Some(net) = &self.net { net.block_writes(true); }
                             self.workbench_failures = self.workbench_failures.saturating_add(1);
                         }
                         return;
                     }
+                    if let Some(net) = &self.net { net.block_writes(false); }
                     self.workbench_failures = 0;
                     self.retry_at = None;
                     if changed {
@@ -2547,8 +2554,12 @@ mod tests {
         remote.process_id = "paired:process_1".into();
         assert!(patterm_sync::cache::encode(&remote).is_none());
         app.apply_conversation(conv.clone());
+        app.conn = ConnState::Disconnected;
         app.switch_session(None);
         app.switch_session(Some(session.id.clone()));
+        assert_eq!(app.transcript_rows().len(), 16);
+        assert!(!app.conversation_controlling());
+        app.conn = ConnState::Live;
         app.conversation_loading = true;
         assert!(app.messages.is_empty());
         assert!(app.conversation.snapshot.is_none());
@@ -3334,7 +3345,24 @@ mod tests {
     #[test]
     fn correctness_disconnected_never_accepts_prompts_or_invents_records() {
         let mut app = AppState::live();
-        app.conn = ConnState::Disconnected;
+        let (sent, received) = std::sync::mpsc::channel();
+        let net = crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(move |event| {
+                if let NetEvent::RpcReply { id, ok, error, .. } = event {
+                    let _ = sent.send((id, ok, error));
+                }
+            }),
+        );
+        app.attach_net(net.clone());
+        app.on_net_event(NetEvent::Disconnected { reason: "offline".into() }, &mut rune::Tx::default());
+        net.send(NetCommand::HttpPost { id: "write".into(), path: "/synthetic".into(), body: None });
+        net.send(NetCommand::Rpc { id: "rpc".into(), tool: "synthetic".into(), arguments: serde_json::json!({}) });
+        for expected in ["write", "rpc"] {
+            let (id, ok, error) = received.try_recv().expect("rejected before dispatch");
+            assert_eq!(id, expected);
+            assert!(!ok && error.unwrap().starts_with("Not sent"));
+        }
         app.selected_project_id = Some("project".into());
         app.selected_session_id = Some("session".into());
         app.composer = TextEdit::new("still mine");

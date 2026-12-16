@@ -194,7 +194,7 @@ fn composer_card(
         // `max-h-44`.
         .max_height(176.0)
         // A stopped agent that can resume still takes `/restart` and `/resume`.
-        .read_only((ended && !restartable) || !controlling)
+        .read_only((ended && !restartable) || (!controlling && !s.reconnecting()))
         // `ComposerMention`: each chip drawn the way the sent message shows it.
         .pill_style(move |token| {
             pills.get(token).copied().unwrap_or_else(|| {

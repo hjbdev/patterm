@@ -182,6 +182,11 @@ pub fn view(
                     .children(preview.then(|| {
                         prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
                     }))
+                    .children((s.reconnecting() && !preview && s.messages.is_empty()
+                        && s.conversation_error.is_none() && s.active_session().is_some()).then(|| {
+                        prose(text("This conversation will load when you reconnect.")
+                            .key("conv-offline-empty").font(ty::body()).color(c.text_muted).wrap())
+                    }))
                     .children(error_notice.map(prose))
                     .children(s.conversation.older.cursor.as_ref().map(|_| {
                         let older = &s.conversation.older;

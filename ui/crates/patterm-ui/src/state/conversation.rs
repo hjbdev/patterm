@@ -44,7 +44,7 @@ impl AppState {
         let Some(process) = self.conversation.snapshot_owner.take() else { return };
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
-        if self.conn != ConnState::Live
+        if (self.conn != ConnState::Live && !self.reconnecting())
             || !self.conversation.optimistic.is_empty()
             || self.conversation_error.is_some()
             || self.messages.is_empty()
@@ -77,8 +77,7 @@ impl AppState {
     }
 
     pub(crate) fn transcript_rows(&self) -> &[ChatRow] {
-        if self.conn == ConnState::Live
-            && self.conversation_loading
+        if ((self.conn == ConnState::Live && self.conversation_loading) || self.reconnecting())
             && self.conversation.snapshot.is_none()
             && self.messages.is_empty()
             && let Some(s) = self.active_session()
@@ -2113,7 +2112,7 @@ impl AppState {
 
     /// This client may write to the agent (Vue `controlling`).
     pub fn conversation_controlling(&self) -> bool {
-        matches!(self.conn, ConnState::Live | ConnState::Demo)
+        self.can_mutate()
             && self.conversation.missing_peer.is_none()
             && !self.conversation.observing
     }

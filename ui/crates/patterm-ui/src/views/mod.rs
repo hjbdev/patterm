@@ -121,29 +121,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     if waiting {
-        // Preserve the live root and scroll identities. Only the status layer is
-        // interactive while the socket or the workbench is unavailable.
-        let status = if phone {
-            mobile::connection_status(s).absolute(0.0, cx.safe_area()[0]).w_full()
-        } else {
-            let c = theme::c();
-            let label = if s.workbench_retrying() {
-                "Retrying workspace… · Read only"
-            } else {
-                "Reconnecting… · Read only"
-            };
+        // A connection notice is never a modal. Keep navigation, scrolling,
+        // text selection and draft editing on the existing workspace.
+        let c = theme::c();
+        let label = if s.workbench_retrying() { "Retrying workspace…" } else { "Reconnecting…" };
+        layer.push(
             row()
                 .key("connection-status")
                 .role("status")
                 .label(label)
-                .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
+                .inert()
+                .pin(None, Some(cx.safe_area()[0] + if phone { 48.0 } else { 12.0 }),
+                     Some(cx.safe_area()[1] + 16.0), None)
                 .radius(r::FULL)
                 .fill(c.popover)
                 .border(1.0, c.border)
                 .px(12.0).py(6.0)
                 .child(text(label).font(ty::compact()).color(c.primary))
-        };
-        return rune_kit::root(root.inert(), vec![status]);
+        );
     }
 
     launch::mount_new_project(s, kit, mobile, &mut layer);
@@ -3109,7 +3104,7 @@ mod verification {
     }
 
     #[test]
-    fn phone_reconnect_keeps_the_page_read_only_and_clears_the_preview_on_sign_out() {
+    fn phone_reconnect_keeps_navigation_available_and_clears_the_preview_on_sign_out() {
         let mut rt = demo_rt(390.0, 844.0);
         rt.update(|s, _| {
             s.startup.projects = s.project_preview();
@@ -3122,12 +3117,9 @@ mod verification {
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_some());
         assert!(find_live(&rt, "connection-status").is_some());
-        rt.click("mobile-back-btn");
-        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
-        rt.click("offline-about");
-        settle(&mut rt);
-        assert!(rt.state.startup.licences, "{:?}", rt.presented("offline-about"));
-        assert!(find_live(&rt, "settings-notices-toggle").is_some());
+        click(&mut rt, "mobile-back-btn");
+        assert_ne!(rt.state.mobile_screen, MobileScreen::Detail);
+        assert!(find_live(&rt, "connection-status").is_some());
         rt.update(|s, tx| {
             s.usage.loading = true;
             s.routines.loading = true;
@@ -3171,13 +3163,18 @@ mod verification {
         assert!(find_live(&rt, "settings-notices-toggle").is_none());
         assert_eq!(find_live(&rt, "conv-transcript-col").unwrap().target, before);
         assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
+        rt.click("conv-composer-input-wrap");
+        rt.paste("offline");
+        settle(&mut rt);
+        assert!(rt.state.composer.text.contains("offline"));
+        let edited = rt.state.composer.text.clone();
         rt.click("conv-send-btn");
         settle(&mut rt);
         assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
         assert!(!rt.state.conversation_controlling());
         assert_eq!(rt.state.selected_session_id, selected);
         assert_eq!(rt.state.messages.len(), count);
-        assert_eq!(rt.state.composer.text, "keep this draft");
+        assert_eq!(rt.state.composer.text, edited);
         rt.update(|s, _| s.conn = crate::state::ConnState::Demo);
         settle(&mut rt);
         assert!(find_live(&rt, "connection-status").is_none());
