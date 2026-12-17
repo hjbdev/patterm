@@ -145,10 +145,17 @@ impl State {
             });
         }
         let mut changed = false;
-        for task in self.tasks.iter_mut().filter(|task| task.stoppable) {
-            task.status = "stopped".into();
-            task.stoppable = false;
-            changed = true;
+        for task in &mut self.tasks {
+            if task.stoppable
+                || (task.native_agent.is_some()
+                    && matches!(task.status.as_str(), "running" | "pending" | "paused"))
+            {
+                if task.status != "stopped" {
+                    task.status = "stopped".into();
+                    changed = true;
+                }
+                task.stoppable = false;
+            }
         }
         if changed {
             self.emit(ClaudeEvent::Tasks);

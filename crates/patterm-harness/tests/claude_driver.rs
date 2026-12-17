@@ -44,6 +44,9 @@ fn main() -> ExitCode {
             ("exit_then_prompt_resumes", || {
                 Box::pin(exit_then_prompt_resumes())
             }),
+            ("native_agents_carry_lineage", || {
+                Box::pin(native_agents_carry_lineage())
+            }),
         ],
     )
 }
@@ -278,6 +281,61 @@ async fn exit_then_prompt_resumes() {
     driver.stop();
 }
 
+async fn native_agents_carry_lineage() {
+    let scratch = Scratch::new("claude-native");
+    let (driver, mut events) = start(&scratch);
+    let uuid = prompt(&driver, "native");
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { prompt: Some(prompt), .. } if *prompt == uuid.to_string())
+    })
+    .await;
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::Status(ClaudeStatus::Idle))
+    })
+    .await;
+    let snapshot = driver.snapshot();
+    let task = |id: &str| {
+        snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .unwrap_or_else(|| panic!("missing task {id}"))
+    };
+    let a = task("agent_a");
+    assert_eq!(a.label, "Inspect auth paths");
+    assert_eq!(
+        a.detail,
+        Some(patterm_harness::claude::TaskDetail::Summary(
+            "Found it".into()
+        ))
+    );
+    let a_native = a.native_agent.as_ref().expect("native direct agent");
+    assert_eq!(a_native.parent_id, None);
+    assert_eq!(a_native.tool_ids, ["toolu_spawn_a"]);
+    assert!(a_native.readable);
+    let b = task("agent_b");
+    assert_eq!(b.label, "Check tokens", "summary never becomes the label");
+    let b_native = b.native_agent.as_ref().expect("native nested agent");
+    assert_eq!(b_native.parent_id.as_deref(), Some("agent_a"));
+    assert_eq!(b_native.tool_ids, ["toolu_spawn_b"]);
+    assert!(b_native.readable);
+    let frame = task("agent_frame");
+    assert_eq!(frame.label, "Quick scan");
+    assert_eq!(frame.status, "completed");
+    let frame_native = frame.native_agent.as_ref().expect("frame-only agent");
+    assert_eq!(frame_native.parent_id, None);
+    assert_eq!(frame_native.tool_ids, ["toolu_spawn_frame"]);
+    assert!(frame_native.readable);
+    let shell = task("shell_1");
+    assert!(shell.native_agent.is_none(), "shells are not native agents");
+    let remote = task("remote_1");
+    assert!(
+        !remote.native_agent.as_ref().expect("remote agent").readable,
+        "a remote agent has no local output transcript"
+    );
+    driver.stop();
+}
+
 /// The fake CLI: stream-json on stdio, scripted by prompt text.
 fn fake() {
     if std::env::var_os(EXIT_AT_ONCE).is_some() {
@@ -390,6 +448,67 @@ fn fake() {
                         frame(state("idle"));
                     }
                     "hold" => frame(say("holding")),
+                    "native" => {
+                        frame(json!({
+                            "type": "assistant",
+                            "message": { "id": "msg_main_native", "content": [
+                                { "type": "tool_use", "id": "toolu_spawn_a", "name": "Agent",
+                                  "input": { "description": "Inspect auth paths", "subagent_type": "Explore" } }
+                            ] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "agent_a", "task_type": "local_agent", "subagent_type": "Explore",
+                            "description": "Inspect auth\npaths", "tool_use_id": "toolu_spawn_a",
+                            "is_backgrounded": false, "spawn_depth": 1
+                        }));
+                        frame(json!({
+                            "type": "assistant", "parent_tool_use_id": "toolu_spawn_a",
+                            "agent_id": "agent_a", "subagent_type": "Explore",
+                            "task_description": "Inspect auth paths",
+                            "message": { "id": "msg_child_a", "content": [
+                                { "type": "text", "text": "Looking" },
+                                { "type": "tool_use", "id": "toolu_spawn_b", "name": "Agent",
+                                  "input": { "description": "Check tokens", "subagent_type": "general-purpose" } }
+                            ] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "agent_b", "task_type": "local_agent", "subagent_type": "general-purpose",
+                            "description": "Check tokens", "tool_use_id": "toolu_spawn_b",
+                            "is_backgrounded": true, "spawn_depth": 2
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_progress", "task_id": "agent_b",
+                            "summary": "All done?", "last_tool_name": "Grep"
+                        }));
+                        frame(json!({
+                            "type": "assistant", "parent_tool_use_id": "toolu_spawn_frame",
+                            "agent_id": "agent_frame", "subagent_type": "Explore",
+                            "task_description": "Quick scan",
+                            "message": { "id": "msg_frame", "content": [{ "type": "text", "text": "Scan" }] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "shell_1", "task_type": "local_bash", "description": "npm test",
+                            "is_backgrounded": true
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "remote_1", "task_type": "remote_agent", "description": "Cloud worker",
+                            "is_backgrounded": true
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_notification", "task_id": "agent_a",
+                            "status": "completed", "summary": "Found it"
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_notification", "task_id": "agent_b",
+                            "status": "completed", "summary": "Checked tokens"
+                        }));
+                        finish(&mut frame, &uuid);
+                        frame(state("idle"));
+                    }
                     "crash" => std::process::exit(1),
                     _ => {
                         frame(say("hi"));

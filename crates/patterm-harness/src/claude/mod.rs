@@ -112,6 +112,23 @@ impl ClaudePending {
     }
 }
 
+/// What Patterm knows about a Claude native subagent's lineage and output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClaudeNativeAgent {
+    /// The immediate native parent's task ID, when verified.
+    pub parent_id: Option<String>,
+    /// Delegation tool rows in the parent transcript.
+    pub tool_ids: Vec<String>,
+    /// Whether the task output route can read this child's transcript.
+    pub readable: bool,
+    /// Depth Claude reported for the spawn, used to keep direct children parentless.
+    spawn_depth: Option<u32>,
+    /// Claude's task type, when a task event supplied it.
+    task_type: Option<String>,
+    /// Built only from transcript frames, with no task lifecycle event yet.
+    synthetic: bool,
+}
+
 /// Background work Claude reports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeTask {
@@ -123,6 +140,8 @@ pub struct ClaudeTask {
     pub status: String,
     pub detail: Option<TaskDetail>,
     pub stoppable: bool,
+    /// Native subagent metadata, only for real native agents.
+    pub native_agent: Option<ClaudeNativeAgent>,
     foreground: bool,
     ambient: bool,
 }
@@ -292,6 +311,10 @@ struct State {
     controls: ClaudeControls,
     title_requests: HashMap<String, oneshot::Sender<Option<String>>>,
     tasks: Vec<ClaudeTask>,
+    // Native subagent lineage learned from delegation tool calls: the agent
+    // that called a tool use, and the child a delegation tool use started.
+    tool_owner: HashMap<String, String>,
+    spawn_tool_agent: HashMap<String, String>,
     usage: ClaudeUsage,
     unhandled: BTreeMap<String, u64>,
     // The whole memory as of the last update, left for the hook again after
@@ -345,6 +368,8 @@ impl ClaudeDriver {
                 last_turn_boundary_at: None,
                 title_requests: HashMap::new(),
                 tasks: Vec::new(),
+                tool_owner: HashMap::new(),
+                spawn_tool_agent: HashMap::new(),
                 usage: ClaudeUsage::default(),
                 unhandled: BTreeMap::new(),
                 memory_snapshot: String::new(),
@@ -695,7 +720,7 @@ impl State {
             last_turn_boundary_at: self.last_turn_boundary_at,
             controls: self.controls.clone(),
             pending: self.pending.clone(),
-            tasks: self.background_tasks().cloned().collect(),
+            tasks: self.snapshot_tasks().cloned().collect(),
             background_agents: self.background_agent_count(),
             usage: self.usage.clone(),
             unhandled: self.unhandled.clone(),

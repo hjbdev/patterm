@@ -27,6 +27,9 @@ impl State {
                         })
                         .count(),
                 );
+                for task in tasks {
+                    self.enrich_native_task(task);
+                }
                 self.update_status();
                 self.emit(ClaudeEvent::Tasks);
             }
@@ -60,6 +63,7 @@ impl State {
                     status: "running".into(),
                     detail: None,
                     stoppable: true,
+                    native_agent: None,
                     foreground: false,
                     ambient: false,
                 });
@@ -67,21 +71,62 @@ impl State {
             }
         };
         let mut task = self.tasks.remove(index);
+        let task_type = frame
+            .task_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty());
+        if task.native_agent.is_none()
+            && is_native_agent_type(task_type, frame.subagent_type.as_deref())
+        {
+            task.native_agent = Some(ClaudeNativeAgent::default());
+        }
+        if let Some(native) = &mut task.native_agent {
+            if let Some(kind) = task_type {
+                native.task_type = Some(kind.to_owned());
+            }
+            native.readable = native_readable(&frame.task_id, native.task_type.as_deref());
+            native.synthetic = false;
+            if let Some(depth) = frame.spawn_depth {
+                native.spawn_depth = Some(depth);
+            }
+        }
+        let mut label_update: Option<String> = None;
         match kind {
             SystemKind::TaskStarted(_) => {
-                if let Some(label) = frame.workflow_name.as_ref().or(frame.description.as_ref()) {
+                if task.native_agent.is_none()
+                    && let Some(label) = frame.workflow_name.as_ref().or(frame.description.as_ref())
+                {
                     task.label.clone_from(label);
                 }
                 if let Some(kind) = frame.task_type.as_ref().or(frame.subagent_type.as_ref()) {
                     task.kind = Some(kind.clone());
                 }
                 task.status = "running".into();
-                task.foreground |= frame.is_backgrounded == Some(false);
+                if let Some(backgrounded) = frame.is_backgrounded {
+                    task.foreground = !backgrounded;
+                }
                 task.ambient |= frame.ambient == Some(true);
+                if task.native_agent.is_some() {
+                    if let Some(label) =
+                        native_label(frame.description.as_deref(), frame.subagent_type.as_deref())
+                    {
+                        label_update = Some(label);
+                    } else if task.label.is_empty() || task.label == "Background task" {
+                        task.label = "Agent".into();
+                    }
+                }
             }
             SystemKind::TaskProgress(_) => {
                 // A workflow's progress detail comes from its phases and
                 // agents, which the transcript projection follows.
+                if task.native_agent.is_some()
+                    && matches!(task.label.as_str(), "" | "Background task" | "Agent")
+                    && let Some(label) =
+                        native_label(frame.description.as_deref(), frame.subagent_type.as_deref())
+                {
+                    task.label = label;
+                }
                 if let Some(summary) = &frame.summary {
                     task.detail = Some(TaskDetail::Summary(summary.clone()));
                 } else if let Some(tool) = &frame.last_tool_name {
@@ -98,7 +143,13 @@ impl State {
                     };
                 }
                 if let Some(description) = patch.description {
-                    task.label = description;
+                    if task.native_agent.is_some() {
+                        if let Some(label) = native_label(Some(&description), None) {
+                            task.label = label;
+                        }
+                    } else {
+                        task.label = description;
+                    }
                 }
                 if let Some(error) = patch.error {
                     task.detail = Some(TaskDetail::Error(error));
@@ -118,8 +169,45 @@ impl State {
                 }
             }
         }
+        if let Some(label) = label_update {
+            task.label = label;
+        }
+        if task.native_agent.is_some() && matches!(task.label.as_str(), "" | "Background task") {
+            task.label = native_label(frame.description.as_deref(), frame.subagent_type.as_deref())
+                .unwrap_or_else(|| "Agent".into());
+        }
         task.stoppable = matches!(task.status.as_str(), "running" | "pending" | "paused");
+        let parent = frame
+            .parent_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|parent| valid_id(parent) && *parent != task.id)
+            .map(str::to_owned);
+        let tool = frame
+            .tool_use_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tool| valid_id(tool))
+            .map(str::to_owned);
+        let task_id = task.id.clone();
+        let native = task.native_agent.is_some();
         self.tasks.push(task);
+        if native {
+            if let Some(parent) = parent {
+                self.set_native_parent(&task_id, &parent);
+            }
+            if let Some(tool) = tool {
+                self.claim_native_tool(&tool, &task_id);
+            }
+        } else {
+            for child in &mut self.tasks {
+                if let Some(agent) = &mut child.native_agent
+                    && agent.parent_id.as_deref() == Some(task_id.as_str())
+                {
+                    agent.parent_id = None;
+                }
+            }
+        }
         // Drop the oldest finished tasks beyond the limit; running ones stay.
         while self.tasks.len() > TASK_LIMIT {
             let Some(oldest) = self.tasks.iter().position(|task| !task.stoppable) else {
@@ -131,11 +219,336 @@ impl State {
         self.emit(ClaudeEvent::Tasks);
     }
 
+    fn enrich_native_task(&mut self, frame: &BackgroundTask) {
+        let Some(id) = frame
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| valid_id(id))
+        else {
+            return;
+        };
+        let task_type = frame
+            .task_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty());
+        let Some(index) = self.tasks.iter().position(|task| task.id == id) else {
+            return;
+        };
+        let mut task = self.tasks.remove(index);
+        if task.native_agent.is_none()
+            && is_native_agent_type(task_type, frame.subagent_type.as_deref())
+        {
+            task.native_agent = Some(ClaudeNativeAgent::default());
+        }
+        if let Some(native) = &mut task.native_agent {
+            if let Some(kind) = task_type {
+                native.task_type = Some(kind.to_owned());
+            }
+            native.readable = native_readable(id, native.task_type.as_deref());
+            native.synthetic = false;
+            if matches!(task.label.as_str(), "" | "Background task" | "Agent")
+                && let Some(label) =
+                    native_label(frame.description.as_deref(), frame.subagent_type.as_deref())
+            {
+                task.label = label;
+            }
+        }
+        let parent = frame
+            .parent_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|parent| valid_id(parent) && *parent != id)
+            .map(str::to_owned);
+        let native = task.native_agent.is_some();
+        self.tasks.push(task);
+        if native && let Some(parent) = parent {
+            self.set_native_parent(id, &parent);
+        }
+    }
+
+    // A message or permission frame proves a native agent exists. Keep a
+    // provisional entry until its task events arrive, so foreground agents
+    // without a background task still have an identity.
+    pub(super) fn ensure_native_task(
+        &mut self,
+        id: &str,
+        description: Option<&str>,
+        subagent_type: Option<&str>,
+        task_type: Option<&str>,
+    ) -> bool {
+        if !valid_id(id) {
+            return false;
+        }
+        let Some(index) = self.tasks.iter().position(|task| task.id == id) else {
+            self.tasks.push(ClaudeTask {
+                id: id.to_owned(),
+                label: native_label(description, subagent_type).unwrap_or_else(|| "Agent".into()),
+                kind: Some(
+                    task_type
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "local_agent".into()),
+                ),
+                status: "running".into(),
+                detail: None,
+                stoppable: false,
+                native_agent: Some(ClaudeNativeAgent {
+                    parent_id: None,
+                    tool_ids: Vec::new(),
+                    readable: native_readable(id, task_type),
+                    spawn_depth: None,
+                    task_type: task_type.map(str::to_owned),
+                    synthetic: true,
+                }),
+                foreground: false,
+                ambient: false,
+            });
+            return true;
+        };
+        let mut changed = false;
+        let task = &mut self.tasks[index];
+        if task.native_agent.is_none() {
+            task.native_agent = Some(ClaudeNativeAgent {
+                readable: native_readable(id, task_type),
+                task_type: task_type.map(str::to_owned),
+                synthetic: true,
+                ..ClaudeNativeAgent::default()
+            });
+            changed = true;
+        }
+        if let Some(native) = &mut task.native_agent {
+            if let Some(kind) = task_type {
+                if native.task_type.as_deref() != Some(kind) {
+                    native.task_type = Some(kind.to_owned());
+                    native.readable = native_readable(id, Some(kind));
+                    changed = true;
+                }
+            }
+        }
+        if matches!(task.label.as_str(), "" | "Background task" | "Agent")
+            && let Some(label) = native_label(description, subagent_type)
+            && task.label != label
+        {
+            task.label = label;
+            changed = true;
+        }
+        if task.kind.is_none()
+            && let Some(kind) = subagent_type.filter(|kind| !kind.is_empty())
+        {
+            task.kind = Some(kind.to_owned());
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn claim_native_tool(&mut self, tool: &str, id: &str) -> bool {
+        if !valid_id(tool) || !valid_id(id) {
+            return false;
+        }
+        match self.spawn_tool_agent.get(tool) {
+            Some(owner) if owner != id => return false,
+            Some(_) => {}
+            None => {
+                self.spawn_tool_agent.insert(tool.to_owned(), id.to_owned());
+            }
+        }
+        let mut changed = false;
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
+            && let Some(native) = &mut task.native_agent
+            && !native.tool_ids.iter().any(|existing| existing == tool)
+        {
+            native.tool_ids.push(tool.to_owned());
+            changed = true;
+        }
+        changed | self.resolve_native_parent(id)
+    }
+
+    pub(super) fn note_tool_owner(&mut self, tool: &str, owner: &str) -> bool {
+        if !valid_id(tool) || !valid_id(owner) {
+            return false;
+        }
+        if self.tool_owner.contains_key(tool) {
+            return false;
+        }
+        self.tool_owner.insert(tool.to_owned(), owner.to_owned());
+        let waiting: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.native_agent.as_ref().is_some_and(|native| {
+                    native.parent_id.is_none()
+                        && native.spawn_depth != Some(1)
+                        && native.tool_ids.iter().any(|id| id == tool)
+                })
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let mut changed = false;
+        for id in waiting {
+            changed |= self.resolve_native_parent(&id);
+        }
+        changed
+    }
+
+    fn resolve_native_parent(&mut self, id: &str) -> bool {
+        let Some(index) = self.tasks.iter().position(|task| task.id == id) else {
+            return false;
+        };
+        let Some(native) = &self.tasks[index].native_agent else {
+            return false;
+        };
+        if native.parent_id.is_some() || native.spawn_depth == Some(1) {
+            return false;
+        }
+        let parent = native.tool_ids.iter().find_map(|tool| {
+            self.tool_owner
+                .get(tool)
+                .filter(|parent| parent.as_str() != id)
+                .cloned()
+        });
+        let Some(parent) = parent else {
+            return false;
+        };
+        if self.known_non_native(&parent) || self.creates_cycle(id, &parent) {
+            return false;
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
+            && let Some(native) = &mut task.native_agent
+        {
+            native.parent_id = Some(parent);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn set_native_parent(&mut self, id: &str, parent: &str) -> bool {
+        if id == parent || !valid_id(parent) || self.known_non_native(parent) {
+            return false;
+        }
+        if self.creates_cycle(id, parent) {
+            return false;
+        }
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+            return false;
+        };
+        let Some(native) = &mut task.native_agent else {
+            return false;
+        };
+        if native.parent_id.as_deref() == Some(parent) {
+            return false;
+        }
+        native.parent_id = Some(parent.to_owned());
+        true
+    }
+
+    fn known_non_native(&self, id: &str) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.id == id && task.native_agent.is_none())
+    }
+
+    fn creates_cycle(&self, id: &str, parent: &str) -> bool {
+        let mut cursor = Some(parent.to_owned());
+        let mut seen = HashSet::new();
+        while let Some(current) = cursor {
+            if current == id {
+                return true;
+            }
+            if !seen.insert(current.clone()) {
+                return true;
+            }
+            cursor = self
+                .tasks
+                .iter()
+                .find(|task| task.id == current)
+                .and_then(|task| task.native_agent.as_ref())
+                .and_then(|native| native.parent_id.clone());
+        }
+        false
+    }
+
+    pub(super) fn observe_assistant_native(&mut self, frame: &AssistantFrame) {
+        let agent = frame
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| valid_id(id));
+        let parent_tool = frame
+            .parent_tool_use_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tool| valid_id(tool));
+        let mut changed = false;
+        if let Some(agent) = agent {
+            changed |= self.ensure_native_task(
+                agent,
+                frame.task_description.as_deref(),
+                frame.subagent_type.as_deref(),
+                None,
+            );
+            if let Some(tool) = parent_tool {
+                changed |= self.claim_native_tool(tool, agent);
+            }
+        }
+        let owner = agent
+            .map(str::to_owned)
+            .or_else(|| parent_tool.and_then(|tool| self.spawn_tool_agent.get(tool).cloned()));
+        if let Some(owner) = owner {
+            for block in &frame.message.content {
+                if let ContentBlock::Known(Block::ToolUse { id, name, .. }) = block
+                    && matches!(name.as_str(), "Agent" | "Task")
+                {
+                    changed |= self.note_tool_owner(id, &owner);
+                }
+            }
+        }
+        if changed {
+            self.emit(ClaudeEvent::Tasks);
+        }
+    }
+
+    pub(super) fn observe_user_native(&mut self, frame: &UserFrame) {
+        let Some(agent) = frame
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| valid_id(id))
+        else {
+            return;
+        };
+        let parent_tool = frame
+            .parent_tool_use_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tool| valid_id(tool));
+        let mut changed = self.ensure_native_task(
+            agent,
+            frame.task_description.as_deref(),
+            frame.subagent_type.as_deref(),
+            None,
+        );
+        if let Some(tool) = parent_tool {
+            changed |= self.claim_native_tool(tool, agent);
+        }
+        if changed {
+            self.emit(ClaudeEvent::Tasks);
+        }
+    }
+
     // Tasks shown as background work: neither a foreground tool nor ambient.
     pub(super) fn background_tasks(&self) -> impl Iterator<Item = &ClaudeTask> {
         self.tasks
             .iter()
             .filter(|task| !task.foreground && !task.ambient)
+    }
+
+    // The task list a snapshot carries: background work plus every native
+    // agent, including a foreground one, but never ambient housekeeping.
+    pub(super) fn snapshot_tasks(&self) -> impl Iterator<Item = &ClaudeTask> {
+        self.tasks
+            .iter()
+            .filter(|task| !task.ambient && (!task.foreground || task.native_agent.is_some()))
     }
 
     // Background agents keep the agent working after its turn. Background
@@ -322,4 +735,48 @@ pub(super) fn strip_ansi(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && !value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+fn is_native_agent_type(task_type: Option<&str>, subagent_type: Option<&str>) -> bool {
+    let subagent_type = subagent_type.map(str::trim).filter(|kind| !kind.is_empty());
+    if subagent_type == Some("main-session") {
+        return false;
+    }
+    match task_type.map(str::trim).filter(|kind| !kind.is_empty()) {
+        Some("local_agent" | "subagent" | "agent" | "remote_agent" | "in_process_teammate") => true,
+        Some(_) => false,
+        None => subagent_type.is_some(),
+    }
+}
+
+fn native_readable(id: &str, task_type: Option<&str>) -> bool {
+    crate::claude::projection::is_task_id(id)
+        && !matches!(task_type, Some("remote_agent" | "in_process_teammate"))
+}
+
+// A sidebar label is its role or short task description, never a prompt or
+// result. Keep it on one bounded line even before the server sanitises it.
+fn native_label(description: Option<&str>, subagent_type: Option<&str>) -> Option<String> {
+    let clean = |text: &str| {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            return None;
+        }
+        if line.chars().count() <= 120 {
+            return Some(line);
+        }
+        let mut label: String = line.chars().take(119).collect();
+        label.push('…');
+        Some(label)
+    };
+    description
+        .and_then(clean)
+        .or_else(|| subagent_type.and_then(clean))
 }

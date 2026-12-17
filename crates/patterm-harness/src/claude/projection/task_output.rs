@@ -156,7 +156,7 @@ fn plan(
     }))
 }
 
-pub(super) fn is_task_id(value: &str) -> bool {
+pub(crate) fn is_task_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
