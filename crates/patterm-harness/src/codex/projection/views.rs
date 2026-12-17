@@ -3,16 +3,17 @@
 
 use serde_json::{Value, json};
 
-use super::items::{subagent_label, text};
-use super::requests::display;
+use super::ChildView;
+use super::items::text;
 use crate::codex::{
     CodexGoal, CodexRequest, CodexSettings, CodexSnapshot, CodexStatus, CodexUsage,
     GoalStatus as Native, RequestKind, SubagentThread,
 };
 use crate::projection::{
     ControlOption, ControlSelector, Controls, DeliveryStatus, Goal, GoalStatus, GoalSupport,
-    Message, NativeCommand, Task, TaskStatus, Usage, UsageLimit, iso,
+    Message, NativeAgent, NativeCommand, Task, TaskStatus, Usage, UsageLimit, iso,
 };
+use std::collections::HashMap;
 pub(super) fn delivery(status: CodexStatus) -> DeliveryStatus {
     match status {
         CodexStatus::Idle => DeliveryStatus::Idle,
@@ -44,11 +45,12 @@ pub(super) fn snapshot_status(
     }
 }
 
-/// Spawned subagent threads and background terminals as tasks. Later collab
-/// calls and activity rows carry newer states, so the last one seen for a
-/// thread wins.
+/// Native subagent threads, background terminals and shells as tasks.
+/// Native agents come from explicit ownership metadata, never inferred from
+/// the visible window, and survive past the ordinary task cap.
 pub(super) fn tasks(
     rows: &[Message],
+    children: &[ChildView],
     subagents: &[SubagentThread],
     background: &[(String, String)],
 ) -> Vec<Task> {
@@ -59,24 +61,42 @@ pub(super) fn tasks(
         }
     }
     let mut tasks: Vec<Task> = Vec::new();
+    for child in children {
+        set(
+            Task {
+                native_agent: Some(NativeAgent {
+                    parent_native_id: child.parent_native_id.clone(),
+                    tool_ids: child.tool_ids.clone(),
+                    readable: child.parent_native_id.is_none(),
+                }),
+                id: child.thread_id.clone(),
+                label: child
+                    .label
+                    .clone()
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or_else(|| "Subagent".into()),
+                kind: Some("subagent".into()),
+                status: TaskStatus::Running,
+                detail: None,
+                stoppable: false,
+                stops_all: false,
+            },
+            &mut tasks,
+        );
+    }
     for row in rows {
         let Some(tool) = &row.tool else { continue };
         let input = tool.input.clone().unwrap_or_default();
         if tool.name == "subAgentActivity"
             && let Some(thread) = input["agentThreadId"].as_str()
+            && let Some(task) = tasks.iter_mut().find(|task| task.id == thread)
         {
-            let mut task = tasks
-                .iter()
-                .find(|task| task.id == thread)
-                .cloned()
-                .unwrap_or_else(|| subagent(thread, subagent_label(&input["path"])));
             match input["kind"].as_str() {
                 Some("completed") => task.status = TaskStatus::Completed,
                 Some("interrupted") => task.status = TaskStatus::Stopped,
                 Some("started") => task.status = TaskStatus::Running,
                 _ => {}
             }
-            set(task, &mut tasks);
             continue;
         }
         if tool.name == "commandExecution" && background.iter().any(|(item, _)| *item == row.id) {
@@ -90,6 +110,7 @@ pub(super) fn tasks(
             };
             set(
                 Task {
+                    native_agent: None,
                     id: row.id.clone(),
                     label: shell_command(text(&input["command"])),
                     kind: Some("shell".into()),
@@ -104,20 +125,6 @@ pub(super) fn tasks(
         }
         if tool.name != "agent" {
             continue;
-        }
-        if input["tool"] == "spawnAgent" {
-            let label = match &input["description"] {
-                Value::Null => "Subagent".to_owned(),
-                description => display(description),
-            };
-            for thread in input["receiverThreadIds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                set(subagent(thread, label.clone()), &mut tasks);
-            }
         }
         for (thread, state) in input["agentsStates"].as_object().into_iter().flatten() {
             let Some(task) = tasks.iter_mut().find(|task| task.id == *thread) else {
@@ -134,47 +141,74 @@ pub(super) fn tasks(
             }
         }
     }
-    let skip = tasks.len().saturating_sub(20);
+    for task in &mut tasks {
+        if task.native_agent.is_none() {
+            continue;
+        }
+        let thread = subagents.iter().find(|thread| thread.thread_id == task.id);
+        let active = thread.is_some_and(|thread| thread.active_turn.is_some());
+        // A thread whose own turn ended is not running, even if the parent
+        // never asked for its state again.
+        if task.status == TaskStatus::Running
+            && !active
+            && let Some(ended) = thread.and_then(|thread| thread.last_turn.as_deref())
+        {
+            task.status = match ended {
+                "failed" => TaskStatus::Failed,
+                "interrupted" => TaskStatus::Stopped,
+                _ => TaskStatus::Completed,
+            };
+        }
+        task.stoppable = task.status == TaskStatus::Running && active;
+    }
+    // Generic labels stay distinguishable when several children share one.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for task in &tasks {
+        if task.native_agent.is_some() {
+            *counts.entry(task.label.clone()).or_default() += 1;
+        }
+    }
+    for task in &mut tasks {
+        if task.native_agent.is_some() && counts.get(&task.label).copied().unwrap_or_default() > 1 {
+            task.label = format!("{} ({})", task.label, short_id(&task.id));
+        }
+    }
+    // Native agents are never dropped by the ordinary task cap; shells keep
+    // their tail.
+    let ordinary = tasks
+        .iter()
+        .filter(|task| task.native_agent.is_none())
+        .count();
+    let mut skip = ordinary.saturating_sub(20);
     tasks
         .into_iter()
-        .skip(skip)
-        .map(|mut task| {
-            if task.kind.as_deref() == Some("shell") {
-                return task;
+        .filter(|task| {
+            if task.native_agent.is_some() {
+                return true;
             }
-            let thread = subagents.iter().find(|thread| thread.thread_id == task.id);
-            let active = thread.is_some_and(|thread| thread.active_turn.is_some());
-            // A thread whose own turn ended is not running, even if the
-            // parent never asked for its state again.
-            if task.status == TaskStatus::Running
-                && !active
-                && let Some(ended) = thread.and_then(|thread| thread.last_turn.as_deref())
-            {
-                task.status = match ended {
-                    "failed" => TaskStatus::Failed,
-                    "interrupted" => TaskStatus::Stopped,
-                    _ => TaskStatus::Completed,
-                };
+            if skip > 0 {
+                skip -= 1;
+                return false;
             }
-            task.stoppable = task.status == TaskStatus::Running && active;
-            task
+            true
         })
         .collect()
 }
 
-fn subagent(thread: &str, label: String) -> Task {
-    Task {
-        id: thread.to_owned(),
-        label: if label.is_empty() {
-            "Background task".into()
-        } else {
-            label
-        },
-        kind: Some("subagent".into()),
-        status: TaskStatus::Running,
-        detail: None,
-        stoppable: false,
-        stops_all: false,
+fn short_id(id: &str) -> String {
+    let suffix: String = id
+        .chars()
+        .rev()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if suffix.is_empty() {
+        id.to_owned()
+    } else {
+        suffix
     }
 }
 

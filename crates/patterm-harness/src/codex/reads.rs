@@ -1,8 +1,73 @@
 //! Paged thread reads, subagent items and background terminals.
 
 use super::*;
+use std::collections::HashSet;
+
+/// A native descendant thread discovered through `thread/list`.
+pub(super) struct DiscoveredThread {
+    pub id: String,
+    pub parent: String,
+    pub label: Option<String>,
+    pub status: Option<CodexStatus>,
+}
 
 impl CodexDriver {
+    /// Lists this session's spawned descendants from one bounded page.
+    /// Older builds may reject the relationship or source filters; then at
+    /// most one direct-children page is tried, and otherwise this returns no
+    /// discoveries rather than listing the whole machine. Larger histories
+    /// rely on live thread events and spawn rows.
+    pub(super) async fn discover_subagents(&self) -> Vec<DiscoveredThread> {
+        let root = self.thread_id();
+        if root.is_empty() {
+            return Vec::new();
+        }
+        let kinds = json!(["subAgent", "subAgentThreadSpawn"]);
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+        let ancestor = json!({
+            "ancestorThreadId": root,
+            "sourceKinds": kinds,
+            "limit": 100,
+        });
+        let response = match self.call("thread/list", ancestor).await {
+            Ok(response) => response,
+            Err(_) => {
+                let direct = json!({
+                    "parentThreadId": root,
+                    "sourceKinds": kinds,
+                    "limit": 100,
+                });
+                match self.call("thread/list", direct).await {
+                    Ok(response) => response,
+                    Err(_) => return Vec::new(),
+                }
+            }
+        };
+        collect_threads(&response["data"], &mut found, &mut seen);
+        if found.is_empty() {
+            return found;
+        }
+        let mut state = lock(&self.state);
+        let root = state.thread_id.clone();
+        for thread in &found {
+            state.threads.note_parent(&root, &thread.id, &thread.parent);
+        }
+        for thread in &found {
+            if let Some(status) = thread.status {
+                state.threads.observe_status(&thread.id, status);
+            }
+        }
+        found
+    }
+
+    /// Records a spawned thread edge found in seeded items or history.
+    pub(super) fn note_subagent(&self, parent: &str, child: &str) {
+        let mut state = lock(&self.state);
+        let root = state.thread_id.clone();
+        state.threads.note_parent(&root, child, parent);
+    }
+
     /// Items of the agent's thread or one of its subagents, newest page
     /// first, each page oldest first.
     pub async fn items(
@@ -118,6 +183,36 @@ impl CodexDriver {
             Ok(_) => false,
             Err(failure) => failure.message.contains("not materialized yet"),
         }
+    }
+}
+
+fn collect_threads(value: &Value, found: &mut Vec<DiscoveredThread>, seen: &mut HashSet<String>) {
+    for thread in value.as_array().into_iter().flatten() {
+        let Some(id) = thread["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(parent) = thread["parentThreadId"]
+            .as_str()
+            .filter(|parent| !parent.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let label = ["agentNickname", "agentRole"].iter().find_map(|key| {
+            thread[*key]
+                .as_str()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+        });
+        found.push(DiscoveredThread {
+            id: id.to_owned(),
+            parent: parent.to_owned(),
+            label,
+            status: threads::thread_status(&thread["status"]),
+        });
     }
 }
 

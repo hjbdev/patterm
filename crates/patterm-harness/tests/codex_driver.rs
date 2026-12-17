@@ -57,6 +57,9 @@ fn main() -> ExitCode {
             ("subagent_keeps_agent_working", || {
                 Box::pin(subagent_keeps_agent_working())
             }),
+            ("native_subagent_ownership", || {
+                Box::pin(native_subagent_ownership())
+            }),
             ("compaction_marks_memory_stale", || {
                 Box::pin(compaction_marks_memory_stale())
             }),
@@ -341,12 +344,9 @@ async fn snapshot_reads() {
             assert_eq!(snapshot.messages.len(), rows);
             if name == "shell" {
                 assert_eq!(projection.terminal("cmd"), Some("pid"));
-                assert!(
-                    snapshot
-                        .tasks
-                        .iter()
-                        .any(|task| task.id == "cmd" && task.stoppable)
-                );
+                let shell = snapshot.tasks.iter().find(|task| task.id == "cmd").unwrap();
+                assert!(shell.stoppable);
+                assert!(shell.native_agent.is_none());
             }
         }
         let count: usize = std::fs::read_to_string(&counter).unwrap().parse().unwrap();
@@ -627,6 +627,198 @@ async fn subagent_keeps_agent_working() {
     );
 }
 
+async fn native_subagent_ownership() {
+    use patterm_harness::codex::CodexProjection;
+    use patterm_harness::projection::TaskOutput;
+    use patterm_harness::projection::TaskStatus;
+
+    let scratch = Scratch::new("codex-native-agents");
+    let (driver, mut events) = start(&scratch).await;
+    let mut projection = CodexProjection::new(driver.thread_id(), None);
+    driver.prompt(prompt("native agents")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("event in time")
+            .expect("driver open");
+        let snapshot = driver.snapshot();
+        let root_done = notification(&event.event, "turn/completed")
+            .is_some_and(|params| params["threadId"] == "thread-1");
+        projection.apply(&event, &snapshot);
+        if root_done {
+            break;
+        }
+    }
+    let driver_snapshot = driver.snapshot();
+    let view = projection.snapshot(&driver_snapshot);
+    let task = |id: &str| view.tasks.iter().find(|task| task.id == id).unwrap();
+
+    let child_a = task("child_a");
+    let child_a_agent = child_a.native_agent.as_ref().unwrap();
+    assert_eq!(child_a.label, "scout");
+    assert_eq!(child_a_agent.parent_native_id, None);
+    assert_eq!(child_a_agent.tool_ids, ["spawn_a"]);
+    assert!(child_a_agent.readable);
+    assert_eq!(child_a.status, TaskStatus::Running);
+    assert!(child_a.stoppable);
+
+    let child_b = task("child_b");
+    let grand = task("grand");
+    let grand_agent = grand.native_agent.as_ref().unwrap();
+    assert_eq!(grand_agent.parent_native_id.as_deref(), Some("child_a"));
+    assert_eq!(grand_agent.tool_ids, ["spawn_g"]);
+    assert!(!grand_agent.readable);
+    assert_eq!(
+        child_b.native_agent.as_ref().unwrap().parent_native_id,
+        None
+    );
+    assert_eq!(child_b.native_agent.as_ref().unwrap().tool_ids, ["spawn_b"]);
+    assert!(child_b.native_agent.as_ref().unwrap().readable);
+    assert!(child_b.stoppable);
+    assert_ne!(child_b.label, grand.label);
+    for native in [child_a, child_b, grand, task("child_c"), task("child_d")] {
+        assert!(!native.label.contains("PROMPT"), "{}", native.label);
+    }
+
+    let child_c = task("child_c");
+    assert_eq!(child_c.label, "reviewer");
+    assert_eq!(
+        child_c.native_agent.as_ref().unwrap().tool_ids,
+        ["act_start"]
+    );
+    assert!(child_c.native_agent.as_ref().unwrap().readable);
+    assert_eq!(child_c.status, TaskStatus::Completed);
+
+    let child_d = task("child_d");
+    assert_eq!(child_d.label, "lonely");
+    assert!(child_d.native_agent.as_ref().unwrap().tool_ids.is_empty());
+    assert!(child_d.native_agent.as_ref().unwrap().readable);
+    assert_eq!(child_d.status, TaskStatus::Completed);
+    assert!(view.tasks.iter().all(|task| task.id != "spawn_fail"));
+
+    let parent_prompt = view
+        .messages
+        .iter()
+        .find(|message| message.id == "spawn_a")
+        .and_then(|message| message.tool.as_ref())
+        .and_then(|tool| tool.input.as_ref())
+        .and_then(|input| input["description"].as_str());
+    assert_eq!(parent_prompt, Some("PROMPT_A_SECRET"));
+    let nested_prompt = view
+        .messages
+        .iter()
+        .find(|message| message.id == "child_a:spawn_g")
+        .and_then(|message| message.tool.as_ref())
+        .and_then(|tool| tool.input.as_ref())
+        .and_then(|input| input["description"].as_str());
+    assert_eq!(nested_prompt, Some("GRAND_PROMPT"));
+
+    for top in view
+        .messages
+        .iter()
+        .filter(|message| message.parent_id.is_none())
+    {
+        assert!(
+            !["alpha", "beta", "gamma", "hidden_child"].contains(&top.text.as_str()),
+            "child text leaked to the parent: {top:?}"
+        );
+    }
+    assert!(view.messages.iter().any(|message| {
+        message.id == "answer"
+            && message.parent_id.is_none()
+            && message.text == "Parent final answer"
+    }));
+    let row = |id: &str| {
+        view.messages
+            .iter()
+            .find(|message| message.id == id)
+            .unwrap()
+    };
+    assert_eq!(
+        row("child_a:shared_id").parent_id.as_deref(),
+        Some("spawn_a")
+    );
+    assert_eq!(row("child_a:shared_id").text, "alpha");
+    assert_eq!(
+        row("child_b:shared_id").parent_id.as_deref(),
+        Some("spawn_b")
+    );
+    assert_eq!(row("child_b:shared_id").text, "beta");
+    assert_eq!(
+        row("grand:shared_id").parent_id.as_deref(),
+        Some("child_a:spawn_g")
+    );
+    assert_eq!(row("grand:shared_id").text, "gamma");
+    assert_eq!(row("child_c:msg_c").parent_id.as_deref(), Some("act_start"));
+    assert!(
+        view.messages
+            .iter()
+            .all(|message| !message.text.contains("hidden_child"))
+    );
+
+    let subagents = driver_snapshot.subagents;
+    let subagent = |id: &str| {
+        subagents
+            .iter()
+            .find(|thread| thread.thread_id == id)
+            .unwrap()
+    };
+    assert_eq!(subagent("child_a").parent_native_id, None);
+    assert_eq!(subagent("child_b").parent_native_id, None);
+    assert_eq!(
+        subagent("grand").parent_native_id.as_deref(),
+        Some("child_a")
+    );
+    assert!(subagents.iter().all(|thread| thread.thread_id != "foreign"));
+
+    let output = projection
+        .task_output(&driver, "child_a", None, None)
+        .await
+        .unwrap();
+    let TaskOutput::Messages { messages, .. } = output else {
+        panic!("child output is a message page");
+    };
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| (message.id.as_str(), message.text.as_str()))
+            .collect::<Vec<_>>(),
+        [("shared_id", "alpha")]
+    );
+    assert!(matches!(
+        projection.task_output(&driver, "grand", None, None).await,
+        Err(CodexError::NotSubagent)
+    ));
+    assert!(matches!(
+        projection
+            .task_output(&driver, "thread-other", None, None)
+            .await,
+        Err(CodexError::NotSubagent)
+    ));
+
+    assert!(matches!(
+        driver.interrupt_subagent("foreign").await,
+        Err(CodexError::NotSubagent)
+    ));
+    assert!(matches!(
+        driver.interrupt_subagent("grand").await,
+        Err(CodexError::SubagentIdle)
+    ));
+    driver.interrupt_subagent("child_a").await.unwrap();
+    next(&mut events, |event| {
+        notification(event, "turn/completed").is_some_and(|params| params["threadId"] == "child_a")
+    })
+    .await;
+    let stopped = driver.snapshot();
+    let view = projection.snapshot(&stopped);
+    let stopped_a = view.tasks.iter().find(|task| task.id == "child_a").unwrap();
+    let running_b = view.tasks.iter().find(|task| task.id == "child_b").unwrap();
+    assert_eq!(stopped_a.status, TaskStatus::Stopped);
+    assert_eq!(running_b.status, TaskStatus::Running);
+    assert!(running_b.stoppable);
+    driver.stop().await;
+}
+
 async fn compaction_marks_memory_stale() {
     let scratch = Scratch::new("codex-compact");
     let (driver, mut events) = start(&scratch).await;
@@ -785,7 +977,32 @@ mod fake {
                 }
                 reply(json!({"data": [{"itemId":"cmd", "processId":"pid"}]}));
             }
+            "thread/read" => {
+                let thread = params["threadId"].as_str().unwrap_or_default();
+                let parent = match thread {
+                    "child_a" | "child_b" | "child_c" => Some("thread-1"),
+                    "grand" => Some("child_a"),
+                    "thread-other" => Some("other-parent"),
+                    _ => None,
+                };
+                reply(json!({
+                    "thread": { "id": thread, "parentThreadId": parent }
+                }));
+            }
             "thread/items/list" => {
+                if params["threadId"] == "child_a" {
+                    reply(json!({
+                        "data": [{
+                            "item": {
+                                "type": "agentMessage",
+                                "id": "shared_id",
+                                "text": "alpha"
+                            }
+                        }],
+                        "nextCursor": null
+                    }));
+                    return;
+                }
                 let ids = state.lock().unwrap().client_ids.clone();
                 let data: Vec<Value> = ids
                     .iter()
@@ -862,7 +1079,8 @@ mod fake {
                     return;
                 }
                 reply(json!({}));
-                completed(out, "thread-1", &turn, "interrupted");
+                let target = params["threadId"].as_str().unwrap_or("thread-1");
+                completed(out, target, &turn, "interrupted");
             }
             "turn/start" => {
                 if params["clientUserMessageId"] == "client-1" {
@@ -926,6 +1144,292 @@ mod fake {
                 if text == "abandon" {
                     completed(out, thread, turn, "completed");
                 }
+            }
+            "native agents" => {
+                reply();
+                started(out, thread, turn);
+                let spawn_started = |id: &str, prompt: &str| {
+                    json!({
+                        "type": "collabAgentToolCall",
+                        "id": id,
+                        "tool": "spawnAgent",
+                        "status": "inProgress",
+                        "senderThreadId": thread,
+                        "receiverThreadIds": [],
+                        "prompt": prompt,
+                        "model": "gpt-test",
+                        "reasoningEffort": null,
+                        "agentsStates": {}
+                    })
+                };
+                let spawn_done = |id: &str, prompt: &str, receiver: &str| {
+                    json!({
+                        "type": "collabAgentToolCall",
+                        "id": id,
+                        "tool": "spawnAgent",
+                        "status": "completed",
+                        "senderThreadId": thread,
+                        "receiverThreadIds": [receiver],
+                        "prompt": prompt,
+                        "model": "gpt-test",
+                        "reasoningEffort": null,
+                        "agentsStates": {
+                            receiver: { "status": "running", "message": null }
+                        }
+                    })
+                };
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": spawn_started("spawn_a", "PROMPT_A_SECRET")
+                    }),
+                );
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": spawn_started("spawn_b", "PROMPT_B_SECRET")
+                    }),
+                );
+                // The grandchild is announced before its own parent arrives.
+                notify(
+                    out,
+                    "thread/started",
+                    json!({ "thread": { "id": "grand", "parentThreadId": "child_a" } }),
+                );
+                notify(
+                    out,
+                    "thread/started",
+                    json!({
+                        "thread": {
+                            "id": "child_a",
+                            "parentThreadId": thread,
+                            "agentNickname": "scout"
+                        }
+                    }),
+                );
+                notify(
+                    out,
+                    "thread/started",
+                    json!({ "thread": { "id": "child_b", "parentThreadId": thread } }),
+                );
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": "child_a",
+                        "turnId": "turn_child_a",
+                        "item": { "type": "agentMessage", "id": "shared_id", "text": "" }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/agentMessage/delta",
+                    json!({
+                        "threadId": "child_a",
+                        "turnId": "turn_child_a",
+                        "itemId": "shared_id",
+                        "delta": "alpha"
+                    }),
+                );
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": "child_b",
+                        "turnId": "turn_child_b",
+                        "item": { "type": "agentMessage", "id": "shared_id", "text": "beta" }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": "child_b",
+                        "turnId": "turn_child_b",
+                        "item": { "type": "agentMessage", "id": "shared_id", "text": "beta" }
+                    }),
+                );
+                let grand_spawn_start = json!({
+                    "type": "collabAgentToolCall",
+                    "id": "spawn_g",
+                    "tool": "spawnAgent",
+                    "status": "inProgress",
+                    "senderThreadId": "child_a",
+                    "receiverThreadIds": [],
+                    "prompt": "GRAND_PROMPT",
+                    "model": "gpt-test",
+                    "reasoningEffort": null,
+                    "agentsStates": {}
+                });
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": "child_a",
+                        "turnId": "turn_child_a",
+                        "item": grand_spawn_start
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": "child_a",
+                        "turnId": "turn_child_a",
+                        "item": {
+                            "type": "collabAgentToolCall",
+                            "id": "spawn_g",
+                            "tool": "spawnAgent",
+                            "status": "completed",
+                            "senderThreadId": "child_a",
+                            "receiverThreadIds": ["grand"],
+                            "prompt": "GRAND_PROMPT",
+                            "model": "gpt-test",
+                            "reasoningEffort": null,
+                            "agentsStates": {
+                                "grand": { "status": "completed", "message": "done" }
+                            }
+                        }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": "grand",
+                        "turnId": "turn_grand",
+                        "item": { "type": "agentMessage", "id": "shared_id", "text": "gamma" }
+                    }),
+                );
+                // B's spawn completes before A's, and neither is a guess.
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": spawn_done("spawn_b", "PROMPT_B_SECRET", "child_b")
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": spawn_done("spawn_a", "PROMPT_A_SECRET", "child_a")
+                    }),
+                );
+                let activity = |id: &str, kind: &str, path: &str| {
+                    json!({
+                        "type": "subAgentActivity",
+                        "id": id,
+                        "kind": kind,
+                        "agentThreadId": "child_c",
+                        "agentPath": path
+                    })
+                };
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": activity("act_start", "started", "/root/reviewer")
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": activity("act_done", "completed", "/root/reviewer")
+                    }),
+                );
+                notify(
+                    out,
+                    "item/started",
+                    json!({
+                        "threadId": "child_c",
+                        "turnId": "turn_child_c",
+                        "item": { "type": "agentMessage", "id": "msg_c", "text": "" }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/agentMessage/delta",
+                    json!({
+                        "threadId": "child_c",
+                        "turnId": "turn_child_c",
+                        "itemId": "msg_c",
+                        "delta": "delta"
+                    }),
+                );
+                // Activity without a started row has no spawn anchor, so its
+                // output stays out of the parent.
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": {
+                            "type": "subAgentActivity",
+                            "id": "act_only",
+                            "kind": "completed",
+                            "agentThreadId": "child_d",
+                            "agentPath": "/root/lonely"
+                        }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": "child_d",
+                        "turnId": "turn_child_d",
+                        "item": { "type": "agentMessage", "id": "msg_d", "text": "hidden_child" }
+                    }),
+                );
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": {
+                            "type": "collabAgentToolCall",
+                            "id": "spawn_fail",
+                            "tool": "spawnAgent",
+                            "status": "failed",
+                            "senderThreadId": thread,
+                            "receiverThreadIds": [],
+                            "prompt": "PROMPT_FAIL",
+                            "model": "gpt-test",
+                            "reasoningEffort": null,
+                            "agentsStates": {}
+                        }
+                    }),
+                );
+                started(out, "child_a", "turn_child_a");
+                started(out, "child_b", "turn_child_b");
+                notify(
+                    out,
+                    "item/completed",
+                    json!({
+                        "threadId": thread,
+                        "turnId": turn,
+                        "item": { "type": "agentMessage", "id": "answer", "text": "Parent final answer" }
+                    }),
+                );
+                completed(out, thread, turn, "completed");
             }
             "subagent" => {
                 reply();
