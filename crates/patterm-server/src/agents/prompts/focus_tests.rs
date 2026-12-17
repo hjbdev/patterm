@@ -133,7 +133,7 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                 }
                 "harness.list" if !held => Ok(json!({"sessions":[]})),
                 "harness.list"
-                    if *script.empty_list.lock().expect("empty list") =>
+                    if std::mem::take(&mut *script.empty_list.lock().expect("empty list")) =>
                 {
                     Ok(json!({"sessions":[]}))
                 }
@@ -1446,17 +1446,17 @@ async fn a_lost_start_acknowledgement_reconciles_against_the_host_list() {
 }
 
 #[tokio::test]
-async fn a_lost_start_not_yet_listed_stays_uncertain() {
+async fn a_lost_start_can_appear_after_the_first_list() {
     use patterm_protocol::harness_host::{CodexLaunch, Launch, Start};
     let (app, _data, script) = test_app().await;
     *script.malformed_start.lock().expect("malformed start") = true;
     *script.empty_list.lock().expect("empty list") = true;
-    let error = app
+    let info = app
         .harnesses
         .start_checked(
             &app.supervisor,
             Start {
-                session_id: "session_pending".to_owned(),
+                session_id: "session_assistant".to_owned(),
                 images: None,
                 launch: Launch::Codex(CodexLaunch {
                     executable: std::path::PathBuf::from("/bin/true"),
@@ -1478,6 +1478,7 @@ async fn a_lost_start_not_yet_listed_stays_uncertain() {
             },
         )
         .await
-        .expect_err("an absent list entry does not disprove a pending start");
-    assert!(matches!(error, crate::harness::StartFailure::Uncertain(_)));
+        .expect("a pending start appears on the next list");
+    assert_eq!(info.session_id, "session_assistant");
+    assert_eq!(count_op(&script, "start"), 1);
 }

@@ -520,6 +520,7 @@ pub struct ResumePicker {
 /// An accepted `/resume` activation in flight, independent of the picker dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResumeLaunch {
+    anchor: super::resume::FocusAnchor,
     token: u64,
     host: Option<String>,
     peer_id: Option<String>,
@@ -4020,6 +4021,7 @@ impl AppState {
             body["replace_process_id"] = Value::String(replace);
         }
         self.conversation.resume_launch = Some(ResumeLaunch {
+            anchor: self.resume_anchor(),
             token,
             host,
             peer_id,
@@ -4105,7 +4107,7 @@ impl AppState {
                 return;
             }
             self.conversation.resume = None;
-            self.resume_session_ready(session);
+            self.resume_session_ready(session, launch.anchor);
             return;
         }
         let Some(rest) = id.strip_prefix("resume_pick:") else { return };
@@ -6047,6 +6049,23 @@ mod upload_tests {
         );
         assert!(live.conversation.resume_launch.is_none());
         assert!(live.conversation.resume.is_none());
+
+        live.run_patterm_command("resume", "");
+        live.resume_pick("conv_background");
+        let token = live.conversation.resume_launch.as_ref().unwrap().token;
+        let original = live.active_session().unwrap().clone();
+        let mut other = original.clone();
+        other.id = "other_session".into();
+        other.process_id = "other_process".into();
+        live.sessions.push(other);
+        live.select_session("other_session");
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{token}"),
+            true,
+            Some(serde_json::json!({ "session_id": original.id })),
+            None,
+        );
+        assert_eq!(live.selected_session_id.as_deref(), Some("other_session"));
 
         // A stopped agent offers only /restart and /resume, and sends nothing else.
         let session = app.selected_session_id.clone().unwrap();

@@ -304,20 +304,28 @@ impl Harnesses {
         harness: Harness,
         original: HostError,
     ) -> Result<SessionInfo, StartFailure> {
-        match self.listed_session(supervisor, generation, session_id, harness).await {
-            Ok(Some(info)) => {
-                lock(&self.routes).insert(info.session_id.clone(), generation.to_owned());
-                Ok(info)
+        // A start runs on a detached task. A list can overtake it even after
+        // reconnecting. Repeat only the read, never the launch.
+        let listed = tokio::time::timeout(START_TIMEOUT, async {
+            let mut delay = Duration::from_millis(500);
+            while !self.stopping() {
+                match self.listed_session(supervisor, generation, session_id, harness).await {
+                    Ok(Some(info)) => return Some(info),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, session_id, "could not check a pending harness start");
+                    }
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(10));
             }
-            // The host starts a session on its own task, so a synchronous
-            // `harness.list` can run before that start inserts it. Absence is
-            // not proof of failure: keep the reservation rather than retry.
-            Ok(None) => Err(StartFailure::Uncertain(original)),
-            Err(error) => {
-                tracing::warn!(%error, session_id, "an ambiguous harness start could not be reconciled");
-                Err(StartFailure::Uncertain(original))
-            }
-        }
+            None
+        }).await;
+        let Ok(Some(info)) = listed else {
+            return Err(StartFailure::Uncertain(original));
+        };
+        lock(&self.routes).insert(info.session_id.clone(), generation.to_owned());
+        Ok(info)
     }
 
     async fn listed_session(

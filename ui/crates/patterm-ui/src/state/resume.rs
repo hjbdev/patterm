@@ -131,7 +131,7 @@ struct PaletteResume {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FocusAnchor {
+pub(super) struct FocusAnchor {
     project: Option<String>,
     session: Option<String>,
     tab: Tab,
@@ -451,7 +451,7 @@ impl AppState {
                 .any(|project| project == &source.project)
     }
 
-    fn resume_anchor(&self) -> FocusAnchor {
+    pub(super) fn resume_anchor(&self) -> FocusAnchor {
         FocusAnchor {
             project: self.selected_project_id.clone(),
             session: self.selected_session_id.clone(),
@@ -463,8 +463,17 @@ impl AppState {
     }
 
     fn resume_anchor_current(&self, anchor: &FocusAnchor) -> bool {
+        // A session the workbench itself removed (for example the empty tab a
+        // `/resume` replaced) is not the user moving on; selection_epoch still
+        // catches an explicit selection change.
+        let session_ok = anchor.session == self.selected_session_id
+            || anchor.session.is_none()
+            || anchor
+                .session
+                .as_deref()
+                .is_some_and(|id| !self.sessions.iter().any(|session| session.id == id));
         anchor.project == self.selected_project_id
-            && anchor.session == self.selected_session_id
+            && session_ok
             && anchor.tab == self.tab
             && anchor.project_page == self.context.page
             && anchor.history_open == self.context.history_open
@@ -1375,7 +1384,7 @@ impl AppState {
 
     /// A `/resume` launch was accepted by the owner: navigate to its returned
     /// session after the workbench carries it, unless the user has moved on.
-    pub fn resume_session_ready(&mut self, session_id: String) {
+    pub(super) fn resume_session_ready(&mut self, session_id: String, anchor: FocusAnchor) {
         if session_id.trim().is_empty() {
             return;
         }
@@ -1402,7 +1411,7 @@ impl AppState {
                 visible_project: selected,
                 source,
                 conversation_id: session_id,
-                anchor: self.resume_anchor(),
+                anchor,
             },
             origin: ResumeOrigin::Session,
         });
@@ -2016,6 +2025,29 @@ mod tests {
         assert_eq!(app.selected_session_id.as_deref(), Some("desk:session_new"));
         assert_eq!(app.tab, Tab::Conversation);
         assert!(app.resume.activations.is_empty());
+
+        // A workbench update can automatically select the first session while
+        // the user is still in History. Exercise both reply orders.
+        for reply_first in [true, false] {
+            app.tab = Tab::ProjectPages;
+            app.context.page = ProjectPageKind::History;
+            app.selected_session_id = None;
+            let sessions = std::mem::take(&mut app.sessions);
+            app.resume_from_history("conv_local");
+            let id = app.resume.in_flight[0].request_id.clone();
+            let reply = json!({"session_id":"session_running"});
+            if reply_first {
+                app.resume_on_reply(&id, true, Some(reply.clone()), None);
+            }
+            app.sessions = sessions;
+            app.switch_session(Some("session_running".into()));
+            app.resume_after_sync();
+            if !reply_first {
+                app.resume_on_reply(&id, true, Some(reply), None);
+            }
+            assert_eq!(app.tab, Tab::Conversation);
+            assert!(app.resume.activations.is_empty());
+        }
     }
 
     #[test]
