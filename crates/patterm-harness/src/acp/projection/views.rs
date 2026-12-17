@@ -11,8 +11,8 @@ use crate::acp::{
 };
 use crate::elicitation::{self, Elicitation};
 use crate::projection::{
-    ControlOption, ControlSelector, Controls, DeliveryStatus, FormRequest, NativeCommand,
-    NoticeLevel, Permission, Task, TaskStatus, Usage, iso,
+    ControlOption, ControlSelector, Controls, DeliveryStatus, FormRequest, NativeAgent,
+    NativeCommand, NoticeLevel, Permission, Task, TaskStatus, Usage, iso,
 };
 
 pub(super) fn status(status: &AcpStatus) -> (DeliveryStatus, Option<String>) {
@@ -192,6 +192,7 @@ pub(super) fn tasks(tasks: &[AcpTask]) -> Vec<Task> {
                 };
                 let status = task_status(*status);
                 Task {
+                    native_agent: None,
                     id: format!("tool:{id}"),
                     label: label.clone(),
                     kind: Some("local_bash".into()),
@@ -210,13 +211,15 @@ fn agent_task(agent: &AgentTask) -> Task {
     let plural = |count: usize, one: &str, many: &str| {
         format!("{count} {}", if count == 1 { one } else { many })
     };
-    let (id, label, kind, status, detail) = match agent {
+    let (id, label, kind, status, detail, native_agent) = match agent {
         AgentTask::Subagent {
             id,
             label,
             kind,
             status,
             detail,
+            tool_ids,
+            readable,
         } => (
             id,
             label,
@@ -225,6 +228,12 @@ fn agent_task(agent: &AgentTask) -> Task {
             detail.as_ref().map(|detail| match detail {
                 SubagentDetail::Reply(text) | SubagentDetail::Error(text) => text.clone(),
                 SubagentDetail::Tool { name, input } => activity::label(name, input),
+            }),
+            Some(NativeAgent {
+                // Only children spawned by the managed root are tracked today.
+                parent_native_id: None,
+                tool_ids: tool_ids.clone(),
+                readable: *readable,
             }),
         ),
         AgentTask::Workflow {
@@ -245,7 +254,7 @@ fn agent_task(agent: &AgentTask) -> Task {
             } else {
                 phase.clone()
             };
-            (id, label, "workflow".to_owned(), *status, detail)
+            (id, label, "workflow".to_owned(), *status, detail, None)
         }
         AgentTask::Swarm {
             id,
@@ -261,10 +270,11 @@ fn agent_task(agent: &AgentTask) -> Task {
             } else {
                 format!("{} · {messages}", plural(*workers, "worker", "workers"))
             };
-            (id, label, "swarm".to_owned(), *status, Some(detail))
+            (id, label, "swarm".to_owned(), *status, Some(detail), None)
         }
     };
     Task {
+        native_agent,
         id: id.clone(),
         label: label.clone(),
         kind: (!kind.is_empty()).then_some(kind),

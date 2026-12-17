@@ -13,8 +13,11 @@ use serde_json::{Value, json};
 
 use super::protocol::{Elicitation, Frame, Message, permission_request};
 use super::receipt::{Receipt, inbox_text, parse_timestamp};
-use super::subagents::{TaskStatus, WorkflowAgent, WorkflowLog};
-use super::{configured_mcp_server, option_values, raw_output_text};
+use super::subagents::{TaskStatus, Tracker, WorkflowAgent, WorkflowLog};
+use super::{
+    AcpControls, AcpStatus, AcpTask, AcpUsage, McpPolicy, configured_mcp_server, option_values,
+    raw_output_text,
+};
 
 fn frames() -> Vec<Frame> {
     include_str!("../../tests/fixtures/acp_frames.jsonl")
@@ -312,6 +315,152 @@ fn workflow_logs_give_phases_agents_and_status() {
     assert_eq!(output.title.as_deref(), Some("Ship the fix"));
     assert_eq!(output.status, TaskStatus::Completed);
     assert_eq!(output.agents.len(), 1);
+}
+
+#[test]
+fn native_agent_tasks_carry_lineage_and_readability() {
+    use super::AcpSnapshot;
+    use super::projection::AcpProjection;
+    use patterm_protocol::conversation::NativeAgent;
+
+    let brain = Brain::new();
+    let mut tracker = Tracker::new(path(&brain), "sess-0001");
+    let input = json!({
+        "Role": "Scout",
+        "TypeName": "research",
+        "Prompt": "Inspect",
+    });
+    tracker.observe_tool_call(
+        "tc-1",
+        "invoke_subagent",
+        input.as_object().unwrap(),
+        "",
+        Some(&json!({ "conversationId": "child-0001" })),
+    );
+
+    let mut tasks: Vec<AcpTask> = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    tasks.push(AcpTask::Command {
+        id: "tc-2".into(),
+        label: "sleep 1".into(),
+        status: TaskStatus::Running,
+        stoppable: true,
+        stop_scope: None,
+    });
+    let mut driver = AcpSnapshot {
+        revision: 0,
+        session_id: Some("sess-0001".into()),
+        status: AcpStatus::Idle,
+        last_turn_boundary_at: None,
+        controls: AcpControls {
+            model: None,
+            config_options: Vec::new(),
+            mcp_policy: McpPolicy::Allow,
+            commands: Vec::new(),
+            title: None,
+        },
+        pending: Vec::new(),
+        tasks,
+        usage: AcpUsage::default(),
+    };
+    let mut projection = AcpProjection::new(None, Vec::new());
+    let first = projection.snapshot(&driver);
+    let child = first
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(child.label, "Scout");
+    assert_eq!(child.kind.as_deref(), Some("research"));
+    assert_eq!(
+        child.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["tool:tc-1".into()],
+            readable: false,
+        })
+    );
+    let command = first
+        .tasks
+        .iter()
+        .find(|task| task.id == "tool:tc-2")
+        .unwrap();
+    assert_eq!(command.native_agent, None);
+
+    let child_logs = brain.0.join("child-0001/.system_generated/logs");
+    std::fs::create_dir_all(&child_logs).unwrap();
+    std::fs::write(
+        child_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "content": "done",
+                "status": "DONE",
+            })
+        ),
+    )
+    .unwrap();
+    tracker.sync(false);
+    driver.tasks = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    let second = projection.snapshot(&driver);
+    let child = second
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(
+        child.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["tool:tc-1".into()],
+            readable: true,
+        })
+    );
+
+    // A child learned only from the parent transcript has no verified spawn row,
+    // and a missing Role falls back to a generic label rather than the prompt.
+    brain.append(&json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "tool_calls": [{
+            "name": "invoke_subagent",
+            "args": { "Prompt": "Draft a private plan", "TypeName": "self" },
+        }],
+    }));
+    brain.append(&json!({
+        "step_index": 2,
+        "type": "GENERIC",
+        "source": "MODEL",
+        "content": "{\"conversationId\":\"child-0002\"}",
+    }));
+    tracker.sync(false);
+    driver.tasks = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    let third = projection.snapshot(&driver);
+    let unlinked = third
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0002")
+        .unwrap();
+    assert_eq!(
+        unlinked.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: Vec::new(),
+            readable: false,
+        })
+    );
+    assert_eq!(unlinked.label, "Subagent");
+    assert!(!unlinked.label.contains("private"));
+    assert_eq!(unlinked.kind.as_deref(), Some("self"));
+    let child = third
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(child.native_agent.as_ref().unwrap().tool_ids, ["tool:tc-1"]);
 }
 
 #[test]

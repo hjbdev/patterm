@@ -109,6 +109,8 @@ pub(super) struct Native<'a> {
     /// Pending request -> the session that asked.
     pub requests: Vec<(String, String)>,
     pub forms: HashSet<String>,
+    /// Verified child sessions found by listing, not only tool rows.
+    pub children: &'a [String],
 }
 
 enum Outcome {
@@ -358,6 +360,7 @@ impl Activity {
         };
         let live = &native.active["data"];
         self.children = subagent_children(native.rows, native.session)
+            .chain(native.children.iter().map(String::as_str))
             .chain(self.children.iter().map(String::as_str))
             .filter(|child| live[*child]["type"] == "running")
             .map(str::to_owned)
