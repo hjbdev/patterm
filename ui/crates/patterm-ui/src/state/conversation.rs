@@ -496,6 +496,8 @@ pub struct ResumePicker {
     /// The agent had stopped, so its own conversation is offered too.
     pub current_ended: bool,
     pub results: Vec<ResumeEntry>,
+    // The server counts rows before Rune removes live sessions and duplicates.
+    next_offset: usize,
     pub has_more: bool,
     pub loading: bool,
     pub busy: bool,
@@ -3854,7 +3856,7 @@ impl AppState {
         picker.seq = seq;
         picker.loading = true;
         picker.error = None;
-        let offset = picker.results.len();
+        let offset = picker.next_offset;
         net.send(NetCommand::HttpGet {
             id: format!("resume_pick:{seq}:{offset}"),
             path: HistoryRead::list(RESUME_PAGE, offset)
@@ -4007,6 +4009,7 @@ impl AppState {
             return;
         };
         let selected = self.selected_project_id.clone();
+        let received = list.len();
         let page: Vec<ResumeEntry> = list
             .into_iter()
             .filter(|entry| {
@@ -4023,11 +4026,13 @@ impl AppState {
                 picker.has_more = false;
             }
             "0" => {
-                picker.has_more = page.len() == RESUME_PAGE;
+                picker.next_offset = received;
+                picker.has_more = received == RESUME_PAGE;
                 picker.results = page;
             }
             _ => {
-                picker.has_more = page.len() == RESUME_PAGE;
+                picker.next_offset += received;
+                picker.has_more = received == RESUME_PAGE;
                 let known: HashSet<String> =
                     picker.results.iter().map(|entry| entry.id.clone()).collect();
                 picker
@@ -5486,6 +5491,34 @@ mod upload_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn resume_pagination_counts_filtered_rows() {
+        let mut app = AppState::demo();
+        app.run_patterm_command("resume", "");
+        let picker = app.conversation.resume.as_ref().unwrap();
+        let seq = picker.seq;
+        let mut rows: Vec<_> = (0..RESUME_PAGE)
+            .map(|i| {
+                serde_json::json!({
+                    "id":format!("row_{i}"), "provider":picker.provider,
+                    "providerConversationId":format!("native_{i}")
+                })
+            })
+            .collect();
+        app.conn = ConnState::Live;
+        rows[0]["sessionId"] = app.active_session().unwrap().id.clone().into();
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:0"),
+            true,
+            Some(serde_json::json!({"conversations":rows})),
+            None,
+        );
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert_eq!(picker.results.len(), RESUME_PAGE - 1);
+        assert!(picker.has_more);
+        assert_eq!(picker.next_offset, RESUME_PAGE);
     }
 
     #[test]

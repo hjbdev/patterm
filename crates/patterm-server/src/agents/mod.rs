@@ -176,7 +176,7 @@ impl Agents {
     /// Follows the sessions the hosts still hold after a restart, keeps
     /// hibernated agents hibernated, and ends the agents whose sessions are
     /// gone.
-    pub async fn reconcile(&self, app: &App, held: Vec<SessionInfo>) -> AppResult<()> {
+    pub async fn reconcile(&self, app: &App, held: crate::harness::Reconnected) -> AppResult<()> {
         #[derive(sqlx::FromRow)]
         struct Row {
             session_id: String,
@@ -194,23 +194,77 @@ impl Agents {
         )
         .fetch_all(app.db.read())
         .await?;
+        let pending = held.pending;
         let held: HashMap<String, SessionInfo> = held
+            .sessions
             .into_iter()
             .map(|info| (info.session_id.clone(), info))
             .collect();
         for row in live {
             match held.get(&row.session_id) {
-                Some(info) if !info.ended => {
-                    launch::record_reattached_instructions(&app.db, info).await?;
-                    // A hibernate whose stop never finished: it runs.
-                    if row.hibernated != 0 {
-                        hibernation::clear_hibernated(&app.db, &row.session_id).await?;
-                    }
-                    if let Err(error) = self.track(app, &row.session_id).await {
-                        tracing::warn!(%error, session = %row.session_id, "a live agent could not be followed");
-                    }
+                Some(info) => {
+                    self.adopt_reconnected(app, info, row.hibernated != 0)
+                        .await?
                 }
-                Some(info) => self.session_changed(app, info.clone()).await?,
+                None if pending.contains_key(&row.session_id) => {
+                    // A detached start can survive the controller. Leave its row
+                    // reserved without making other agents wait for CLI startup.
+                    let generation = pending[&row.session_id].clone();
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let Some(harness) =
+                            patterm_protocol::harnesses::HarnessId::parse(&row.harness)
+                        else {
+                            tracing::warn!(session = %row.session_id, "unknown harness for pending start");
+                            return;
+                        };
+                        use crate::harness::StartResolution;
+                        let outcome = app
+                            .harnesses
+                            .watch_start(&app.supervisor, &generation, &row.session_id, harness)
+                            .await;
+                        let result = match outcome {
+                            StartResolution::Stopped => return,
+                            StartResolution::Missing if row.hibernated != 0 => {
+                                app.agents.restore_hibernated(
+                                    &row.session_id,
+                                    &row.process_id,
+                                    &row.harness,
+                                );
+                                return;
+                            }
+                            StartResolution::Missing => {
+                                app.agents
+                                    .exited(
+                                        &app,
+                                        &row.session_id,
+                                        &row.process_id,
+                                        "failed",
+                                        Some("The host did not start the agent"),
+                                    )
+                                    .await
+                            }
+                            StartResolution::Found(info) => {
+                                async {
+                                    if launch::ended_meanwhile(&app.db, &row.session_id).await? {
+                                        return app
+                                            .harnesses
+                                            .stop(&row.session_id)
+                                            .await
+                                            .map_err(host_error);
+                                    }
+                                    app.agents
+                                        .adopt_reconnected(&app, &info, row.hibernated != 0)
+                                        .await
+                                }
+                                .await
+                            }
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(%error, session = %row.session_id, "could not settle a pending start after restart");
+                        }
+                    });
+                }
                 None if row.hibernated != 0 => {
                     self.restore_hibernated(&row.session_id, &row.process_id, &row.harness);
                 }
@@ -221,6 +275,25 @@ impl Agents {
                         .await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn adopt_reconnected(
+        &self,
+        app: &App,
+        info: &SessionInfo,
+        hibernated: bool,
+    ) -> AppResult<()> {
+        if info.ended || info.failure.is_some() {
+            return self.session_changed(app, info.clone()).await;
+        }
+        launch::record_reattached_instructions(&app.db, info).await?;
+        if hibernated {
+            hibernation::clear_hibernated(&app.db, &info.session_id).await?;
+        }
+        if let Err(error) = self.track(app, &info.session_id).await {
+            tracing::warn!(%error, session = %info.session_id, "a live agent could not be followed");
         }
         Ok(())
     }

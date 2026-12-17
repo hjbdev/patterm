@@ -192,13 +192,20 @@ impl std::fmt::Debug for Harnesses {
     }
 }
 
+/// Starts still owned by a host have no SessionInfo until the CLI is ready.
+#[derive(Default)]
+pub struct Reconnected {
+    pub sessions: Vec<SessionInfo>,
+    pub pending: HashMap<String, String>,
+}
+
 impl Harnesses {
     /// Boot: connects to every harness generation still running, drains the
     /// older ones, and returns the sessions they hold. Starts nothing.
-    pub async fn reconnect(&self, supervisor: &Supervisor) -> Result<Vec<SessionInfo>, HostError> {
+    pub async fn reconnect(&self, supervisor: &Supervisor) -> Result<Reconnected, HostError> {
         let current = supervisor.current(Role::Harness).await?;
         let mut state = self.state.lock().await;
-        let mut sessions = Vec::new();
+        let mut held = Reconnected::default();
         for generation in supervisor.registered(Role::Harness).await? {
             if !supervisor.is_active(&generation).await? {
                 if generation != current {
@@ -209,12 +216,16 @@ impl Harnesses {
             let older = generation != current;
             let connection = self.connect(supervisor, &generation, older).await?;
             let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
-            let empty = listed.sessions.is_empty();
+            let pending = listed.pending.unwrap_or_default();
+            let empty = listed.sessions.is_empty() && pending.is_empty();
+            for id in pending {
+                held.pending.insert(id, generation.id.clone());
+            }
             {
                 let mut routes = lock(&self.routes);
                 for session in listed.sessions {
                     routes.insert(session.session_id.clone(), generation.id.clone());
-                    sessions.push(session);
+                    held.sessions.push(session);
                 }
             }
             // Listed first: a drained host with no sessions exits once it
@@ -237,8 +248,11 @@ impl Harnesses {
                 },
             );
         }
-        tracing::info!(sessions = sessions.len(), "connected to the harness hosts");
-        Ok(sessions)
+        tracing::info!(
+            sessions = held.sessions.len(),
+            "connected to the harness hosts"
+        );
+        Ok(held)
     }
 
     /// The frames every connected host sends. Taken once, by the consumer

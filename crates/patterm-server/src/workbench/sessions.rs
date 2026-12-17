@@ -22,7 +22,10 @@ macro_rules! select_sessions {
         concat!(
             "select sessions.id, sessions.process_id, sessions.worktree_id, sessions.harness,
                 sessions.session_role, sessions.bot_id, owner.bot_id as owner_bot_id,
-                sessions.resume_status, sessions.last_title, sessions.display_name, sessions.title,
+                sessions.resume_status,
+                case when sessions.exited_at is null and processes.status = 'running'
+                     then sessions.resume_id end as resume_id,
+                sessions.last_title, sessions.display_name, sessions.title,
                 sessions.model, sessions.reasoning, sessions.started_at, sessions.exited_at,
                 processes.id as joined_process_id, processes.parent_process_id,
                 processes.status as process_status, processes.activity, processes.background_tasks,
@@ -55,6 +58,7 @@ struct Row {
     bot_id: Option<String>,
     owner_bot_id: Option<String>,
     resume_status: String,
+    resume_id: Option<String>,
     last_title: Option<String>,
     display_name: Option<String>,
     title: Option<String>,
@@ -215,6 +219,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>, app: &App) -> Vec<
                 bot_id: row.bot_id,
                 owner_bot_id: row.owner_bot_id,
                 resume_status: row.resume_status,
+                resume_id: row.resume_id,
                 activity: row.activity.unwrap_or_else(|| "idle".to_owned()),
                 background_tasks: row.background_tasks.unwrap_or(0),
                 native_agents: app.agents.native_agents_for_session(&row.id),

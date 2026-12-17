@@ -594,11 +594,35 @@ impl AppState {
             .join("|")
     }
 
-    pub(super) fn history_entry_live(&self, entry: &HistoryEntry) -> bool {
-        entry.session_id.as_deref().is_some_and(|session_id| {
+    fn history_entry_live(&self, entry: &HistoryEntry, project: Option<&str>) -> bool {
+        if entry.session_id.as_deref().is_some_and(|id| {
             self.sessions.iter().any(|session| {
-                session.id == session_id && !super::conversation::session_ended(&session.status)
+                session.id == id && !super::conversation::session_ended(&session.status)
             })
+        }) {
+            return true;
+        }
+        // The imported row can still point to the previous Patterm session.
+        // Match the native conversation only on the owning host and harness.
+        let Some(native) = entry.provider_conversation_id.as_deref() else {
+            return false;
+        };
+        let host = entry
+            .host
+            .as_deref()
+            .or_else(|| project.and_then(history_host_of));
+        self.held_workbench.as_ref().is_some_and(|held| {
+            held.snapshot
+                .projects
+                .iter()
+                .flat_map(|p| &p.project_sessions)
+                .any(|s| {
+                    s.host.as_deref() == host
+                        && s.harness.as_deref() == Some(entry.provider.as_str())
+                        && s.resume_id.as_deref() == Some(native)
+                        && s.exited_at.is_none()
+                        && s.process_status.as_deref() == Some("running")
+                })
         })
     }
 
@@ -615,7 +639,8 @@ impl AppState {
         history_provider_matches(entry, provider_filter)
             && resumable_entry_base(entry)
             && history_project_allowed(entry, selected_project, source_project)
-            && (self.conn == ConnState::Demo || !self.history_entry_live(entry))
+            && (self.conn == ConnState::Demo
+                || !self.history_entry_live(entry, source_project.or(selected_project)))
     }
 
     /// Shared check for the History page's Resume action. Reads live state each

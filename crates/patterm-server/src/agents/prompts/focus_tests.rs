@@ -1617,6 +1617,40 @@ async fn a_lost_refusal_on_a_live_host_is_retired_without_waiting_for_host_death
 }
 
 #[tokio::test]
+async fn restart_keeps_a_pending_resume_reserved_and_adopts_it_once() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    let plan = lost_launch_plan("conversation_boot");
+    let (launched, _) = crate::agents::launch::launch(&app, plan.clone())
+        .await
+        .expect("start");
+    // Simulate the controller coming back before the detached host task
+    // returns. The reservation still contains the original conversation ID.
+    sqlx::query("update sessions set resume_id = 'conversation_boot' where id = ?")
+        .bind(&launched.session_id)
+        .execute(app.db.write())
+        .await
+        .unwrap();
+    *script.hide_started.lock().unwrap() = true;
+    let mut held = crate::harness::Reconnected::default();
+    held.pending
+        .insert(launched.session_id.clone(), "fake".into());
+    app.agents.reconcile(&app, held).await.unwrap();
+    let error = crate::agents::launch::launch(&app, plan)
+        .await
+        .expect_err("still reserved");
+    assert!(error.to_string().contains("already attached"), "{error}");
+    *script.hide_started.lock().unwrap() = false;
+    wait_for_launch_rows(|| {
+        let agents = &app.agents;
+        let process = &launched.process_id;
+        async move { agents.session_of(process).is_some() }
+    })
+    .await;
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+#[tokio::test]
 async fn a_late_host_start_is_adopted_without_a_second_launch() {
     let (app, _data, script) = test_app().await;
     seed_wake(&app).await.expect("seed");

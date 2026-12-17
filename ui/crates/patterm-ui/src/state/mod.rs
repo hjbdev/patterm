@@ -2452,6 +2452,8 @@ mod tests {
         remote["host"] = "desk".into();
         remote["id"] = "desk:b".into();
         remote["processId"] = "desk:proc_b".into();
+        remote["harness"] = "codex".into();
+        remote["resumeId"] = "native-thread".into();
         remote["nativeAgents"] = serde_json::json!([{
             "id":"thread_child", "status":"running", "label":"Scout",
             "nativeAgent":{"readable":true,"toolIds":["spawn_1"]}
@@ -2472,6 +2474,17 @@ mod tests {
         app.select_session("desk:b");
         assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
         assert_eq!(app.history_projects(), ["p", "desk:q"]);
+        let mut imported = history_source::HistoryEntry {
+            id: "desk:imported".into(),
+            project_id: Some("desk:q".into()),
+            provider: "codex".into(),
+            provider_conversation_id: Some("native-thread".into()),
+            ..Default::default()
+        };
+        assert!(!app.history_entry_resumable(&imported));
+        imported.project_id = Some("p".into());
+        imported.id = "local".into();
+        assert!(app.history_entry_resumable(&imported));
         let children = &app.active_session().unwrap().native_agents;
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].id, "thread_child");
