@@ -134,7 +134,9 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                         "protocol_version":1,"role":"harness","host_id":"fake","incarnation":"a","pid":1
                     }))
                 }
-                "harness.list" if !held => Ok(json!({"sessions":[]})),
+                "harness.list" if !held && script.started.lock().unwrap().is_none() => {
+                    Ok(json!({"sessions":[]}))
+                }
                 "harness.list"
                     if std::mem::take(&mut *script.empty_list.lock().expect("empty list")) =>
                 {
@@ -1614,6 +1616,79 @@ async fn a_lost_refusal_on_a_live_host_is_retired_without_waiting_for_host_death
         .stop("session_assistant")
         .await
         .expect("the host still serves other sessions");
+}
+
+#[tokio::test]
+async fn pending_bot_keeps_its_output_watch_until_it_can_receive_the_callback() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.unwrap();
+    app.agents.forget("session_assistant");
+    sqlx::query("update sessions set runtime_state = '{}' where id = 'session_assistant'")
+        .execute(app.db.write())
+        .await
+        .unwrap();
+    inbox::set_focus(&app.db, "assistant", false).await.unwrap();
+    let (_, instructions) = app
+        .bots
+        .context(&app.db, "assistant", "codex")
+        .await
+        .unwrap();
+    *script.started.lock().unwrap() = Some(SessionInfo {
+        session_id: "session_assistant".into(),
+        harness: Harness::Codex,
+        native_id: "thread".into(),
+        epoch: "epoch".into(),
+        status: DeliveryStatus::Idle,
+        ended: false,
+        failure: None,
+        saved: None,
+        codex_instructions: instructions,
+    });
+    *script.hide_started.lock().unwrap() = true;
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(PromptReply::Accepted);
+    let mut held = crate::harness::Reconnected::default();
+    held.pending
+        .insert("session_assistant".into(), "fake".into());
+    app.agents.reconcile(&app, held).await.unwrap();
+    sqlx::query("insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at)
+        values ('process_watched', 'project_a', 'command', 'build', 'running', 'idle', '2026-12-01', '2026-12-01')")
+        .execute(app.db.write()).await.unwrap();
+    let watch = app
+        .timers
+        .set_output(
+            &app,
+            crate::timers::OutputWait {
+                process_id: "process_watched".into(),
+                pattern: "done".into(),
+                owner_process_id: "process_assistant".into(),
+                body: "output callback".into(),
+                max_wait_seconds: Some(0.0001),
+                label: None,
+            },
+        )
+        .await
+        .unwrap();
+    app.bots.hold_at_start(&app).await.unwrap();
+    app.timers.activate();
+    app.bots.ready(&app);
+    let pending = app.bots.ensure(&app, "assistant", false).await;
+    assert!(pending.is_err());
+    app.timers.fire_due_now(&app).await.unwrap();
+    assert!(app.timers.list().iter().any(|t| t.id == watch.id));
+    assert_eq!(count_op(&script, "prompt"), 0);
+
+    *script.hide_started.lock().unwrap() = false;
+    wait_for_launch_rows(|| async {
+        app.timers.fire_due_now(&app).await.unwrap();
+        app.timers.list().iter().all(|t| t.id != watch.id)
+    })
+    .await;
+    assert_eq!(count_op(&script, "prompt"), 1);
+    assert_eq!(count_op(&script, "start"), 0);
 }
 
 #[tokio::test]

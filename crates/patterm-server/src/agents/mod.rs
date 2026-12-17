@@ -182,10 +182,11 @@ impl Agents {
             session_id: String,
             process_id: String,
             harness: String,
+            bot_id: Option<String>,
             hibernated: i64,
         }
         let live: Vec<Row> = sqlx::query_as::<_, Row>(
-            "select sessions.id as session_id, sessions.process_id, sessions.harness,
+            "select sessions.id as session_id, sessions.process_id, sessions.harness, sessions.bot_id,
                json_extract(sessions.runtime_state, '$.hibernatedAt') is not null as hibernated
              from sessions
              join processes on processes.id = sessions.process_id
@@ -231,7 +232,7 @@ impl Agents {
                                     &row.process_id,
                                     &row.harness,
                                 );
-                                return;
+                                Ok(())
                             }
                             StartResolution::Missing => {
                                 app.agents
@@ -262,6 +263,8 @@ impl Agents {
                         };
                         if let Err(error) = result {
                             tracing::warn!(%error, session = %row.session_id, "could not settle a pending start after restart");
+                        } else if let Some(bot_id) = row.bot_id {
+                            app.bots.start_settled(&app, &bot_id).await;
                         }
                     });
                 }
