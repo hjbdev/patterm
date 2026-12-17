@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A prompt sent to Claude Code in Rune no longer appears twice while the harness confirms it.
 - Losing a local harness connection no longer restarts Patterm or disconnects paired hosts. The server refreshes the affected conversations without resending commands.
 - A large conversation snapshot can arrive alongside status updates without disconnecting the harness.
 - Rune stays interactive while reconnecting. You can switch threads, read saved previews and edit drafts. Send your draft when the connection returns.
