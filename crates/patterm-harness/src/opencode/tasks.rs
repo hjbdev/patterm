@@ -374,14 +374,17 @@ pub(super) fn tasks(
 ) -> Vec<OpenCodeTask> {
     // The attached window arrives newest first; child transcripts are oldest
     // first. Scan both oldest first so spawn rows accumulate in order.
-    let mut tasks = scan_tool_rows(
+    let mut tasks = Vec::new();
+    for task in scan_tool_rows(
         own,
         rows.iter().rev(),
         active,
         known,
         None,
         Some(running_shells),
-    );
+    ) {
+        push_task(&mut tasks, task);
+    }
     for &(parent, child) in child_rows {
         let empty = HashMap::new();
         for task in scan_tool_rows(parent, child.iter(), active, &empty, Some(parent), None) {
