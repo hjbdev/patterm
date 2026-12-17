@@ -670,7 +670,9 @@ export class RemoteClientService {
       const pending = this.fetching.get(host.host_id);
       if (pending) await pending;
     }
-    return this.qualify(result, host, 0);
+    return channel === 'patterm:mcp:call' && payload && typeof payload === 'object'
+      ? this.qualifyMcpCallResult(payload as { tool?: unknown }, result, host)
+      : this.qualify(result, host, 0);
   }
 
   // Saves an attachment on the host that runs the agent it is for, so the
@@ -1024,7 +1026,7 @@ export class RemoteClientService {
     if (!peer || typeof payload?.process_id !== 'string') return;
     const listeners = this.conversationListeners.get(`${peer.name}:${payload.process_id}`);
     if (!listeners) return;
-    const event = this.qualify(payload.event, peer, 0) as IntegratedConversationEvent;
+    const event = this.qualifyIntegratedEvents(payload.event, peer) as IntegratedConversationEvent;
     for (const listener of listeners) listener(event);
   }
 
@@ -1171,6 +1173,95 @@ export class RemoteClientService {
         ...timer, id: q(timer.id)!, ownerProcessId: q(timer.ownerProcessId), watched: timer.watched.map((id) => q(id)!)
       }))
     } as ProjectWorkbenchDto;
+  }
+
+  private qualifyMcpCallResult(payload: { tool?: unknown }, result: unknown, peer: PeerHost): unknown {
+    switch (payload.tool) {
+      case 'integrated_get':
+        return this.qualifyIntegratedConversation(result, peer);
+      case 'integrated_history':
+        return this.qualifyOlderPage(result, peer);
+      case 'integrated_task_output':
+        return this.qualifyTaskOutput(result, peer);
+      default:
+        return this.qualify(result, peer, 0);
+    }
+  }
+
+  private qualifyIntegratedConversation(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const conversation = { ...(value as Record<string, unknown>) };
+    if (typeof conversation.processId === 'string') conversation.processId = this.qualifyId(conversation.processId, peer);
+    const snapshot = conversation.snapshot;
+    if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
+      const copy = { ...(snapshot as Record<string, unknown>) };
+      if (Array.isArray(copy.messages)) copy.messages = copy.messages.map((message) => this.qualifyIntegratedMessage(message, peer));
+      conversation.snapshot = copy;
+    }
+    return conversation;
+  }
+
+  private qualifyIntegratedMessage(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const message = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(message.attachments)) {
+      message.attachments = message.attachments.map((attachment) => this.qualifyHashObject(attachment, peer));
+    }
+    const tool = message.tool;
+    if (tool && typeof tool === 'object' && !Array.isArray(tool)) {
+      const copy = { ...(tool as Record<string, unknown>) };
+      if (Array.isArray(copy.images)) copy.images = copy.images.map((image) => this.qualifyHashObject(image, peer));
+      message.tool = copy;
+    }
+    return message;
+  }
+
+  private qualifyHashObject(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const item = { ...(value as Record<string, unknown>) };
+    if (typeof item.sha256 === 'string' && item.sha256) item.sha256 = this.qualifyId(item.sha256, peer);
+    return item;
+  }
+
+  private qualifyIntegratedEvents(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const source = value as Record<string, unknown>;
+    const out = { ...source };
+    if (typeof out.processId === 'string') out.processId = this.qualifyId(out.processId, peer);
+    if (Array.isArray(out.events)) out.events = out.events.map((event) => this.qualifyIntegratedEvent(event, peer));
+    else if (out.kind === 'replace' && out.message !== undefined) out.message = this.qualifyIntegratedMessage(out.message, peer);
+    return out;
+  }
+
+  private qualifyIntegratedEvent(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const out = { ...(value as Record<string, unknown>) };
+    if (typeof out.processId === 'string') out.processId = this.qualifyId(out.processId, peer);
+    if (out.kind === 'replace' && out.message !== undefined) out.message = this.qualifyIntegratedMessage(out.message, peer);
+    return out;
+  }
+
+  private qualifyArchivedMessage(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const message = { ...(value as Record<string, unknown>) };
+    if (typeof message.conversationId === 'string') message.conversationId = this.qualifyId(message.conversationId, peer);
+    if (Array.isArray(message.media)) message.media = message.media.map((item) => this.qualifyHashObject(item, peer));
+    return message;
+  }
+
+  private qualifyOlderPage(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const page = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(page.messages)) page.messages = page.messages.map((message) => this.qualifyIntegratedMessage(message, peer));
+    if (Array.isArray(page.archived_messages)) page.archived_messages = page.archived_messages.map((message) => this.qualifyArchivedMessage(message, peer));
+    return page;
+  }
+
+  private qualifyTaskOutput(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const output = value as Record<string, unknown>;
+    if (output.format !== 'messages' || !Array.isArray(output.messages)) return value;
+    return { ...output, messages: output.messages.map((message) => this.qualifyIntegratedMessage(message, peer)) };
   }
 
   // A paired host's ID as this host knows it. An ID that already names this

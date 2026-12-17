@@ -230,6 +230,173 @@ async function sharedBots(): Promise<void> {
   assert.deepEqual(service.remoteBots(), [], 'an older host shares no bots');
   assert.equal(botsChanged, 2);
   assert.ok(service.merge(here).projects.some((item) => item.project.id === 'project_here' && item.project.remotes?.length), 'its projects still show');
+
+  // Integrated payloads keep native row IDs and their parent references while
+  // qualifying the owning process and stored image hashes. The live event and
+  // older page use the same rule, and receipts/versions stay untouched.
+  const integratedHash = 'a'.repeat(64);
+  const qualifiedIntegratedHash = `workstation:${integratedHash}`;
+  const nativeAgent = { parentNativeId: 'process_7', toolIds: ['session_1', 'process_7'], readable: true };
+  const integratedConversation = {
+    processId: 'process_7', epoch: 'epoch_1', harness: 'codex',
+    snapshot: {
+      revision: 1, status: 'idle', historyCursor: 'b'.repeat(64),
+      messages: [
+        { id: 'process_7', role: 'assistant', kind: 'tool', text: 'spawn' },
+        {
+          id: 'session_1', parentId: 'process_7', role: 'assistant', kind: 'text', text: 'child',
+          attachments: [{ type: 'image', sha256: integratedHash, mime: 'image/png' }],
+          tool: {
+            name: 'read',
+            input: { process_id: 'process_7', parentId: 'session_1', sha256: integratedHash },
+            result: { id: 'process_7' },
+            images: [{ sha256: integratedHash, mime: 'image/png', size: 1 }]
+          }
+        }
+      ],
+      permissions: [{ id: 'process_7', action: 'run', resources: ['session_1'] }],
+      questions: [], forms: [],
+      tasks: [{ id: 'process_7', label: 'Child', kind: 'subagent', status: 'running', nativeAgent }],
+      queue: [{ id: 'process_7', text: 'queued', delivery: 'held' }],
+      controls: { selectors: [{ id: 'session_1', label: 'Model', value: 'process_7', options: [] }], commands: [] }
+    }
+  };
+  const integratedOlder = {
+    cursor: 'archive:{"anchor":"process_7"}',
+    messages: [{ id: 'process_7', parentId: 'session_1', role: 'assistant', kind: 'text', text: 'old' }],
+    archived_messages: [{
+      id: 'message_uuid', conversationId: 'conversation_1', providerMessageId: 'process_7',
+      parentProviderMessageId: 'session_1', metadata: { session_id: 'session_1', parentId: 'process_7' },
+      media: [{ kind: 'pasted', mime: 'image/png', sha256: integratedHash, sizeBytes: 1 }]
+    }]
+  };
+  const integratedTaskOutput = {
+    format: 'messages', version: 'b'.repeat(64), cursor: 'task_cursor:process_7',
+    messages: [{ id: 'process_7', parentId: 'session_1', role: 'assistant', kind: 'text', text: 'task' }]
+  };
+  const integratedWorkflow = {
+    format: 'workflow', version: 'b'.repeat(64),
+    workflow: { status: 'running', phases: [], agents: [{ id: 'process_7', label: 'a', state: 'running', taskId: 'session_1' }], logs: [] }
+  };
+  let integratedOnEvent: ((event: { host_id: string; event: string; payload: unknown }) => void) | null = null;
+  const integratedEvents: unknown[] = [];
+  const integratedService = new RemoteClientService(hosts, {
+    handle() {}, onConnected() {}, onDisconnected() {}, emit() {},
+    onEvent: (listener: (event: { host_id: string; event: string; payload: unknown }) => void) => { integratedOnEvent = listener; },
+    connected: () => true,
+    request: async (_host: string, method: string, params: unknown) => {
+      if (method === 'workbench.read' || method === 'bots.read') return [];
+      if (method === 'client.rpc') {
+        const tool = (params as { args?: { tool?: unknown } }).args?.tool;
+        if (tool === 'integrated_get') return integratedConversation;
+        if (tool === 'integrated_history') return integratedOlder;
+        if (tool === 'integrated_task_output') {
+          const taskId = (params as { args?: { arguments?: { task_id?: unknown } } }).args?.arguments?.task_id;
+          return taskId === 'wf:1' ? integratedWorkflow : integratedTaskOutput;
+        }
+        return {};
+      }
+      if (method === 'client.conversation') return { ok: true };
+      return null;
+    }
+  } as unknown as PeerLinkService, {
+    localProjectFor: () => null, links: () => []
+  } as unknown as ProjectLinkService, {
+    localWorkbench: () => ({ projects: [] }), terminal: { onFrame() {} }, invalidate() {}, notifyRemoteTopics() {}
+  } as unknown as ConstructorParameters<typeof RemoteClientService>[3]);
+
+  const qualifiedConversation = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'integrated_get', arguments: { process_id: 'workstation:process_7' }
+  }) as { processId: string; snapshot: { historyCursor: string; messages: Array<Record<string, any>>; permissions: Array<Record<string, any>>; tasks: Array<Record<string, any>>; queue: Array<Record<string, any>>; controls: { selectors: Array<Record<string, any>> } } };
+  assert.equal(qualifiedConversation.processId, 'workstation:process_7');
+  assert.equal(qualifiedConversation.snapshot.historyCursor, 'b'.repeat(64));
+  assert.equal(qualifiedConversation.snapshot.messages[0]!.id, 'process_7');
+  assert.equal(qualifiedConversation.snapshot.messages[1]!.id, 'session_1');
+  assert.equal(qualifiedConversation.snapshot.messages[1]!.parentId, 'process_7');
+  assert.equal(qualifiedConversation.snapshot.messages[1]!.attachments[0].sha256, qualifiedIntegratedHash);
+  assert.deepEqual(qualifiedConversation.snapshot.messages[1]!.tool.input, { process_id: 'process_7', parentId: 'session_1', sha256: integratedHash });
+  assert.equal(qualifiedConversation.snapshot.messages[1]!.tool.images[0].sha256, qualifiedIntegratedHash);
+  assert.equal(qualifiedConversation.snapshot.permissions[0]!.id, 'process_7');
+  assert.equal(qualifiedConversation.snapshot.tasks[0]!.id, 'process_7');
+  assert.deepEqual(qualifiedConversation.snapshot.tasks[0]!.nativeAgent, nativeAgent);
+  assert.equal(qualifiedConversation.snapshot.queue[0]!.id, 'process_7');
+  assert.equal(qualifiedConversation.snapshot.controls.selectors[0]!.id, 'session_1');
+  assert.equal(qualifiedConversation.snapshot.controls.selectors[0]!.value, 'process_7');
+
+  const qualifiedOlder = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'integrated_history', arguments: { process_id: 'workstation:process_7', cursor: 'archive:{"anchor":"process_7"}' }
+  }) as { cursor: string; messages: Array<Record<string, any>>; archived_messages: Array<Record<string, any>> };
+  assert.equal(qualifiedOlder.cursor, 'archive:{"anchor":"process_7"}');
+  assert.equal(qualifiedOlder.messages[0]!.id, 'process_7');
+  assert.equal(qualifiedOlder.messages[0]!.parentId, 'session_1');
+  assert.equal(qualifiedOlder.archived_messages[0]!.conversationId, 'workstation:conversation_1');
+  assert.equal(qualifiedOlder.archived_messages[0]!.providerMessageId, 'process_7');
+  assert.deepEqual(qualifiedOlder.archived_messages[0]!.metadata, { session_id: 'session_1', parentId: 'process_7' });
+  assert.equal(qualifiedOlder.archived_messages[0]!.media[0].sha256, qualifiedIntegratedHash);
+
+  const qualifiedTaskOutput = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'integrated_task_output', arguments: { process_id: 'workstation:process_7', task_id: 'process_7' }
+  }) as { version: string; cursor: string; messages: Array<Record<string, any>> };
+  assert.equal(qualifiedTaskOutput.version, 'b'.repeat(64));
+  assert.equal(qualifiedTaskOutput.cursor, 'task_cursor:process_7');
+  assert.equal(qualifiedTaskOutput.messages[0]!.id, 'process_7');
+  assert.equal(qualifiedTaskOutput.messages[0]!.parentId, 'session_1');
+  const qualifiedWorkflow = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'integrated_task_output', arguments: { process_id: 'workstation:process_7', task_id: 'wf:1' }
+  }) as { workflow: { agents: Array<Record<string, any>> } };
+  assert.equal(qualifiedWorkflow.workflow.agents[0]!.id, 'process_7');
+  assert.equal(qualifiedWorkflow.workflow.agents[0]!.taskId, 'session_1');
+
+  const unsubscribe = await integratedService.subscribeConversation('workstation:process_7', (event) => integratedEvents.push(event));
+  integratedOnEvent!({
+    host_id: peer.host_id,
+    event: 'conversation.event',
+    payload: {
+      process_id: 'process_7',
+      event: {
+        processId: 'process_7', revision: 1, kind: 'replace',
+        message: {
+          id: 'session_1', parentId: 'process_7', role: 'assistant', kind: 'text', text: 'live',
+          attachments: [{ type: 'image', sha256: integratedHash }]
+        }
+      }
+    }
+  });
+  const live = integratedEvents[0] as { processId: string; message: { id: string; parentId: string; attachments: Array<Record<string, any>> } };
+  assert.equal(live.processId, 'workstation:process_7');
+  assert.equal(live.message.id, 'session_1');
+  assert.equal(live.message.parentId, 'process_7');
+  assert.equal(live.message.attachments[0]!.sha256, qualifiedIntegratedHash);
+  integratedOnEvent!({
+    host_id: peer.host_id,
+    event: 'conversation.event',
+    payload: {
+      process_id: 'process_7',
+      event: { processId: 'process_7', revision: 2, kind: 'append', id: 'process_7', delta: 'x', parentId: 'process_7' }
+    }
+  });
+  const append = integratedEvents[1] as { processId: string; id: string; parentId: string };
+  assert.equal(append.processId, 'workstation:process_7');
+  assert.equal(append.id, 'process_7');
+  assert.equal(append.parentId, 'process_7');
+  integratedOnEvent!({
+    host_id: peer.host_id,
+    event: 'conversation.event',
+    payload: {
+      process_id: 'process_7',
+      event: {
+        processId: 'process_7', epoch: 'epoch_1', resync: false,
+        events: [{ revision: 3, kind: 'replace', message: { id: 'session_1', parentId: 'process_7', role: 'assistant', kind: 'text', text: 'batch' } }]
+      }
+    }
+  });
+  const batch = integratedEvents[2] as { processId: string; events: Array<{ message: { id: string; parentId: string } }> };
+  assert.equal(batch.processId, 'workstation:process_7');
+  assert.equal(batch.events[0]!.message.id, 'session_1');
+  assert.equal(batch.events[0]!.message.parentId, 'process_7');
+  unsubscribe();
+  integratedService.dispose();
+
   service.dispose();
 }
 

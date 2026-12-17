@@ -514,6 +514,8 @@ fn qualify_project(view: &View, host_id: &str, mut project: ProjectWorkbench) ->
         qualify_opt(view, &mut session.worktree_id);
         qualify_opt(view, &mut session.bot_id);
         qualify_opt(view, &mut session.owner_bot_id);
+        // Native child and tool IDs stay opaque, even when they look like
+        // Patterm records; the qualified process owns their output route.
         session.host = Some(view.peer.clone());
     }
     project

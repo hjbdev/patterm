@@ -140,10 +140,17 @@ pub async fn api(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Val
         return Err(bad_request("Send the query as `query`."));
     }
     let method = request.method.to_ascii_uppercase();
-    let Some((_, segments)) = allowlist::route_for(&method, &path) else {
+    let Some((route, segments)) = allowlist::route_for(&method, &path) else {
         return Err(forbidden(NOT_RELAYED));
     };
-    for (_, segment) in &segments {
+    let task_output =
+        route.method == "GET" && route.path == "/api/agents/{process}/tasks/{task}/output";
+    for (name, segment) in &segments {
+        // An Antigravity task ID such as `tool:abc` is opaque and may contain
+        // a colon. Everything else keeps the onward-routing guard.
+        if task_output && *name == "task" {
+            continue;
+        }
         if percent_decode(segment).contains(':') {
             return Err(bad_request(ONWARD));
         }

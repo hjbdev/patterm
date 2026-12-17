@@ -454,6 +454,271 @@ mod tests {
     }
 
     #[test]
+    fn integrated_payloads_keep_native_ids_and_qualify_only_host_references() {
+        let view = view();
+        let hash = "a".repeat(64);
+        let cursor_hash = "b".repeat(64);
+        let qualified_hash = format!("workstation:{hash}");
+        let native_tool_input = json!({
+            "process_id": "process_7",
+            "parentId": "session_1",
+            "sha256": hash.clone()
+        });
+        let native_agent = json!({
+            "parentNativeId": "process_7",
+            "toolIds": ["session_1", "process_7"],
+            "readable": true
+        });
+        let conversation = view.qualify_integrated_conversation(json!({
+            "processId": "process_7",
+            "epoch": "epoch_1",
+            "harness": "codex",
+            "snapshot": {
+                "revision": 1,
+                "status": "idle",
+                "messages": [
+                    {
+                        "id": "process_7",
+                        "role": "assistant",
+                        "kind": "tool",
+                        "text": "spawn"
+                    },
+                    {
+                        "id": "session_1",
+                        "role": "assistant",
+                        "kind": "text",
+                        "text": "child work",
+                        "parentId": "process_7",
+                        "attachments": [{
+                            "type": "image",
+                            "name": "shot.png",
+                            "mime": "image/png",
+                            "sha256": hash.clone()
+                        }],
+                        "tool": {
+                            "name": "read",
+                            "input": native_tool_input.clone(),
+                            "result": { "id": "process_7" },
+                            "images": [{ "sha256": hash.clone(), "mime": "image/png", "size": 1 }]
+                        }
+                    }
+                ],
+                "historyCursor": cursor_hash.clone(),
+                "permissions": [{ "id": "process_7", "action": "run", "resources": ["session_1"] }],
+                "questions": [],
+                "forms": [],
+                "tasks": [{
+                    "id": "process_7",
+                    "label": "Child",
+                    "kind": "subagent",
+                    "status": "running",
+                    "detail": null,
+                    "nativeAgent": native_agent.clone()
+                }],
+                "queue": [{ "id": "process_7", "text": "queued", "delivery": "held" }],
+                "controls": {
+                    "selectors": [{ "id": "session_1", "label": "Model", "value": "process_7", "options": [] }],
+                    "commands": []
+                }
+            }
+        }));
+        assert_eq!(conversation["processId"], "workstation:process_7");
+        assert_eq!(conversation["snapshot"]["messages"][0]["id"], "process_7");
+        assert_eq!(conversation["snapshot"]["messages"][1]["id"], "session_1");
+        assert_eq!(
+            conversation["snapshot"]["messages"][1]["parentId"],
+            "process_7"
+        );
+        assert_eq!(
+            conversation["snapshot"]["messages"][1]["attachments"][0]["sha256"],
+            qualified_hash
+        );
+        assert_eq!(
+            conversation["snapshot"]["messages"][1]["tool"]["input"],
+            native_tool_input
+        );
+        assert_eq!(
+            conversation["snapshot"]["messages"][1]["tool"]["result"]["id"],
+            "process_7"
+        );
+        assert_eq!(
+            conversation["snapshot"]["messages"][1]["tool"]["images"][0]["sha256"],
+            qualified_hash
+        );
+        assert_eq!(conversation["snapshot"]["historyCursor"], cursor_hash);
+        assert_eq!(
+            conversation["snapshot"]["permissions"][0]["id"],
+            "process_7"
+        );
+        assert_eq!(conversation["snapshot"]["tasks"][0]["id"], "process_7");
+        assert_eq!(
+            conversation["snapshot"]["tasks"][0]["nativeAgent"],
+            native_agent
+        );
+        assert_eq!(conversation["snapshot"]["queue"][0]["id"], "process_7");
+        assert_eq!(
+            conversation["snapshot"]["controls"]["selectors"][0]["id"],
+            "session_1"
+        );
+        assert_eq!(
+            conversation["snapshot"]["controls"]["selectors"][0]["value"],
+            "process_7"
+        );
+
+        let subscribed = view.qualify_integrated_subscribed(json!({
+            "controlling": true,
+            "sync": { "token": cursor_hash.clone(), "base": hash.clone(), "reuse": [], "prefixes": [], "bytes": 1 },
+            "conversation": {
+                "processId": "process_7",
+                "snapshot": {
+                    "revision": 1,
+                    "status": "idle",
+                    "messages": [{ "id": "process_7", "parentId": "session_1", "role": "assistant", "kind": "text", "text": "x" }],
+                    "permissions": [],
+                    "questions": [],
+                    "forms": [],
+                    "tasks": [],
+                    "queue": [],
+                    "controls": { "selectors": [], "commands": [] }
+                }
+            }
+        }));
+        assert_eq!(
+            subscribed["conversation"]["processId"],
+            "workstation:process_7"
+        );
+        assert_eq!(
+            subscribed["conversation"]["snapshot"]["messages"][0]["id"],
+            "process_7"
+        );
+        assert_eq!(
+            subscribed["conversation"]["snapshot"]["messages"][0]["parentId"],
+            "session_1"
+        );
+        assert_eq!(subscribed["sync"]["token"], cursor_hash);
+        assert_eq!(subscribed["sync"]["base"], hash);
+
+        let events = view.qualify_integrated_events(json!({
+            "processId": "process_7",
+            "epoch": "epoch_1",
+            "resync": false,
+            "events": [
+                {
+                    "revision": 1,
+                    "kind": "replace",
+                    "message": {
+                        "id": "session_1",
+                        "parentId": "process_7",
+                        "role": "assistant",
+                        "kind": "tool",
+                        "text": ""
+                    }
+                },
+                {
+                    "revision": 2,
+                    "kind": "append",
+                    "id": "process_7",
+                    "delta": "hello",
+                    "messageKind": "text",
+                    "parentId": "process_7"
+                },
+                {
+                    "revision": 3,
+                    "kind": "append",
+                    "id": "session_1",
+                    "delta": "world",
+                    "parentId": "process_7"
+                }
+            ]
+        }));
+        assert_eq!(events["processId"], "workstation:process_7");
+        assert_eq!(events["events"][0]["message"]["id"], "session_1");
+        assert_eq!(events["events"][0]["message"]["parentId"], "process_7");
+        assert_eq!(events["events"][1]["id"], "process_7");
+        assert_eq!(events["events"][1]["parentId"], "process_7");
+        assert_eq!(events["events"][2]["id"], "session_1");
+        assert_eq!(events["events"][2]["parentId"], "process_7");
+
+        let older_cursor =
+            format!("archive:{{\"before\":\"2026\",\"end\":10,\"anchor\":\"process_7\"}}");
+        let older = view.qualify_older_page(json!({
+            "cursor": older_cursor.clone(),
+            "messages": [{
+                "id": "process_7",
+                "parentId": "session_1",
+                "role": "assistant",
+                "kind": "text",
+                "text": "older"
+            }],
+            "archived_messages": [{
+                "id": "message_uuid",
+                "conversationId": "conversation_1",
+                "providerMessageId": "process_7",
+                "parentProviderMessageId": "session_1",
+                "turnId": "process_7",
+                "role": "tool",
+                "kind": "tool_call",
+                "text": "",
+                "metadata": { "session_id": "session_1", "parentId": "process_7" },
+                "media": [{ "kind": "pasted", "mime": "image/png", "sha256": hash.clone(), "sizeBytes": 1, "name": "a.png" }]
+            }]
+        }));
+        assert_eq!(older["cursor"], older_cursor);
+        assert_eq!(older["messages"][0]["id"], "process_7");
+        assert_eq!(older["messages"][0]["parentId"], "session_1");
+        assert_eq!(older["archived_messages"][0]["id"], "message_uuid");
+        assert_eq!(
+            older["archived_messages"][0]["conversationId"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            older["archived_messages"][0]["providerMessageId"],
+            "process_7"
+        );
+        assert_eq!(
+            older["archived_messages"][0]["parentProviderMessageId"],
+            "session_1"
+        );
+        assert_eq!(
+            older["archived_messages"][0]["metadata"],
+            json!({ "session_id": "session_1", "parentId": "process_7" })
+        );
+        assert_eq!(
+            older["archived_messages"][0]["media"][0]["sha256"],
+            qualified_hash
+        );
+
+        let task_output = view.qualify_task_output(json!({
+            "format": "messages",
+            "version": cursor_hash.clone(),
+            "cursor": "task_cursor:process_7",
+            "messages": [{
+                "id": "process_7",
+                "parentId": "session_1",
+                "role": "assistant",
+                "kind": "text",
+                "text": "task row"
+            }]
+        }));
+        assert_eq!(task_output["version"], cursor_hash);
+        assert_eq!(task_output["cursor"], "task_cursor:process_7");
+        assert_eq!(task_output["messages"][0]["id"], "process_7");
+        assert_eq!(task_output["messages"][0]["parentId"], "session_1");
+
+        let workflow = json!({
+            "format": "workflow",
+            "version": cursor_hash.clone(),
+            "workflow": {
+                "status": "running",
+                "phases": [],
+                "agents": [{ "id": "process_7", "label": "a", "state": "running", "taskId": "session_1" }],
+                "logs": []
+            }
+        });
+        assert_eq!(view.qualify_task_output(workflow.clone()), workflow);
+    }
+
+    #[test]
     fn camel_case_bot_ids_qualify_and_unqualify() {
         let view = view();
         let qualified = view.qualify(json!({

@@ -18,6 +18,7 @@ pub mod allowlist;
 pub mod client;
 pub mod conversations;
 pub mod ids;
+pub mod integrated;
 pub mod notifications;
 pub mod serve;
 pub mod terminals;
