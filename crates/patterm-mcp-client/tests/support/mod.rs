@@ -69,6 +69,8 @@ pub struct Config {
     pub events_extension: bool,
     /// `nextPollMs` returned by `events/poll`.
     pub next_poll_ms: u64,
+    /// Number of initial `events/list` calls that return a transient JSON-RPC error.
+    pub fail_events_list_times: usize,
 }
 
 impl Default for Config {
@@ -89,6 +91,7 @@ impl Default for Config {
             call_delay: Duration::ZERO,
             events_extension: false,
             next_poll_ms: 15,
+            fail_events_list_times: 0,
         }
     }
 }
@@ -106,6 +109,7 @@ pub struct Evidence {
     pub events_supported: bool,
     pub events_lists: usize,
     pub events_polls: Vec<Value>,
+    pub events_poll_mcp_names: Vec<Option<String>>,
     pub calls: usize,
     /// `tools/call` requests received, before [`Config::call_delay`].
     pub calls_started: usize,
@@ -523,6 +527,12 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
                     &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
                 );
             }
+            if state.evidence.events_lists <= state.config.fail_events_list_times {
+                return json_response(
+                    StatusCode::OK,
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "temporary upstream error" } }),
+                );
+            }
             json_response(
                 StatusCode::OK,
                 &reply(json!({
@@ -542,6 +552,12 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
             state.evidence.events_supported = true;
             let params = message.get("params").cloned().unwrap_or(Value::Null);
             state.evidence.events_polls.push(params.clone());
+            state.evidence.events_poll_mcp_names.push(
+                headers
+                    .get("mcp-name")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+            );
             if !state.config.events_extension {
                 return json_response(
                     StatusCode::OK,

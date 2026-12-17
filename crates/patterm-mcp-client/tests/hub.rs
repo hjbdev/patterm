@@ -762,5 +762,123 @@ async fn oauth_http_events_negotiate_poll_retry_and_refresh_bearer() {
     assert_eq!(events[1].event_id, "evt-2");
     assert_eq!(events[1].data["issue_id"], json!("364"));
     assert_eq!(mock.with(|state| state.evidence.refreshes), 1);
+    mock.with(|state| {
+        assert!(!state.evidence.events_poll_mcp_names.is_empty());
+        assert!(
+            state
+                .evidence
+                .events_poll_mcp_names
+                .iter()
+                .all(|name| name.as_deref() == Some(ISSUE_MENTIONED_EVENT)),
+            "expected Mcp-Name header on every events/poll: {:?}",
+            state.evidence.events_poll_mcp_names
+        );
+    });
+    hub.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_oauth_refresh_error_preserves_event_cursor_and_events_list_recovers() {
+    let mock = Mock::start(Config {
+        events_extension: true,
+        next_poll_ms: 15,
+        fail_events_list_times: 1,
+        refresh: RefreshMode::ServerError,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let server = oauth_server(&mock, None);
+    let servers = servers(server.clone());
+    let hub_slot: Arc<std::sync::OnceLock<Hub>> = Arc::default();
+    let changed_hub = Arc::clone(&hub_slot);
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: Some(Arc::new(move |server_id| {
+                if let Some(hub) = changed_hub.get() {
+                    hub.invalidate(server_id);
+                }
+            })),
+            clock: Some(clock.clock()),
+        },
+    );
+    let received = Arc::new(std::sync::Mutex::new(Vec::<ExternalEvent>::new()));
+    let sink = Arc::clone(&received);
+    let hub = Hub::new(
+        servers,
+        tokens.clone(),
+        HubOptions {
+            on_event: Some(Arc::new(move |event| {
+                let sink = Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock().unwrap().push(event);
+                    Ok(())
+                })
+            })),
+            event_names: vec![ISSUE_MENTIONED_EVENT.to_owned()],
+            min_poll_interval: Duration::from_millis(10),
+            ..HubOptions::default()
+        },
+    );
+    let _ = hub_slot.set(hub.clone());
+
+    assert!(hub.connect_server(SERVER_ID).await.unwrap());
+
+    // First `events/list` fails transiently; poller must retry and succeed.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock.with(|state| {
+                state.evidence.events_lists >= 2 && !state.evidence.events_polls.is_empty()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Simulate a transient OAuth token endpoint 5xx: `tokens.headers` fires
+    // `on_changed` (which invalidates the hub) without changing identity.
+    clock.advance(3_600_000);
+    let _ = tokens.headers(&server, None).await.unwrap();
+    assert_eq!(tokens.identity_generation(SERVER_ID), 0);
+
+    // Queue a mention while disconnected, then restore token validity and reconnect.
+    mock.push_event(
+        "evt-during-5xx",
+        ISSUE_MENTIONED_EVENT,
+        json!({
+            "actor_user_id": "user_1",
+            "actor_agent_id": null,
+            "via_mcp": false,
+            "issue_id": "365",
+            "project_id": "7",
+            "comment_id": null,
+            "status": "todo",
+            "handle": "patterm",
+        }),
+    );
+    mock.with(|state| state.config.refresh = RefreshMode::Rotate);
+    assert!(hub.connect_server(SERVER_ID).await.unwrap());
+
+    // The reconnected poller must resume from its saved cursor ("c0"), NOT null,
+    // so it delivers the mention queued during the transient refresh error.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if received.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(received.lock().unwrap()[0].event_id, "evt-during-5xx");
     hub.dispose();
 }

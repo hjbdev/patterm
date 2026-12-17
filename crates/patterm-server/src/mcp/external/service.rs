@@ -53,6 +53,7 @@ pub struct Inner {
     pub proxy: Option<McpHttpProxy>,
     stopping: AtomicBool,
     watchers: Mutex<HashMap<String, watch::Sender<bool>>>,
+    seen_identities: Mutex<HashMap<String, u64>>,
 }
 
 impl Inner {
@@ -102,14 +103,15 @@ impl External {
         let changed_app = Arc::downgrade(app);
         let changed_hub = Arc::clone(&hub_slot);
         // A sign-in, refresh failure or sign-out: the hub reconnects with the
-        // new credentials and Settings shows them.
+        // new credentials and Settings shows them. Event cursors stay intact
+        // across transient refresh failures and clear automatically via
+        // `Tokens::identity_generation` when the credential identity changes.
         let on_changed = Arc::new(move |server_id: &str| {
             if let Some(hub) = changed_hub.get() {
                 hub.invalidate(server_id);
-                hub.clear_cursors(server_id);
             }
             if let Some(app) = changed_app.upgrade() {
-                app.external.sync_server(&app, server_id.to_owned());
+                app.external.on_credentials_changed(&app, server_id);
             }
             announce(changed_app.clone());
         });
@@ -189,6 +191,7 @@ impl External {
             proxy,
             stopping: AtomicBool::new(false),
             watchers: Mutex::default(),
+            seen_identities: Mutex::default(),
         }));
         Ok(())
     }
@@ -219,32 +222,9 @@ impl External {
 
     /// Cancels any existing watcher for `server_id` and connects in the
     /// background if the server is an enabled HTTP server ready to authenticate.
+    /// Retries with exponential backoff if the server is temporarily unreachable.
     pub fn sync_server(&self, app: &App, server_id: String) {
-        let Ok(inner) = self.get() else {
-            return;
-        };
-        let Some(stop) = inner.replace_watcher(&server_id) else {
-            return;
-        };
-        let app = app.clone();
-        tokio::spawn(async move {
-            if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            if !server_ready_for_events(&app, &inner, &server_id).await {
-                return;
-            }
-            if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Err(error) = inner.hub.connect_server(&server_id).await {
-                tracing::debug!(
-                    server_id,
-                    %error,
-                    "background external MCP connect for events did not succeed"
-                );
-            }
-        });
+        self.watch_server(app, server_id, Duration::ZERO);
     }
 
     /// Stops any reconnect loop and clears saved event cursors for `server_id`.
@@ -255,7 +235,28 @@ impl External {
         }
     }
 
+    fn on_credentials_changed(&self, app: &App, server_id: &str) {
+        let Ok(inner) = self.get() else {
+            return;
+        };
+        let current = inner.tokens.identity_generation(server_id);
+        let changed = {
+            let mut seen = lock(&inner.seen_identities);
+            let previous = seen.insert(server_id.to_owned(), current).unwrap_or(0);
+            current != previous
+        };
+        if changed {
+            self.sync_server(app, server_id.to_owned());
+        } else {
+            self.schedule_reconnect(app, server_id.to_owned());
+        }
+    }
+
     fn schedule_reconnect(&self, app: &App, server_id: String) {
+        self.watch_server(app, server_id, RECONNECT_MIN);
+    }
+
+    fn watch_server(&self, app: &App, server_id: String, initial_delay: Duration) {
         let Ok(inner) = self.get() else {
             return;
         };
@@ -264,11 +265,13 @@ impl External {
         };
         let app = app.clone();
         tokio::spawn(async move {
-            let mut delay = RECONNECT_MIN;
+            let mut delay = initial_delay;
             while !*stop.borrow() && !inner.stopping.load(Ordering::SeqCst) {
-                tokio::select! {
-                    _ = stop.wait_for(|stopped| *stopped) => break,
-                    _ = tokio::time::sleep(delay) => {}
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = stop.wait_for(|stopped| *stopped) => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
                 if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
                     break;
@@ -276,16 +279,24 @@ impl External {
                 if !server_ready_for_events(&app, &inner, &server_id).await {
                     break;
                 }
+                if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
                 match inner.hub.connect_server(&server_id).await {
                     Ok(_) => break,
                     Err(error) => {
+                        let next = if delay.is_zero() {
+                            RECONNECT_MIN
+                        } else {
+                            (delay * 2).min(RECONNECT_MAX)
+                        };
                         tracing::debug!(
                             server_id,
                             %error,
-                            retry_secs = delay.as_secs(),
-                            "reconnecting event-capable MCP server failed"
+                            retry_secs = next.as_secs(),
+                            "background external MCP connect for events failed; retrying"
                         );
-                        delay = (delay * 2).min(RECONNECT_MAX);
+                        delay = next;
                     }
                 }
             }

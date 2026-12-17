@@ -133,8 +133,9 @@ pub struct Connection {
     /// Closed by [`Hub::invalidate`] or [`Hub::dispose`]: never triggers
     /// unexpected-disconnect reconnects.
     intentional_close: AtomicBool,
+    identity_generation: u64,
     supports_events: bool,
-    subscribed_events: AtomicBool,
+    events_list_unavailable: AtomicBool,
     polling: AtomicBool,
     poll_stop: watch::Sender<bool>,
 }
@@ -190,7 +191,7 @@ struct HubInner {
     options: HubOptions,
     clients: Mutex<HashMap<String, Arc<Connection>>>,
     catalogues: Mutex<HashMap<String, Arc<Vec<ExternalTool>>>>,
-    cursors: Mutex<HashMap<(String, String), String>>,
+    cursors: Mutex<HashMap<(String, String), (u64, String)>>,
     connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     listing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     generation: AtomicU64,
@@ -476,6 +477,7 @@ impl Hub {
             .await
             .ok_or_else(|| Error::UnknownServer(server_id.to_owned()))?;
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        let identity_generation = self.inner.tokens.identity_generation(server_id);
         let advertise_events = self.inner.events_enabled();
         let handler = HubHandler {
             hub: Arc::downgrade(&self.inner),
@@ -504,8 +506,9 @@ impl Hub {
             closed: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
             intentional_close: AtomicBool::new(false),
+            identity_generation,
             supports_events,
-            subscribed_events: AtomicBool::new(false),
+            events_list_unavailable: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             poll_stop,
         });
@@ -607,7 +610,8 @@ fn close(inner: &HubInner, server_id: &str, entry: &Arc<Connection>) {
         cancel.cancel();
     }
     if first_close
-        && entry.subscribed_events.load(Ordering::SeqCst)
+        && entry.supports_events
+        && !entry.events_list_unavailable.load(Ordering::SeqCst)
         && !entry.retiring.load(Ordering::SeqCst)
         && !entry.intentional_close.load(Ordering::SeqCst)
         && let Some(hook) = &inner.options.on_event_disconnect
@@ -644,45 +648,84 @@ async fn poll_events(
     let Some(on_event) = inner.options.on_event.clone() else {
         return;
     };
-    let list_req = ClientRequest::CustomRequest(CustomRequest::new("events/list", Some(json!({}))));
-    let listed = tokio::select! {
-        _ = wait_stopped(&mut stop) => return,
-        response = entry.peer.send_request(list_req) => response,
-    };
-    let value = match listed {
-        Ok(ServerResult::CustomResult(CustomResult(value))) => value,
-        Ok(_) => {
-            tracing::debug!(
-                server_id,
-                name = %entry.server.name,
-                "MCP events/list returned an unexpected result shape"
-            );
+    let min_interval = inner.options.min_poll_interval;
+    let max_interval = inner.options.max_poll_interval.max(min_interval);
+    let default_interval = inner
+        .options
+        .default_poll_interval
+        .clamp(min_interval, max_interval);
+    let event_names = inner.options.event_names.clone();
+    drop(inner);
+
+    let mut list_backoff = min_interval;
+    let subscribed = loop {
+        if *stop.borrow() || entry.closed.load(Ordering::SeqCst) {
             return;
         }
-        Err(error) => {
-            if entry.closed.load(Ordering::SeqCst) || transport_closed(&error) {
-                close(&inner, &server_id, &entry);
-            } else {
+        let list_req =
+            ClientRequest::CustomRequest(CustomRequest::new("events/list", Some(json!({}))));
+        let listed = tokio::select! {
+            _ = wait_stopped(&mut stop) => return,
+            response = entry.peer.send_request(list_req) => response,
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        match listed {
+            Ok(ServerResult::CustomResult(CustomResult(value))) => {
+                let matched = parse_pollable_events(&value, &event_names);
+                if matched.is_empty() {
+                    entry.events_list_unavailable.store(true, Ordering::SeqCst);
+                    tracing::debug!(
+                        server_id,
+                        name = %entry.server.name,
+                        "MCP server listed no matching pollable events"
+                    );
+                    return;
+                }
+                break matched;
+            }
+            Ok(_) => {
+                entry.events_list_unavailable.store(true, Ordering::SeqCst);
                 tracing::debug!(
                     server_id,
                     name = %entry.server.name,
-                    %error,
-                    "MCP events/list failed; skipping event polling"
+                    "MCP events/list returned an unexpected result shape"
                 );
+                return;
             }
-            return;
+            Err(ServiceError::McpError(ref error)) if error.code.0 == -32601 => {
+                entry.events_list_unavailable.store(true, Ordering::SeqCst);
+                tracing::debug!(
+                    server_id,
+                    name = %entry.server.name,
+                    "MCP server does not implement events/list; skipping event polling"
+                );
+                return;
+            }
+            Err(error) => {
+                if entry.closed.load(Ordering::SeqCst) || transport_closed(&error) {
+                    close(&inner, &server_id, &entry);
+                    return;
+                }
+                tracing::warn!(
+                    server_id,
+                    name = %entry.server.name,
+                    %error,
+                    "MCP events/list failed; retrying"
+                );
+                drop(inner);
+                tokio::select! {
+                    _ = wait_stopped(&mut stop) => return,
+                    _ = tokio::time::sleep(list_backoff) => {}
+                }
+                list_backoff = (list_backoff * 2).min(max_interval);
+            }
         }
     };
-    let subscribed = parse_pollable_events(&value, &inner.options.event_names);
-    if subscribed.is_empty() {
-        tracing::debug!(
-            server_id,
-            name = %entry.server.name,
-            "MCP server listed no matching pollable events"
-        );
+    let Some(inner) = weak.upgrade() else {
         return;
-    }
-    entry.subscribed_events.store(true, Ordering::SeqCst);
+    };
     entry.polling.store(true, Ordering::SeqCst);
     let _guard = PollingGuard(&entry.polling);
 
@@ -690,9 +733,20 @@ async fn poll_events(
     let mut states: Vec<EventCursorState> = subscribed
         .into_iter()
         .map(|name| {
-            let cursor = lock(&inner.cursors)
-                .get(&(server_id.clone(), name.clone()))
-                .cloned();
+            let key = (server_id.clone(), name.clone());
+            let cursor = {
+                let mut cursors = lock(&inner.cursors);
+                match cursors.get(&key) {
+                    Some((saved_gen, cursor)) if *saved_gen == entry.identity_generation => {
+                        Some(cursor.clone())
+                    }
+                    Some(_) => {
+                        cursors.remove(&key);
+                        None
+                    }
+                    None => None,
+                }
+            };
             EventCursorState {
                 name,
                 cursor,
@@ -702,13 +756,6 @@ async fn poll_events(
             }
         })
         .collect();
-
-    let min_interval = inner.options.min_poll_interval;
-    let max_interval = inner.options.max_poll_interval.max(min_interval);
-    let default_interval = inner
-        .options
-        .default_poll_interval
-        .clamp(min_interval, max_interval);
     drop(inner);
 
     while !states.is_empty() && !*stop.borrow() && !entry.closed.load(Ordering::SeqCst) {
@@ -780,10 +827,12 @@ async fn poll_events(
                                         state.cursor_reset_retried = false;
                                         if !*stop.borrow()
                                             && !entry.intentional_close.load(Ordering::SeqCst)
+                                            && inner.tokens.identity_generation(&server_id)
+                                                == entry.identity_generation
                                         {
                                             lock(&inner.cursors).insert(
                                                 (server_id.clone(), state.name.clone()),
-                                                cursor,
+                                                (entry.identity_generation, cursor),
                                             );
                                         }
                                     }
@@ -805,9 +854,15 @@ async fn poll_events(
                         if !batch_failed && let Some(cursor) = poll.cursor {
                             state.cursor = Some(cursor.clone());
                             state.cursor_reset_retried = false;
-                            if !*stop.borrow() && !entry.intentional_close.load(Ordering::SeqCst) {
-                                lock(&inner.cursors)
-                                    .insert((server_id.clone(), state.name.clone()), cursor);
+                            if !*stop.borrow()
+                                && !entry.intentional_close.load(Ordering::SeqCst)
+                                && inner.tokens.identity_generation(&server_id)
+                                    == entry.identity_generation
+                            {
+                                lock(&inner.cursors).insert(
+                                    (server_id.clone(), state.name.clone()),
+                                    (entry.identity_generation, cursor),
+                                );
                             }
                         }
                         let progressed = !poll.events.is_empty() || state.cursor != prev_cursor;
