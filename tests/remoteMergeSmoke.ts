@@ -170,6 +170,13 @@ async function sharedBots(): Promise<void> {
 
   assert.equal(service.target({ tool: 'bot_start', arguments: { bot_id: 'workstation:helper' } })?.name, 'workstation', 'starting its bot goes to its host');
   assert.equal(service.target({ tool: 'bot_start', arguments: { bot_id: 'assistant' } }), null, 'this host\'s bots stay here');
+  assert.equal(service.target({ tool: 'history_resume', arguments: { conversation_id: 'workstation:conversation_1', project_id: 'project_here' } })?.name, 'workstation', 'resuming a history record goes to its owner');
+  assert.equal(service.target({ tool: 'history_get', arguments: { conversation_id: 'conversation_1', anchor_message_id: 'native:message:1' } }), null, 'a colon in an opaque message anchor stays local');
+  assert.equal(service.target({ tool: 'history_search', arguments: { project_id: 'project_here', query: 'gone:needle' } }), null, 'a colon in search text stays local');
+  assert.throws(() => service.target({ tool: 'history_resume', arguments: { conversation_id: 'gone:conversation_1', project_id: 'project_here' } }), /No paired host is called gone/, 'a stale qualified history conversation refuses to fall back locally');
+  assert.throws(() => service.target({ tool: 'media_list', arguments: { project_id: 'gone:project_a' } }), /No paired host is called gone/, 'a stale qualified history project refuses to fall back locally');
+  assert.throws(() => service.target({ conversation_id: 'gone:conversation_1', project_id: 'project_here' }), /No paired host is called gone/, 'a stale qualified history owner in direct palette arguments refuses to fall back locally');
+  assert.equal(service.target({ conversation_id: 'workstation:conversation_1', project_id: 'project_here' })?.name, 'workstation', 'a direct palette history selection still reaches its owner');
   assert.equal(service.target({ tool: 'project_create', arguments: { path: '/srv/app' }, host: 'workstation' })?.name, 'workstation', 'explicit host routes tools without a prefixed ID');
   assert.throws(() => service.target({ tool: 'project_create', arguments: { path: '/srv/app' }, host: 'unknown' }), /No paired host is called unknown/, 'unknown explicit host refuses to fall back locally');
   const relayed = await service.relay(peer, 'patterm:mcp:call', { tool: 'bot_state', arguments: { bot_id: 'workstation:helper' } }) as { bot_id: string; process_id: string };
@@ -278,6 +285,62 @@ async function sharedBots(): Promise<void> {
     format: 'workflow', version: 'b'.repeat(64),
     workflow: { status: 'running', phases: [], agents: [{ id: 'process_7', label: 'a', state: 'running', taskId: 'session_1' }], logs: [] }
   };
+  const historyHash = 'c'.repeat(64);
+  const qualifiedHistoryHash = `workstation:${historyHash}`;
+  const historyMetadata = {
+    parentId: 'native_parent', session_id: 'metadata_session', project_id: 'metadata_project', sha256: historyHash
+  };
+  const historyConversation = {
+    id: 'conversation_1', provider: 'opencode', providerConversationId: 'ses_provider:1',
+    projectId: 'project_remote', sessionId: 'session_2', processId: 'process_3', worktreeId: 'worktree_4',
+    sourceFileId: 'source_5', metadata: historyMetadata
+  };
+  const historyHit = {
+    ...historyConversation,
+    root: { id: 'conversation_0', title: 'Root' },
+    match: { messageId: 'native:message', preview: 'hit' },
+    threadRole: null
+  };
+  const historyFamiliesFixture = {
+    conversations: [{ ...historyConversation, parentConversationId: null, descendantCount: 0, threadRole: null }],
+    descendants: [{ ...historyConversation, id: 'conversation_2', parentConversationId: 'conversation_1', descendantCount: 0, threadRole: null }],
+    total: 1, hasMore: false
+  };
+  const historyGetFixture = {
+    conversation: historyConversation,
+    messages: [{
+      id: 'message_1', conversationId: 'conversation_1', providerMessageId: 'native:message',
+      parentProviderMessageId: 'native:parent', turnId: 'native:turn', metadata: historyMetadata,
+      media: [{ kind: 'pasted', mime: 'image/png', sha256: historyHash, sizeBytes: 1, name: 'a.png' }]
+    }],
+    offset: 0
+  };
+  const historyMediaFixture = {
+    items: [{
+      sha256: historyHash, mime: 'image/png', sizeBytes: 1, kind: 'pasted', name: 'a.png', occurredAt: null,
+      conversationId: 'conversation_1', conversationTitle: 'Title', sessionId: 'session_2', messageId: 'message_3'
+    }],
+    total: 1
+  };
+  const historyResumedFixture = {
+    session_id: 'session_new', process_id: 'process_new', harness: 'codex', name: 'Resumed', replaced_process_id: 'process_old'
+  };
+  const workspaceSessionResult = {
+    kind: 'session', owner_id: 'session_1', project_id: 'project_remote', title: 'Agent', preview: 'x', score: -1,
+    target: { project_id: 'project_remote', tab: 'agents', terminal_process_id: 'process_7' }
+  };
+  const workspaceMessageResult = {
+    kind: 'conversation_message', owner_id: 'native:message_1', project_id: 'project_remote', title: 'Message', preview: 'x', score: -2,
+    target: {
+      project_id: 'project_remote', tab: 'history', terminal_process_id: null,
+      conversation_id: 'conversation_1', conversation_message_id: 'native:message_1'
+    }
+  };
+  const workspaceSearchFixture = {
+    query: 'needle',
+    results: [workspaceSessionResult, workspaceMessageResult],
+    groups: { session: [workspaceSessionResult], conversation_message: [workspaceMessageResult] }
+  };
   let integratedOnEvent: ((event: { host_id: string; event: string; payload: unknown }) => void) | null = null;
   const integratedEvents: unknown[] = [];
   const integratedService = new RemoteClientService(hosts, {
@@ -297,13 +360,21 @@ async function sharedBots(): Promise<void> {
           const taskId = (params as { args?: { arguments?: { task_id?: unknown } } }).args?.arguments?.task_id;
           return taskId === 'wf:1' ? integratedWorkflow : integratedTaskOutput;
         }
+        if (tool === 'history_list') return { conversations: [historyConversation] };
+        if (tool === 'history_search') return { conversations: [historyHit], semantic: false };
+        if (tool === 'history_families') return historyFamiliesFixture;
+        if (tool === 'history_get') return historyGetFixture;
+        if (tool === 'history_resume') return historyResumedFixture;
+        if (tool === 'media_list') return historyMediaFixture;
+        if (tool === 'media_get') return { mime: 'image/png', data: 'aGVsbG8=' };
+        if (tool === 'search') return workspaceSearchFixture;
         return {};
       }
       if (method === 'client.conversation') return { ok: true };
       return null;
     }
   } as unknown as PeerLinkService, {
-    localProjectFor: () => null, links: () => []
+    localProjectFor: (_host: string, id: string) => id === 'project_remote' ? 'project_local' : null, links: () => []
   } as unknown as ProjectLinkService, {
     localWorkbench: () => ({ projects: [] }), terminal: { onFrame() {} }, invalidate() {}, notifyRemoteTopics() {}
   } as unknown as ConstructorParameters<typeof RemoteClientService>[3]);
@@ -358,6 +429,88 @@ async function sharedBots(): Promise<void> {
   }) as { workflow: { agents: Array<Record<string, any>> } };
   assert.equal(qualifiedWorkflow.workflow.agents[0]!.id, 'process_7');
   assert.equal(qualifiedWorkflow.workflow.agents[0]!.taskId, 'session_1');
+
+  const qualifiedHistoryList = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'history_list', arguments: { project_id: 'workstation:project_remote' }
+  }) as { conversations: Array<Record<string, any>> };
+  assert.equal(qualifiedHistoryList.conversations[0]!.id, 'workstation:conversation_1');
+  assert.equal(qualifiedHistoryList.conversations[0]!.projectId, 'project_local');
+  assert.equal(qualifiedHistoryList.conversations[0]!.sessionId, 'workstation:session_2');
+  assert.equal(qualifiedHistoryList.conversations[0]!.processId, 'workstation:process_3');
+  assert.equal(qualifiedHistoryList.conversations[0]!.worktreeId, 'workstation:worktree_4');
+  assert.equal(qualifiedHistoryList.conversations[0]!.sourceFileId, 'workstation:source_5');
+  assert.equal(qualifiedHistoryList.conversations[0]!.providerConversationId, 'ses_provider:1');
+  assert.deepEqual(qualifiedHistoryList.conversations[0]!.metadata, historyMetadata);
+
+  const qualifiedHistorySearch = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'history_search', arguments: { project_id: 'workstation:project_remote', query: 'hit:needle' }
+  }) as { conversations: Array<Record<string, any>>; semantic: boolean };
+  assert.equal(qualifiedHistorySearch.conversations[0]!.id, 'workstation:conversation_1');
+  assert.equal(qualifiedHistorySearch.conversations[0]!.projectId, 'project_local');
+  assert.equal(qualifiedHistorySearch.conversations[0]!.root.id, 'workstation:conversation_0');
+  assert.deepEqual(qualifiedHistorySearch.conversations[0]!.match, { messageId: 'native:message', preview: 'hit' });
+  assert.deepEqual(qualifiedHistorySearch.conversations[0]!.metadata, historyMetadata);
+  assert.equal(qualifiedHistorySearch.semantic, false);
+
+  const qualifiedHistoryFamilies = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'history_families', arguments: { project_id: 'workstation:project_remote' }
+  }) as { conversations: Array<Record<string, any>>; descendants: Array<Record<string, any>> };
+  assert.equal(qualifiedHistoryFamilies.conversations[0]!.id, 'workstation:conversation_1');
+  assert.equal(qualifiedHistoryFamilies.conversations[0]!.parentConversationId, null);
+  assert.equal(qualifiedHistoryFamilies.descendants[0]!.parentConversationId, 'workstation:conversation_1');
+  assert.deepEqual(qualifiedHistoryFamilies.descendants[0]!.metadata, historyMetadata);
+
+  const qualifiedHistoryPage = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'history_get', arguments: { conversation_id: 'workstation:conversation_1', anchor_message_id: 'native:message:1' }
+  }) as { conversation: Record<string, any>; messages: Array<Record<string, any>> };
+  assert.equal(qualifiedHistoryPage.conversation.id, 'workstation:conversation_1');
+  assert.equal(qualifiedHistoryPage.conversation.projectId, 'project_local');
+  assert.equal(qualifiedHistoryPage.conversation.providerConversationId, 'ses_provider:1');
+  assert.deepEqual(qualifiedHistoryPage.conversation.metadata, historyMetadata);
+  assert.equal(qualifiedHistoryPage.messages[0]!.id, 'message_1');
+  assert.equal(qualifiedHistoryPage.messages[0]!.conversationId, 'workstation:conversation_1');
+  assert.equal(qualifiedHistoryPage.messages[0]!.providerMessageId, 'native:message');
+  assert.equal(qualifiedHistoryPage.messages[0]!.parentProviderMessageId, 'native:parent');
+  assert.equal(qualifiedHistoryPage.messages[0]!.turnId, 'native:turn');
+  assert.deepEqual(qualifiedHistoryPage.messages[0]!.metadata, historyMetadata);
+  assert.equal(qualifiedHistoryPage.messages[0]!.media[0].sha256, qualifiedHistoryHash);
+
+  const qualifiedHistoryMedia = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'media_list', arguments: { project_id: 'workstation:project_remote' }
+  }) as { items: Array<Record<string, any>> };
+  assert.equal(qualifiedHistoryMedia.items[0]!.sha256, qualifiedHistoryHash);
+  assert.equal(qualifiedHistoryMedia.items[0]!.conversationId, 'workstation:conversation_1');
+  assert.equal(qualifiedHistoryMedia.items[0]!.sessionId, 'workstation:session_2');
+  assert.equal(qualifiedHistoryMedia.items[0]!.messageId, 'message_3');
+
+  const qualifiedHistoryResumed = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'history_resume', arguments: { conversation_id: 'workstation:conversation_1', project_id: 'project_local' }
+  }) as Record<string, unknown>;
+  assert.equal(qualifiedHistoryResumed.session_id, 'workstation:session_new');
+  assert.equal(qualifiedHistoryResumed.process_id, 'workstation:process_new');
+  assert.equal(qualifiedHistoryResumed.replaced_process_id, 'workstation:process_old');
+  assert.equal(qualifiedHistoryResumed.harness, 'codex');
+
+  const qualifiedMediaData = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'media_get', arguments: { project_id: 'workstation:project_remote', sha256: qualifiedHistoryHash }
+  });
+  assert.deepEqual(qualifiedMediaData, { mime: 'image/png', data: 'aGVsbG8=' });
+
+  const qualifiedWorkspaceSearch = await integratedService.relay(peer, 'patterm:mcp:call', {
+    tool: 'search', arguments: { query: 'needle' }
+  }) as { results: Array<Record<string, any>>; groups: Record<string, Array<Record<string, any>>> };
+  assert.equal(qualifiedWorkspaceSearch.results[0]!.owner_id, 'workstation:session_1');
+  assert.equal(qualifiedWorkspaceSearch.results[0]!.project_id, 'project_local');
+  assert.equal(qualifiedWorkspaceSearch.results[0]!.target.project_id, 'project_local');
+  assert.equal(qualifiedWorkspaceSearch.results[0]!.target.terminal_process_id, 'workstation:process_7');
+  assert.equal(qualifiedWorkspaceSearch.results[1]!.owner_id, 'native:message_1');
+  assert.equal(qualifiedWorkspaceSearch.results[1]!.target.conversation_id, 'workstation:conversation_1');
+  assert.equal(qualifiedWorkspaceSearch.results[1]!.target.conversation_message_id, 'native:message_1');
+  assert.equal(qualifiedWorkspaceSearch.groups.session![0]!.owner_id, 'workstation:session_1');
+  assert.equal(qualifiedWorkspaceSearch.groups.session![0]!.target.terminal_process_id, 'workstation:process_7');
+  assert.equal(qualifiedWorkspaceSearch.groups.conversation_message![0]!.owner_id, 'native:message_1');
+  assert.equal(qualifiedWorkspaceSearch.groups.conversation_message![0]!.target.conversation_id, 'workstation:conversation_1');
+  assert.equal(qualifiedWorkspaceSearch.groups.conversation_message![0]!.target.conversation_message_id, 'native:message_1');
 
   const unsubscribe = await integratedService.subscribeConversation('workstation:process_7', (event) => integratedEvents.push(event));
   integratedOnEvent!({

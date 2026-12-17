@@ -69,6 +69,13 @@ const BINARY_TERMINAL_FRAME_DAMAGE = 0x01;
 // Change topics hosts announce to each other.
 const SHARED_TOPICS = ['context', 'history'] as const;
 type SharedTopic = typeof SHARED_TOPICS[number];
+// History, media and workspace-search arguments that name a Patterm owner.
+// Native provider IDs, search text and message anchors are never inspected.
+const HISTORY_OWNER_FIELDS = ['conversation_id', 'project_id', 'session_id', 'replace_process_id'] as const;
+const HISTORY_OWNER_TOOLS = new Set([
+  'history_list', 'history_search', 'history_families', 'history_get', 'history_resume',
+  'media_list', 'media_get', 'search'
+]);
 
 type RemoteWorkbenchRead =
   | { epoch: string; version: number; current: true }
@@ -638,14 +645,36 @@ export class RemoteClientService {
 
   // The paired host a request names, if any.
   target(raw: unknown): PeerHost | null {
-    const explicitName = raw && typeof raw === 'object'
-      && typeof (raw as { tool?: unknown }).tool === 'string'
+    const tool = raw && typeof raw === 'object' && typeof (raw as { tool?: unknown }).tool === 'string'
+      ? (raw as { tool: string }).tool
+      : '';
+    const explicitName = tool
       && typeof (raw as { host?: unknown }).host === 'string'
       ? (raw as { host: string }).host.trim()
       : '';
+    const allPeers = this.hosts.peers();
+    // History owners are Patterm records, so an unknown qualified owner is a
+    // stale selection, not a local record with a colon. Provider IDs, search
+    // text and message anchors are left alone. A direct palette call passes
+    // the history arguments as the raw payload rather than in `arguments`.
+    const ownerArgs = tool
+      ? (HISTORY_OWNER_TOOLS.has(tool) ? (raw as { arguments?: unknown }).arguments : null)
+      : raw;
+    if (ownerArgs && typeof ownerArgs === 'object' && !Array.isArray(ownerArgs)) {
+      const selfName = this.hosts.identity().name;
+      for (const key of HISTORY_OWNER_FIELDS) {
+        const value = (ownerArgs as Record<string, unknown>)[key];
+        if (typeof value !== 'string') continue;
+        const separator = value.indexOf(':');
+        if (separator <= 0) continue;
+        const hostName = value.slice(0, separator);
+        if (hostName !== selfName && !allPeers.some((peer) => peer.name === hostName)) {
+          throw new Error(`No paired host is called ${hostName}.`);
+        }
+      }
+    }
     const names = new Set<string>();
     collectPrefixes(raw, names, 0);
-    const allPeers = this.hosts.peers();
     const peers = allPeers.filter((peer) => names.has(peer.name));
     if (explicitName) {
       const explicit = allPeers.find((peer) => peer.name === explicitName);
@@ -1182,9 +1211,157 @@ export class RemoteClientService {
         return this.qualifyIntegratedPage(result, peer);
       case 'integrated_task_output':
         return this.qualifyTaskOutput(result, peer);
+      // History payloads reuse ID-like names inside provider metadata and
+      // message anchors, so only their typed record fields change.
+      case 'history_list':
+        return this.qualifyHistoryList(result, peer);
+      case 'history_search':
+        return this.qualifyHistorySearch(result, peer);
+      case 'history_families':
+        return this.qualifyHistoryFamilies(result, peer);
+      case 'history_get':
+        return this.qualifyHistoryPage(result, peer);
+      case 'history_resume':
+        return this.qualifyHistoryResumed(result, peer);
+      case 'media_list':
+        return this.qualifyMediaList(result, peer);
+      case 'media_get':
+        return result;
+      case 'search':
+        return this.qualifySearchResponse(result, peer);
       default:
         return this.qualify(result, peer, 0);
     }
+  }
+
+  private qualifyProjectId(value: string, peer: PeerHost): string {
+    return this.links.localProjectFor(peer.host_id, value) ?? `${peer.name}:${value}`;
+  }
+
+  private qualifyHistoryConversation(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const conversation = { ...(value as Record<string, unknown>) };
+    for (const key of ['id', 'sessionId', 'processId', 'worktreeId', 'sourceFileId', 'parentConversationId']) {
+      const id = conversation[key];
+      if (typeof id === 'string') conversation[key] = this.qualifyId(id, peer);
+    }
+    if (typeof conversation.projectId === 'string') conversation.projectId = this.qualifyProjectId(conversation.projectId, peer);
+    // providerConversationId and metadata are provider-owned and stay opaque.
+    return conversation;
+  }
+
+  private qualifyHistoryMessage(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const message = { ...(value as Record<string, unknown>) };
+    if (typeof message.conversationId === 'string') message.conversationId = this.qualifyId(message.conversationId, peer);
+    if (Array.isArray(message.media)) message.media = message.media.map((item) => this.qualifyHashObject(item, peer));
+    // Message IDs, provider message IDs and metadata stay opaque.
+    return message;
+  }
+
+  private qualifyHistoryList(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const list = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(list.conversations)) list.conversations = list.conversations.map((row) => this.qualifyHistoryConversation(row, peer));
+    return list;
+  }
+
+  private qualifyHistoryFamilies(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const families = { ...(value as Record<string, unknown>) };
+    for (const key of ['conversations', 'descendants']) {
+      if (Array.isArray(families[key])) {
+        families[key] = (families[key] as unknown[]).map((row) => this.qualifyHistoryConversation(row, peer));
+      }
+    }
+    return families;
+  }
+
+  private qualifyHistorySearch(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const search = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(search.conversations)) {
+      search.conversations = search.conversations.map((row) => {
+        const hit = this.qualifyHistoryConversation(row, peer);
+        if (!hit || typeof hit !== 'object' || Array.isArray(hit)) return hit;
+        const copy = { ...(hit as Record<string, unknown>) };
+        const root = copy.root;
+        if (root && typeof root === 'object' && !Array.isArray(root)) {
+          const rootCopy = { ...(root as Record<string, unknown>) };
+          if (typeof rootCopy.id === 'string') rootCopy.id = this.qualifyId(rootCopy.id, peer);
+          copy.root = rootCopy;
+        }
+        return copy;
+      });
+    }
+    return search;
+  }
+
+  private qualifyHistoryPage(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const page = { ...(value as Record<string, unknown>) };
+    if (page.conversation !== undefined) page.conversation = this.qualifyHistoryConversation(page.conversation, peer);
+    if (Array.isArray(page.messages)) page.messages = page.messages.map((message) => this.qualifyHistoryMessage(message, peer));
+    return page;
+  }
+
+  private qualifyMediaList(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const list = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(list.items)) {
+      list.items = list.items.map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+        const media = { ...(item as Record<string, unknown>) };
+        if (typeof media.sha256 === 'string' && media.sha256) media.sha256 = this.qualifyId(media.sha256, peer);
+        if (typeof media.conversationId === 'string') media.conversationId = this.qualifyId(media.conversationId, peer);
+        if (typeof media.sessionId === 'string') media.sessionId = this.qualifyId(media.sessionId, peer);
+        // messageId is a native message anchor and stays untouched.
+        return media;
+      });
+    }
+    return list;
+  }
+
+  private qualifyHistoryResumed(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const resumed = { ...(value as Record<string, unknown>) };
+    for (const key of ['session_id', 'process_id', 'replaced_process_id']) {
+      if (typeof resumed[key] === 'string') resumed[key] = this.qualifyId(resumed[key] as string, peer);
+    }
+    return resumed;
+  }
+
+  private qualifySearchResponse(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const response = { ...(value as Record<string, unknown>) };
+    if (Array.isArray(response.results)) response.results = response.results.map((result) => this.qualifySearchResult(result, peer));
+    if (response.groups && typeof response.groups === 'object' && !Array.isArray(response.groups)) {
+      const groups: Record<string, unknown> = {};
+      for (const [kind, results] of Object.entries(response.groups as Record<string, unknown>)) {
+        groups[kind] = Array.isArray(results) ? results.map((result) => this.qualifySearchResult(result, peer)) : results;
+      }
+      response.groups = groups;
+    }
+    return response;
+  }
+
+  private qualifySearchResult(value: unknown, peer: PeerHost): unknown {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const result = { ...(value as Record<string, unknown>) };
+    const kind = typeof result.kind === 'string' ? result.kind : '';
+    // A conversation message's owner is its native message anchor; only
+    // record owners and navigation targets belong to the host.
+    if (kind !== 'conversation_message' && typeof result.owner_id === 'string') result.owner_id = this.qualifyId(result.owner_id, peer);
+    if (typeof result.project_id === 'string') result.project_id = this.qualifyProjectId(result.project_id, peer);
+    const target = result.target;
+    if (target && typeof target === 'object' && !Array.isArray(target)) {
+      const copy = { ...(target as Record<string, unknown>) };
+      if (typeof copy.project_id === 'string') copy.project_id = this.qualifyProjectId(copy.project_id, peer);
+      if (typeof copy.terminal_process_id === 'string') copy.terminal_process_id = this.qualifyId(copy.terminal_process_id, peer);
+      if (typeof copy.conversation_id === 'string') copy.conversation_id = this.qualifyId(copy.conversation_id, peer);
+      result.target = copy;
+    }
+    return result;
   }
 
   private qualifyIntegratedMessage(value: unknown, peer: PeerHost): unknown {

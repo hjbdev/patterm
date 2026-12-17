@@ -257,7 +257,11 @@ fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
         .iter()
         .filter_map(
             |project| match serde_json::from_value::<ProjectWorkbench>(project.clone()) {
-                Ok(parsed) => Some(parsed),
+                Ok(mut parsed) => {
+                    parsed.project.shares_history =
+                        (parsed.project.shares_history == Some(true)).then_some(true);
+                    Some(parsed)
+                }
                 Err(error) => {
                     tracing::debug!(host = host_id, %error, "a paired host's project could not be read");
                     None
@@ -428,6 +432,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                 .find(|(_, remote)| remote == remote_id)
                 .map(|(local, _)| local.clone());
             let qualified = qualify_project(&view, host_id, project.clone());
+            let shares_history = qualified.project.shares_history;
             match linked {
                 Some(local_id) => {
                     let Some(local) = snapshot
@@ -442,6 +447,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                         host_id: Some(host_id.clone()),
                         project_id: qualified.project.project.id.clone(),
                         context_revision: qualified.project.context_revision,
+                        shares_history,
                     });
                     local.project_sessions.extend(qualified.project_sessions);
                     local.processes.extend(qualified.processes);
@@ -484,6 +490,7 @@ fn qualify_project(view: &View, host_id: &str, mut project: ProjectWorkbench) ->
     project.project.project.id = format!("{}:{}", view.peer, project.project.project.id);
     project.project.project.host = Some(view.peer.clone());
     project.project.remotes.clear();
+    project.project.shares_history = (project.project.shares_history == Some(true)).then_some(true);
     // Only the authenticated link names the peer, never what it sent.
     project.project.host_id = Some(host_id.to_owned());
     for process in &mut project.processes {
@@ -542,35 +549,73 @@ pub fn announce(peers: &Peers) {
     }
 }
 
-/// This host's todos, scratchpads or links changed: tell paired hosts, so
-/// their open views of them refresh.
+/// Shared topics, each announced on its own so an older host that only
+/// knows `context` still reads it. History changes announce too so clients
+/// may cache this host's history reads.
+const SHARED_TOPICS: [(&str, ChangeTopic); 2] = [
+    ("context", ChangeTopic::Context),
+    ("history", ChangeTopic::History),
+];
+
+fn shared_topic(name: &str) -> Option<ChangeTopic> {
+    SHARED_TOPICS
+        .iter()
+        .find_map(|(topic, id)| (*topic == name).then_some(*id))
+}
+
+fn announced_topics(event: &DataChanged) -> Vec<&'static str> {
+    SHARED_TOPICS
+        .iter()
+        .filter_map(|(name, topic)| event.topics.contains(topic).then_some(*name))
+        .collect()
+}
+
+fn incoming_topics(payload: Option<&Value>) -> Vec<ChangeTopic> {
+    let Some(topics) = payload
+        .and_then(|payload| payload["topics"].as_array())
+        .filter(|topics| !topics.is_empty())
+    else {
+        return Vec::new();
+    };
+    // A payload naming a topic this host doesn't know is ignored as a whole.
+    topics
+        .iter()
+        .map(|topic| topic.as_str().and_then(shared_topic))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// This host's todos, scratchpads, links or history changed: tell paired
+/// hosts, so their views of them refresh.
 pub async fn announce_topics(app: &App, event: &DataChanged) {
-    if !event.topics.contains(&ChangeTopic::Context) {
-        return;
-    }
-    for host_id in app.peers.connected_hosts() {
-        app.peers.emit(
-            &host_id,
-            "data.changed",
-            Some(json!({ "topics": ["context"] })),
-        );
+    for topic in announced_topics(event) {
+        for host_id in app.peers.connected_hosts() {
+            app.peers
+                .emit(&host_id, "data.changed", Some(json!({ "topics": [topic] })));
+        }
     }
 }
 
-/// A paired host's todos, scratchpads or links changed: refresh this
-/// host's views without announcing the change back. Unknown topics are
-/// ignored.
+/// A paired host's todos, scratchpads, links or history changed: refresh
+/// this host's views without announcing the change back. Unknown topics
+/// reject the payload.
 pub fn data_changed(peers: &Peers, payload: Option<&Value>) {
-    let shared = payload
-        .and_then(|payload| payload["topics"].as_array())
-        .into_iter()
-        .flatten()
-        .any(|topic| topic == "context");
-    if shared && let Some(sockets) = peers.relay().sockets() {
-        sockets.broadcast(&ServerEvent::DataChanged {
-            topics: vec![ChangeTopic::Context],
-        });
+    let topics = incoming_topics(payload);
+    if topics.is_empty() {
+        return;
     }
+    if let Some(sockets) = peers.relay().sockets() {
+        sockets.broadcast(&ServerEvent::DataChanged { topics });
+    }
+}
+
+/// A paired host connected: history changes announced while its link was
+/// down were missed, so this host's clients refresh history without
+/// announcing anything back to peers.
+pub fn reconnected(app: &App) {
+    app.sockets.broadcast(&ServerEvent::DataChanged {
+        topics: vec![ChangeTopic::History],
+    });
 }
 
 /// Paired hosts' turned-on bots, for the hosts whose agents show here,
@@ -608,4 +653,71 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
         }
     }
     Ok(listed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mixed_version_projects_keep_only_true_shares_history() {
+        let mut raw = vec![json!({
+            "project": {
+                "id": "project_new", "name": "New", "path": "/new",
+                "kind": "workspace", "contextRevision": 0
+            },
+            "projectSessions": [], "processes": [], "worktrees": [], "timers": []
+        }); 3];
+        raw[0]["project"]["sharesHistory"] = json!(true);
+        raw[2]["project"]["sharesHistory"] = json!(false);
+        let parsed = parse_projects("host_a", &raw);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|project| project.project.shares_history)
+                .collect::<Vec<_>>(),
+            vec![Some(true), None, None],
+            "a new peer's flag is kept; an older host's projects don't claim it"
+        );
+        let view = View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: Vec::new(),
+        };
+        let qualified = qualify_project(&view, "host_a", parsed[0].clone());
+        assert_eq!(qualified.project.shares_history, Some(true));
+        assert_eq!(qualified.project.project.host.as_deref(), Some("workstation"));
+        assert_eq!(qualified.project.project.id, "workstation:project_new");
+    }
+
+    #[test]
+    fn shared_history_topics_travel_singly_and_unknown_payloads_are_ignored() {
+        let event = DataChanged {
+            topics: vec![
+                ChangeTopic::Context,
+                ChangeTopic::History,
+                ChangeTopic::Settings,
+            ],
+        };
+        assert_eq!(
+            announced_topics(&event),
+            vec!["context", "history"],
+            "each shared topic is announced alone so an older host still reads context"
+        );
+        assert_eq!(
+            incoming_topics(Some(&json!({ "topics": ["history"] }))),
+            vec![ChangeTopic::History]
+        );
+        assert_eq!(
+            incoming_topics(Some(&json!({ "topics": ["context", "history"] }))),
+            vec![ChangeTopic::Context, ChangeTopic::History]
+        );
+        assert!(
+            incoming_topics(Some(&json!({ "topics": ["history", "routines"] }))).is_empty(),
+            "a payload naming an unknown topic is ignored as a whole"
+        );
+        assert!(incoming_topics(Some(&json!({ "topics": [] }))).is_empty());
+        assert!(incoming_topics(None).is_empty());
+    }
 }

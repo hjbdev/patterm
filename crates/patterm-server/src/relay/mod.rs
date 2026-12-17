@@ -172,6 +172,7 @@ pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
     let host_id = host_id.to_owned();
     let name = name.to_owned();
     notifications::reset(&app.peers);
+    workbench::reconnected(&app);
     tokio::spawn(async move {
         workbench::refresh(&app, &host_id).await;
         terminals::reconnected(&app.peers, &host_id, generation).await;

@@ -223,6 +223,114 @@ impl View {
         }
     }
 
+    /// A history list reply. Patterm-owned references are qualified;
+    /// provider conversation IDs, native metadata and message IDs stay as
+    /// the owning host sent them.
+    pub fn qualify_history_list(&self, mut value: Value) -> Value {
+        if let Some(Value::Array(rows)) = value.get_mut("conversations") {
+            for row in rows {
+                qualify_history_conversation(self, row);
+            }
+        }
+        value
+    }
+
+    /// One imported conversation and its message window. Message IDs are
+    /// native anchors and stay opaque; conversation references and stored
+    /// media hashes are qualified.
+    pub fn qualify_history_page(&self, mut value: Value) -> Value {
+        if let Some(conversation) = value.get_mut("conversation") {
+            qualify_history_conversation(self, conversation);
+        }
+        if let Some(Value::Array(messages)) = value.get_mut("messages") {
+            for message in messages {
+                qualify_history_message(self, message);
+            }
+        }
+        value
+    }
+
+    /// A family listing: conversations and their subagent threads.
+    pub fn qualify_history_families(&self, mut value: Value) -> Value {
+        for key in ["conversations", "descendants"] {
+            if let Some(Value::Array(rows)) = value.get_mut(key) {
+                for row in rows {
+                    qualify_history_conversation(self, row);
+                }
+            }
+        }
+        value
+    }
+
+    /// A history search reply. The search match's message ID and preview
+    /// stay untouched; the conversation's family root is qualified.
+    pub fn qualify_history_search(&self, mut value: Value) -> Value {
+        if let Some(Value::Array(rows)) = value.get_mut("conversations") {
+            for row in rows {
+                qualify_history_conversation(self, row);
+                if let Some(root) = row.get_mut("root").and_then(Value::as_object_mut)
+                    && let Some(Value::String(id)) = root.get_mut("id")
+                {
+                    *id = self.qualify_id(id);
+                }
+            }
+        }
+        value
+    }
+
+    /// A project's media list. Image hashes and Patterm conversation/session
+    /// references are qualified; message IDs stay as anchors.
+    pub fn qualify_media_list(&self, mut value: Value) -> Value {
+        if let Some(Value::Array(items)) = value.get_mut("items") {
+            for item in items {
+                let Some(item) = item.as_object_mut() else {
+                    continue;
+                };
+                qualify_hash(self, item, "sha256");
+                if let Some(Value::String(id)) = item.get_mut("conversationId") {
+                    *id = self.qualify_id(id);
+                }
+                if let Some(Value::String(id)) = item.get_mut("sessionId") {
+                    *id = self.qualify_id(id);
+                }
+            }
+        }
+        value
+    }
+
+    /// A history resume's new agent and the empty tab it replaced.
+    pub fn qualify_history_resumed(&self, mut value: Value) -> Value {
+        if let Some(fields) = value.as_object_mut() {
+            for key in ["session_id", "process_id", "replaced_process_id"] {
+                if let Some(Value::String(id)) = fields.get_mut(key) {
+                    *id = self.qualify_id(id);
+                }
+            }
+        }
+        value
+    }
+
+    /// Workspace search results. Record owners, projects, terminal processes
+    /// and conversation targets are qualified; conversation message IDs stay
+    /// native anchors.
+    pub fn qualify_search(&self, mut value: Value) -> Value {
+        if let Some(Value::Array(results)) = value.get_mut("results") {
+            for result in results {
+                qualify_search_result(self, result);
+            }
+        }
+        if let Some(Value::Object(groups)) = value.get_mut("groups") {
+            for results in groups.values_mut() {
+                if let Value::Array(results) = results {
+                    for result in results {
+                        qualify_search_result(self, result);
+                    }
+                }
+            }
+        }
+        value
+    }
+
     /// A request for the peer, with its IDs as the peer knows them.
     pub fn unqualify(&self, value: Value) -> Value {
         self.unqualify_at(value, 0)
@@ -274,6 +382,79 @@ fn map_strings(items: Vec<Value>, map: impl Fn(&str) -> String) -> Vec<Value> {
             other => other,
         })
         .collect()
+}
+
+fn qualify_hash(view: &View, fields: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::String(text)) = fields.get_mut(key)
+        && !text.is_empty()
+    {
+        *text = view.qualify_id(text);
+    }
+}
+
+fn qualify_history_conversation(view: &View, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "id",
+        "sessionId",
+        "processId",
+        "worktreeId",
+        "sourceFileId",
+        "parentConversationId",
+    ] {
+        if let Some(Value::String(text)) = fields.get_mut(key) {
+            *text = view.qualify_id(text);
+        }
+    }
+    if let Some(Value::String(project)) = fields.get_mut("projectId") {
+        *project = view.qualify_project(project);
+    }
+}
+
+fn qualify_history_message(view: &View, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::String(conversation)) = fields.get_mut("conversationId") {
+        *conversation = view.qualify_id(conversation);
+    }
+    if let Some(Value::Array(media)) = fields.get_mut("media") {
+        for item in media {
+            if let Some(item) = item.as_object_mut() {
+                qualify_hash(view, item, "sha256");
+            }
+        }
+    }
+}
+
+fn qualify_search_result(view: &View, value: &mut Value) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    let kind = fields
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind != "conversation_message"
+        && let Some(Value::String(owner)) = fields.get_mut("owner_id")
+    {
+        *owner = view.qualify_id(owner);
+    }
+    if let Some(Value::String(project)) = fields.get_mut("project_id") {
+        *project = view.qualify_project(project);
+    }
+    if let Some(target) = fields.get_mut("target").and_then(Value::as_object_mut) {
+        if let Some(Value::String(project)) = target.get_mut("project_id") {
+            *project = view.qualify_project(project);
+        }
+        for key in ["terminal_process_id", "conversation_id"] {
+            if let Some(Value::String(id)) = target.get_mut(key) {
+                *id = view.qualify_id(id);
+            }
+        }
+    }
 }
 
 /// The host names a request's IDs are qualified with, as TS's
@@ -392,29 +573,77 @@ mod tests {
     #[test]
     fn a_history_page_reply_scopes_conversations_and_media() {
         let view = view();
-        let page = view.qualify(json!({
-            "conversation": { "id": "conversation_1", "project_id": "project_remote" },
+        let hash = "a".repeat(64);
+        let qualified_hash = format!("workstation:{hash}");
+        let provider_metadata = json!({
+            "parentId": "native_parent",
+            "session_id": "metadata_session",
+            "project_id": "metadata_project",
+            "sha256": hash.clone()
+        });
+        let page = view.qualify_history_page(json!({
+            "conversation": {
+                "id": "conversation_1",
+                "provider": "opencode",
+                "providerConversationId": "ses_provider:1",
+                "projectId": "project_remote",
+                "sessionId": "session_2",
+                "processId": "process_3",
+                "worktreeId": "worktree_4",
+                "sourceFileId": "source_5",
+                "metadata": provider_metadata.clone()
+            },
             "messages": [{
                 "id": "message_1",
-                "conversation_id": "conversation_1",
-                "media": [{ "sha256": "a".repeat(64), "mime": "image/png" }]
+                "conversationId": "conversation_1",
+                "providerMessageId": "native:message",
+                "parentProviderMessageId": "native:parent",
+                "turnId": "native:turn",
+                "metadata": provider_metadata.clone(),
+                "media": [{ "sha256": hash.clone(), "mime": "image/png" }]
             }]
         }));
         assert_eq!(page["conversation"]["id"], "workstation:conversation_1");
-        assert_eq!(page["conversation"]["project_id"], "project_local");
+        assert_eq!(page["conversation"]["projectId"], "project_local");
+        assert_eq!(page["conversation"]["sessionId"], "workstation:session_2");
+        assert_eq!(page["conversation"]["processId"], "workstation:process_3");
+        assert_eq!(page["conversation"]["worktreeId"], "workstation:worktree_4");
+        assert_eq!(page["conversation"]["sourceFileId"], "workstation:source_5");
+        assert_eq!(page["conversation"]["providerConversationId"], "ses_provider:1");
+        assert_eq!(page["conversation"]["metadata"], provider_metadata);
         assert_eq!(
             page["messages"][0]["id"], "message_1",
-            "a message row is scoped by its conversation"
+            "a message row is a native anchor, not host-qualified"
         );
         assert_eq!(
-            page["messages"][0]["conversation_id"],
+            page["messages"][0]["conversationId"],
             "workstation:conversation_1"
         );
+        assert_eq!(page["messages"][0]["providerMessageId"], "native:message");
+        assert_eq!(
+            page["messages"][0]["parentProviderMessageId"],
+            "native:parent"
+        );
+        assert_eq!(page["messages"][0]["turnId"], "native:turn");
+        assert_eq!(page["messages"][0]["metadata"], provider_metadata);
         assert_eq!(
             page["messages"][0]["media"][0]["sha256"],
-            format!("workstation:{}", "a".repeat(64))
+            qualified_hash
         );
-        let media = view.qualify(json!({
+
+        let list = view.qualify_history_list(json!({
+            "conversations": [{
+                "id": "conversation_1",
+                "projectId": "project_remote",
+                "sessionId": "session_2",
+                "metadata": provider_metadata.clone()
+            }]
+        }));
+        assert_eq!(list["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(list["conversations"][0]["projectId"], "project_local");
+        assert_eq!(list["conversations"][0]["metadata"], provider_metadata);
+
+        let media = view.qualify_media_list(json!({
             "items": [{
                 "sha256": "b".repeat(64),
                 "conversationId": "conversation_1",
@@ -434,6 +663,161 @@ mod tests {
         assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
         // A message anchor is scoped by its conversation, not host-qualified.
         assert_eq!(media["items"][0]["messageId"], "message_3");
+
+        let families = view.qualify_history_families(json!({
+            "conversations": [{
+                "id": "conversation_1",
+                "projectId": "project_remote",
+                "parentConversationId": null,
+                "metadata": provider_metadata.clone()
+            }],
+            "descendants": [{
+                "id": "conversation_2",
+                "projectId": "project_remote",
+                "parentConversationId": "conversation_1",
+                "metadata": {}
+            }],
+            "total": 1,
+            "hasMore": false
+        }));
+        assert_eq!(families["conversations"][0]["id"], "workstation:conversation_1");
+        assert!(families["conversations"][0]["parentConversationId"].is_null());
+        assert_eq!(
+            families["descendants"][0]["parentConversationId"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(families["conversations"][0]["metadata"], provider_metadata);
+
+        let search = view.qualify_history_search(json!({
+            "conversations": [{
+                "id": "conversation_1",
+                "projectId": "project_remote",
+                "root": { "id": "conversation_0", "title": "Root" },
+                "match": { "messageId": "native:message", "preview": "hit", "semantic": true },
+                "metadata": provider_metadata.clone()
+            }],
+            "semantic": true
+        }));
+        assert_eq!(search["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(search["conversations"][0]["projectId"], "project_local");
+        assert_eq!(search["conversations"][0]["root"]["id"], "workstation:conversation_0");
+        assert_eq!(
+            search["conversations"][0]["match"],
+            json!({ "messageId": "native:message", "preview": "hit", "semantic": true })
+        );
+        assert_eq!(search["conversations"][0]["metadata"], provider_metadata);
+
+        let resumed = view.qualify_history_resumed(json!({
+            "session_id": "session_new",
+            "process_id": "process_new",
+            "harness": "codex",
+            "name": "Resumed",
+            "replaced_process_id": "process_old"
+        }));
+        assert_eq!(resumed["session_id"], "workstation:session_new");
+        assert_eq!(resumed["process_id"], "workstation:process_new");
+        assert_eq!(resumed["replaced_process_id"], "workstation:process_old");
+        assert_eq!(resumed["harness"], "codex");
+
+        let workspace = view.qualify_search(json!({
+            "query": "needle",
+            "results": [
+                {
+                    "kind": "session",
+                    "owner_id": "session_1",
+                    "project_id": "project_remote",
+                    "title": "Agent",
+                    "preview": "x",
+                    "score": -1.0,
+                    "target": {
+                        "project_id": "project_remote",
+                        "tab": "agents",
+                        "terminal_process_id": "process_7"
+                    }
+                },
+                {
+                    "kind": "conversation_message",
+                    "owner_id": "native:message_1",
+                    "project_id": "project_remote",
+                    "title": "Message",
+                    "preview": "x",
+                    "score": -2.0,
+                    "target": {
+                        "project_id": "project_remote",
+                        "tab": "history",
+                        "terminal_process_id": null,
+                        "conversation_id": "conversation_1",
+                        "conversation_message_id": "native:message_1"
+                    }
+                }
+            ],
+            "groups": {
+                "session": [{
+                    "kind": "session",
+                    "owner_id": "session_1",
+                    "project_id": "project_remote",
+                    "title": "Agent",
+                    "preview": "x",
+                    "score": -1.0,
+                    "target": {
+                        "project_id": "project_remote",
+                        "tab": "agents",
+                        "terminal_process_id": "process_7"
+                    }
+                }],
+                "conversation_message": [{
+                    "kind": "conversation_message",
+                    "owner_id": "native:message_1",
+                    "project_id": "project_remote",
+                    "title": "Message",
+                    "preview": "x",
+                    "score": -2.0,
+                    "target": {
+                        "project_id": "project_remote",
+                        "tab": "history",
+                        "terminal_process_id": null,
+                        "conversation_id": "conversation_1",
+                        "conversation_message_id": "native:message_1"
+                    }
+                }]
+            }
+        }));
+        assert_eq!(workspace["results"][0]["owner_id"], "workstation:session_1");
+        assert_eq!(workspace["results"][0]["project_id"], "project_local");
+        assert_eq!(
+            workspace["results"][0]["target"]["terminal_process_id"],
+            "workstation:process_7"
+        );
+        assert_eq!(workspace["results"][0]["target"]["project_id"], "project_local");
+        assert_eq!(workspace["results"][1]["owner_id"], "native:message_1");
+        assert_eq!(
+            workspace["results"][1]["target"]["conversation_id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            workspace["results"][1]["target"]["conversation_message_id"],
+            "native:message_1"
+        );
+        assert_eq!(
+            workspace["groups"]["session"][0]["owner_id"],
+            "workstation:session_1"
+        );
+        assert_eq!(
+            workspace["groups"]["session"][0]["target"]["terminal_process_id"],
+            "workstation:process_7"
+        );
+        assert_eq!(
+            workspace["groups"]["conversation_message"][0]["owner_id"],
+            "native:message_1"
+        );
+        assert_eq!(
+            workspace["groups"]["conversation_message"][0]["target"]["conversation_id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            workspace["groups"]["conversation_message"][0]["target"]["conversation_message_id"],
+            "native:message_1"
+        );
     }
 
     #[test]

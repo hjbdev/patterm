@@ -62,6 +62,11 @@ pub struct WorkbenchProject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_id: Option<String>,
+    /// Set on a paired host's records when that host announces its history
+    /// changes here, so its history reads can be cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shares_history: Option<bool>,
 }
 
 /// A paired host's project linked to one of this host's.
@@ -78,6 +83,11 @@ pub struct RemoteProject {
     pub project_id: String,
     #[ts(type = "number")]
     pub context_revision: i64,
+    /// Set when the paired host announces its history changes here, so its
+    /// history reads can be cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shares_history: Option<bool>,
 }
 
 /// `GET /api/workbench`: the version a client holds, if any.
