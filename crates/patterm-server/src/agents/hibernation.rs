@@ -295,6 +295,8 @@ impl Agents {
                 harness: harness.to_owned(),
                 epoch: String::new(),
                 status_revision: 0,
+                native_agents: Vec::new(),
+                task_revision: 0,
             },
         );
         lock(&self.hibernation.asleep).insert(

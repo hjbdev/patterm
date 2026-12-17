@@ -15,8 +15,8 @@ use crate::claude::{
 use crate::elicitation::{self, Elicitation};
 use crate::projection::{
     ControlOption, ControlSelector, Controls, DeliveryStatus, FormRequest, GoalSupport,
-    NativeCommand, Permission, Question, QuestionOption, QuestionRequest, Task, TaskStatus, Usage,
-    UsageLimit, iso,
+    NativeAgent, NativeCommand, Permission, Question, QuestionOption, QuestionRequest, Task,
+    TaskStatus, Usage, UsageLimit, iso,
 };
 
 const FALLBACK_MODELS: [&str; 5] = ["default", "fable", "opus", "sonnet", "haiku"];
@@ -315,6 +315,11 @@ pub(super) fn tasks(tasks: &[ClaudeTask], workflow_details: &HashMap<String, Str
                 })
             });
             Task {
+                native_agent: task.native_agent.as_ref().map(|native| NativeAgent {
+                    parent_native_id: native.parent_id.clone(),
+                    tool_ids: native.tool_ids.clone(),
+                    readable: native.readable,
+                }),
                 id: task.id.clone(),
                 label: if task.label.is_empty() {
                     "Background task".into()

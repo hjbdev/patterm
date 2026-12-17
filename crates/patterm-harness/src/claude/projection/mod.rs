@@ -21,6 +21,7 @@ use crate::projection::{
     Change, ImageStore, Limits, Message, MessageKind, NoticeLevel, Role, Snapshot, Transcript, iso,
 };
 
+pub(crate) use task_output::is_task_id;
 #[cfg(unix)]
 pub use task_output::task_root;
 pub use task_output::{ClaudeTaskLocation, read_task_output};
@@ -338,7 +339,7 @@ fn parent(id: Option<&str>) -> Option<&str> {
     id.filter(|id| !id.is_empty())
 }
 
-// Running background work, so idle hibernation sees it without a snapshot.
+// Running work, so idle hibernation sees it without a snapshot.
 fn running_tasks(driver: &ClaudeSnapshot) -> u32 {
     let running = driver
         .tasks

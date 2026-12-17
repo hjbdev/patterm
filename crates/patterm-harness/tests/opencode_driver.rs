@@ -70,6 +70,10 @@ fn main() -> ExitCode {
             ("snapshot_nests_subagents_and_lists_tasks", || {
                 Box::pin(snapshot_nests_subagents_and_lists_tasks())
             }),
+            (
+                "native_agents_merge_listed_children_and_loaded_lineage",
+                || Box::pin(native_agents_merge_listed_children_and_loaded_lineage()),
+            ),
             ("controls_follow_the_native_session", || {
                 Box::pin(controls_follow_the_native_session())
             }),
@@ -1006,6 +1010,10 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
         ("ses_child", "Explore the repo", "explore")
     );
     assert_eq!((task.status, task.stoppable), (TaskStatus::Running, true));
+    assert!(task.native);
+    assert!(task.parent_native_id.is_none());
+    assert_eq!(task.tool_ids, vec!["msg_2-1".to_owned()]);
+    assert!(task.readable);
     let usage = &snapshot.usage;
     assert_eq!(
         (usage.context_tokens, usage.context_window),
@@ -1028,6 +1036,17 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
         .unwrap();
     assert_eq!(child.parent_id.as_deref(), Some("msg_2-1"));
     assert_eq!(child.text, "Found it");
+    let view_task = &view.tasks[0];
+    assert_eq!(view_task.detail, None);
+    assert_eq!(view_task.stoppable, true);
+    assert_eq!(
+        view_task.native_agent,
+        Some(patterm_harness::projection::NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["msg_2-1".into()],
+            readable: true,
+        })
+    );
 
     // A subagent is stopped on its own session, and only this session's.
     session.stop_task("ses_child").await.unwrap();
@@ -1036,6 +1055,323 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
             .contains(&"POST /api/session/ses_child/interrupt".to_owned())
     );
     assert!(session.stop_task("ses_other").await.is_err());
+}
+
+async fn native_agents_merge_listed_children_and_loaded_lineage() {
+    let fake = Fake::start("opencode-native-agents").await;
+    let client = fake.client();
+    let (session, _events) = client.session(fake.spec(SESSION));
+    let now = 1_700_000_000_000_u64;
+    let old = 1_600_000_000_000_u64;
+    let tool = |id: &str, description: &str, child: &str| {
+        json!({
+            "type": "tool", "id": id, "name": "subagent",
+            "state": {
+                "status": "completed",
+                "input": { "description": description, "agent": "explore" },
+                "metadata": { "sessionID": child },
+            },
+        })
+    };
+    let first = json!({
+        "id": "msg_2", "type": "assistant",
+        "content": [
+            { "type": "text", "text": "Delegating" },
+            tool("call_review", "Review\n  the diff", "ses_tool"),
+        ],
+        "time": { "created": now + 1_000 },
+    });
+    let second = json!({
+        "id": "msg_3", "type": "assistant",
+        "content": [tool("call_follow", "Review the diff follow-up", "ses_tool")],
+        "time": { "created": now + 2_000 },
+    });
+    let shell = json!({
+        "id": "msg_4", "type": "assistant",
+        "content": [{
+            "type": "tool", "id": "call_shell", "name": "shell",
+            "state": {
+                "status": "running",
+                "input": { "command": "sleep 1", "background": true },
+                "metadata": { "shellID": "sh_bg" },
+            },
+        }],
+        "time": { "created": now + 3_000 },
+    });
+    let user = json!({
+        "id": "msg_1", "type": "user",
+        "content": [{ "type": "text", "text": "Go" }],
+        "time": { "created": now },
+    });
+    fake.stub(
+        "GET /api/session/ses_root/message",
+        json!({ "data": [shell, second, first, user], "cursor": {} }),
+    );
+    let grand_tool = json!({
+        "id": "msg_c2", "type": "assistant",
+        "content": [
+            { "type": "text", "text": "Looking" },
+            {
+                "type": "tool", "id": "call_grand", "name": "subagent",
+                "state": {
+                    "status": "completed",
+                    "input": { "description": "Find\n  files", "agent": "general" },
+                    "metadata": { "sessionID": "ses_grand" },
+                },
+            },
+        ],
+        "time": { "created": now + 2_500 },
+    });
+    fake.stub(
+        "GET /api/session/ses_tool/message",
+        json!({
+            "data": [
+                grand_tool,
+                { "id": "msg_c1", "type": "user", "content": [{ "type": "text", "text": "Review" }] },
+            ],
+            "cursor": {},
+        }),
+    );
+    fake.stub(
+        "GET /api/session",
+        json!({
+            "data": [
+                {
+                    "id": "ses_tool", "parentID": "ses_root", "title": "Review the diff",
+                    "agent": "explore", "outcome": "succeeded",
+                    "time": { "created": now + 500, "updated": now + 2_000 },
+                },
+                {
+                    "id": "ses_cmd", "parentID": "ses_root", "title": "Command\n audit",
+                    "agent": "general", "outcome": "succeeded",
+                    "time": { "created": now + 1_500, "updated": now + 2_500 },
+                },
+                {
+                    "id": "ses_grand", "parentID": "ses_tool", "title": "Find files",
+                    "agent": "general", "outcome": "succeeded",
+                    "time": { "created": now + 1_800, "updated": now + 3_000 },
+                },
+                {
+                    "id": "ses_codemode", "parentID": "ses_root",
+                    "title": "Raw prompt first line should not be a label",
+                    "agent": "general", "outcome": "succeeded",
+                    "metadata": { "codemodeAgent": { "childID": "ses_codemode" } },
+                    "time": { "created": now + 1_600, "updated": now + 2_600 },
+                },
+                {
+                    "id": "ses_old", "parentID": "ses_root", "title": "Old child",
+                    "agent": "general", "outcome": "succeeded",
+                    "time": { "created": old, "updated": old },
+                },
+                {
+                    "id": "ses_foreign", "parentID": "ses_elsewhere", "title": "Foreign",
+                    "agent": "general", "outcome": "succeeded",
+                    "time": { "created": now + 100, "updated": now + 100 },
+                },
+            ],
+            "cursor": {},
+        }),
+    );
+    fake.stub(
+        "GET /api/session/active",
+        json!({ "data": {
+            "ses_root": { "type": "running" },
+            "ses_tool": { "type": "running" },
+            "ses_grand": { "type": "running" },
+        } }),
+    );
+    fake.stub(
+        "GET /api/shell",
+        json!({ "data": [{ "id": "sh_bg", "status": "running", "metadata": { "sessionID": "ses_root" } }] }),
+    );
+    fake.stub(
+        "GET /api/session/ses_grand",
+        json!({ "data": { "id": "ses_grand", "parentID": "ses_tool" } }),
+    );
+    fake.stub(
+        "GET /api/session/ses_grand/message",
+        json!({ "data": [{
+            "id": "msg_g", "type": "assistant",
+            "content": [{ "type": "text", "text": "Grand done" }],
+            "time": { "created": now + 3_500 },
+        }], "cursor": {} }),
+    );
+
+    let snapshot = session.snapshot().await.unwrap();
+    {
+        let task = |id: &str| {
+            snapshot
+                .tasks
+                .iter()
+                .find(|task| task.id.as_str() == id)
+                .unwrap_or_else(|| panic!("missing task {id}"))
+        };
+        let tool_task = task("ses_tool");
+        assert_eq!(
+            (
+                tool_task.label.as_str(),
+                tool_task.kind.as_str(),
+                tool_task.status,
+                tool_task.stoppable,
+            ),
+            ("Review the diff", "explore", TaskStatus::Running, true)
+        );
+        assert_eq!(
+            (
+                tool_task.native,
+                tool_task.parent_native_id.as_deref(),
+                tool_task.tool_ids.clone(),
+                tool_task.readable,
+            ),
+            (
+                true,
+                None,
+                vec!["msg_2-1".to_owned(), "msg_3-0".to_owned()],
+                true,
+            )
+        );
+        let cmd_task = task("ses_cmd");
+        assert_eq!(
+            (
+                cmd_task.label.as_str(),
+                cmd_task.kind.as_str(),
+                cmd_task.status,
+                cmd_task.stoppable,
+            ),
+            ("Command audit", "general", TaskStatus::Completed, false)
+        );
+        assert_eq!(
+            (
+                cmd_task.native,
+                cmd_task.parent_native_id.as_deref(),
+                cmd_task.tool_ids.clone(),
+                cmd_task.readable,
+            ),
+            (true, None, Vec::<String>::new(), true)
+        );
+        let grand_task = task("ses_grand");
+        assert_eq!(
+            (
+                grand_task.label.as_str(),
+                grand_task.kind.as_str(),
+                grand_task.status,
+                grand_task.stoppable,
+            ),
+            ("Find files", "general", TaskStatus::Running, false)
+        );
+        assert_eq!(
+            (
+                grand_task.native,
+                grand_task.parent_native_id.as_deref(),
+                grand_task.tool_ids.clone(),
+                grand_task.readable,
+            ),
+            (true, Some("ses_tool"), vec!["msg_c2-1".to_owned()], true,)
+        );
+        let codemode_task = task("ses_codemode");
+        assert_eq!(
+            (codemode_task.label.as_str(), codemode_task.kind.as_str()),
+            ("general", "general")
+        );
+        assert_eq!(
+            (
+                codemode_task.native,
+                codemode_task.parent_native_id.as_deref(),
+                codemode_task.tool_ids.len(),
+                codemode_task.readable,
+            ),
+            (true, None, 0, true)
+        );
+        let shell_task = task("sh_bg");
+        assert_eq!(
+            (
+                shell_task.native,
+                shell_task.parent_native_id.as_deref(),
+                shell_task.tool_ids.len(),
+                shell_task.readable,
+                shell_task.stoppable,
+                shell_task.status,
+            ),
+            (false, None, 0, false, false, TaskStatus::Running)
+        );
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .all(|task| task.id.as_str() != "ses_old")
+        );
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .all(|task| task.id.as_str() != "ses_foreign")
+        );
+    }
+
+    // A deeper child is readable through verified lineage, but not directly stoppable.
+    let output = session.task_output("ses_grand", None).await.unwrap();
+    let patterm_harness::opencode::TaskOutput::Messages { rows, .. } = output else {
+        panic!("expected grandchild messages");
+    };
+    assert_eq!(rows[0]["id"].as_str(), Some("msg_g"));
+    let error = session.stop_task("ses_grand").await.unwrap_err();
+    assert!(error.to_string().contains("does not belong"), "{error}");
+    // A direct child found only through the session list can still be interrupted.
+    session.stop_task("ses_cmd").await.unwrap();
+    assert!(
+        fake.log()
+            .contains(&"POST /api/session/ses_cmd/interrupt".to_owned())
+    );
+
+    let mut projection = patterm_harness::opencode::OpenCodeProjection::new(SESSION, None);
+    projection.seed(&snapshot);
+    let view = projection.snapshot(snapshot);
+    let view_task = |id: &str| {
+        view.tasks
+            .iter()
+            .find(|task| task.id.as_str() == id)
+            .unwrap_or_else(|| panic!("missing view task {id}"))
+    };
+    assert!(view_task("ses_tool").detail.is_none());
+    assert_eq!(
+        view_task("ses_tool").native_agent,
+        Some(patterm_harness::projection::NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["msg_2-1".into(), "msg_3-0".into()],
+            readable: true,
+        })
+    );
+    assert_eq!(
+        view_task("ses_grand").native_agent,
+        Some(patterm_harness::projection::NativeAgent {
+            parent_native_id: Some("ses_tool".into()),
+            tool_ids: vec!["msg_c2-1".into()],
+            readable: true,
+        })
+    );
+    assert_eq!(
+        view_task("ses_cmd")
+            .native_agent
+            .as_ref()
+            .unwrap()
+            .tool_ids
+            .len(),
+        0
+    );
+    assert!(view_task("sh_bg").native_agent.is_none());
+    // Child rows from the loaded transcript still nest for older clients; the
+    // grandchild's own transcript is not copied into the root snapshot.
+    let nested = view
+        .messages
+        .iter()
+        .find(|row| row.id == "msg_c2-1")
+        .expect("child transcript rows remain available to older clients");
+    assert_eq!(nested.parent_id.as_deref(), Some("msg_3-0"));
+    assert!(
+        view.messages
+            .iter()
+            .all(|row| row.parent_id.as_deref() != Some("msg_c2-1"))
+    );
 }
 
 async fn controls_follow_the_native_session() {

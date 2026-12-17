@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use axum::http::StatusCode;
 use patterm_protocol::agents::ConversationEvents;
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, TaskStatus};
+use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, Task, TaskStatus};
 use patterm_protocol::harness_host::{Command, SessionInfo, Subscribed};
 use patterm_protocol::socket::ServerEvent;
 use serde_json::Value;
@@ -57,6 +57,11 @@ struct Followed {
     /// The last revision whose status reached the process row, so an older
     /// snapshot never overwrites it.
     status_revision: u64,
+    /// Sanitised native children last seen in a snapshot.
+    native_agents: Vec<Task>,
+    /// The last task revision applied or invalidated, so a late read never
+    /// puts back an older family.
+    task_revision: u64,
 }
 
 /// The app's Integrated agents. One instance, from the container.
@@ -235,6 +240,9 @@ impl Agents {
                 .ok_or_else(|| not_found(session_id))?;
         // A new conversation in the process holds none of its memory yet.
         app.memory_push.forget(&row.process_id);
+        let stale_native = lock(&self.sessions)
+            .get(session_id)
+            .is_some_and(|followed| !followed.native_agents.is_empty());
         lock(&self.processes).insert(row.process_id.clone(), session_id.to_owned());
         lock(&self.sessions).insert(
             session_id.to_owned(),
@@ -243,8 +251,13 @@ impl Agents {
                 harness: row.harness,
                 epoch: String::new(),
                 status_revision: 0,
+                native_agents: Vec::new(),
+                task_revision: 0,
             },
         );
+        if stale_native {
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
+        }
         self.follow(app, session_id).await
     }
 
@@ -259,7 +272,10 @@ impl Agents {
             return Ok(());
         };
         if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
-            followed.epoch = subscribed.epoch.clone();
+            if followed.epoch != subscribed.epoch {
+                followed.epoch = subscribed.epoch.clone();
+                followed.task_revision = 0;
+            }
         }
         // Browsers drop what they hold and read the conversation again.
         app.sockets.send_to_subscribers(
@@ -371,10 +387,15 @@ impl Agents {
                     compaction::signal(app, process_id, compaction::Signal::Disconnected).await;
                     reread = true;
                 }
-                Change::Tasks {
-                    background_tasks: Some(count),
-                } => self.mark_background_tasks(app, process_id, *count).await?,
-                Change::Tasks { .. } => reread = true,
+                Change::Tasks { background_tasks } => {
+                    if let Some(count) = background_tasks {
+                        self.mark_background_tasks(app, process_id, *count).await?;
+                    }
+                    if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
+                        followed.task_revision = followed.task_revision.max(event.revision);
+                    }
+                    reread = true;
+                }
                 Change::TurnBoundary => {
                     crate::notifications::activity::turn_boundary(&app.db, process_id, None)
                         .await?;
@@ -429,6 +450,19 @@ impl Agents {
             .count();
         self.mark_background_tasks(app, process_id, u32::try_from(running).unwrap_or(u32::MAX))
             .await?;
+        let native_tasks = native_agent_summaries(native);
+        let native_changed = match lock(&self.sessions).get_mut(session_id) {
+            Some(followed) if snapshot.revision >= followed.task_revision => {
+                let changed = followed.native_agents != native_tasks;
+                followed.native_agents = native_tasks;
+                followed.task_revision = snapshot.revision;
+                changed
+            }
+            _ => false,
+        };
+        if native_changed {
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
+        }
         let goal = snapshot
             .goal
             .as_ref()
@@ -707,6 +741,17 @@ impl Agents {
         lock(&self.sessions)
             .get(&session_id)
             .map(|followed| followed.epoch.clone())
+    }
+
+    /// The sanitised native children last seen for a process.
+    pub fn native_agents(&self, process_id: &str) -> Vec<Task> {
+        let Some(session_id) = self.session_of(process_id) else {
+            return Vec::new();
+        };
+        lock(&self.sessions)
+            .get(&session_id)
+            .map(|followed| followed.native_agents.clone())
+            .unwrap_or_default()
     }
 
     fn process_of(&self, session_id: &str) -> Option<String> {
@@ -1049,6 +1094,43 @@ impl Agents {
     }
 }
 
+const NATIVE_LABEL_FALLBACK: &str = "Subagent";
+const NATIVE_LABEL_LIMIT: usize = 80;
+
+/// Native children as the workbench lists them: only real agents, with no
+/// task output and a one-line, length-capped label. The adapters own the
+/// label's meaning and use a generic label when they have no safe name.
+fn native_agent_summaries(snapshot: &Snapshot) -> Vec<Task> {
+    snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.native_agent.is_some())
+        .map(|task| {
+            let mut summary = task.clone();
+            summary.label = sanitized_native_label(&task.label);
+            summary.detail = None;
+            summary
+        })
+        .collect()
+}
+
+fn sanitized_native_label(label: &str) -> String {
+    let line = label
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return NATIVE_LABEL_FALLBACK.to_owned();
+    }
+    if collapsed.chars().count() <= NATIVE_LABEL_LIMIT {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(NATIVE_LABEL_LIMIT - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// Process activity, in the TypeScript vocabulary.
 fn activity(status: DeliveryStatus) -> &'static str {
     match status {
@@ -1094,4 +1176,62 @@ fn not_found(session_id: &str) -> AppError {
         StatusCode::NOT_FOUND,
         format!("unknown session: {session_id}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_summaries_keep_only_native_agents_and_cap_labels() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "revision": 3,
+            "status": "working",
+            "messages": [],
+            "permissions": [],
+            "questions": [],
+            "forms": [],
+            "tasks": [
+                {
+                    "id": "spawn_1",
+                    "label": "Reviewer\nPrivate prompt detail",
+                    "kind": "subagent",
+                    "status": "running",
+                    "detail": "thinking about the prompt",
+                    "nativeAgent": { "toolIds": ["spawn_1"], "readable": true }
+                },
+                {
+                    "id": "shell_1",
+                    "label": "cargo test",
+                    "kind": "shell",
+                    "status": "running"
+                },
+                {
+                    "id": "spawn_2",
+                    "label": "x",
+                    "status": "completed",
+                    "nativeAgent": { "parentNativeId": "spawn_1", "readable": false }
+                }
+            ],
+            "queue": [],
+            "controls": { "selectors": [], "commands": [] }
+        }))
+        .expect("fixture");
+        let summaries = native_agent_summaries(&snapshot);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, "spawn_1");
+        assert_eq!(summaries[0].label, "Reviewer");
+        assert_eq!(summaries[0].detail, None);
+        assert_eq!(summaries[1].id, "spawn_2");
+        assert_eq!(
+            summaries[1]
+                .native_agent
+                .as_ref()
+                .and_then(|agent| agent.parent_native_id.as_deref()),
+            Some("spawn_1")
+        );
+        assert_eq!(sanitized_native_label(&"y".repeat(200)).chars().count(), 80);
+        assert_eq!(sanitized_native_label(" \n "), NATIVE_LABEL_FALLBACK);
+    }
 }

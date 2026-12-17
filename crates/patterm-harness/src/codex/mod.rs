@@ -177,6 +177,8 @@ impl RequestKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentThread {
     pub thread_id: String,
+    /// The immediate native parent, absent for direct children of this session.
+    pub parent_native_id: Option<String>,
     pub status: Option<CodexStatus>,
     pub active_turn: Option<String>,
     /// How its latest turn ended (`completed`, `interrupted`, `failed`).
@@ -702,7 +704,7 @@ impl State {
             status_detail,
             active_turn: self.threads.active_turn(&self.thread_id).map(str::to_owned),
             pending: self.pending.clone(),
-            subagents: self.threads.subagents(),
+            subagents: self.threads.subagents(&self.thread_id),
             settings: self.settings.clone(),
             usage: self.usage.clone(),
             goal: self.goal.clone(),

@@ -525,6 +525,7 @@ impl AppState {
 
         let sessions = vec![
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_rune_spike".into(),
                 project_id: "proj_patterm".into(),
                 title: "Rune Frontend Spike".into(),
@@ -546,6 +547,7 @@ impl AppState {
                 goal: Some("Port the Wave 2 launcher, palette and sidebar tree to Rune.".into()),
             },
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_review".into(),
                 project_id: "proj_patterm".into(),
                 title: "Review: palette keyboard".into(),
@@ -564,6 +566,7 @@ impl AppState {
                 goal: None,
             },
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_snap".into(),
                 project_id: "proj_patterm".into(),
                 title: "Snapshot fidelity audit".into(),
@@ -582,6 +585,7 @@ impl AppState {
                 goal: None,
             },
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_protocol".into(),
                 project_id: "proj_patterm".into(),
                 title: "Protocol Serde Parity".into(),
@@ -603,6 +607,7 @@ impl AppState {
                 goal: None,
             },
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_mobile".into(),
                 project_id: "proj_rune".into(),
                 title: "Android Safe Area Audit".into(),
@@ -621,6 +626,7 @@ impl AppState {
                 goal: None,
             },
             SessionEntry {
+                native_agents: Vec::new(),
                 id: "sess_tokens".into(),
                 project_id: "proj_patterm".into(),
                 title: "Penpot token audit".into(),
@@ -1189,6 +1195,10 @@ impl AppState {
     }
 
     pub fn select_session(&mut self, session_id: &str) {
+        // Selecting the owner again skips the usual session switch.
+        if self.conversation.native_agent.is_some() {
+            self.close_task();
+        }
         self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
         if self.tab != Tab::Conversation {
             self.invalidate_attachment_picker();
@@ -2370,6 +2380,10 @@ mod tests {
         remote["host"] = "desk".into();
         remote["id"] = "desk:b".into();
         remote["processId"] = "desk:proc_b".into();
+        remote["nativeAgents"] = serde_json::json!([{
+            "id":"thread_child", "status":"running", "label":"Scout",
+            "nativeAgent":{"readable":true,"toolIds":["spawn_1"]}
+        }]);
         linked["projectSessions"].as_array_mut().unwrap().push(remote);
         let mut app = AppState::live();
         app.tab = Tab::Conversation;
@@ -2385,6 +2399,14 @@ mod tests {
         app.sync_from_held_workbench();
         app.select_session("desk:b");
         assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
+        let children = &app.active_session().unwrap().native_agents;
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, "thread_child");
+        assert_eq!(children[0].native_agent.as_ref().unwrap().tool_ids, ["spawn_1"]);
+        app.open_native_agent("desk:b", "thread_child");
+        assert_eq!(app.selected_native_agent(), Some("thread_child"));
+        app.select_session("desk:b");
+        assert!(app.selected_native_agent().is_none());
         app.composer = TextEdit::new("remote draft");
         app.messages.push(ChatRow { text: "remote reply".into(), ..Default::default() });
         app.conversation.observing = false;
@@ -2547,6 +2569,11 @@ mod tests {
         snapshot.messages = (0..40).map(|i| patterm_protocol::conversation::Message::new(
             i.to_string(), Role::Assistant, MessageKind::Text, format!("old {i}"),
         )).collect();
+        let mut child = patterm_protocol::conversation::Message::new(
+            "child", Role::Assistant, MessageKind::Text, "private child output",
+        );
+        child.parent_id = Some("spawn".into());
+        snapshot.messages.push(child);
         let mut conv = AgentConversation {
             process_id: session.process_id.clone(),
             epoch: "origin".into(),

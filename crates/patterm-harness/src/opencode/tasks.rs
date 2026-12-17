@@ -1,11 +1,11 @@
 //! Background work a session started: subagent sessions and shells.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hyper::Method;
 use serde_json::Value;
 
-use super::snapshot::tool_parts;
+use super::snapshot::tool_parts_indexed;
 use super::transport::{component, location};
 use super::{OpenCodeError, OpenCodeEvent, OpenCodeSession, rows, subagent_session, text};
 use crate::lock;
@@ -15,6 +15,8 @@ const TASKS: usize = 20;
 // Task drawer page size, and how much of a shell's output it shows.
 const TASK_PAGE: usize = 100;
 const SHELL_BYTES: u64 = 256 * 1024;
+// Labels are metadata, not prompts: keep them short and on one line.
+const LABEL_CHARS: usize = 120;
 
 /// A subagent session or background shell started by a tool in the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,26 @@ pub struct OpenCodeTask {
     pub status: TaskStatus,
     /// Shells are never stopped: removing one deletes its output.
     pub stoppable: bool,
+    /// Whether this is a real native agent session, not a shell or job.
+    pub native: bool,
+    /// Immediate native parent session when this is a deeper child; `None`
+    /// for a direct child of the attached session.
+    pub parent_native_id: Option<String>,
+    /// Parent transcript tool-row ids that spawned or continued this child.
+    pub tool_ids: Vec<String>,
+    /// Whether the child's own transcript is readable through task output.
+    pub readable: bool,
+}
+
+/// A child session listed by the daemon, reconciled with the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ListedAgent {
+    pub id: String,
+    /// `None` for a direct child of the attached session.
+    pub parent_id: Option<String>,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,10 +158,19 @@ impl OpenCodeSession {
     /// Subagent sessions are the background tasks here; stopping one
     /// interrupts that child session only.
     pub async fn stop_task(&self, task_id: &str) -> Result<(), OpenCodeError> {
-        let child = lock(&self.shared.state)
-            .parents
-            .get(task_id)
-            .is_some_and(|parent| parent.as_deref() == Some(&self.id));
+        let cached = lock(&self.shared.state).parents.get(task_id).cloned();
+        let child = match cached {
+            Some(Some(parent)) => parent == self.id,
+            Some(None) => false,
+            None => {
+                let route = format!("/api/session/{}", component(task_id));
+                let info = self.native_get(&route).await?;
+                let parent = text(&info["data"], "parentID").map(str::to_owned);
+                let direct = parent.as_deref() == Some(self.id.as_str());
+                lock(&self.shared.state).parents.insert(task_id, parent);
+                direct
+            }
+        };
         if !child {
             return Err(OpenCodeError::refused(
                 "That subagent does not belong to this session",
@@ -166,8 +197,8 @@ impl OpenCodeSession {
                 continue;
             };
             state.shell_owners.insert(id, owner.to_owned());
-            // A listed shell whose end arrived before its owner was known
-            // left that owner's snapshot showing it running.
+            // A listed background shell whose end arrived before its owner was
+            // known left that owner's snapshot showing it running.
             if state.unowned_shell_ends.remove(id).is_some()
                 && let Some(session) = state.sessions.get_mut(owner)
                 && session.watch.is_some()
@@ -182,65 +213,225 @@ impl OpenCodeSession {
     }
 }
 
-// Each subagent tool in the window is a task; the daemon's active-session
-// map says whether its session is still running. Background shells named by
-// shell tools are tasks too.
+fn clean_label(value: Option<&str>) -> Option<String> {
+    let collapsed = value?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut label: String = collapsed.chars().take(LABEL_CHARS).collect();
+    if collapsed.chars().count() > LABEL_CHARS {
+        label.push('…');
+    }
+    Some(label)
+}
+
+fn session_target(id: &str) -> bool {
+    id.starts_with("ses") && id.len() > 3
+}
+
+fn tool_status(state: &Value, active: &Value, child: &str) -> TaskStatus {
+    if active["data"][child]["type"] == "running" || state["status"] == "running" {
+        TaskStatus::Running
+    } else if state["status"] == "error" {
+        TaskStatus::Failed
+    } else {
+        TaskStatus::Completed
+    }
+}
+
+fn listed_status(listed: &ListedAgent, active: &Value) -> TaskStatus {
+    if active["data"][listed.id.as_str()]["type"] == "running" {
+        TaskStatus::Running
+    } else if listed.outcome.as_deref() == Some("failed") {
+        TaskStatus::Failed
+    } else {
+        TaskStatus::Completed
+    }
+}
+
+fn merge_status(held: TaskStatus, next: TaskStatus) -> TaskStatus {
+    if next == TaskStatus::Running || held == TaskStatus::Running {
+        TaskStatus::Running
+    } else if next == TaskStatus::Failed || held == TaskStatus::Failed {
+        TaskStatus::Failed
+    } else {
+        TaskStatus::Completed
+    }
+}
+
+fn push_task(tasks: &mut Vec<OpenCodeTask>, next: OpenCodeTask) {
+    let Some(held) = tasks.iter_mut().find(|task| task.id == next.id) else {
+        tasks.push(next);
+        return;
+    };
+    // A real tool label wins over a fallback or the session title.
+    if (held.label.is_empty() || held.label == "Subagent")
+        && !next.label.is_empty()
+        && next.label != "Subagent"
+    {
+        held.label = next.label;
+    }
+    if (held.kind.is_empty() || held.kind == "subagent")
+        && !next.kind.is_empty()
+        && next.kind != "subagent"
+    {
+        held.kind = next.kind;
+    }
+    held.status = merge_status(held.status, next.status);
+    held.native |= next.native;
+    held.readable |= next.readable;
+    // Direct evidence from the attached transcript beats a deeper listing.
+    if next.parent_native_id.is_none() {
+        held.parent_native_id = None;
+    }
+    for tool_id in next.tool_ids {
+        if !held.tool_ids.contains(&tool_id) {
+            held.tool_ids.push(tool_id);
+        }
+    }
+}
+
+fn scan_tool_rows<'a>(
+    parent_session: &str,
+    rows: impl Iterator<Item = &'a Value>,
+    active: &Value,
+    known: &HashMap<String, String>,
+    nested_parent: Option<&str>,
+    running_shells: Option<&HashSet<String>>,
+) -> Vec<OpenCodeTask> {
+    let mut found = Vec::new();
+    for (message, index, part) in tool_parts_indexed(rows) {
+        let state = &part["state"];
+        let input = &state["input"];
+        if let Some(running_shells) = running_shells {
+            let shell = state["metadata"]["shellID"]
+                .as_str()
+                .filter(|shell| shell.starts_with("sh_"));
+            if let Some(shell) = shell
+                && part["name"] == "shell"
+                && input["background"] == true
+            {
+                found.push(OpenCodeTask {
+                    id: shell.to_owned(),
+                    label: input["command"].as_str().unwrap_or("Shell").to_owned(),
+                    kind: "shell".into(),
+                    status: if running_shells.contains(shell) {
+                        TaskStatus::Running
+                    } else {
+                        TaskStatus::Completed
+                    },
+                    stoppable: false,
+                    native: false,
+                    parent_native_id: None,
+                    tool_ids: Vec::new(),
+                    readable: false,
+                });
+                continue;
+            }
+        }
+        let named = subagent_session(text(part, "name"), &state["metadata"], parent_session);
+        let child = named
+            .map(str::to_owned)
+            .or_else(|| text(part, "id").and_then(|tool| known.get(tool).cloned()))
+            .filter(|child| child != parent_session);
+        let Some(child) = child else {
+            continue;
+        };
+        let row_id = text(message, "id").map(|id| format!("{id}-{index}"));
+        let label = clean_label(input["description"].as_str());
+        let kind = clean_label(
+            input["agent"]
+                .as_str()
+                .or_else(|| input["subagent_type"].as_str()),
+        );
+        let readable = session_target(&child);
+        found.push(OpenCodeTask {
+            id: child.clone(),
+            label: label.unwrap_or_default(),
+            kind: kind.unwrap_or_default(),
+            status: tool_status(state, active, &child),
+            stoppable: false,
+            native: true,
+            parent_native_id: nested_parent.map(str::to_owned),
+            tool_ids: row_id.into_iter().collect(),
+            readable,
+        });
+    }
+    found
+}
+
+/// Tasks from the attached transcript, listed descendants and fetched child
+/// transcripts. Shells carry no native agent; native children carry verified
+/// lineage, spawn row ids and safe read/stop capabilities.
 pub(super) fn tasks(
     rows: &[Value],
     own: &str,
     active: &Value,
     running_shells: &HashSet<String>,
+    listed: &[ListedAgent],
+    known: &HashMap<String, String>,
+    child_rows: &[(&str, &[Value])],
 ) -> Vec<OpenCodeTask> {
-    let mut tasks: Vec<OpenCodeTask> = Vec::new();
-    for (_, part) in tool_parts(rows.iter().rev()) {
-        let state = &part["state"];
-        let input = &state["input"];
-        let label = |key: &str| input[key].as_str().map(str::to_owned);
-        let shell = state["metadata"]["shellID"]
-            .as_str()
-            .filter(|shell| shell.starts_with("sh_"));
-        let task = if let Some(shell) = shell
-            && part["name"] == "shell"
-            && input["background"] == true
-        {
-            OpenCodeTask {
-                id: shell.to_owned(),
-                label: label("command").unwrap_or_else(|| "Shell".into()),
-                kind: "shell".into(),
-                status: if running_shells.contains(shell) {
-                    TaskStatus::Running
-                } else {
-                    TaskStatus::Completed
-                },
-                stoppable: false,
-            }
-        } else if let Some(child) = subagent_session(text(part, "name"), &state["metadata"], own) {
-            let status =
-                if active["data"][child]["type"] == "running" || state["status"] == "running" {
-                    TaskStatus::Running
-                } else if state["status"] == "error" {
-                    TaskStatus::Failed
-                } else {
-                    TaskStatus::Completed
-                };
-            OpenCodeTask {
-                id: child.to_owned(),
-                label: label("description")
-                    .or_else(|| label("prompt"))
-                    .unwrap_or_else(|| "Subagent".into()),
-                kind: label("agent")
-                    .or_else(|| label("subagent_type"))
-                    .unwrap_or_else(|| "subagent".into()),
-                status,
-                stoppable: status == TaskStatus::Running,
-            }
-        } else {
-            continue;
-        };
-        match tasks.iter_mut().find(|held| held.id == task.id) {
-            Some(held) => *held = task,
-            None => tasks.push(task),
+    // The attached window arrives newest first; child transcripts are oldest
+    // first. Scan both oldest first so spawn rows accumulate in order.
+    let mut tasks = Vec::new();
+    for task in scan_tool_rows(
+        own,
+        rows.iter().rev(),
+        active,
+        known,
+        None,
+        Some(running_shells),
+    ) {
+        push_task(&mut tasks, task);
+    }
+    for &(parent, child) in child_rows {
+        let empty = HashMap::new();
+        for task in scan_tool_rows(parent, child.iter(), active, &empty, Some(parent), None) {
+            push_task(&mut tasks, task);
         }
     }
-    tasks.split_off(tasks.len().saturating_sub(TASKS))
+    for listed in listed {
+        let label = clean_label(listed.title.as_deref())
+            .or_else(|| clean_label(listed.agent.as_deref()))
+            .unwrap_or_else(|| "Subagent".into());
+        let kind = clean_label(listed.agent.as_deref()).unwrap_or_else(|| "subagent".into());
+        let task = OpenCodeTask {
+            id: listed.id.clone(),
+            label,
+            kind,
+            status: listed_status(listed, active),
+            stoppable: false,
+            native: true,
+            parent_native_id: listed.parent_id.clone(),
+            tool_ids: Vec::new(),
+            readable: session_target(&listed.id),
+        };
+        push_task(&mut tasks, task);
+    }
+    for task in &mut tasks {
+        if task.label.is_empty() {
+            task.label = if task.native {
+                "Subagent".into()
+            } else {
+                "Background task".into()
+            };
+        }
+        if task.kind.is_empty() {
+            task.kind = if task.native {
+                "subagent".into()
+            } else {
+                "shell".into()
+            };
+        }
+        task.stoppable = task.native
+            && task.readable
+            && task.status == TaskStatus::Running
+            && task.parent_native_id.is_none();
+    }
+    if tasks.len() > TASKS {
+        let excess = tasks.len() - TASKS;
+        tasks.drain(..excess);
+    }
+    tasks
 }

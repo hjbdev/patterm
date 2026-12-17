@@ -29,5 +29,5 @@ async fn record(
     State(app): State<App>,
     ApiQuery(query): ApiQuery<WorkbenchRecordQuery>,
 ) -> AppResult<Json<WorkbenchRecord>> {
-    Ok(Json(workbench::record(&app.db, query).await?))
+    Ok(Json(workbench::record(&app, query).await?))
 }

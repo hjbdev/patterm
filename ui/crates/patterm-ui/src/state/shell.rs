@@ -1377,6 +1377,7 @@ impl AppState {
         self.sessions.insert(
             0,
             SessionEntry {
+                native_agents: Vec::new(),
                 id: id.clone(),
                 project_id: project_id.clone(),
                 title,
@@ -5438,6 +5439,7 @@ mod close_tests {
     #[test]
     fn stopped_ancestor_and_failed_agent_optimistic_close_follow_hierarchy() {
         let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| SessionEntry {
+            native_agents: Vec::new(),
             id: id.into(),
             project_id: "proj_a".into(),
             title: id.into(),

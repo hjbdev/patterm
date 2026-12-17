@@ -5,8 +5,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::{
-    Invoke, Subagent, SubagentEvent, Tail, TaskStatus, Tracker, first_line, regex, text_field,
-    transcript_path,
+    Invoke, Subagent, SubagentEvent, Tail, TaskStatus, Tracker, regex, text_field, transcript_path,
 };
 use crate::acp::receipt::is_conversation_id;
 
@@ -486,20 +485,12 @@ fn match_pair((role, prompt): (&str, &str), (other_role, other_prompt): (&str, &
 }
 
 pub(super) fn invoke_label(input: &Map<String, Value>) -> String {
-    if let Some(role) = text_field(input, "Role")
+    // Labels surface in workbench navigation; never use the prompt as a name.
+    text_field(input, "Role")
         .map(str::trim)
         .filter(|role| !role.is_empty())
-    {
-        return role.to_owned();
-    }
-    let line = first_line(text_field(input, "Prompt").unwrap_or_default());
-    if line.is_empty() {
-        "Subagent".into()
-    } else if line.chars().count() > 80 {
-        format!("{}…", line.chars().take(77).collect::<String>())
-    } else {
-        line
-    }
+        .unwrap_or("Subagent")
+        .to_owned()
 }
 
 pub(super) fn invoke_kind(input: &Map<String, Value>) -> String {

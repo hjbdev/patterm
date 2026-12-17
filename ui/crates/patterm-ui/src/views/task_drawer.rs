@@ -611,10 +611,17 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
     let drawer = &s.conversation.task_drawer;
     let active = s.task_drawer_active();
     let drilled = !drawer.stack.is_empty();
+    let native = root.native_agent.is_some();
     let stopping = s.conversation.is_responding(&format!("task:{}", root.id));
 
     // `variant="ghost" size="sm"` `-ml-2 h-7 gap-1 px-2 text-xs text-muted-foreground`.
-    let back_label = if drilled { "Back to previous task" } else { "Back to conversation" };
+    let back_label = if drilled {
+        "Back to previous task"
+    } else if native {
+        "Back to parent conversation"
+    } else {
+        "Back to conversation"
+    };
     let back = row()
         .key("task-drawer-back")
         .role("button")
@@ -636,10 +643,16 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
         })
         .child(icon(&icons::ARROW_LEFT, 14.0).color(c.text_muted).a11y_hidden())
         .child(
-            text(if drilled { "Back" } else { "Conversation" })
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
+            text(if drilled {
+                "Back"
+            } else if native {
+                "Parent"
+            } else {
+                "Conversation"
+            })
+            .font(ty::caption())
+            .color(c.text_muted)
+            .single_line(),
         );
 
     let mut bar = row()
@@ -685,8 +698,25 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                 .single_line(),
         );
     }
+    if native {
+        bar = bar.child(badge("Read-only", true, 20.0));
+    }
     bar = bar.child(spacer());
-    if !drilled && root.stoppable {
+    if !drilled && native {
+        if s.native_agent_can_interrupt(&root.id) {
+            let id = root.id.clone();
+            let interrupt = button(
+                "task-drawer-stop",
+                "Interrupt",
+                Tone::Ghost,
+                28.0,
+                stopping || s.conversation.observing,
+                move |st: &mut AppState| st.stop_task(&id),
+            )
+            .help("Interrupts this child only, not its parent");
+            bar = bar.child(interrupt);
+        }
+    } else if !drilled && root.stoppable {
         let id = root.id.clone();
         let mut stop = button(
             "task-drawer-stop",
@@ -711,7 +741,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
     let missing = |key: &'static str| {
         column().py(24.0).child(
             text(if active {
-                "Waiting for the task to write output…"
+                "Waiting for the agent to write output…"
+            } else if native {
+                "No output was kept for this agent."
             } else {
                 "No output was kept for this task."
             })
@@ -734,7 +766,27 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             .child(child)
     };
 
-    let body: Option<El> = match drawer.format {
+    // A Codex grandchild has no direct read route. Its captured rows carry
+    // both the child thread prefix and the immediate parent's scoped tool ID.
+    let mut captured = Vec::new();
+    if let Some(agent) = root.native_agent.as_ref().filter(|a| !a.readable)
+        && let Some(parent) = &agent.parent_native_id
+    {
+        let prefix = format!("{}:", root.id);
+        let owner = format!("{parent}:");
+        for row in &s.messages {
+            if row.id.starts_with(&prefix)
+                && let Some(tool) = row.parent_id.as_deref().and_then(|id| id.strip_prefix(&owner))
+                && agent.tool_ids.iter().any(|id| id == tool)
+            {
+                let mut local = row.clone();
+                local.parent_id = None;
+                captured.push(local);
+            }
+        }
+    }
+    let format = if captured.is_empty() { drawer.format } else { Some(OutputFormat::Transcript) };
+    let body: Option<El> = match format {
         Some(OutputFormat::Workflow) => drawer.workflow.as_ref().map(|workflow| {
             scroller(
                 "task-drawer-body",
@@ -750,23 +802,26 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             )
         }),
         Some(OutputFormat::Transcript) => {
-            let items: Vec<TranscriptItem<'_>> = drawer
-                .rows
-                .iter()
+            let source = if captured.is_empty() { &drawer.rows } else { &captured };
+            let items: Vec<TranscriptItem<'_>> = source.iter()
                 .map(|row| TranscriptItem {
                     row,
                     send: SendDelivery::Sent,
                 })
                 .collect();
             let md = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
+            // A native child's own transcript still knows its owning session so a delegation
+            // row inside it can open a grandchild; shell and job output stays state-free.
+            let media = if native { Some((s, &[][..])) } else { None };
             let rows = transcript::render_grouped(
                 &items,
                 &s.expanded_rows,
                 &md,
                 mobile,
                 TranscriptHooks {
+                    native_owner: s.selected_native_agent(),
                     copied_key: s.shell.copied_key(),
-                    media: None,
+                    media,
                     cx: None,
                     key_prefix: "task-out-",
                     show_working_dot: active,
@@ -816,6 +871,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     .key("task-drawer-transcript")
                     .pt(24.0)
                     .pb(24.0)
+                    .children((!captured.is_empty()).then(|| muted("Captured output from the parent conversation")))
                     .children(earlier)
                     .children(older_error)
                     .children(rows),
@@ -854,6 +910,22 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             ScrollSpec::default(),
             missing("task-drawer-empty"),
         )),
+        // A native child whose owner cannot read it has no output to fetch.
+        None if native && root.native_agent.as_ref().is_some_and(|agent| !agent.readable) => {
+            Some(scroller(
+                "task-drawer-body",
+                ScrollSpec::default(),
+                column().py(24.0).child(
+                    text("Output from this agent can't be read here.")
+                        .key("task-drawer-unreadable")
+                        .role("status")
+                        .w_full()
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+            ))
+        }
         // The offline demo has no output route, nor a harness without task output: both
         // show the task's own detail.
         None if s.conn == ConnState::Demo || !s.task_output_supported() => Some(scroller(
@@ -913,7 +985,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
         col()
             .key("task-drawer")
             .role("dialog")
-            .label(format!("Background task: {}", target.label))
+            .label(if native {
+                format!("Native agent: {}", target.label)
+            } else {
+                format!("Background task: {}", target.label)
+            })
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .min_h(0.0)
             .fill(c.surface)

@@ -181,6 +181,12 @@ pub fn project_snapshot(
                 close_request: s.close_request.clone(),
                 snooze: s.snooze.clone(),
                 parent_id: s.parent_id.clone(),
+                native_agents: s
+                    .native_agents
+                    .iter()
+                    .filter(|task| task.native_agent.is_some())
+                    .cloned()
+                    .collect(),
                 activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
                 goal: s.summary.as_ref().and_then(|summary| {
                     summary

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
+use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role, Task, TaskStatus};
 use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
@@ -47,6 +47,8 @@ pub struct TranscriptItem<'a> {
 /// Caller callbacks & key prefix separating Agent and Bot transcripts.
 #[derive(Clone, Copy)]
 pub struct TranscriptHooks<'a> {
+    /// Tool row IDs are local to the thread whose transcript is being drawn.
+    pub native_owner: Option<&'a str>,
     pub copied_key: Option<&'a str>,
     pub media: Option<(&'a AppState, &'a [MediaItem])>,
     /// Window context for interactive surfaces embedded in replies, such as
@@ -137,12 +139,126 @@ struct Ctx<'a> {
     turn_ms: HashMap<String, i64>,
     working: bool,
     last_id: Option<String>,
+    native: NativeIndex,
+    session_id: Option<String>,
+}
+
+/// One native child as the parent transcript needs it: identity for links, label for the
+/// compact delegation row, and the spawn rows that anchor its copied output.
+#[derive(Clone, Debug)]
+struct NativeAgentEntry {
+    id: String,
+    label: String,
+    status: TaskStatus,
+    tool_ids: Vec<String>,
+    readable: bool,
+}
+
+#[derive(Default)]
+struct NativeIndex {
+    entries: Vec<NativeAgentEntry>,
+    /// Tool rows whose readable child output must stay out of the parent transcript.
+    readable_by_tool: HashMap<String, usize>,
+    /// Every native child tool row, including unreadable ones, for fallback labels.
+    by_tool: HashMap<String, usize>,
+}
+
+impl NativeIndex {
+    fn new(entries: Vec<NativeAgentEntry>, linked: bool) -> Self {
+        let mut readable_by_tool = HashMap::new();
+        let mut by_tool: HashMap<String, usize> = HashMap::new();
+        for (i, entry) in entries.iter().enumerate() {
+            for tool in &entry.tool_ids {
+                let replace = match by_tool.get(tool) {
+                    None => true,
+                    Some(&old) => !entries[old].readable && entry.readable,
+                };
+                if replace {
+                    by_tool.insert(tool.clone(), i);
+                }
+                if linked && entry.readable {
+                    readable_by_tool.entry(tool.clone()).or_insert(i);
+                }
+            }
+        }
+        Self {
+            entries,
+            readable_by_tool,
+            by_tool,
+        }
+    }
+
+    fn entry(&self, i: usize) -> &NativeAgentEntry {
+        &self.entries[i]
+    }
+
+    fn readable_for_tool(&self, tool: &str) -> Option<&NativeAgentEntry> {
+        self.readable_by_tool
+            .get(tool)
+            .map(|&i| &self.entries[i])
+    }
+
+    fn native_for_tool(&self, tool: &str) -> Option<&NativeAgentEntry> {
+        self.by_tool.get(tool).map(|&i| &self.entries[i])
+    }
+}
+
+fn native_entry(task: &Task, owner: Option<&str>) -> Option<NativeAgentEntry> {
+    let native = task.native_agent.as_ref()?;
+    if native.parent_native_id.as_deref() != owner {
+        return None;
+    }
+    let label = tool_summary(task.label.trim());
+    Some(NativeAgentEntry {
+        id: task.id.clone(),
+        label: if label.is_empty() {
+            "Subagent".to_owned()
+        } else {
+            label
+        },
+        status: task.status,
+        tool_ids: native.tool_ids.clone(),
+        readable: native.readable,
+    })
+}
+
+fn native_index_from_state(state: &AppState, owner: Option<&str>) -> NativeIndex {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    // The conversation snapshot has the freshest status for live children; the workbench's
+    // session list keeps completed and older children reachable after they leave it.
+    for task in state.conversation.tasks() {
+        if let Some(entry) = native_entry(task, owner)
+            && seen.insert(entry.id.clone())
+        {
+            entries.push(entry);
+        }
+    }
+    if let Some(session) = state.active_session() {
+        for task in &session.native_agents {
+            if let Some(entry) = native_entry(task, owner)
+                && seen.insert(entry.id.clone())
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    NativeIndex::new(entries, state.active_session().is_some())
+}
+
+/// One top-level transcript entry after nesting. Native children that cannot be shown
+/// inline are either a compact link to their readable conversation or a labelled fallback
+/// detail, never parent prose.
+enum TopEntry<'a, 'b> {
+    Node(Node<'a, 'b>),
+    OrphanLink { entry: usize, anchor: String },
+    Fallback { key: String, label: String, nodes: Vec<Node<'a, 'b>> },
 }
 
 /// One row with its nested subagent rows.
 struct Node<'a, 'b> {
     item: &'b TranscriptItem<'a>,
-    children: Vec<&'b ChatRow>,
+    children: Vec<Node<'a, 'b>>,
 }
 
 /// Render a list of transcript items, grouping consecutive Tool/Reasoning rows into
@@ -155,8 +271,19 @@ pub fn render_grouped(
     hooks: TranscriptHooks<'_>,
 ) -> Vec<El> {
     let _em = EmScope::set(md_style.body_text_style().size);
-    let nodes = nest(items);
-    let rows: Vec<&ChatRow> = nodes.iter().map(|n| n.item.row).collect();
+    let state = hooks.media.map(|(state, _)| state);
+    let session_id = state.and_then(|s| s.active_session().map(|s| s.id.clone()));
+    let native = state
+        .map(|s| native_index_from_state(s, hooks.native_owner))
+        .unwrap_or_default();
+    let entries = layout_entries(items, &native);
+    let rows: Vec<&ChatRow> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TopEntry::Node(node) => Some(node.item.row),
+            _ => None,
+        })
+        .collect();
     let working = items.last().is_some_and(|i| i.row.streaming);
     let ctx = Ctx {
         expanded,
@@ -167,6 +294,8 @@ pub fn render_grouped(
         turn_ms: turn_durations(&rows, working),
         working,
         last_id: items.last().map(|i| i.row.id.clone()),
+        native,
+        session_id,
     };
 
     // `ConversationTranscript.vue:28`: rows with a footer end `pb-[0.85em]`, the rest
@@ -191,21 +320,44 @@ pub fn render_grouped(
         group.clear();
     };
 
-    for node in &nodes {
-        let m = node.item.row;
-        if hidden(m) {
-            continue;
+    for entry in &entries {
+        match entry {
+            TopEntry::Node(node) => {
+                let m = node.item.row;
+                if hidden(m) {
+                    continue;
+                }
+                let linked = ctx.native.readable_for_tool(&m.id).is_some();
+                if node.item.send == SendDelivery::Sent
+                    && groupable(m, !node.children.is_empty(), linked)
+                {
+                    group.push(node);
+                    continue;
+                }
+                flush(&mut group, &mut out);
+                let row = render_top_row(node, &ctx);
+                // Replies and tool calls keep their own text to the prose column so their
+                // tables and images can use the breakout column.
+                let row = if spans_breakout(m) { row } else { prose(row, &ctx) };
+                out.push(rhythm(row, has_footer(node.item)));
+            }
+            TopEntry::Fallback { key, label, nodes } => {
+                if nodes.iter().all(|n| hidden(n.item.row)) {
+                    continue;
+                }
+                flush(&mut group, &mut out);
+                let detail = render_fallback(key, label, nodes, &ctx);
+                out.push(rhythm(prose(detail, &ctx), false));
+            }
+            TopEntry::OrphanLink { entry, anchor } => {
+                flush(&mut group, &mut out);
+                let task = ctx.native.entry(*entry);
+                let key = format!("{}native-link-{}", ctx.hooks.key_prefix, anchor);
+                if let Some(link) = render_native_link(task, key, &ctx) {
+                    out.push(rhythm(prose(link, &ctx), false));
+                }
+            }
         }
-        if node.item.send == SendDelivery::Sent && groupable(m, &node.children) {
-            group.push(node);
-            continue;
-        }
-        flush(&mut group, &mut out);
-        let row = render_top_row(node, &ctx);
-        // Replies and tool calls keep their own text to the prose column so their tables and
-        // images can use the breakout column.
-        let row = if spans_breakout(m) { row } else { prose(row, &ctx) };
-        out.push(rhythm(row, has_footer(node.item)));
     }
     flush(&mut group, &mut out);
     out
@@ -247,11 +399,15 @@ fn has_footer(item: &TranscriptItem<'_>) -> bool {
 }
 
 /// Reasoning, and tool calls that are not a subagent, a handoff or a request to the user.
-fn groupable(m: &ChatRow, children: &[&ChatRow]) -> bool {
+fn groupable(m: &ChatRow, has_children: bool, linked: bool) -> bool {
     match m.kind {
         MessageKind::Reasoning => true,
         MessageKind::Tool => {
-            children.is_empty() && m.tool_family != Some(ToolFamily::Handoff) && !m.is_notify_user
+            !has_children
+                && !linked
+                && !m.is_subagent
+                && m.tool_family != Some(ToolFamily::Handoff)
+                && !m.is_notify_user
         }
         _ => false,
     }
@@ -269,32 +425,203 @@ fn hidden(m: &ChatRow) -> bool {
 /// group the thread started with. The old and new keys, when `added` rows before it do that.
 pub fn renamed_group(rows: &[&ChatRow], added: usize) -> Option<(String, String)> {
     let shown = |m: &&&ChatRow| !hidden(m);
-    let joins = |m: &&&ChatRow| groupable(m, &[]);
+    let joins = |m: &&&ChatRow| groupable(m, false, false);
     let old = rows[added..].iter().find(shown).filter(joins)?;
     let new = rows[..added].iter().rev().filter(shown).take_while(joins).last()?;
     Some((format!("grp-{}", old.id), format!("grp-{}", new.id)))
 }
 
-/// Subagent rows move under the tool row that spawned them (`nestSubagentMessages`). A row
-/// whose parent is outside the window stays top-level.
-fn nest<'a, 'b>(items: &'b [TranscriptItem<'a>]) -> Vec<Node<'a, 'b>> {
-    let ids: HashSet<&str> = items.iter().map(|i| i.row.id.as_str()).collect();
-    let mut children: HashMap<&str, Vec<&'b ChatRow>> = HashMap::new();
-    let mut top = Vec::new();
-    for item in items {
-        match item.row.parent_id.as_deref() {
-            Some(parent) if parent != item.row.id && ids.contains(parent) => {
-                children.entry(parent).or_default().push(item.row);
-            }
-            _ => top.push(item),
+fn build_node<'a, 'b>(
+    i: usize,
+    items: &'b [TranscriptItem<'a>],
+    children: &HashMap<usize, Vec<usize>>,
+) -> Node<'a, 'b> {
+    Node {
+        item: &items[i],
+        children: children
+            .get(&i)
+            .map(|list| {
+                list.iter()
+                    .map(|&child| build_node(child, items, children))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Nest subagent rows recursively under the row that spawned them. Readable native
+/// children stay out of the parent transcript behind a link; unresolved or unreadable rows
+/// fall into a labelled fallback detail instead of appearing as parent prose.
+fn layout_entries<'a, 'b>(
+    items: &'b [TranscriptItem<'a>],
+    native: &NativeIndex,
+) -> Vec<TopEntry<'a, 'b>> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut ids: HashMap<&str, usize> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        ids.entry(item.row.id.as_str()).or_insert(i);
+    }
+
+    // Rows copied from a readable native child are isolated, including everything nested
+    // under them, so their tool calls and prose never join the parent's own transcript.
+    let mut isolated = vec![false; n];
+    for (i, item) in items.iter().enumerate() {
+        if let Some(parent) = item.row.parent_id.as_deref()
+            && native.readable_by_tool.contains_key(parent)
+        {
+            isolated[i] = true;
         }
     }
-    top.into_iter()
-        .map(|item| Node {
-            item,
-            children: children.remove(item.row.id.as_str()).unwrap_or_default(),
-        })
-        .collect()
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if isolated[i] {
+                continue;
+            }
+            if let Some(parent) = items[i].row.parent_id.as_deref()
+                && let Some(&p) = ids.get(parent)
+                && isolated[p]
+            {
+                isolated[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut parent_link: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        if isolated[i] {
+            continue;
+        }
+        if let Some(parent) = items[i].row.parent_id.as_deref()
+            && let Some(&p) = ids.get(parent)
+            && p != i
+            && !isolated[p]
+        {
+            parent_link[i] = Some(p);
+        }
+    }
+    // Break parent cycles so a malformed window can never drop or duplicate a row.
+    let mut state = vec![0u8; n];
+    for start in 0..n {
+        if isolated[start] || state[start] != 0 {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut current = Some(start);
+        while let Some(i) = current {
+            if isolated[i] {
+                break;
+            }
+            if state[i] == 1 {
+                if let Some(pos) = path.iter().position(|&x| x == i) {
+                    parent_link[path[pos]] = None;
+                }
+                break;
+            }
+            if state[i] == 2 {
+                break;
+            }
+            state[i] = 1;
+            path.push(i);
+            current = parent_link[i];
+        }
+        for i in path {
+            state[i] = 2;
+        }
+    }
+
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for i in 0..n {
+        if isolated[i] {
+            continue;
+        }
+        match parent_link[i] {
+            Some(parent) => children.entry(parent).or_default().push(i),
+            None => roots.push(i),
+        }
+    }
+
+    // A readable child whose spawn rows are outside the window still gets one compact
+    // link; a task whose anchor is already shown links from that row instead.
+    let anchored: HashSet<usize> = native
+        .readable_by_tool
+        .iter()
+        .filter(|(tool, _)| ids.contains_key(tool.as_str()))
+        .map(|(_, &task)| task)
+        .collect();
+    let mut orphan_links: Vec<(usize, usize)> = Vec::new();
+    let mut linked_tasks = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        if !isolated[i] {
+            continue;
+        }
+        let Some(parent) = item.row.parent_id.as_deref() else {
+            continue;
+        };
+        if ids.contains_key(parent) {
+            continue;
+        }
+        let Some(&task) = native.readable_by_tool.get(parent) else {
+            continue;
+        };
+        if anchored.contains(&task) {
+            continue;
+        }
+        if linked_tasks.insert(task) {
+            orphan_links.push((i, task));
+        }
+    }
+
+    let mut ordered: Vec<(usize, TopEntry<'a, 'b>)> = Vec::new();
+    let mut pos = 0;
+    while pos < roots.len() {
+        let i = roots[pos];
+        if items[i].row.parent_id.is_none() {
+            ordered.push((i, TopEntry::Node(build_node(i, items, &children))));
+            pos += 1;
+        } else {
+            let parent = items[i].row.parent_id.clone();
+            let first = i;
+            let mut nodes = Vec::new();
+            while pos < roots.len() && items[roots[pos]].row.parent_id == parent {
+                nodes.push(build_node(roots[pos], items, &children));
+                pos += 1;
+            }
+            let label = match parent
+                .as_deref()
+                .and_then(|p| native.native_for_tool(p))
+            {
+                Some(entry) => format!(
+                    "Subagent output · {} ({})",
+                    entry.label,
+                    crate::state::conversation::task_status_label(entry.status)
+                ),
+                None => "Subagent output · parent step not in view".to_owned(),
+            };
+            ordered.push((
+                first,
+                TopEntry::Fallback {
+                    key: format!("subagent-fallback-{}", items[first].row.id),
+                    label,
+                    nodes,
+                },
+            ));
+        }
+    }
+    for (i, task) in orphan_links {
+        let anchor = format!("orphan-{}", native.entry(task).id);
+        ordered.push((i, TopEntry::OrphanLink { entry: task, anchor }));
+    }
+    ordered.sort_by_key(|(i, _)| *i);
+    ordered.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// Rows `render_top_row` draws across the breakout column: tool calls and replies.
@@ -705,7 +1032,7 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 /// `.tool-row`'s `margin-inline: -0.5rem` / `padding-inline: 0.5rem`.
 const TOOL_ROW_BLEED: f32 = 8.0;
 
-fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx<'_>) -> El {
+fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
     let open = ctx.expanded.contains(&m.id);
@@ -888,12 +1215,34 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     // A top-level row spans the breakout column; its header and output keep to the prose
     // column. Rows inside a group already sit in it.
     let narrow = |el: El| if breakout { prose(el, ctx) } else { el };
+    let native_link = ctx
+        .native
+        .readable_for_tool(&m.id)
+        .and_then(|entry| {
+            render_native_link(
+                entry,
+                format!("{p}native-link-{}", m.id),
+                ctx,
+            )
+        });
+    let mut header_column = col().w_full().min_w(0.0).child(header);
+    if let Some(link) = native_link {
+        // The native child's copied rows are isolated behind this compact parent link.
+        header_column = header_column.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .pl(TOOL_ROW_BLEED)
+                .pb(2.0)
+                .child(link),
+        );
+    }
     let mut container = motion::apply_accordion(
         col()
             .key(format!("{p}row-{}", m.id))
             .w_full()
             .min_w(0.0)
-            .child(narrow(col().w_full().min_w(0.0).child(header))),
+            .child(narrow(header_column)),
     );
     // ConversationToolRow.vue shows thumbnails with the call, outside its output disclosure.
     container = container.children(breakout_images(
@@ -946,20 +1295,176 @@ fn display_target(m: &ChatRow) -> (String, Option<String>) {
 }
 
 /// One-line summary of a subagent's latest step (`subagentSummary`).
-fn subagent_summary(children: &[&ChatRow]) -> Option<String> {
-    children.iter().rev().find_map(|child| match child.kind {
-        MessageKind::Tool => Some(tool_summary(&match &child.tool_target {
-            Some(t) => format!("{} {t}", tool_title(child)),
-            None => tool_title(child),
-        })),
-        MessageKind::Text if child.role == Role::Assistant && !child.text.trim().is_empty() => {
-            child.text.trim().lines().next().map(tool_summary)
+fn subagent_summary(children: &[Node<'_, '_>]) -> Option<String> {
+    children.iter().rev().find_map(|node| {
+        let child = node.item.row;
+        match child.kind {
+            MessageKind::Tool => Some(tool_summary(&match &child.tool_target {
+                Some(t) => format!("{} {t}", tool_title(child)),
+                None => tool_title(child),
+            })),
+            MessageKind::Text if child.role == Role::Assistant && !child.text.trim().is_empty() => {
+                child.text.trim().lines().next().map(tool_summary)
+            }
+            _ => None,
         }
-        _ => None,
     })
 }
 
-fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
+/// Compact link from a parent delegation row to a readable native child conversation.
+fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> Option<El> {
+    let session_id = ctx.session_id.clone()?;
+    let task_id = entry.id.clone();
+    let c = theme::c();
+    let status = crate::state::conversation::task_status_label(entry.status);
+    let label = format!("Open subagent {} ({status})", entry.label);
+    Some(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .help(format!("Open {} · {status}", entry.label))
+            .focusable(true)
+            .w_fit()
+            .min_w(0.0)
+            .gap(6.0)
+            .px(6.0)
+            .py(3.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(c.muted)
+            .hover_fill(c.row_hover)
+            .press_fill(c.chip_active)
+            .hover_group()
+            .on_press(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                st.open_native_agent(&session_id, &task_id);
+            })
+            .child(icon(&icons::ARROW_RIGHT, 12.5).color(c.primary))
+            .child(
+                text("Subagent")
+                    .font(tool_meta())
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+            .child(
+                text(entry.label.clone())
+                    .font(tool_text_440())
+                    .color(c.primary)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(status)
+                    .font(tool_meta())
+                    .color(c.text_muted)
+                    .single_line(),
+            ),
+    )
+}
+
+/// A subagent's rows when the spawning row is outside the loaded window or the child cannot
+/// be opened. Styled as a labelled detail, never as parent prose.
+fn render_fallback(key: &str, label: &str, nodes: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
+    let c = theme::c();
+    let p = ctx.hooks.key_prefix;
+    let visible: Vec<&Node<'_, '_>> = nodes
+        .iter()
+        .filter(|node| !hidden(node.item.row))
+        .collect();
+    col()
+        .key(format!("{p}{key}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .pl(10.0)
+        .py(4.0)
+        .border_sides([0.0, 0.0, 0.0, 2.0], c.border_shell)
+        .label(label.to_owned())
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::ARROW_RIGHT, 12.0).color(c.text_muted))
+                .child(
+                    text(label.to_owned())
+                        .font(tool_meta())
+                        .color(c.text_muted)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(
+            col()
+                .key(format!("{p}{key}-body"))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .children(visible.into_iter().map(|node| render_nested_node(node, ctx))),
+        )
+}
+
+/// Render a nested subagent row with its own children; depth is not capped because the
+/// parent transcript keeps copying deeper native descendants for older clients.
+fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
+    let c = theme::c();
+    let p = ctx.hooks.key_prefix;
+    let child = node.item.row;
+    if child.kind == MessageKind::Tool {
+        return render_tool_row(child, &node.children, false, ctx);
+    }
+    let base = match child.kind {
+        MessageKind::Reasoning => text(clamp_lines(&child.text, 3))
+            .key(format!("{p}sub-{}", child.id))
+            .py(2.0)
+            .font(tool_text().italic())
+            .color(c.text_muted)
+            .wrap_anywhere()
+            .selectable(true),
+        _ => text(child.text.clone())
+            .key(format!("{p}sub-{}", child.id))
+            .py(2.0)
+            .font(tool_text())
+            .color(if child.role == Role::User {
+                c.text_muted
+            } else {
+                c.primary
+            })
+            .wrap_anywhere()
+            .selectable(true),
+    };
+    let visible: Vec<&Node<'_, '_>> = node
+        .children
+        .iter()
+        .filter(|nested| !hidden(nested.item.row))
+        .collect();
+    if visible.is_empty() {
+        return base;
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .child(base)
+        .child(
+            col()
+                .key(format!("{p}subagent-children-{}", child.id))
+                .w_full()
+                .min_w(0.0)
+                .pl(12.0)
+                .gap(2.0)
+                .label("Subagent steps")
+                .children(
+                    visible
+                        .into_iter()
+                        .map(|nested| render_nested_node(nested, ctx)),
+                ),
+        )
+}
+
+fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
     let has_output = !m.text.trim().is_empty();
@@ -987,6 +1492,14 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
         .gap(8.0);
 
     if !children.is_empty() {
+        let label = match ctx.native.native_for_tool(&m.id) {
+            Some(entry) => format!(
+                "Subagent steps · {} ({})",
+                entry.label,
+                crate::state::conversation::task_status_label(entry.status)
+            ),
+            None => "Subagent steps".to_owned(),
+        };
         detail = detail.child(
             col()
                 .key(format!("{p}subagent-{}", m.id))
@@ -994,30 +1507,13 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
                 .min_w(0.0)
                 .pl(12.0)
                 .gap(2.0)
-                .label("Subagent steps")
-                .children(children.iter().map(|child| {
-                    match child.kind {
-                        MessageKind::Tool => render_tool_row(child, &[], false, ctx),
-                        MessageKind::Reasoning => text(clamp_lines(&child.text, 3))
-                            .key(format!("{p}sub-{}", child.id))
-                            .py(2.0)
-                            .font(tool_text().italic())
-                            .color(c.text_muted)
-                            .wrap_anywhere()
-                            .selectable(true),
-                        _ => text(child.text.clone())
-                            .key(format!("{p}sub-{}", child.id))
-                            .py(2.0)
-                            .font(tool_text())
-                            .color(if child.role == Role::User {
-                                c.text_muted
-                            } else {
-                                c.primary
-                            })
-                            .wrap_anywhere()
-                            .selectable(true),
-                    }
-                })),
+                .label(label)
+                .children(
+                    children
+                        .iter()
+                        .filter(|node| !hidden(node.item.row))
+                        .map(|node| render_nested_node(node, ctx)),
+                ),
         );
     }
     if children.is_empty() && !has_block {
@@ -3539,8 +4035,9 @@ mod tests {
             &style,
             mobile,
             TranscriptHooks {
+                native_owner: None,
                 copied_key: s.shell.copied_key(),
-                media: None,
+                media: Some((s, &[])),
                 cx: None,
                 key_prefix: "",
                 show_working_dot: true,
@@ -3634,6 +4131,241 @@ mod tests {
         assert!(top(&rt, "grp-q1").is_none());
         // The subagent's step nests under its parent rather than rendering top-level.
         assert!(top(&rt, "row-c1").is_none());
+    }
+
+    #[test]
+    fn nested_subagents_render_every_generation() {
+        let parent = ChatRow {
+            tool_family: Some(ToolFamily::Task),
+            is_subagent: true,
+            ..tool("spawn", "Task")
+        };
+        let child = ChatRow {
+            parent_id: Some("spawn".into()),
+            tool_family: Some(ToolFamily::Read),
+            tool_target: Some("deep.txt".into()),
+            ..tool("child_tool", "Read")
+        };
+        let grandchild = ChatRow {
+            id: "grandchild".into(),
+            parent_id: Some("child_tool".into()),
+            text: "deep child reply".into(),
+            ..ChatRow::default()
+        };
+        let mut rt = runtime(vec![parent, child, grandchild]);
+        assert!(top(&rt, "row-spawn").is_some());
+        assert!(top(&rt, "row-child_tool").is_none());
+        rt.update(|s, _| {
+            s.toggle_row_expanded("spawn");
+            s.toggle_row_expanded("child_tool");
+        });
+        settle(&mut rt);
+        assert!(top(&rt, "subagent-spawn").is_some());
+        assert!(top(&rt, "subagent-child_tool").is_some());
+        let reply = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sub-grandchild"))
+            .expect("grandchild reply mounted");
+        assert_eq!(reply.text.as_deref(), Some("deep child reply"));
+    }
+
+    #[test]
+    fn orphan_child_output_is_labelled_fallback_not_parent_prose() {
+        let orphan = ChatRow {
+            id: "kid".into(),
+            parent_id: Some("lost_spawn".into()),
+            text: "private child output".into(),
+            ..ChatRow::default()
+        };
+        let rt = runtime(vec![orphan]);
+        assert!(top(&rt, "row-kid").is_none(), "child row is not parent prose");
+        assert!(top(&rt, "subagent-fallback-kid").is_some(), "fallback detail mounted");
+        let fallback_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("subagent-fallback-kid"))
+            .unwrap();
+        let label = fallback_el.label.unwrap_or_default();
+        assert!(
+            label.starts_with("Subagent output"),
+            "fallback is labelled: {label:?}"
+        );
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "private child output"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Subagent output") && t.contains("parent step not in view"))
+        );
+    }
+
+    #[test]
+    fn readable_native_child_is_isolated_behind_parent_link() {
+        let mut state = AppState::demo();
+        let session_id = state.selected_session_id.clone().unwrap();
+        let session = state.sessions.iter_mut().find(|s| s.id == session_id).unwrap();
+        session.native_agents = vec![Task {
+            id: "child_1".into(),
+            label: "Scout".into(),
+            kind: Some("subagent".into()),
+            status: TaskStatus::Running,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+            native_agent: Some(patterm_protocol::conversation::NativeAgent {
+                parent_native_id: None,
+                tool_ids: vec!["spawn".into()],
+                readable: true,
+            }),
+        }];
+        let mut grandchild = session.native_agents[0].clone();
+        grandchild.id = "child_2".into();
+        grandchild.native_agent.as_mut().unwrap().parent_native_id = Some("child_1".into());
+        session.native_agents.insert(0, grandchild);
+        let nested = native_index_from_state(&state, Some("child_1"));
+        assert_eq!(nested.readable_for_tool("spawn").unwrap().id, "child_2");
+        state.messages = vec![
+            ChatRow {
+                tool_family: Some(ToolFamily::Task),
+                is_subagent: true,
+                ..tool("spawn", "Task")
+            },
+            ChatRow {
+                id: "child_row".into(),
+                parent_id: Some("spawn".into()),
+                text: "private child output".into(),
+                ..ChatRow::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, test_view, (1024.0, 4000.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(top(&rt, "native-link-spawn").is_some());
+        assert!(top(&rt, "row-child_row").is_none());
+        let link = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("native-link-spawn"))
+            .expect("parent link mounted");
+        assert_eq!(link.label.as_deref(), Some("Open subagent Scout (Running)"));
+        assert!(rt.elements().iter().all(|e| {
+            !e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("private child output"))
+        }));
+        rt.click("native-link-spawn");
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_1"));
+    }
+
+    #[test]
+    fn anchorless_readable_child_still_gets_one_parent_link() {
+        let mut state = AppState::demo();
+        let session_id = state.selected_session_id.clone().unwrap();
+        let session = state.sessions.iter_mut().find(|s| s.id == session_id).unwrap();
+        session.native_agents = vec![Task {
+            id: "child_2".into(),
+            label: "Reviewer".into(),
+            kind: None,
+            status: TaskStatus::Completed,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+            native_agent: Some(patterm_protocol::conversation::NativeAgent {
+                parent_native_id: None,
+                tool_ids: vec!["gone_spawn".into()],
+                readable: true,
+            }),
+        }];
+        state.messages = vec![
+            ChatRow {
+                id: "child_row".into(),
+                parent_id: Some("gone_spawn".into()),
+                text: "old child output".into(),
+                ..ChatRow::default()
+            },
+            ChatRow {
+                id: "child_row_2".into(),
+                parent_id: Some("gone_spawn".into()),
+                text: "more old child output".into(),
+                ..ChatRow::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, test_view, (1024.0, 4000.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(top(&rt, "native-link-orphan-child_2").is_some());
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref() == Some("native-link-orphan-child_2"))
+                .count(),
+            1
+        );
+        assert!(top(&rt, "row-child_row").is_none());
+        assert!(top(&rt, "row-child_row_2").is_none());
+        assert!(rt.elements().iter().all(|e| {
+            !e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("old child output"))
+        }));
+        rt.click("native-link-orphan-child_2");
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_2"));
+    }
+
+    #[test]
+    fn unreadable_native_child_keeps_labelled_fallback_detail() {
+        let mut state = AppState::demo();
+        let session_id = state.selected_session_id.clone().unwrap();
+        let session = state.sessions.iter_mut().find(|s| s.id == session_id).unwrap();
+        session.native_agents = vec![Task {
+            id: "child_3".into(),
+            label: "Local worker".into(),
+            kind: None,
+            status: TaskStatus::Failed,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+            native_agent: Some(patterm_protocol::conversation::NativeAgent {
+                parent_native_id: None,
+                tool_ids: vec!["spawn".into()],
+                readable: false,
+            }),
+        }];
+        state.messages = vec![
+            ChatRow {
+                tool_family: Some(ToolFamily::Task),
+                is_subagent: true,
+                ..tool("spawn", "Task")
+            },
+            ChatRow {
+                id: "child_row".into(),
+                parent_id: Some("spawn".into()),
+                text: "unreadable child output".into(),
+                ..ChatRow::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, test_view, (1024.0, 4000.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(top(&rt, "native-link-spawn").is_none());
+        assert!(top(&rt, "row-child_row").is_none());
+        rt.update(|s, _| s.toggle_row_expanded("spawn"));
+        settle(&mut rt);
+        assert!(top(&rt, "subagent-spawn").is_some(), "fallback detail mounted");
+        let detail_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("subagent-spawn"))
+            .unwrap();
+        assert_eq!(
+            detail_el.label.as_deref(),
+            Some("Subagent steps · Local worker (Failed)")
+        );
+        assert!(top(&rt, "sub-child_row").is_some());
     }
 
     #[test]

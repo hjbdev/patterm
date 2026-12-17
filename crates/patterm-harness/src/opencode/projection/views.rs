@@ -10,7 +10,7 @@ use super::super::{
 use super::rows::string;
 use crate::projection::{
     ControlOption, ControlSelector, Controls, DeliveryStatus, FormCondition, FormConditionOp,
-    FormField, FormFieldType, FormOption, FormRequest, Goal, GoalStatus, GoalSupport,
+    FormField, FormFieldType, FormOption, FormRequest, Goal, GoalStatus, GoalSupport, NativeAgent,
     NativeCommand, Permission, QueueDelivery, QueuedMessage, Task, TaskStatus, Usage, iso,
 };
 
@@ -195,6 +195,11 @@ pub(super) fn task(task: &OpenCodeTask) -> Task {
         detail: None,
         stoppable: task.stoppable && status == TaskStatus::Running,
         stops_all: false,
+        native_agent: task.native.then(|| NativeAgent {
+            parent_native_id: task.parent_native_id.clone(),
+            tool_ids: task.tool_ids.clone(),
+            readable: task.readable,
+        }),
     }
 }
 

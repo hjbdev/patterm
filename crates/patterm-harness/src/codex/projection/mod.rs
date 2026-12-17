@@ -9,13 +9,16 @@ mod requests;
 pub use requests::PLAN_REQUEST;
 mod views;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::{CodexDriver, CodexError, CodexEvent, CodexSnapshot, CollaborationMode, RequestKind};
+use super::{
+    CodexDriver, CodexError, CodexEvent, CodexSnapshot, CollaborationMode, RequestKind,
+    SubagentThread,
+};
 use crate::goals::GoalLog;
 use crate::projection::{
     Change, Controls, DeliveryStatus, ImageStore, Limits, McpFailure, Message, MessageKind,
@@ -34,14 +37,51 @@ const CHILD_ITEMS: u32 = 40;
 // The app-server caps a page at 100.
 const TASK_ITEMS: u32 = 100;
 const BACKGROUND: usize = 500;
+const PENDING_CHILD_EVENTS: usize = 256;
+
+#[derive(Default)]
+struct ChildEvidence {
+    // Raw native spawn row IDs in the immediate parent's transcript.
+    tool_ids: Vec<String>,
+    // A short native name/path, never the spawn prompt.
+    label: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct ChildView {
+    pub thread_id: String,
+    pub parent_native_id: Option<String>,
+    pub tool_ids: Vec<String>,
+    pub label: Option<String>,
+}
+
+struct BufferedChild {
+    method: String,
+    params: Value,
+    merging: bool,
+}
+
+struct SeedDelta {
+    id: String,
+    parent_id: Option<String>,
+    delta: String,
+}
 
 pub struct CodexProjection {
     transcript: Transcript,
     images: Option<Arc<Mutex<ImageStore>>>,
     thread_id: String,
-    // Subagent thread -> the row that spawned it, oldest first.
-    children: Vec<(String, String)>,
-    // Subagent rows already created, so a delta before item/started nests.
+    // Immediate child -> parent thread edges, including waiting chains.
+    parents: HashMap<String, String>,
+    // Verification order and visible children under the session root.
+    order: Vec<String>,
+    visible: Vec<String>,
+    visible_set: HashSet<String>,
+    evidence: HashMap<String, ChildEvidence>,
+    // Child events held by thread until ancestry and a spawn anchor are
+    // both known. Never guessed onto the newest spawn row.
+    pending: HashMap<String, VecDeque<BufferedChild>>,
+    // Subagent rows already created, keyed by their scoped row ID.
     child_rows: BoundedSet,
     // Tool output placeholders, whose text a seed read already holds.
     placeholders: HashSet<String>,
@@ -62,7 +102,8 @@ pub struct CodexProjection {
     // Events up to this driver revision arrived while the seed read was in
     // flight, so the read may already hold their text.
     seeded_through: u64,
-    seed_deltas: Vec<(String, String)>,
+    seed_finished: bool,
+    seed_deltas: Vec<SeedDelta>,
     controls: Controls,
     config_tier: Option<Option<String>>,
     last_turn_boundary_at: Option<String>,
@@ -75,7 +116,12 @@ impl CodexProjection {
             transcript: Transcript::new(LIMITS),
             images: images.map(|directory| Arc::new(Mutex::new(ImageStore::new(directory)))),
             thread_id: thread_id.into(),
-            children: Vec::new(),
+            parents: HashMap::new(),
+            order: Vec::new(),
+            visible: Vec::new(),
+            visible_set: HashSet::new(),
+            evidence: HashMap::new(),
+            pending: HashMap::new(),
             child_rows: BoundedSet::default(),
             placeholders: HashSet::new(),
             background: Vec::new(),
@@ -86,6 +132,7 @@ impl CodexProjection {
             history_unavailable: false,
             gap: Vec::new(),
             seeded_through: 0,
+            seed_finished: false,
             seed_deltas: Vec::new(),
             controls: Controls::default(),
             config_tier: None,
@@ -143,35 +190,55 @@ impl CodexProjection {
             .map(|(_, process)| process.as_str())
     }
 
-    /// Reads the window natively: the agent's newest items and the newest
-    /// items of the subagents they spawned. Apply the driver events that
-    /// arrived meanwhile afterwards; they are reconciled with the read.
+    /// Reads the window natively: the agent's newest items, the spawned
+    /// descendants from the native thread list, and the newest items of the
+    /// subagents they spawned. Apply the driver events that arrived meanwhile
+    /// afterwards; they are reconciled with the read.
     pub async fn seed(&mut self, driver: &CodexDriver) -> Result<(), CodexError> {
-        let page = driver
-            .items(&self.thread_id, LIMITS.main as u32, None)
-            .await?;
+        let root = self.thread_id.clone();
+        let page = driver.items(&root, LIMITS.main as u32, None).await?;
         let rows: Vec<Message> = page
             .items
             .iter()
             .filter_map(|entry| self.entry(entry))
             .collect();
-        for (thread, item) in spawned(&rows) {
-            self.set_child(thread, item);
+        for row in &rows {
+            for child in self.observe_message_spawn(&root, row) {
+                driver.note_subagent(&root, &child);
+            }
         }
-        let skip = self.children.len().saturating_sub(CHILD_THREADS);
-        let mut nested = Vec::new();
-        for (thread, parent) in &self.children[skip..] {
-            let Ok(child) = driver.items(thread, CHILD_ITEMS, None).await else {
+        for row in rows {
+            self.transcript.upsert(row, false, false);
+        }
+        // Discovery independent of the visible window and task cap.
+        for discovered in driver.discover_subagents().await {
+            self.note_evidence(&discovered.parent, &discovered.id, None, discovered.label);
+        }
+        let skip = self.visible.len().saturating_sub(CHILD_THREADS);
+        let children: Vec<String> = self.visible[skip..].to_vec();
+        for thread in children {
+            let Ok(child) = driver.items(&thread, CHILD_ITEMS, None).await else {
                 continue;
             };
-            nested.extend(child.items.iter().filter_map(|entry| {
-                let mut row = self.entry(entry)?;
-                row.parent_id = Some(parent.clone());
-                Some(row)
-            }));
-        }
-        for row in rows.into_iter().chain(nested) {
-            self.transcript.upsert(row, false, false);
+            let mut rows = Vec::new();
+            for entry in &child.items {
+                if let Some(row) = self.entry(entry) {
+                    for target in self.observe_message_spawn(&thread, &row) {
+                        driver.note_subagent(&thread, &target);
+                    }
+                    rows.push(row);
+                }
+            }
+            // Without a known spawn anchor, keep child rows out of the
+            // parent transcript rather than placing them at its top level.
+            let Some(anchor) = self.anchor_for(&thread) else {
+                continue;
+            };
+            for mut row in rows {
+                row.id = self.scoped_id(&thread, &row.id);
+                row.parent_id = Some(anchor.clone());
+                self.transcript.upsert(row, false, false);
+            }
         }
         self.cursor = page.cursor;
         self.cursor_stale = false;
@@ -189,7 +256,8 @@ impl CodexProjection {
         }
         let pending = match &event.event {
             CodexEvent::Notification { method, params } => {
-                self.notification(method, params, driver, merging)
+                let pending = self.notification(method, params, driver, merging);
+                pending | self.flush_pending(driver)
             }
             CodexEvent::Status { status, detail } => {
                 self.transcript.publish(Change::Status {
@@ -246,6 +314,12 @@ impl CodexProjection {
                 .iter()
                 .filter_map(|entry| self.entry(entry))
                 .collect();
+            let root = self.thread_id.clone();
+            for row in &listing {
+                for child in self.observe_message_spawn(&root, row) {
+                    driver.note_subagent(&root, &child);
+                }
+            }
             let present: HashSet<&str> = self
                 .transcript
                 .messages()
@@ -278,6 +352,7 @@ impl CodexProjection {
         };
         let snapshot = driver.snapshot();
         self.track_background(terminals, snapshot.active_turn.is_some());
+        let _ = self.flush_pending(&snapshot);
         if self.config_tier.is_none() {
             self.config_tier = Some(driver.config_tier().await);
         }
@@ -324,7 +399,12 @@ impl CodexProjection {
             revision: self.transcript.revision(),
             status: views::snapshot_status(&driver.pending, plans, status),
             status_detail,
-            tasks: views::tasks(&rows, &driver.subagents, &self.background),
+            tasks: views::tasks(
+                &rows,
+                &self.child_views(&driver.subagents),
+                &driver.subagents,
+                &self.background,
+            ),
             messages: self.goals.place(rows),
             history_cursor: self.cursor.clone(),
             permissions,
@@ -374,6 +454,13 @@ impl CodexProjection {
         since: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<TaskOutput, CodexError> {
+        // Only a direct, unambiguous child's own transcript is readable;
+        // grandchildren keep interrupt scope but not parent output reads.
+        if let Some(parent) = self.verified_parent_thread(task_id)
+            && parent != self.thread_id
+        {
+            return Err(CodexError::NotSubagent);
+        }
         if self.terminal(task_id).is_some() {
             let Some(row) = self.transcript.get(task_id) else {
                 return Ok(task_output::missing());
@@ -408,8 +495,11 @@ impl CodexProjection {
         if merging && placeholder {
             // Output from before the read starts that row's delta stream;
             // the read's own row, if any, is the real one.
-            self.seed_deltas
-                .push((message.id.clone(), std::mem::take(&mut message.text)));
+            self.seed_deltas.push(SeedDelta {
+                id: message.id.clone(),
+                parent_id: message.parent_id.clone(),
+                delta: std::mem::take(&mut message.text),
+            });
             if known.is_some() {
                 return;
             }
@@ -443,7 +533,11 @@ impl CodexProjection {
 
     fn append(&mut self, id: &str, delta: &str, parent: Option<&str>, merging: bool) {
         if merging {
-            self.seed_deltas.push((id.to_owned(), delta.to_owned()));
+            self.seed_deltas.push(SeedDelta {
+                id: id.to_owned(),
+                parent_id: parent.map(str::to_owned),
+                delta: delta.to_owned(),
+            });
         } else if self.transcript.get(id).is_some() {
             self.transcript.append(id, delta);
         } else {
@@ -458,20 +552,34 @@ impl CodexProjection {
 
     // Deltas from the seed's flight extend the read only by what it lacks.
     fn finish_seed(&mut self) {
-        let mut merged: Vec<(String, String)> = Vec::new();
-        for (id, delta) in self.seed_deltas.drain(..) {
-            match merged.iter_mut().find(|(known, _)| *known == id) {
-                Some((_, text)) => text.push_str(&delta),
-                None => merged.push((id, delta)),
+        self.seed_finished = true;
+        let mut merged: Vec<SeedDelta> = Vec::new();
+        for delta in self.seed_deltas.drain(..) {
+            match merged.iter_mut().find(|known| known.id == delta.id) {
+                Some(known) => {
+                    known.delta.push_str(&delta.delta);
+                    if known.parent_id.is_none() {
+                        known.parent_id = delta.parent_id;
+                    }
+                }
+                None => merged.push(delta),
             }
         }
-        for (id, delta) in merged {
+        for SeedDelta {
+            id,
+            parent_id,
+            delta,
+        } in merged
+        {
             if self.transcript.get(&id).is_some() {
                 self.transcript.patch(&id, true, |row| {
-                    row.text = items::merge_text(&row.text, &delta)
+                    row.text = items::merge_text(&row.text, &delta);
                 });
             } else {
-                let message = Message::new(id, Role::Assistant, MessageKind::Text, delta);
+                let message = Message {
+                    parent_id,
+                    ..Message::new(id, Role::Assistant, MessageKind::Text, delta)
+                };
                 self.transcript.upsert(message, true, false);
             }
         }
@@ -507,53 +615,206 @@ impl CodexProjection {
         Some(message)
     }
 
-    fn child(&self, thread: &str) -> Option<&str> {
-        self.children
-            .iter()
-            .find(|(known, _)| known == thread)
-            .map(|(_, item)| item.as_str())
+    /// Adds an immediate parent edge unless it conflicts or would make a
+    /// cycle. A child announced before its own parent is kept waiting.
+    fn add_parent_edge(&mut self, parent: &str, child: &str) -> bool {
+        if parent.is_empty() || child.is_empty() || parent == child || child == self.thread_id {
+            return false;
+        }
+        if self.parents.contains_key(child) {
+            return false;
+        }
+        let mut current = parent.to_owned();
+        for _ in 0..256 {
+            if current == child {
+                return false;
+            }
+            if current == self.thread_id {
+                break;
+            }
+            match self.parents.get(&current) {
+                Some(next) => current = next.clone(),
+                None => break,
+            }
+        }
+        self.parents.insert(child.to_owned(), parent.to_owned());
+        true
     }
 
-    fn set_child(&mut self, thread: String, item: String) {
-        match self.children.iter_mut().find(|(known, _)| *known == thread) {
-            Some(entry) => entry.1 = item,
-            None => self.children.push((thread, item)),
+    /// The immediate native parent thread when the whole chain from the
+    /// managed root is verified; other threads stay hidden.
+    fn verified_parent_thread(&self, thread: &str) -> Option<String> {
+        if thread.is_empty() || thread == self.thread_id {
+            return None;
+        }
+        let mut current = thread.to_owned();
+        let mut immediate = None;
+        for _ in 0..256 {
+            let parent = self.parents.get(&current)?.clone();
+            if immediate.is_none() {
+                immediate = Some(parent.clone());
+            }
+            if parent == self.thread_id {
+                return immediate;
+            }
+            if parent == current || parent.is_empty() {
+                return None;
+            }
+            current = parent;
+        }
+        None
+    }
+
+    fn promote_visible(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let mut progress = false;
+            for thread in &self.order {
+                if self.visible_set.contains(thread) {
+                    continue;
+                }
+                if self.verified_parent_thread(thread).is_some() {
+                    self.visible_set.insert(thread.clone());
+                    self.visible.push(thread.clone());
+                    progress = true;
+                    changed = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        changed
+    }
+
+    fn scoped_id(&self, thread: &str, id: &str) -> String {
+        if thread == self.thread_id {
+            id.to_owned()
+        } else {
+            format!("{thread}:{id}")
         }
     }
-}
 
-fn subagent_start(row: &Message) -> Option<&str> {
-    let tool = row
-        .tool
-        .as_ref()
-        .filter(|tool| tool.name == "subAgentActivity")?;
-    let input = tool
-        .input
-        .as_ref()
-        .filter(|input| input["kind"] == "started")?;
-    input["agentThreadId"].as_str()
-}
+    fn anchor_for(&self, thread: &str) -> Option<String> {
+        let parent = self.verified_parent_thread(thread)?;
+        let raw = self.evidence.get(thread)?.tool_ids.first()?;
+        Some(if parent == self.thread_id {
+            raw.clone()
+        } else {
+            self.scoped_id(&parent, raw)
+        })
+    }
 
-/// The subagent threads rows started: spawnAgent calls, and the activity
-/// rows newer builds report instead.
-fn spawned(rows: &[Message]) -> Vec<(String, String)> {
-    let mut threads = Vec::new();
-    for row in rows {
-        if let Some(thread) = subagent_start(row) {
-            threads.push((thread.to_owned(), row.id.clone()));
-            continue;
+    fn child_views(&self, subagents: &[SubagentThread]) -> Vec<ChildView> {
+        let mut children = Vec::new();
+        let mut seen = HashSet::new();
+        for thread in &self.visible {
+            let Some(parent) = self.verified_parent_thread(thread) else {
+                continue;
+            };
+            let evidence = self.evidence.get(thread);
+            children.push(ChildView {
+                thread_id: thread.clone(),
+                parent_native_id: (parent != self.thread_id).then_some(parent),
+                tool_ids: evidence
+                    .map(|evidence| evidence.tool_ids.clone())
+                    .unwrap_or_default(),
+                label: evidence.and_then(|evidence| evidence.label.clone()),
+            });
+            seen.insert(thread.clone());
         }
-        let Some(tool) = row.tool.as_ref().filter(|tool| tool.name == "agent") else {
-            continue;
+        for subagent in subagents {
+            if subagent.thread_id == self.thread_id || !seen.insert(subagent.thread_id.clone()) {
+                continue;
+            }
+            let evidence = self.evidence.get(&subagent.thread_id);
+            children.push(ChildView {
+                thread_id: subagent.thread_id.clone(),
+                parent_native_id: subagent.parent_native_id.clone(),
+                tool_ids: evidence
+                    .map(|evidence| evidence.tool_ids.clone())
+                    .unwrap_or_default(),
+                label: evidence.and_then(|evidence| evidence.label.clone()),
+            });
+        }
+        children
+    }
+
+    /// Records a spawned child, its parent and the spawning row without
+    /// guessing which concurrent spawn row belongs to which thread.
+    fn note_evidence(
+        &mut self,
+        parent: &str,
+        child: &str,
+        tool_id: Option<&str>,
+        label: Option<String>,
+    ) -> bool {
+        if child.is_empty() || child == self.thread_id || parent.is_empty() || parent == child {
+            return false;
+        }
+        if !self.order.iter().any(|known| known == child) {
+            self.order.push(child.to_owned());
+        }
+        let mut changed = self.add_parent_edge(parent, child);
+        let evidence = self.evidence.entry(child.to_owned()).or_default();
+        if let Some(tool_id) = tool_id.filter(|id| !id.is_empty())
+            && !evidence.tool_ids.iter().any(|known| known == tool_id)
+        {
+            evidence.tool_ids.push(tool_id.to_owned());
+            changed = true;
+        }
+        if let Some(label) = label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            && evidence.label.is_none()
+        {
+            evidence.label = Some(label);
+            changed = true;
+        }
+        if self.promote_visible() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reads spawn/activity evidence from a row emitted by `source`.
+    fn observe_message_spawn(&mut self, source: &str, row: &Message) -> Vec<String> {
+        let mut children = Vec::new();
+        let Some(tool) = &row.tool else {
+            return children;
         };
-        let input = tool
-            .input
-            .as_ref()
-            .filter(|input| input["tool"] == "spawnAgent");
-        let receivers = input.and_then(|input| input["receiverThreadIds"].as_array());
-        for thread in receivers.into_iter().flatten().filter_map(Value::as_str) {
-            threads.push((thread.to_owned(), row.id.clone()));
+        let Some(input) = tool.input.as_ref() else {
+            return children;
+        };
+        if tool.name == "subAgentActivity" {
+            let Some(thread) = input["agentThreadId"]
+                .as_str()
+                .filter(|thread| !thread.is_empty())
+            else {
+                return children;
+            };
+            let label = input["path"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(|path| items::subagent_label(&Value::String(path.to_owned())));
+            let tool_id = (input["kind"].as_str() == Some("started")).then_some(row.id.as_str());
+            self.note_evidence(source, thread, tool_id, label);
+            children.push(thread.to_owned());
+            return children;
         }
+        if tool.name != "agent" || input["tool"] != "spawnAgent" {
+            return children;
+        }
+        for thread in input["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|thread| !thread.is_empty())
+        {
+            self.note_evidence(source, thread, Some(&row.id), None);
+            children.push(thread.to_owned());
+        }
+        children
     }
-    threads
 }

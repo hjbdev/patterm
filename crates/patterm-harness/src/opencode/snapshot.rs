@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::activity::{Activity, Native};
 use super::requests::PendingRequest;
-use super::tasks::{OpenCodeTask, tasks};
+use super::tasks::{ListedAgent, OpenCodeTask, tasks};
 use super::transport::{Cli, component, location};
 use super::{
     OpenCodeError, OpenCodeGoal, OpenCodeSession, OpenCodeStatus, Shared, Subagent, goal,
@@ -25,6 +25,8 @@ const OLDER_PAGE: usize = 50;
 // How many subagents a snapshot nests, and how much of each.
 const CHILD_SESSIONS: usize = 8;
 const CHILD_MESSAGES: usize = 40;
+// Cap the one direct child-session listing a snapshot reads.
+const LISTED_CHILDREN: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeSnapshot {
@@ -160,13 +162,27 @@ impl OpenCodeSession {
         permissions.extend(children.0);
         forms.extend(children.1);
 
-        let (subagents, undelivered) = tokio::join!(
+        let (subagents, undelivered, listed) = tokio::join!(
             self.subagent_rows(&page.rows),
             self.settle_tracked(&page.rows, inbox.as_ref().map(rows)),
+            self.listed_agents(&page.rows, &active),
+        );
+        let known = self.direct_known();
+        let child_transcripts: Vec<(&str, &[Value])> = subagents
+            .iter()
+            .map(|nested| (nested.subagent.session_id.as_str(), nested.rows.as_slice()))
+            .collect();
+        let tasks = tasks(
+            &page.rows,
+            &self.id,
+            &active,
+            &shells,
+            &listed,
+            &known,
+            &child_transcripts,
         );
         let usage = self.usage(&page.rows, &info).await;
         let controls_revision = self.controls_revision(&info)?;
-        let tasks = tasks(&page.rows, &self.id, &active, &shells);
         let mut queue: Vec<Queued> = inbox
             .as_ref()
             .map_or(&[][..], rows)
@@ -191,12 +207,25 @@ impl OpenCodeSession {
             .collect();
         queue.extend(undelivered);
 
+        let nested_parents: Vec<(String, String)> = tasks
+            .iter()
+            .filter_map(|task| {
+                task.parent_native_id
+                    .as_ref()
+                    .map(|parent| (task.id.clone(), parent.clone()))
+            })
+            .collect();
         let mut state = lock(&self.shared.state);
         // Replies go to the session that asked.
         for request in permissions.iter().chain(&forms) {
             state
                 .request_owners
                 .insert(&request.id, request.session_id.clone());
+        }
+        for (child, parent) in nested_parents {
+            if state.parents.get(&child).is_none() {
+                state.parents.insert(&child, Some(parent));
+            }
         }
         let session = self.held(&mut state)?;
         // Later tool events carry only the id, and a subagent tool is known
@@ -205,6 +234,17 @@ impl OpenCodeSession {
             .filter_map(|(_, part)| Some((part["id"].as_str()?, part["name"].as_str()?)))
         {
             session.tools.insert(id, name.to_owned());
+        }
+        let mut children: Vec<String> = listed.iter().map(|child| child.id.clone()).collect();
+        for child in known.values() {
+            if !children.contains(child) {
+                children.push(child.clone());
+            }
+        }
+        for task in &tasks {
+            if task.native && !children.contains(&task.id) {
+                children.push(task.id.clone());
+            }
         }
         let native = Native {
             session: &self.id,
@@ -216,6 +256,7 @@ impl OpenCodeSession {
                 .map(|request| (request.id.clone(), request.session_id.clone()))
                 .collect(),
             forms: forms.iter().map(|form| form.id.clone()).collect(),
+            children: &children,
         };
         // Without an open stream the snapshot decides alone, as it does
         // when the subscription changed during the reads.
@@ -290,22 +331,85 @@ impl OpenCodeSession {
         .flatten()
     }
 
+    // Direct child sessions known from live progress, keyed by tool call id.
+    fn direct_known(&self) -> HashMap<String, String> {
+        let state = lock(&self.shared.state);
+        state
+            .subagents
+            .iter()
+            .filter(|(child, _)| {
+                state.parents.get(child).and_then(Option::as_deref) == Some(&self.id)
+            })
+            .map(|(child, subagent)| (subagent.tool_call_id.clone(), child.clone()))
+            .collect()
+    }
+
+    // Direct child sessions the daemon lists under this session. Parentage is
+    // verified from the returned parentID; children without a transcript
+    // anchor (commands, Code Mode, automations) are included when active or
+    // recent, while older completed history stays out. Deeper children come
+    // from already-loaded child transcripts or known parentage, not extra
+    // per-child requests.
+    async fn listed_agents(&self, window: &[Value], active: &Value) -> Vec<ListedAgent> {
+        let cutoff = window.iter().filter_map(session_time).min();
+        let route = format!(
+            "/api/session?parentID={}&limit=100&order=desc&archived=false",
+            component(&self.id)
+        );
+        let Ok(listing) = self.native_get(&route).await else {
+            return Vec::new();
+        };
+        let mut children: Vec<Value> = rows(&listing)
+            .iter()
+            .filter(|row| text(row, "parentID") == Some(self.id.as_str()))
+            .cloned()
+            .collect();
+        children.truncate(LISTED_CHILDREN);
+        children.reverse();
+        let mut listed = Vec::new();
+        let mut verified = Vec::new();
+        for row in children {
+            let Some(id) =
+                text(&row, "id").filter(|id| *id != self.id.as_str() && !id.starts_with("sh_"))
+            else {
+                continue;
+            };
+            let running = active["data"][id]["type"] == "running";
+            let recent =
+                cutoff.is_some_and(|cutoff| session_time(&row).is_some_and(|time| time >= cutoff));
+            if !running && !recent {
+                continue;
+            }
+            verified.push(id.to_owned());
+            // Code Mode titles can be the first line of the prompt; keep the
+            // role as the safe label for those children.
+            let codemode = row["metadata"]["codemodeAgent"]["childID"].as_str() == Some(id);
+            listed.push(ListedAgent {
+                id: id.to_owned(),
+                parent_id: None,
+                title: (!codemode)
+                    .then(|| text(&row, "title"))
+                    .flatten()
+                    .map(str::to_owned),
+                agent: text(&row, "agent").map(str::to_owned),
+                outcome: text(&row, "outcome").map(str::to_owned),
+            });
+        }
+        if !verified.is_empty() {
+            let mut state = lock(&self.shared.state);
+            for id in verified {
+                state.parents.insert(&id, Some(self.id.clone()));
+            }
+        }
+        listed
+    }
+
     // Recent rows of each subagent session named by a subagent tool in the
     // window, with that tool's call so nesting survives a reload.
     async fn subagent_rows(&self, rows: &[Value]) -> Vec<SubagentRows> {
         // A running subagent tool's stored state can lack the session it
         // started, which only its live progress named.
-        let known: HashMap<String, String> = {
-            let state = lock(&self.shared.state);
-            state
-                .subagents
-                .iter()
-                .filter(|(child, _)| {
-                    state.parents.get(child).and_then(Option::as_deref) == Some(&self.id)
-                })
-                .map(|(child, subagent)| (subagent.tool_call_id.clone(), child.clone()))
-                .collect()
-        };
+        let known = self.direct_known();
         // Rows arrive newest first; walking them oldest first keeps the
         // newest subagents.
         let mut found: Vec<Subagent> = Vec::new();
@@ -482,17 +586,30 @@ impl Shared {
     }
 }
 
-// Each assistant message's tool parts in order, with the message.
-pub(super) fn tool_parts<'a>(
+// Each assistant message's tool parts in order, with the message and its
+// content index (the same index the transcript uses for row ids).
+pub(super) fn tool_parts_indexed<'a>(
     rows: impl Iterator<Item = &'a Value>,
-) -> impl Iterator<Item = (&'a Value, &'a Value)> {
+) -> impl Iterator<Item = (&'a Value, usize, &'a Value)> {
     rows.filter(|message| message["type"] == "assistant")
         .flat_map(|message| {
             message["content"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|part| part["type"] == "tool")
-                .map(move |part| (message, part))
+                .enumerate()
+                .filter(|(_, part)| part["type"] == "tool")
+                .map(move |(index, part)| (message, index, part))
         })
+}
+
+// Each assistant message's tool parts in order, with the message.
+pub(super) fn tool_parts<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+) -> impl Iterator<Item = (&'a Value, &'a Value)> {
+    tool_parts_indexed(rows).map(|(message, _, part)| (message, part))
+}
+
+fn session_time(row: &Value) -> Option<SystemTime> {
+    native_time(row["time"].get("created")).or_else(|| native_time(row["time"].get("updated")))
 }

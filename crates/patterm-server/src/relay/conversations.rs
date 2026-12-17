@@ -357,7 +357,9 @@ pub async fn event(
     }
     let names = super::names(app).await?;
     let view = super::view(&app.db, &name, host_id, &names.me).await?;
-    let Ok(events) = serde_json::from_value::<ConversationEvents>(view.qualify(payload)) else {
+    let Ok(events) =
+        serde_json::from_value::<ConversationEvents>(view.qualify_integrated_events(payload))
+    else {
         return Ok(());
     };
     if events.process_id != process_id {

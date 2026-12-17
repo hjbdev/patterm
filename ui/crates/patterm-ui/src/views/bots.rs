@@ -1669,6 +1669,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            native_owner: None,
             copied_key: s.shell.copied_key(),
             media: None,
             cx: None,

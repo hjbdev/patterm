@@ -11,6 +11,7 @@ use patterm_protocol::workbench::{
     CloseRequestDto, SessionDto, SessionStatusLabel, StatusLabelSetter,
 };
 
+use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
 
@@ -87,11 +88,12 @@ struct Row {
 /// A project's sessions: running, ended since `since`, assigned to a todo,
 /// or the agent behind a running process, oldest first.
 pub async fn for_workbench(
-    db: &Database,
+    app: &App,
     project_id: &str,
     since: &str,
     cached_labels: &mut Option<HashMap<String, StatusLabel>>,
 ) -> AppResult<Vec<SessionDto>> {
+    let db = &app.db;
     let rows = sqlx::query_as::<_, Row>(concat!(
         "with recursive ancestors(id) as (
            select parent_process_id from processes
@@ -121,17 +123,18 @@ pub async fn for_workbench(
     }
     let empty = HashMap::new();
     let labels = cached_labels.as_ref().unwrap_or(&empty);
-    Ok(map(rows, labels))
+    Ok(map(rows, labels, app))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
 /// process ID alone reads its latest session.
 pub async fn record(
-    db: &Database,
+    app: &App,
     project_id: &str,
     session_id: Option<&str>,
     process_id: Option<&str>,
 ) -> AppResult<Option<SessionDto>> {
+    let db = &app.db;
     let row = match (session_id, process_id) {
         (Some(session_id), _) => {
             sqlx::query_as::<_, Row>(select_sessions!(
@@ -163,12 +166,12 @@ pub async fn record(
     } else {
         HashMap::new()
     };
-    Ok(map(vec![row], &labels).pop())
+    Ok(map(vec![row], &labels, app).pop())
 }
 
 /// Each session's parent session comes through the process tree: session,
 /// its process, the parent process, then the latest session owning that.
-fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto> {
+fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>, app: &App) -> Vec<SessionDto> {
     let session_by_process: HashMap<String, String> = rows
         .iter()
         .filter_map(|row| Some((row.process_id.clone()?, row.id.clone())))
@@ -214,6 +217,11 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
                 resume_status: row.resume_status,
                 activity: row.activity.unwrap_or_else(|| "idle".to_owned()),
                 background_tasks: row.background_tasks.unwrap_or(0),
+                native_agents: row
+                    .process_id
+                    .as_deref()
+                    .map(|process_id| app.agents.native_agents(process_id))
+                    .unwrap_or_default(),
                 goal_status: row.goal_status,
                 activity_at: row.activity_at,
                 asking: row.asking,

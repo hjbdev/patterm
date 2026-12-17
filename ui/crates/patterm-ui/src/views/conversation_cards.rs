@@ -2095,7 +2095,13 @@ fn task_kind_icon(task: &Task) -> &'static rune::Icon {
 /// bg-muted/25`). Its list opens upwards, above the `h-8` trigger.
 pub fn task_shelf(s: &AppState) -> Option<El> {
     let c = theme::c();
-    let tasks = s.conversation.tasks();
+    // Native children live in the agent family sidebar, not the shell/job shelf.
+    let tasks: Vec<&Task> = s
+        .conversation
+        .tasks()
+        .iter()
+        .filter(|task| task.native_agent.is_none())
+        .collect();
     if tasks.is_empty() || s.conversation_ended() {
         return None;
     }
@@ -2107,7 +2113,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
     } else {
         TaskStatus::Completed
     };
-    let latest = task_latest(tasks);
+    let latest = task_latest(tasks.iter().copied());
 
     let mut trigger = row()
         .key("conv-tasks-hdr")
@@ -2150,7 +2156,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
     };
     trigger = trigger
         .child(
-            text(task_count_parts(tasks).join(" · "))
+            text(task_count_parts(tasks.iter().copied()).join(" · "))
                 .key("conv-tasks-count")
                 .font(ty::caption())
                 .color(c.text_muted)
@@ -3164,6 +3170,240 @@ mod tests {
             assert!(s.conversation.task_drawer.read.is_none(), "a settled task stops polling");
         });
         assert_eq!(rt.state.conversation.task_drawer.text, "running\ndone");
+    }
+
+    #[test]
+    fn native_child_opens_read_only_over_parent_and_back_keeps_draft() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("parent draft");
+            s.tab = Tab::Bots;
+            s.mobile_screen = MobileScreen::Home;
+            s.drawer_open = true;
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_1".into()],
+                        readable: true,
+                    }),
+                    id: "child_1".into(),
+                    label: "Audit composer".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: false,
+                });
+            }
+            s.open_native_agent("sess_rune_spike", "child_1");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_1"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+        assert_eq!(rt.state.tab, Tab::Conversation, "opening a child navigates to the conversation");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail, "and into its mobile detail");
+        assert!(!rt.state.drawer_open, "closing the phone library");
+        assert_eq!(rt.state.composer.text, "parent draft");
+        assert_eq!(rt.state.task_drawer_root().map(|t| t.label.as_str()), Some("Audit composer"));
+        assert!(live(&rt, "task-drawer"));
+        // The parent conversation keeps its own task shelf; only the child is open above it.
+        assert_eq!(rt.state.conversation.tasks().len(), 3);
+        let elements = rt.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key}"))
+        };
+        assert_eq!(find("task-drawer-kind").text.as_deref(), Some("Native agent"));
+        assert_eq!(find("task-drawer-back").label.as_deref(), Some("Back to parent conversation"));
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("Read-only") && !e.exiting));
+        assert_eq!(find("task-drawer-stop").label.as_deref(), Some("Interrupt"));
+        assert!(find("conv-composer-card").inert, "the parent composer cannot take input");
+
+        rt.click("task-drawer-stop");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.sessions.iter().find(|x| x.id == "sess_rune_spike").unwrap().native_agents[0].status,
+            TaskStatus::Stopped
+        );
+        assert_eq!(
+            rt.state.conversation.snapshot.as_ref().unwrap().tasks[0].status,
+            TaskStatus::Running,
+            "the parent's shell tasks stay untouched"
+        );
+
+        rt.click("task-drawer-back");
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), None);
+        assert_eq!(rt.state.conversation.task_open, None);
+        assert!(!live(&rt, "task-drawer"));
+        assert_eq!(rt.state.composer.text, "parent draft");
+    }
+
+    #[test]
+    fn native_child_from_fresh_snapshot_opens_before_workbench_catches_up() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(snapshot) = &mut s.conversation.snapshot {
+                snapshot.tasks.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_fresh".into()],
+                        readable: true,
+                    }),
+                    id: "fresh_child".into(),
+                    label: "Fresh child".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: false,
+                });
+            }
+            // Another session's conversation cannot claim this snapshot task.
+            s.open_native_agent("sess_review", "fresh_child");
+            assert_eq!(s.selected_native_agent(), None);
+            s.open_native_agent("sess_rune_spike", "fresh_child");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("fresh_child"));
+        assert_eq!(rt.state.task_drawer_root().map(|t| t.label.as_str()), Some("Fresh child"));
+        assert!(!rt.state.native_agent_can_interrupt("fresh_child"), "interrupt waits for the owner's listing");
+        assert!(live(&rt, "task-drawer") && live(&rt, "task-drawer-unreadable") == false);
+    }
+
+    #[test]
+    fn native_child_rejects_non_agents_and_drops_a_stale_owner() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: Some("child_a".into()),
+                        tool_ids: vec!["spawn_row_2".into()],
+                        readable: false,
+                    }),
+                    id: "child_2".into(),
+                    label: "Offline check".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: true,
+                });
+            }
+            s.open_native_agent("sess_rune_spike", "task_demo_1");
+            s.open_native_agent("missing_session", "child_2");
+        });
+        assert_eq!(rt.state.selected_native_agent(), None);
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("keep me");
+            s.open_native_agent("sess_rune_spike", "child_2");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_2"));
+        assert!(!rt.state.task_output_supported(), "an unreadable child is never read");
+        assert!(live(&rt, "task-drawer-unreadable"));
+        assert!(!live(&rt, "task-drawer-stop"), "stops_all is not a scoped interrupt");
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        rt.update(|s, _| {
+            for id in ["child_2:shared", "sibling:shared"] {
+                s.messages.push(crate::state::ChatRow {
+                    id: id.into(),
+                    parent_id: Some("child_a:spawn_row_2".into()),
+                    text: format!("captured {id}"),
+                    ..Default::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "task-drawer-transcript"));
+        assert!(live(&rt, "task-out-row-child_2:shared"));
+        assert!(!live(&rt, "task-out-row-sibling:shared"));
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.process_id = "agent_replaced".into();
+            }
+            assert_eq!(s.selected_native_agent(), None);
+            assert!(s.task_drawer_root().is_none());
+        });
+        rt.update(|s, tx| assert!(s.task_drawer_poll(0.0, tx)));
+        assert_eq!(rt.state.conversation.task_open, None);
+        assert_eq!(rt.state.conversation.native_agent, None);
+        assert_eq!(rt.state.composer.text, "keep me");
+    }
+
+    #[test]
+    fn native_child_reads_owner_output_and_pages_with_stale_reply_guard() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let row = |id: &str| serde_json::json!({ "id": id, "role": "assistant", "kind": "text", "text": format!("Row {id}") });
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.process_id = "desk:process_7".into();
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_3".into()],
+                        readable: true,
+                    }),
+                    id: "child_3".into(),
+                    label: "Paged child".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: false,
+                    stops_all: false,
+                });
+            }
+            s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+            s.conn = crate::state::types::ConnState::Live;
+            s.open_native_agent("sess_rune_spike", "child_3");
+        });
+        let first = rt.state.conversation.task_drawer.read.clone().expect("opening reads the child");
+        rt.update(|s, _| {
+            s.task_output_reply(
+                &first,
+                Some(serde_json::json!({ "format": "messages", "version": "v1", "cursor": "older",
+                    "messages": [row("m2")] })),
+                None,
+            );
+        });
+        assert_eq!(rt.state.conversation.task_drawer.older_cursor.as_deref(), Some("older"));
+        rt.update(|s, _| s.task_drawer_load_older());
+        let older = rt.state.conversation.task_drawer.older.clone().expect("loads the previous page");
+        rt.update(|s, _| {
+            s.task_output_reply(
+                &older,
+                Some(serde_json::json!({ "format": "messages", "version": "v0", "messages": [row("m1")] })),
+                None,
+            );
+        });
+        let ids: Vec<_> = rt.state.conversation.task_drawer.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|id| id.id == "sess_rune_spike") {
+                session.process_id = "process_replaced".into();
+            }
+            s.task_output_reply(
+                &first,
+                Some(serde_json::json!({ "format": "text", "version": "v2", "text": "late", "truncated": false })),
+                None,
+            );
+        });
+        assert_eq!(rt.state.selected_native_agent(), None);
+        assert!(rt.state.conversation.task_drawer.rows.is_empty());
+        assert_eq!(rt.state.conversation.task_drawer.text, "");
     }
 
     #[test]

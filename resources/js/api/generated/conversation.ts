@@ -94,6 +94,23 @@ createdAt?: string, completedAt?: string, };
 export type MessageKind = "text" | "tool" | "reasoning" | "notice";
 
 /**
+ * A harness-owned child. Its task ID is scoped to the owning agent, never a process ID.
+ */
+export type NativeAgent = {
+/**
+ * The immediate native parent, absent for direct children of the managed session.
+ */
+parentNativeId?: string,
+/**
+ * Native delegation rows in the parent transcript, independent of the visible window.
+ */
+toolIds?: Array<string>,
+/**
+ * The owner can read this child's output through the task output route.
+ */
+readable: boolean, };
+
+/**
  * A native slash command.
  */
 export type NativeCommand = { name: string, description?: string, };
@@ -187,7 +204,7 @@ history_unavailable?: boolean, };
  * Work beside or after a turn: background shells, workflows, monitors and
  * subagents.
  */
-export type Task = { id: string, label: string,
+export type Task = { nativeAgent?: NativeAgent, id: string, label: string,
 /**
  * The harness's classification, such as `local_bash` or `subagent`.
  */

@@ -102,6 +102,12 @@ fn client_reply(view: &View, path: &str, reply: Value) -> Value {
     match path {
         "/api/native-figures/{sha256}" | "/api/native-figure-templates/page"
         | "/api/native-figure-templates/example" | "/api/settings/native-figure-templates" => reply,
+        // Integrated payloads use typed transforms: native row IDs and
+        // harness payloads are opaque, while the owning process and stored
+        // transcript image hashes are qualified.
+        "/api/agents/{process}/conversation" => view.qualify_integrated_conversation(reply),
+        "/api/agents/{process}/older" => view.qualify_older_page(reply),
+        "/api/agents/{process}/tasks/{task}/output" => view.qualify_task_output(reply),
         _ => view.qualify(reply),
     }
 }
@@ -438,7 +444,7 @@ impl Relay<'_> {
                 return Err(error);
             }
         };
-        let mut reply = self.view.qualify(reply);
+        let mut reply = self.view.qualify_integrated_subscribed(reply);
         let current = || self.current(generation);
         // A reply from a link that has since closed says nothing about
         // control on its successor, which subscribes again itself.
@@ -1163,6 +1169,100 @@ impl Drop for RemoteUploadGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integrated_routes_preserve_native_parent_ids_and_other_routes_keep_workbench_ancestry() {
+        let view = View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: vec![("project_local".to_owned(), "project_remote".to_owned())],
+        };
+        let hash = "a".repeat(64);
+        let conversation = client_reply(
+            &view,
+            "/api/agents/{process}/conversation",
+            json!({
+                "processId": "process_7",
+                "snapshot": {
+                    "messages": [{
+                        "id": "process_7",
+                        "parentId": "session_1",
+                        "role": "assistant",
+                        "kind": "text",
+                        "text": "child",
+                        "attachments": [{ "type": "image", "sha256": hash.clone() }]
+                    }]
+                }
+            }),
+        );
+        assert_eq!(conversation["processId"], "workstation:process_7");
+        assert_eq!(conversation["snapshot"]["messages"][0]["id"], "process_7");
+        assert_eq!(
+            conversation["snapshot"]["messages"][0]["parentId"],
+            "session_1"
+        );
+        assert_eq!(
+            conversation["snapshot"]["messages"][0]["attachments"][0]["sha256"],
+            format!("workstation:{hash}")
+        );
+
+        let older = client_reply(
+            &view,
+            "/api/agents/{process}/older",
+            json!({
+                "messages": [{
+                    "id": "process_7",
+                    "parentId": "session_1",
+                    "role": "assistant",
+                    "kind": "text",
+                    "text": "older"
+                }]
+            }),
+        );
+        assert_eq!(older["messages"][0]["id"], "process_7");
+        assert_eq!(older["messages"][0]["parentId"], "session_1");
+
+        let output = client_reply(
+            &view,
+            "/api/agents/{process}/tasks/{task}/output",
+            json!({
+                "format": "messages",
+                "version": "v1",
+                "cursor": "task_cursor:process_7",
+                "messages": [{
+                    "id": "process_7",
+                    "parentId": "session_1",
+                    "role": "assistant",
+                    "kind": "text",
+                    "text": "task"
+                }]
+            }),
+        );
+        assert_eq!(output["version"], "v1");
+        assert_eq!(output["cursor"], "task_cursor:process_7");
+        assert_eq!(output["messages"][0]["id"], "process_7");
+        assert_eq!(output["messages"][0]["parentId"], "session_1");
+
+        let workbench = client_reply(
+            &view,
+            "/api/workbench/record",
+            json!({
+                "projectSessions": [{
+                    "id": "session_1",
+                    "parentId": "session_2",
+                    "processId": "process_7"
+                }]
+            }),
+        );
+        assert_eq!(
+            workbench["projectSessions"][0]["parentId"],
+            "workstation:session_2"
+        );
+        assert_eq!(
+            workbench["projectSessions"][0]["processId"],
+            "workstation:process_7"
+        );
+    }
 
     #[test]
     fn native_figure_data_is_opaque_to_record_qualification() {

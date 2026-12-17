@@ -51,6 +51,10 @@ pub enum AgentTask {
         kind: String,
         status: TaskStatus,
         detail: Option<SubagentDetail>,
+        /// Parent transcript spawn rows (`tool:<ACP tool call id>`), when linked.
+        tool_ids: Vec<String>,
+        /// Whether the child's own transcript is independently readable.
+        readable: bool,
     },
     Workflow {
         /// `wf:<step>`.
@@ -245,12 +249,24 @@ impl Tracker {
     }
 
     pub fn tasks(&self) -> Vec<AgentTask> {
-        let subagents = self.subagents.iter().map(|subagent| AgentTask::Subagent {
-            id: subagent.id.clone(),
-            label: subagent.label.clone(),
-            kind: subagent.kind.clone(),
-            status: subagent.status,
-            detail: subagent.detail.clone(),
+        let subagents = self.subagents.iter().map(|subagent| {
+            let tool_ids: Vec<String> = subagent
+                .parent
+                .iter()
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("tool:{id}"))
+                .collect();
+            let readable =
+                transcript_path(&self.brain, &subagent.id).is_some_and(|path| path.is_file());
+            AgentTask::Subagent {
+                id: subagent.id.clone(),
+                label: subagent.label.clone(),
+                kind: subagent.kind.clone(),
+                status: subagent.status,
+                detail: subagent.detail.clone(),
+                tool_ids,
+                readable,
+            }
         });
         let workflows = self.workflows.iter().map(|workflow| AgentTask::Workflow {
             id: format!("wf:{}", workflow.step),

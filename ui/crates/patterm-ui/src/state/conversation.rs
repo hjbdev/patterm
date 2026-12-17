@@ -54,7 +54,8 @@ impl AppState {
         // A tail is display-only but still reads as transcript: never carry a
         // prompt the agent accepted or held before the server echoed it.
         let server = self.conversation.server_rows();
-        self.messages.retain(|r| server.contains(r.id.as_str()));
+        // The preview renders plain prose without its tool anchors.
+        self.messages.retain(|r| r.parent_id.is_none() && server.contains(r.id.as_str()));
         // Move at most four short tails. Skip large tool dumps instead of
         // retaining their payloads in the browser after leaving a thread.
         let mut budget = 256 * 1024usize;
@@ -356,6 +357,8 @@ pub struct ConversationUiState {
     pub task_open: Option<String>,
     /// The open drawer's output, drill trail and reads in flight (`state::task_drawer`).
     pub task_drawer: super::task_drawer::TaskDrawer,
+    /// The harness-owned native child open read-only over this conversation.
+    pub native_agent: Option<super::task_drawer::NativeAgentSelection>,
     /// The harness reads background task output (`capabilities.features.taskOutput`);
     /// `None` before a conversation names it.
     pub(crate) task_output: Option<bool>,
@@ -932,7 +935,8 @@ pub fn task_status_label(status: TaskStatus) -> &'static str {
 }
 
 /// `taskCountParts(countTasks(tasks))`: `2 running · 1 failed · 3 done`, empty groups left out.
-pub fn task_count_parts(tasks: &[Task]) -> Vec<String> {
+pub fn task_count_parts<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
+    let tasks: Vec<&Task> = tasks.into_iter().collect();
     let active = tasks.iter().filter(|t| task_active(t.status)).count();
     let failed = tasks.iter().filter(|t| t.status == TaskStatus::Failed).count();
     let finished = tasks.len() - active - failed;
@@ -950,8 +954,9 @@ pub fn task_count_parts(tasks: &[Task]) -> Vec<String> {
 }
 
 /// The collapsed shelf's preview: the newest live task with progress, else the newest live one.
-pub fn task_latest(tasks: &[Task]) -> Option<String> {
-    let live: Vec<&Task> = tasks.iter().rev().filter(|t| task_active(t.status)).collect();
+pub fn task_latest<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Option<String> {
+    let tasks: Vec<&Task> = tasks.into_iter().collect();
+    let live: Vec<&Task> = tasks.iter().rev().copied().filter(|t| task_active(t.status)).collect();
     let task = live
         .iter()
         .find(|t| task_inline_detail(t).is_some())
@@ -2410,11 +2415,24 @@ impl AppState {
     }
 
     pub fn open_task(&mut self, task_id: &str) {
+        let listed_native = self.active_session().is_some_and(|session| {
+            session
+                .native_agents
+                .iter()
+                .any(|task| task.id == task_id && task.native_agent.is_some())
+        });
+        if listed_native {
+            if let Some(session_id) = self.active_session().map(|session| session.id.clone()) {
+                self.open_native_agent(&session_id, task_id);
+                return;
+            }
+        }
         self.task_drawer_open(task_id);
     }
 
     pub fn close_task(&mut self) {
         self.conversation.task_open = None;
+        self.conversation.native_agent = None;
         self.conversation.task_drawer = Default::default();
     }
 
@@ -2437,6 +2455,10 @@ impl AppState {
     }
 
     pub fn stop_task(&mut self, task_id: &str) {
+        if self.conversation.native_agent.is_some() {
+            self.interrupt_native_agent(task_id);
+            return;
+        }
         self.agent_rpc(
             format!("agent_task_stop:{task_id}"),
             "patterm:agent:task-stop",
@@ -2989,6 +3011,7 @@ impl ConversationUiState {
             }),
             tasks: vec![
                 Task {
+                    native_agent: None,
                     id: "task_demo_1".into(),
                     label: "Review composer parity".into(),
                     kind: Some("subagent".into()),
@@ -2998,6 +3021,7 @@ impl ConversationUiState {
                     stops_all: false,
                 },
                 Task {
+                    native_agent: None,
                     id: "task_demo_2".into(),
                     label: "mbx check --target wasm32".into(),
                     kind: Some("local_bash".into()),
@@ -3007,6 +3031,7 @@ impl ConversationUiState {
                     stops_all: true,
                 },
                 Task {
+                    native_agent: None,
                     id: "task_demo_3".into(),
                     label: "Demo fixture sweep".into(),
                     kind: Some("workflow".into()),
