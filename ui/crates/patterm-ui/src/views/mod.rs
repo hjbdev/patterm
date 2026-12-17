@@ -333,7 +333,6 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
                     .fill(c.surface)
                     .child(content),
                 CardEdge::Top,
-                [r::XL; 4],
             ),
         );
     if s.shell.notification_tray_open {
@@ -654,13 +653,8 @@ pub(crate) fn workspace_card(
                 .child(content),
         )
         .children(drawer.then(|| terminal_drawer::view(s)));
-    // `WorkbenchLayout.vue:41-45`: desktop `rounded-xl border white/6%`; phone keeps its top
-    // corners rounded under a `border-t` hairline only.
-    if mobile {
-        card_chrome(card, CardEdge::Top, [r::XL, r::XL, 0.0, 0.0])
-    } else {
-        card_chrome(card, CardEdge::All, [r::XL; 4])
-    }
+    // The phone uses the same rounded outline as Projects, with only a top hairline.
+    card_chrome(card, if mobile { CardEdge::Top } else { CardEdge::All })
 }
 
 /// Which sides of the workspace card carry its `border_shell` hairline.
@@ -673,7 +667,8 @@ enum CardEdge {
 /// The workspace card's rounded clip (`overflow-hidden rounded-xl`) and its hairline. The
 /// hairline is its own pinned, pointer-free overlay, drawn after the card's content, so a
 /// filled page (a conversation, the terminal canvas) can never paint over the card's edge.
-fn card_chrome(card: El, edge: CardEdge, radii: [f32; 4]) -> El {
+fn card_chrome(card: El, edge: CardEdge) -> El {
+    let radii = [r::XL; 4];
     let c = theme::c();
     let hairline = el()
         .key("workspace-card-border")
@@ -2445,6 +2440,43 @@ mod verification {
             assert!(moving[2] < end[2] && moving[2] >= w, "fan: {w} -> {moving:?} -> {end:?}");
             assert_eq!(rt.state.shell.launch_harness, other);
             assert!(find_live(&rt, &format!("hero-fan-{}", other.as_str())).is_some());
+        }
+    }
+
+    #[test]
+    fn hero_shows_starting_feedback_and_keeps_the_queued_prompt_while_pending() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = demo_rt(vw, vh);
+            rt.update(|s, _| {
+                s.drawer_open = false;
+                s.open_new_conversation();
+                s.shell.launch_prompt.text = "queued first message".into();
+            });
+            settle(&mut rt);
+            let keys = ["hero-send", "hero-card", "hero-pickers"];
+            let before = keys.map(|key| find_live(&rt, key).unwrap().target);
+            rt.update(|s, _| s.shell.launch_pending = true);
+            settle(&mut rt);
+            assert_eq!(before, keys.map(|key| find_live(&rt, key).unwrap().target));
+            let button = find_live(&rt, "hero-send").unwrap();
+            assert_eq!(button.label.as_deref(), Some("Starting Claude Code…"));
+            let spinner = find_live(&rt, "hero-starting").unwrap().target;
+            for axis in 0..2 {
+                let centre = |rect: [f32; 4]| rect[axis] + rect[axis + 2] / 2.0;
+                assert!((centre(spinner) - centre(button.target)).abs() < 1.0);
+            }
+            assert_eq!(rt.state.shell.launch_prompt.text, "queued first message");
+
+            // Leaving for another page and returning keeps both the pending
+            // launch and its queued message.
+            rt.update(|s, _| s.open_tab(Tab::Settings));
+            settle(&mut rt);
+            assert_eq!(rt.state.tab, Tab::Settings);
+            assert!(rt.state.shell.launch_pending);
+            rt.update(|s, _| s.open_tab(Tab::NewConversation));
+            settle(&mut rt);
+            assert_eq!(rt.state.shell.launch_prompt.text, "queued first message");
+            assert!(find_live(&rt, "hero-starting").is_some());
         }
     }
 
@@ -4245,6 +4277,27 @@ mod verification {
             edge[0] > inside[0] && edge[1] > inside[1],
             "hairline {edge:?} shows over the surface {inside:?}"
         );
+    }
+
+    #[test]
+    fn phone_conversation_cards_clip_all_four_corners() {
+        let mut rt = demo_rt(390.0, 844.0);
+        for tab in [Tab::Conversation, Tab::NewConversation] {
+            rt.update(|s, _| {
+                s.drawer_open = false;
+                s.mobile_screen = MobileScreen::Detail;
+                s.shell.mobile_section = MobileSection::Threads;
+                s.tab = tab;
+            });
+            settle(&mut rt);
+            let pixels = rt.capture_subtree_pixels("workspace-card").expect("phone card");
+            let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+            let alpha = |x: u32, y: u32| rgba[((y * w + x) * 4 + 3) as usize];
+            for y in [0, h - 1] {
+                assert!(alpha(0, y) < 8 && alpha(w - 1, y) < 8, "{tab:?} corners at {y}");
+                assert!(alpha(w / 2, y) > 200, "{tab:?} edge at {y}");
+            }
+        }
     }
 
     #[test]

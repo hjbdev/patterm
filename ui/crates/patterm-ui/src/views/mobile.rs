@@ -233,6 +233,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     let c = theme::c();
     let safe = cx.safe_area();
     let bottom_pad = safe[2].max(cx.keyboard_inset());
+    let tabs_shown = phone_tabs_shown(s);
 
     let content = if s.shell.mobile_section == MobileSection::Bots {
         bots_section(s, k, cx)
@@ -243,7 +244,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
             .min_w(0.0)
             .min_h(0.0)
             .w_full()
-            .padding(6.0)
+            .px(6.0)
+            .pt(6.0)
+            .pb(if tabs_shown { 0.0 } else { 6.0 })
             .child(workspace_card(s, k, cx, true, layer))
     } else {
         match s.shell.mobile_section {
@@ -262,7 +265,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         }
     };
 
-    let tabs_shown = phone_tabs_shown(s);
     // Preview only a real pop back to Threads. Keep menus, editors, search and
     // control drawers on their normal Escape paths. The preview cannot take input.
     let progress = s.shell.back_progress;

@@ -318,6 +318,12 @@ impl SharedHttp {
     }
 }
 
+/// Ordinary HTTP requests are bounded. A launch is not a short read: the host
+/// may take up to 120s to start the harness and another 120s to reconcile it,
+/// so give the launch mutation the same 300s budget as the web client.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// How long the keyring may take before the sign-in form is shown.
 const RESTORE_GRACE: Duration = Duration::from_millis(500);
 
@@ -359,7 +365,7 @@ async fn run_loop(
                     ))
                 }
             }))
-            .timeout(Duration::from_secs(15))
+            .timeout(REQUEST_TIMEOUT)
     };
     let http = http_client().build();
     // A system store with no readable certificate fails the build; the bundled roots still work.
@@ -886,6 +892,12 @@ fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + 
     }
 }
 
+/// A launch waits for the harness host to boot the CLI, which can take minutes
+/// on a project's first OpenCode start. Every other mutation keeps the default.
+fn mutation_timeout(id: &str) -> Option<Duration> {
+    (id == "launch_agent").then_some(LAUNCH_TIMEOUT)
+}
+
 async fn http_send(
     shared: &SharedHttp,
     method: reqwest::Method,
@@ -893,12 +905,16 @@ async fn http_send(
     path: String,
     body: Option<Value>,
 ) {
+    let timeout = mutation_timeout(&id);
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
     let mut req = shared
         .http
         .request(method, &url)
         .header(ORIGIN, &shared.origin);
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
+    }
     let sent = trusted.then(|| shared.cookie_header()).flatten();
     if let Some(cookie) = sent.as_deref() {
         req = req.header(COOKIE, cookie);
@@ -1614,6 +1630,13 @@ mod tests {
         assert!(!gets.finish(wb.start[0].ticket).0);
         let after = gets.submit("workbench:1".into(), "/api/workbench".into());
         assert_eq!(started(&after), ["workbench:1"]);
+    }
+
+    #[test]
+    fn only_launch_mutations_get_the_longer_timeout() {
+        assert_eq!(mutation_timeout("launch_agent"), Some(LAUNCH_TIMEOUT));
+        assert_eq!(mutation_timeout("settings_save"), None);
+        assert!(LAUNCH_TIMEOUT > REQUEST_TIMEOUT);
     }
 
     #[test]

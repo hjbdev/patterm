@@ -82,7 +82,7 @@ struct Versions {
 }
 
 impl OpenCodeDaemon {
-    /// Installs Patterm's bridge and the user's MCP servers in the launch
+    /// Installs Patterm's bridge and starts the user's MCP servers in the launch
     /// directory, then creates or resumes the native session and leaves
     /// Patterm's context in it. Returns OpenCode's session id.
     ///
@@ -232,7 +232,7 @@ impl Shared {
         if let Some(session) = &launch.resume_id {
             let route = format!("/api/session/{}", component(session));
             let (installed, existing) = tokio::join!(
-                self.install_mcp(&cli, &install, launch.reconnect_mcp),
+                self.start_mcp(&cli, install, launch.reconnect_mcp),
                 self.get(&cli, &route),
             );
             installed?;
@@ -259,8 +259,7 @@ impl Shared {
             return Ok(session.clone());
         }
 
-        self.install_mcp(&cli, &install, launch.reconnect_mcp)
-            .await?;
+        self.start_mcp(&cli, install, launch.reconnect_mcp).await?;
         let mut body = json!({ "location": { "directory": launch.cwd.to_string_lossy() } });
         if let Some(name) = launch.name.as_deref().filter(|name| !name.is_empty()) {
             body["title"] = name.into();

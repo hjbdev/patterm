@@ -1,4 +1,4 @@
-import { computed, watchEffect } from 'vue';
+import { computed, watch, watchEffect } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { harnessApi } from '../api/client';
 import type { LaunchAgent, LaunchedAgent } from '../api/generated/agents';
@@ -7,7 +7,33 @@ import { useWorkbench } from './useWorkbench';
 
 export function useHarnessLaunch() {
   const router = useRouter();
-  const { refresh } = useWorkbench();
+  const { projects, refresh } = useWorkbench();
+  function hasSession(projectId: string, sessionId: string): boolean {
+    return projects.value.some((project) => project.project.id === projectId
+      && project.projectSessions.some((session) => session.id === sessionId));
+  }
+  // A launch response can arrive just before the workbench patch or read that
+  // lists its session. Wait for whichever arrives first, so a slow workbench
+  // read does not hold the launch screen after the agent exists.
+  async function awaitSession(projectId: string, sessionId: string): Promise<void> {
+    if (hasSession(projectId, sessionId)) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let stop = () => {};
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        stop();
+        resolve();
+      };
+      stop = watch(projects, () => {
+        if (hasSession(projectId, sessionId)) finish();
+      }, { flush: 'sync' });
+      // A read failure does not turn a successful native launch into a failed
+      // one. The live workbench will catch up after reconnection.
+      void refresh().catch(() => {}).finally(finish);
+    });
+  }
   function launchHarness(input: HarnessLaunchInput): void {
     // The desktop app's IPC serves launches until cutover. The browser's
     // typed route names the linked peer explicitly; the body still carries
@@ -20,9 +46,7 @@ export function useHarnessLaunch() {
       .then((failure) => !failure, () => false);
     void launch.finished.then(async (sessionId) => {
       if (!sessionId) return;
-      // A refresh failure does not turn a successful native launch into a
-      // failed one. The live workbench will catch up after reconnection.
-      await refresh().catch(() => {});
+      await awaitSession(input.projectId, sessionId);
       const shown = await opened;
       const route = router.currentRoute.value;
       const agent = { name: 'agent', params: { projectId: input.projectId, sessionId } };

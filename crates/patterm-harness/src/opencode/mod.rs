@@ -329,6 +329,7 @@ struct State {
     // Digests of the server configs installed per directory, never the
     // configs: they can hold the servers' credentials.
     installed_mcp: HashMap<(PathBuf, String), String>,
+    warming_mcp: HashMap<PathBuf, mcp::Warmup>,
     // One installation at a time per directory, for launches and restores.
     directories: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     cli_versions: HashMap<PathBuf, (launch::Stamp, Option<String>)>,
@@ -403,6 +404,7 @@ impl OpenCodeDaemon {
                 shell_owners: Bounded::default(),
                 unowned_shell_ends: Bounded::default(),
                 installed_mcp: HashMap::new(),
+                warming_mcp: HashMap::new(),
                 directories: HashMap::new(),
                 cli_versions: HashMap::new(),
                 stream: Stream::default(),

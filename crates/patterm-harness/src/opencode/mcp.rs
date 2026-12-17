@@ -36,6 +36,25 @@ pub fn bridge_name(socket: &str) -> String {
     format!("patterm_{}", &digest[..12])
 }
 
+// Keep only the fingerprint and a completion signal in the shared cache.
+// Dropping the sender also wakes waiters if the installation task panics.
+#[derive(Clone)]
+pub(super) struct Warmup {
+    digest: [u8; 32],
+    deadline: tokio::time::Instant,
+    done: tokio::sync::watch::Receiver<()>,
+}
+
+impl McpInstall {
+    fn digest(&self) -> [u8; 32] {
+        Sha256::digest(
+            serde_json::to_vec(&(&self.socket, &self.shim, &self.servers))
+                .expect("MCP configs are JSON values"),
+        )
+        .into()
+    }
+}
+
 impl Shared {
     /// A directory's bridge and MCP clients are shared, so launches and
     /// restores in it run one at a time: a later one reuses the first's
@@ -61,8 +80,8 @@ impl Shared {
     /// OpenCode drops a directory's services after an idle hour and boots
     /// them again from the user's own config, without Patterm's bridge and
     /// servers. A prompt restores them first, or fails before sending. The
-    /// check waits behind any launch or restore in the directory, so it
-    /// never sees a half-finished installation. OpenCode could still drop
+    /// check waits behind the bridge installation and gives optional
+    /// servers a bounded head start. OpenCode could still drop
     /// the directory between this check and the send; its sweep runs once a
     /// minute, so that is left to the next prompt.
     pub(super) async fn ensure_mcp(
@@ -88,6 +107,22 @@ impl Shared {
             };
             self.in_directory(&at.cwd, async {
                 let install = (self.config.mcp)();
+                // Give healthy servers time to advertise tools on the first
+                // turn. A stuck optional server can finish on a later turn.
+                // Never skip the bridge check or race a config replacement.
+                if let Some(mut warmup) = self.warmup(&at) {
+                    if warmup.digest == install.digest()
+                        && tokio::time::timeout_at(warmup.deadline, warmup.done.changed())
+                            .await
+                            .is_err()
+                        && self.bridge_ready(&at, &install).await?
+                    {
+                        return Ok(());
+                    }
+                    // changed() resolves on sender drop. If we timed out
+                    // with a missing bridge, drain before restoring it.
+                    let _ = warmup.done.changed().await;
+                }
                 if self.mcp_ready(&at, &install).await? {
                     return Ok(());
                 }
@@ -95,7 +130,8 @@ impl Shared {
                 lock(&self.state)
                     .installed_mcp
                     .retain(|(directory, _), _| *directory != at.cwd);
-                let failed = self.install_mcp(&at, &install, false).await?;
+                let listed = self.install_bridge(&at, &install).await?;
+                let failed = self.install_servers(&at, &install, false, &listed).await?;
                 if failed.is_empty() {
                     return Ok(());
                 }
@@ -134,18 +170,76 @@ impl Shared {
             .await
     }
 
-    /// Installs the bridge and the user's servers in a directory and
-    /// connects them. Runs inside the directory's queue. Returns the user's
-    /// servers that did not install; the bridge must.
-    pub(super) async fn install_mcp(
+    async fn bridge_ready(&self, at: &Cli, install: &McpInstall) -> Result<bool, OpenCodeError> {
+        Ok(
+            status(&self.mcp_statuses(at).await?, &bridge_name(&install.socket))
+                == Some("connected"),
+        )
+    }
+
+    fn warmup(&self, at: &Cli) -> Option<Warmup> {
+        lock(&self.state).warming_mcp.get(&at.cwd).cloned()
+    }
+
+    /// The bridge authenticates the session. Other servers can take a full
+    /// HTTP timeout even to stage, so start them off the launch path.
+    pub(super) async fn start_mcp(
         &self,
         at: &Cli,
-        install: &McpInstall,
+        install: McpInstall,
         reconnect: bool,
-    ) -> Result<Vec<String>, OpenCodeError> {
-        let Some(shared) = self.this.upgrade() else {
-            return Err(OpenCodeError::refused("OpenCode client was closed"));
-        };
+    ) -> Result<(), OpenCodeError> {
+        let digest = install.digest();
+        if let Some(mut warmup) = self.warmup(at) {
+            if !reconnect
+                && warmup.digest == digest
+                && warmup.done.has_changed().is_ok()
+                && self.bridge_ready(at, &install).await?
+            {
+                return Ok(());
+            }
+            let _ = warmup.done.changed().await;
+        }
+        let listed = self.install_bridge(at, &install).await?;
+        if install.servers.is_empty() {
+            return Ok(());
+        }
+        if reconnect {
+            self.install_servers(at, &install, true, &listed).await?;
+            return Ok(());
+        }
+        let shared = self
+            .this
+            .upgrade()
+            .ok_or_else(|| OpenCodeError::refused("OpenCode client was closed"))?;
+        let at = at.clone();
+        // One grace period per installation, shared by every prompt and
+        // session in the directory. Typing time counts towards it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (signal, done) = tokio::sync::watch::channel(());
+        lock(&self.state).warming_mcp.insert(
+            at.cwd.clone(),
+            Warmup {
+                digest,
+                deadline,
+                done,
+            },
+        );
+        tokio::spawn(async move {
+            match shared.install_servers(&at, &install, false, &listed).await {
+                Err(_) => tracing::warn!("OpenCode could not list MCP servers during startup"),
+                Ok(failed) if !failed.is_empty() => {
+                    tracing::warn!(?failed, "OpenCode MCP servers failed to start")
+                }
+                Ok(_) => {}
+            }
+            lock(&shared.state).warming_mcp.remove(&at.cwd);
+            drop(signal);
+        });
+        Ok(())
+    }
+
+    async fn install_bridge(&self, at: &Cli, install: &McpInstall) -> Result<Value, OpenCodeError> {
         let bridge = bridge_name(&install.socket);
         let query = location(&at.cwd);
         // Servers are staged disabled: configuration writes share a native
@@ -158,10 +252,7 @@ impl Shared {
                 "PATTERM_OPENCODE_BRIDGE": self.config.token.as_str(),
             },
         } });
-        // The bridge is missing when the daemon has not seen this directory
-        // since it started, or has dropped the directory's services since.
         let before = self.mcp_statuses(at).await?;
-        let dropped = status(&before, &bridge).is_none();
         self.api(
             at,
             Method::PUT,
@@ -170,78 +261,104 @@ impl Shared {
         )
         .await?;
 
+        let listed = self.mcp_statuses(at).await?;
+        self.connect_bridge(at, &bridge, &listed).await?;
+        Ok(before)
+    }
+
+    async fn install_servers(
+        &self,
+        at: &Cli,
+        install: &McpInstall,
+        reconnect: bool,
+        before: &Value,
+    ) -> Result<Vec<String>, OpenCodeError> {
+        let Some(shared) = self.this.upgrade() else {
+            return Err(OpenCodeError::refused("OpenCode client was closed"));
+        };
+        let query = location(&at.cwd);
         let mut failed = Vec::new();
-        let mut pending = Vec::new();
-        for (name, config) in &install.servers {
-            let key = (at.cwd.clone(), name.clone());
-            let digest = hex::encode(Sha256::digest(config.to_string().as_bytes()));
-            let route = format!("/api/experimental/mcp/{}", component(name));
-            let changed = dropped || lock(&self.state).installed_mcp.get(&key) != Some(&digest);
-            if changed {
-                let mut config = config.clone();
-                if let Some(config) = config.as_object_mut() {
-                    config.insert("disabled".into(), Value::Bool(true));
-                    // A bridge to a user's server answers only to the bridge
-                    // token, which stays with the host.
-                    let runs_shim = config
-                        .get("command")
-                        .and_then(Value::as_array)
-                        .and_then(|command| command.first())
-                        .and_then(Value::as_str)
-                        .is_some_and(|first| {
-                            install.shim.first().is_some_and(|shim| shim == first)
-                        });
-                    if runs_shim
-                        && let Some(environment) = config
-                            .entry("environment")
-                            .or_insert_with(|| json!({}))
-                            .as_object_mut()
-                    {
-                        environment.insert(
-                            "PATTERM_OPENCODE_BRIDGE".into(),
-                            Value::String(self.config.token.as_str().to_owned()),
-                        );
-                    }
-                }
-                let put = self
-                    .api(
-                        at,
-                        Method::PUT,
-                        &format!("{route}?{query}"),
-                        Some(json!({ "config": config })),
-                    )
-                    .await;
-                if put.is_err() {
-                    lock(&self.state).installed_mcp.remove(&key);
-                    failed.push(name.clone());
+        // A missing bridge means OpenCode dropped the directory's services.
+        let dropped = status(before, &bridge_name(&install.socket)).is_none();
+        // Replacing a native client during its handshake holds OpenCode's
+        // config lock until the handshake ends. Start the others first.
+        let mut connects = JoinSet::new();
+        for deferred in [false, true] {
+            let mut pending = Vec::new();
+            for (name, config) in &install.servers {
+                if (status(before, name) == Some("pending")) != deferred {
                     continue;
                 }
+                let key = (at.cwd.clone(), name.clone());
+                let digest = hex::encode(Sha256::digest(config.to_string().as_bytes()));
+                let route = format!("/api/experimental/mcp/{}", component(name));
+                let changed = dropped || lock(&self.state).installed_mcp.get(&key) != Some(&digest);
+                if changed {
+                    let mut config = config.clone();
+                    if let Some(config) = config.as_object_mut() {
+                        config.insert("disabled".into(), Value::Bool(true));
+                        // A bridge to a user's server answers only to the bridge
+                        // token, which stays with the host.
+                        let runs_shim = config
+                            .get("command")
+                            .and_then(Value::as_array)
+                            .and_then(|command| command.first())
+                            .and_then(Value::as_str)
+                            .is_some_and(|first| {
+                                install.shim.first().is_some_and(|shim| shim == first)
+                            });
+                        if runs_shim
+                            && let Some(environment) = config
+                                .entry("environment")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                        {
+                            environment.insert(
+                                "PATTERM_OPENCODE_BRIDGE".into(),
+                                Value::String(self.config.token.as_str().to_owned()),
+                            );
+                        }
+                    }
+                    let put = self
+                        .api(
+                            at,
+                            Method::PUT,
+                            &format!("{route}?{query}"),
+                            Some(json!({ "config": config })),
+                        )
+                        .await;
+                    if put.is_err() {
+                        lock(&self.state).installed_mcp.remove(&key);
+                        failed.push(name.clone());
+                        continue;
+                    }
+                }
+                if changed || reconnect {
+                    pending.push((name.clone(), key, digest, route));
+                }
             }
-            if changed || reconnect {
-                pending.push((name.clone(), key, digest, route));
-            }
-        }
 
-        let listed = self.mcp_statuses(at).await?;
-        // Handshakes overlap: only the connect calls run concurrently.
-        let mut connects = JoinSet::new();
-        for (name, key, digest, route) in pending {
-            // An empty Patterm cache does not mean the native client is new:
-            // an unchanged disabled PUT leaves a surviving connection
-            // untouched.
-            let connect = reconnect || status(&listed, &name) == Some("disabled");
-            let (shared, at, route) = (
-                shared.clone(),
-                at.clone(),
-                format!("{route}/connect?{query}"),
-            );
-            connects.spawn(async move {
-                let connected =
-                    !connect || shared.api(&at, Method::POST, &route, None).await.is_ok();
-                (name, key, digest, connected)
-            });
+            if pending.is_empty() {
+                continue;
+            }
+            let listed = self.mcp_statuses(at).await?;
+            for (name, key, digest, route) in pending {
+                // An empty Patterm cache does not mean the native client is new:
+                // an unchanged disabled PUT leaves a surviving connection
+                // untouched.
+                let connect = reconnect || status(&listed, &name) == Some("disabled");
+                let (shared, at, route) = (
+                    shared.clone(),
+                    at.clone(),
+                    format!("{route}/connect?{query}"),
+                );
+                connects.spawn(async move {
+                    let connected =
+                        !connect || shared.api(&at, Method::POST, &route, None).await.is_ok();
+                    (name, key, digest, connected)
+                });
+            }
         }
-        let bridged = self.connect_bridge(at, &bridge, &listed).await;
         while let Some(Ok((name, key, digest, connected))) = connects.join_next().await {
             let mut state = lock(&self.state);
             if connected {
@@ -251,7 +368,7 @@ impl Shared {
                 failed.push(name);
             }
         }
-        bridged.map(|()| failed)
+        Ok(failed)
     }
 
     async fn connect_bridge(

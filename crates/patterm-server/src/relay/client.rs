@@ -303,9 +303,15 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
     if let Some(body) = body {
         params["body"] = view.unqualify(body);
     }
+    // Give a paired launch the same startup window as a local one.
+    // The peer caps inbound requests at 120 seconds.
+    let timeout = match (route.method, route.path) {
+        ("POST", "/api/agents") => crate::harness::START_TIMEOUT,
+        _ => RELAY_TIMEOUT,
+    };
     let reply = app
         .peers
-        .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
+        .request(host_id, "client.api", Some(params), timeout)
         .await
         .map_err(|error| error.for_owner(name))?;
     let mut response = axum::Json(client_reply(&view, route.path, reply)).into_response();

@@ -140,10 +140,10 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
         let found = log.iter().position(|called| called == route);
         found.unwrap_or_else(|| panic!("{route} in {log:?}"))
     };
-    // Session writes stay behind the installation.
+    // Session writes stay behind the required bridge.
     assert!(at(&format!("PUT {bridge}")) < at(&format!("POST {bridge}/connect")));
     assert!(at(&format!("POST {bridge}/connect")) < at("POST /api/session"));
-    assert!(at("POST /api/experimental/mcp/docs/connect") < at("POST /api/session"));
+
     let context = "PUT /api/experimental/session/ses_new/instructions/entries/patterm";
     assert!(at("POST /api/session") < at(context));
     assert_eq!(fake.sent(context), [json!({ "value": "Be brief." })]);
@@ -161,6 +161,16 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
         staged["environment"]["PATTERM_OPENCODE_BRIDGE"],
         token.as_str()
     );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fake
+            .sent("POST /api/experimental/mcp/docs/connect")
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let server = &fake.sent("PUT /api/experimental/mcp/docs")[0]["config"];
     assert_eq!(
         (&server["type"], &server["disabled"]),
@@ -204,6 +214,68 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
 }
 
 async fn launch_stops_when_the_bridge_fails() {
+    // A stalled optional server cannot hold up either launch in the
+    // directory, trigger a duplicate installation or block the first turn.
+    for route in [
+        "PUT /api/experimental/mcp/docs",
+        "POST /api/experimental/mcp/docs/connect",
+    ] {
+        let fake = Fake::start("opencode-stalled-tools").await;
+        let mut config = fake.config();
+        let source = config.mcp;
+        config.mcp = Box::new(move || {
+            let mut install = source();
+            install.servers.push((
+                "fast".into(),
+                json!({"type":"remote","url":"https://fast.invalid/mcp"}),
+            ));
+            install
+        });
+        let client = OpenCodeDaemon::new(config);
+        if route.starts_with("PUT") {
+            fake.daemon
+                .lock()
+                .unwrap()
+                .mcp
+                .push(("docs".into(), "pending".into()));
+        }
+        fake.reply(route, Reply::Stall);
+        fake.stub("POST /api/session", json!({ "data": { "id": SESSION } }));
+        fake.stub(
+            "POST /api/session/ses_root/prompt",
+            json!({ "data": { "id": "msg_m1" } }),
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            client.launch(&fake.launch(None)).await.unwrap();
+            while fake.sent(route).is_empty()
+                || fake
+                    .sent("POST /api/experimental/mcp/fast/connect")
+                    .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            client.launch(&fake.launch(None)).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let (session, _events) = client.session(fake.spec(SESSION));
+        let sent =
+            tokio::time::timeout(Duration::from_secs(4), session.prompt(text("hello", "m1")))
+                .await
+                .unwrap();
+        assert_eq!(sent.unwrap(), PromptOutcome::Admitted("msg_m1".into()));
+        fake.stub(
+            "POST /api/session/ses_root/prompt",
+            json!({ "data": { "id": "msg_m2" } }),
+        );
+        let sent =
+            tokio::time::timeout(Duration::from_secs(1), session.prompt(text("again", "m2")))
+                .await
+                .unwrap();
+        assert_eq!(sent.unwrap(), PromptOutcome::Admitted("msg_m2".into()));
+        assert_eq!(fake.sent(route).len(), 1);
+    }
+
     let fake = Fake::start("opencode-bridge").await;
     fake.daemon
         .lock()
