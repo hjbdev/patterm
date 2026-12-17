@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::conversation::task_active;
-use super::types::{ChatRow, ConnState};
-use super::{AppState, url_encode_component, uuid};
+use super::types::{ChatRow, ConnState, SessionEntry};
+use super::{AppState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
 
 /// Vue `POLL_MS`: a running task's output file grows between reads; the server answers
@@ -38,6 +38,15 @@ pub enum OutputFormat {
     Workflow,
     Board,
     Missing,
+}
+
+/// A native child selected over its parent conversation. The captured process pins the
+/// selection to one host generation: a replaced process or another session makes it stale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAgentSelection {
+    pub session_id: String,
+    pub task_id: String,
+    pub process_id: String,
 }
 
 /// The target the drawer heads, as `currentTarget` gives it.
@@ -366,9 +375,57 @@ fn merge_rows(older: Vec<ChatRow>, newer: Vec<ChatRow>) -> Vec<ChatRow> {
 }
 
 impl AppState {
+    /// The selected native child and its owning session while that selection is still valid.
+    fn native_agent_session(&self) -> Option<(&SessionEntry, &NativeAgentSelection)> {
+        let selection = self.conversation.native_agent.as_ref()?;
+        if self.conversation.missing_peer.is_some()
+            || self.selected_session_id.as_deref() != Some(selection.session_id.as_str())
+        {
+            return None;
+        }
+        let session = self.sessions.iter().find(|s| {
+            s.id == selection.session_id
+                && Some(&s.project_id) == self.selected_project_id.as_ref()
+        })?;
+        if session.process_id != selection.process_id {
+            return None;
+        }
+        Some((session, selection))
+    }
+
+    fn native_agent_listed_task(&self, task_id: &str) -> Option<&Task> {
+        let (session, selection) = self.native_agent_session()?;
+        if selection.task_id != task_id {
+            return None;
+        }
+        session
+            .native_agents
+            .iter()
+            .find(|task| task.id == task_id && task.native_agent.is_some())
+    }
+
+    /// The native child open over its parent conversation.
+    pub fn selected_native_agent(&self) -> Option<&str> {
+        let (_, selection) = self.native_agent_session()?;
+        Some(selection.task_id.as_str())
+    }
+
+    /// Whether the selected native child is listed, active and safe to interrupt alone.
+    pub fn native_agent_can_interrupt(&self, task_id: &str) -> bool {
+        self.native_agent_listed_task(task_id).is_some_and(|task| {
+            task.stoppable && !task.stops_all && task_active(task.status)
+        })
+    }
+
     /// Vue `canOpenTasks`: the harness's `taskOutput` capability, else any loaded
-    /// conversation. Without it the shelf rows do not open and nothing is read.
+    /// conversation. Without it the shelf rows do not open and nothing is read. A native
+    /// child's own readable flag decides, independently of the parent's capability.
     pub fn task_output_supported(&self) -> bool {
+        if let Some(task) = self.task_drawer_root()
+            && let Some(agent) = &task.native_agent
+        {
+            return agent.readable;
+        }
         self.conversation
             .task_output
             .unwrap_or(self.conversation.snapshot.is_some())
@@ -376,6 +433,24 @@ impl AppState {
 
     /// The open drawer's root task: the snapshot's while it lists it, else the last seen.
     pub fn task_drawer_root(&self) -> Option<&Task> {
+        if let Some((session, selection)) = self.native_agent_session() {
+            if let Some(task) = session.native_agents.iter().find(|task| {
+                task.id == selection.task_id && task.native_agent.is_some()
+            }) {
+                return Some(task);
+            }
+            if let Some(snapshot_task) = self.conversation.tasks().iter().find(|task| {
+                task.id == selection.task_id && task.native_agent.is_some()
+            }) {
+                return Some(snapshot_task);
+            }
+            return self.conversation.task_drawer.task.as_ref().filter(|task| {
+                task.id == selection.task_id && task.native_agent.is_some()
+            });
+        }
+        if self.conversation.native_agent.is_some() {
+            return None;
+        }
         let id = self.conversation.task_open.as_deref()?;
         self.conversation
             .tasks()
@@ -397,10 +472,15 @@ impl AppState {
     pub fn task_drawer_target(&self) -> Option<Target> {
         let task = self.task_drawer_root()?;
         let Some(leaf) = self.conversation.task_drawer.stack.last() else {
+            let kind = if task.native_agent.is_some() {
+                "Native agent".into()
+            } else {
+                super::conversation::task_kind_label(task)
+            };
             return Some(Target {
                 id: task.id.clone(),
                 label: task.label.clone(),
-                kind: Some(super::conversation::task_kind_label(task)),
+                kind: Some(kind),
                 status: task.status,
             });
         };
@@ -425,12 +505,148 @@ impl AppState {
             .iter()
             .find(|t| t.id == task_id)
             .cloned();
+        self.conversation.native_agent = None;
         self.conversation.task_open = Some(task_id.to_owned());
         self.conversation.task_drawer = TaskDrawer {
             task,
             ..TaskDrawer::default()
         };
         self.task_drawer_sync();
+    }
+
+    /// Open a harness-owned native child read-only over its parent conversation. Only a real
+    /// native agent listed on the owning session can be selected; anything else is ignored.
+    pub fn open_native_agent(&mut self, session_id: &str, task_id: &str) {
+        let Some((project_id, process_id, listed_task)) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .map(|session| {
+                let listed = session
+                    .native_agents
+                    .iter()
+                    .find(|task| task.id == task_id && task.native_agent.is_some())
+                    .cloned();
+                (session.project_id.clone(), session.process_id.clone(), listed)
+            })
+        else {
+            return;
+        };
+        // A fresh conversation snapshot can report a native child before the workbench
+        // session list catches up. Trust it only while it belongs to the active owner.
+        let owner_active = self.active_session().is_some_and(|session| {
+            session.id == session_id && session.process_id == process_id
+        });
+        let fallback_task = (listed_task.is_none() && owner_active)
+            .then(|| {
+                self.conversation
+                    .tasks()
+                    .iter()
+                    .find(|task| task.id == task_id && task.native_agent.is_some())
+                    .cloned()
+            })
+            .flatten();
+        let Some(task) = listed_task.or(fallback_task) else {
+            return;
+        };
+        let needs_select = self.selected_session_id.as_deref() != Some(session_id)
+            || self.selected_project_id.as_deref() != Some(project_id.as_str());
+        if needs_select {
+            self.select_session(session_id);
+        } else {
+            // Already bound to this parent, perhaps from another tab or the phone library:
+            // selecting a child still opens the conversation and its detail screen.
+            if self.tab != Tab::Conversation {
+                self.invalidate_attachment_picker();
+            }
+            self.drawer_open = false;
+            self.project_menu_open = false;
+            self.tab = Tab::Conversation;
+            self.sync_gallery();
+            self.enter_mobile_detail();
+        }
+        if self.selected_session_id.as_deref() != Some(session_id)
+            || self.selected_project_id.as_deref() != Some(project_id.as_str())
+        {
+            return;
+        }
+        let Some(session) = self.sessions.iter().find(|session| session.id == session_id)
+        else {
+            return;
+        };
+        if session.process_id != process_id {
+            return;
+        }
+        self.conversation.task_open = Some(task_id.to_owned());
+        self.conversation.native_agent = Some(NativeAgentSelection {
+            session_id: session_id.to_owned(),
+            task_id: task_id.to_owned(),
+            process_id,
+        });
+        self.conversation.task_drawer = TaskDrawer {
+            task: Some(task),
+            ..TaskDrawer::default()
+        };
+        self.task_drawer_sync();
+    }
+
+    /// Interrupt the selected native child through its owning process, only when the host
+    /// listed it as safely scoped to this child alone.
+    pub(super) fn interrupt_native_agent(&mut self, task_id: &str) -> bool {
+        if !self.native_agent_can_interrupt(task_id) || !self.conversation_controlling() {
+            return false;
+        }
+        let Some(selection) = self.conversation.native_agent.clone() else {
+            return false;
+        };
+        if selection.process_id.is_empty() {
+            return false;
+        }
+        if self.conn == ConnState::Live {
+            let Some(net) = &self.net else {
+                return false;
+            };
+            net.send(NetCommand::Rpc {
+                id: format!("agent_task_stop:{task_id}"),
+                tool: "patterm:agent:task-stop".into(),
+                arguments: serde_json::json!({
+                    "task_id": task_id,
+                    "process_id": selection.process_id,
+                }),
+            });
+        }
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == selection.session_id)
+            && let Some(task) = session
+                .native_agents
+                .iter_mut()
+                .find(|task| task.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
+        }
+        if let Some(task) = self
+            .conversation
+            .task_drawer
+            .task
+            .as_mut()
+            .filter(|task| task.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
+        }
+        if let Some(task) = self
+            .conversation
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.tasks.iter_mut().find(|task| task.id == task_id))
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
+        }
+        true
     }
 
     pub fn task_drawer_drill(&mut self, target: DrillTarget) {
@@ -463,7 +679,15 @@ impl AppState {
         let Some(target) = self.task_drawer_target().map(|t| t.id) else {
             return;
         };
-        let process = self.active_agent_process_id().map(str::to_owned);
+        let process = if self.selected_native_agent().is_some() {
+            self.conversation
+                .native_agent
+                .as_ref()
+                .map(|selection| selection.process_id.clone())
+                .filter(|id| !id.is_empty())
+        } else {
+            self.active_agent_process_id().map(str::to_owned)
+        };
         let drawer = &mut self.conversation.task_drawer;
         if drawer.target.as_deref() == Some(target.as_str()) && drawer.process == process {
             return;
@@ -535,6 +759,10 @@ impl AppState {
 
     /// A `task_output:` reply. One whose token the drawer no longer holds is stale.
     pub fn task_output_reply(&mut self, key: &str, result: Option<Value>, error: Option<String>) {
+        if self.conversation.native_agent.is_some() && self.selected_native_agent().is_none() {
+            self.close_task();
+            return;
+        }
         let drawer = &mut self.conversation.task_drawer;
         let output = result.map(serde_json::from_value::<TaskOutput>);
         if drawer.older.as_deref() == Some(key) {
@@ -634,7 +862,11 @@ impl AppState {
     /// Keeps the open drawer's output current: rereads on a new target or process, once when
     /// the task settles or wakes, and every [`POLL_S`] while it runs.
     pub fn task_drawer_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if self.conversation.task_open.is_none() {
+        if self.conversation.native_agent.is_some() && self.selected_native_agent().is_none() {
+            self.close_task();
+            return true;
+        }
+        if self.conversation.task_open.is_none() && self.conversation.native_agent.is_none() {
             return false;
         }
         if self.task_drawer_root().is_none() {

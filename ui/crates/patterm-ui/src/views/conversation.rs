@@ -102,6 +102,7 @@ pub fn view(
             &md_style,
             mobile,
             TranscriptHooks {
+                native_owner: None,
                 copied_key: s.shell.copied_key(),
                 media: Some((s, &gallery)),
                 cx: Some(&*cx),
