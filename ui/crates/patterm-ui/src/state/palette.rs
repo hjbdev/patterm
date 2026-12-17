@@ -2009,7 +2009,7 @@ impl AppState {
         ));
         rows.push(row(
             "renderer:routines".into(),
-            "Scheduled",
+            "Automations",
             PaletteSection::Navigation,
             PaletteGlyph::Routines,
             PaletteAction::OpenRoutines,

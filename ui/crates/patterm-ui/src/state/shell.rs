@@ -3433,15 +3433,16 @@ impl AppState {
         feed.state_dirty = false;
         feed.read_locally.clear();
         feed.read_all = None;
-        // A report fetch dies with the socket: say so rather than leave the page waiting.
-        if feed.report.take().is_some() && self.routines.awaiting_run.take().is_some() {
-            self.routines.error = Some("The report could not be loaded.".into());
-        }
         // Presence belongs to the socket: the next one hears it afresh.
         feed.presence = None;
         feed.blur_at = None;
         feed.viewed = None;
         feed.in_view = None;
+        // A report fetch dies with the socket: say so rather than leave the page waiting.
+        if feed.report.take().is_some() && self.routines.awaiting_run.is_some() {
+            self.routine_report_failed();
+            self.routines.error = Some("The report could not be loaded.".into());
+        }
         self.settings_notifications_desktop_clear();
     }
 
@@ -3497,9 +3498,9 @@ impl AppState {
         matches: impl Fn(&AutomationRunRecord) -> bool,
     ) -> Option<AutomationRunRecord> {
         self.routines
-            .log
-            .iter()
-            .chain(self.routines.runs.values().flatten())
+            .runs
+            .values()
+            .flatten()
             .chain(
                 self.routines
                     .routines
@@ -3510,32 +3511,19 @@ impl AppState {
             .cloned()
     }
 
-    /// Opens Reports on a run already in hand. It joins its automation's list first, so
-    /// the page always holds it: a run known only as `last_run` never falls back to
-    /// the newest.
-    fn open_notification_run(&mut self, run: AutomationRunRecord) {
-        let (automation, id) = (run.automation_id.clone(), run.id.clone());
-        let runs = self.routines.runs.entry(automation.clone()).or_default();
-        if runs.iter().all(|r| r.id != id) {
-            runs.push(run);
-        }
-        self.open_routine_run(&automation, &id);
-    }
-
-    /// Opens Reports on a run the client has not loaded, fetched by id from its host
+    /// Opens Automations on a run the client has not loaded, fetched by id from its host
     /// (`getAutomationRun` in `RoutinesPage.vue`). Nothing is selected until it arrives, and
     /// a failure says so: another report never stands in for it.
     fn fetch_notification_report(&mut self, report: String, host: Option<&str>) {
-        self.open_routine_log(None);
-        self.routines.selected_run = None;
+        self.await_routine_report(&report);
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+            self.routine_report_failed();
             self.routines.error = Some("The report could not be loaded.".into());
             return;
         };
         let feed = &mut self.shell.notif;
         feed.report_fetch = feed.report_fetch.wrapping_add(1);
         feed.report = Some((feed.report_fetch, report.clone()));
-        self.routines.awaiting_run = Some(report.clone());
         net.send(NetCommand::HttpGet {
             id: format!("notifications:report:{}", feed.report_fetch),
             path: notification_report_path(&report, host),
@@ -3623,19 +3611,19 @@ impl AppState {
                         .notification_run(|r| r.id == report)
                         .filter(|_| host.is_none())
                     {
-                        Some(run) => self.open_notification_run(run),
+                        Some(run) => self.open_routine_report(run),
                         None => self.fetch_notification_report(report, host.as_deref()),
                     }
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
-                        Some(run) => self.open_notification_run(run),
+                        Some(run) => self.open_routine_report(run),
                         None => self.open_routines_list(),
                     }
                 } else if let Some(automation) = automation.filter(|id| {
                     // The new host's list is still loading; its reports load by id.
                     switched || self.routines.routines.iter().any(|r| r.record.id == *id)
                 }) {
-                    self.open_routine_log(Some(&automation));
+                    self.open_routine(&automation);
                 } else {
                     self.open_routines_list();
                 }
@@ -4457,16 +4445,18 @@ impl AppState {
                 if self.routines.awaiting_run.as_deref() != Some(report.as_str()) {
                     return;
                 }
-                self.routines.awaiting_run = None;
                 match result
                     .filter(|_| ok)
                     .and_then(|v| serde_json::from_value::<AutomationRunRecord>(v.clone()).ok())
                 {
                     Some(run) => {
                         self.routines.error = None;
-                        self.open_notification_run(run);
+                        self.open_routine_report(run);
                     }
-                    None => self.routines.error = Some("The report could not be loaded.".into()),
+                    None => {
+                        self.routine_report_failed();
+                        self.routines.error = Some("The report could not be loaded.".into());
+                    }
                 }
             }
             // Presence and read-on-view are advisory: a failure is not retried.
@@ -5153,6 +5143,12 @@ mod project_tests {
             })
         };
         let latest = json!({ "runs": [run("run_new")] });
+        // The picked run, where its automation still holds it.
+        let held = |state: &AppState, automation: &str| {
+            let picked = state.routines.selected_run.as_deref();
+            let runs = state.routines.runs_of(automation);
+            runs.iter().find(|r| picked == Some(r.id.as_str())).map(|r| r.id.clone())
+        };
         state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
         state.open_notification_page(T::Routines {
             host: Some("work".into()),
@@ -5176,7 +5172,7 @@ mod project_tests {
         assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
         state.on_routines_reply(&state.routines.host.fence("routines:runs:auto_a"), true, Some(latest.clone()), None);
         assert_eq!(
-            state.routines.selected_run_record().map(|r| r.id.as_str()),
+            held(&state, "auto_a").as_deref(),
             Some("run_old"),
             "the automation's newest runs keep the opened report"
         );
@@ -5190,7 +5186,7 @@ mod project_tests {
         let report = state.shell.notif.report_fetch;
         state.apply_shell_rpc(&format!("notifications:report:{report}"), false, None, Some("404".into()));
         assert_eq!(state.routines.selected_run, None);
-        assert!(state.routines.error.is_some(), "the failure is shown");
+        assert!(state.routines.error.is_some() && state.routines.report_missing, "the failure is shown");
         state.open_notification_page(T::Routines {
             host: None,
             report: Some("run_late".into()),
@@ -5201,7 +5197,7 @@ mod project_tests {
         state.open_routines_list();
         state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_late")), None);
         assert_eq!(state.routines.selected_run, None, "the list stays open");
-        assert_eq!(state.routines.page, crate::state::routines::RoutinesPage::List);
+        assert_eq!(state.routines.selected_routine, None);
         // A run known only as an automation's `last_run`, with 30 newer runs filling the
         // log, opens itself and stays open through both refreshes.
         let mut routine = crate::state::routines::RoutinesUiState::demo().routines[0].clone();
@@ -5220,12 +5216,12 @@ mod project_tests {
             automation: None,
         });
         assert_eq!(state.shell.notif.report_fetch, fetch, "a run in hand needs no fetch");
-        assert_eq!(state.routines.selected_run_record().map(|r| r.id.as_str()), Some("run_last"));
+        assert_eq!(held(&state, &automation).as_deref(), Some("run_last"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some(automation.as_str()));
         state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
         state.on_routines_reply(&state.routines.host.fence(&format!("routines:runs:{automation}")), true, Some(latest.clone()), None);
         assert_eq!(
-            state.routines.selected_run_record().map(|r| r.id.as_str()),
+            held(&state, &automation).as_deref(),
             Some("run_last"),
             "never the newest in its place"
         );

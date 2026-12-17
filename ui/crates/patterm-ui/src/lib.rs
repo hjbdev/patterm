@@ -370,17 +370,31 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.context.sidebar_open = false;
         s.open_routines_list();
     }),
-    ("routine-log", |s| {
+    ("routine-report", |s| {
         s.tab = Tab::Routines;
         s.mobile_screen = MobileScreen::Detail;
         s.context.sidebar_open = false;
-        s.open_routine_log(Some("routine_roundup"));
+        s.open_routine("routine_roundup");
     }),
     ("routine-new", |s| {
         s.tab = Tab::Routines;
         s.mobile_screen = MobileScreen::Detail;
         s.context.sidebar_open = false;
         s.open_new_routine();
+    }),
+    ("routine-edit", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_edit_routine("routine_roundup");
+        s.routines.draft.advanced = true;
+    }),
+    ("routine-script", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_edit_routine("routine_audit");
+        s.routines.draft.advanced = true;
     }),
     ("usage", |s| {
         s.tab = Tab::Usage;
@@ -493,7 +507,16 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.close_bot_work_log() {
             return true;
         }
-        // Escape leaves a desktop standalone page (Settings, Usage, Routines) for the
+        // An open list in the automation form closes itself first.
+        if !s.has_blocking_modal() {
+            if s.tab == Tab::Routines && s.routines_picker_open() {
+                return false;
+            }
+            if s.routines_step_back() {
+                return true;
+            }
+        }
+        // Escape leaves a desktop standalone page (Settings, Usage, Automations) for the
         // workbench it opened from.
         if !s.has_blocking_modal()
             && s.tab.is_standalone()

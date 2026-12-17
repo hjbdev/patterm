@@ -906,7 +906,7 @@ mod tests {
             "New scratchpad",
             "New project",
             "Usage",
-            "Scheduled",
+            "Automations",
             "Settings",
             "Set timer…",
             "Restart agent",

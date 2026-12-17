@@ -257,11 +257,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
             usage::header_subtitle(s),
             usage::host_picker(s, k, layer, false).into_iter().collect(),
         ),
-        _ => (
-            routines::header_title(s),
-            routines::header_subtitle(s),
-            routines::header_actions(s, k, layer),
-        ),
+        _ => (s.tab.standalone_title(), None, routines::header_actions(s, k, layer)),
     };
     let mut title_block = col().min_w(0.0).child(
         text(title)
@@ -409,7 +405,7 @@ fn mode_rail(s: &AppState) -> El {
                 .child(utility_btn(
                     "rail-scheduled",
                     &icons::CALENDAR_CLOCK,
-                    "Scheduled",
+                    "Automations",
                     false,
                     |st| st.open_tab(Tab::Routines),
                 ))
@@ -1356,11 +1352,12 @@ mod verification {
         });
         settle(&mut rt);
         let toggle = find_live(&rt, "sess-fam-p").expect("the stopped parent's member toggle");
-        if toggle.label.as_deref() == Some("Show 2 subagents") {
-            click(&mut rt, "sess-fam-p");
-        }
+        // c1 is at work, so it shows while the idle c2 stays folded away.
+        assert_eq!(toggle.label.as_deref(), Some("Show 1 idle subagent"));
+        assert!(find_live(&rt, "sess-c1").is_some() && find_live(&rt, "sess-c2").is_none());
+        click(&mut rt, "sess-fam-p");
         let toggle = find_live(&rt, "sess-fam-p").expect("member toggle");
-        assert_eq!(toggle.label.as_deref(), Some("Hide 2 subagents"));
+        assert_eq!(toggle.label.as_deref(), Some("Hide 1 idle subagent"));
         let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
         for kid in ["sess-c1", "sess-c2"] {
             assert!(row_x(kid) > row_x("sess-p"), "{kid} is indented under the stopped parent");
@@ -1424,16 +1421,7 @@ mod verification {
             rt.state.sessions.iter().filter(|x| x.id == "p" || x.id == "r").all(|x| x.status == "exited"),
             "the patch applied"
         );
-        if find_live(&rt, "sess-fam-p")
-            .and_then(|t| t.label.clone())
-            .is_some_and(|l| l.starts_with("Show"))
-        {
-            click(&mut rt, "sess-fam-p");
-        }
-        assert_eq!(
-            find_live(&rt, "sess-fam-p").and_then(|t| t.label.clone()).as_deref(),
-            Some("Hide 1 subagent")
-        );
+        assert!(find_live(&rt, "sess-fam-p").is_none(), "c is at work, so nothing folds");
         let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
         assert!(row_x("sess-c") > row_x("sess-p"), "c is indented under its stopped parent");
         // A later patch closes p and removes r: only then do their subagents become roots.
@@ -2326,7 +2314,6 @@ mod verification {
 
     #[test]
     fn routines_usage_pages_render_within_both_viewports() {
-        use crate::state::routines::RoutinesPage;
 
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             // Routines list
@@ -2342,27 +2329,25 @@ mod verification {
                     .unwrap_or_else(|| panic!("routine row {id} missing at {vw}"));
                 assert_within_width(&row, vw, &format!("routine row {id}"));
             }
-            assert!(
-                find_live(&rt, "routine-run-routine_roundup").is_some(),
-                "local routines offer Run now"
-            );
-            assert!(
-                find_live(&rt, "routine-run-routine_audit").is_none(),
-                "paired-host routines never offer Run now"
-            );
             let header = find_live(&rt, "routines-new").expect("New routine button");
             assert_within_width(&header, vw, "New routine button");
 
-            // Routine run log
-            rt.update(|s, _| s.open_routine_log(Some("routine_roundup")));
+            // An open automation
+            rt.update(|s, _| s.open_routine("routine_audit"));
             settle(&mut rt);
-            assert_eq!(rt.state.routines.page, RoutinesPage::Log);
-            let first = rt.state.routines.selected_run.clone().expect("newest run selected");
-            let row = find_live(&rt, &format!("run-row-{first}")).expect("run row mounted");
+            assert!(
+                find_live(&rt, "routine-run").is_none(),
+                "paired-host routines never offer Run now"
+            );
+            rt.update(|s, _| s.open_routine("routine_roundup"));
+            settle(&mut rt);
+            assert!(find_live(&rt, "routine-run").is_some(), "local routines offer Run now");
+            let newest = rt.state.routines.runs_of("routine_roundup")[0].id.clone();
+            let row = find_live(&rt, &format!("run-row-{newest}")).expect("run row mounted");
             assert_within_width(&row, vw, "run row");
-            let output = find_live(&rt, &format!("run-output-{first}"))
-                .expect("selected run shows its output block");
-            assert_within_width(&output, vw, "run output");
+            let report = find_live(&rt, &format!("run-report-{newest}"))
+                .expect("the newest run shows its report");
+            assert_within_width(&report, vw, "run report");
 
             // Usage
             let mut state = AppState::demo();
@@ -2547,20 +2532,21 @@ mod verification {
     }
 
     #[test]
-    fn routine_dialog_opens_saves_offline_and_dismisses_on_escape() {
+    fn routine_form_opens_saves_offline_and_closes_on_escape() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
             state.mobile_screen = MobileScreen::Detail;
             state.open_tab(Tab::Routines);
             state.open_new_routine();
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
             settle(&mut rt);
-            let form = find_live(&rt, "routine-form").expect("routine dialog body mounted");
-            assert_in_viewport(&form, vw, vh, vh, &format!("routine dialog ({vw}x{vh})"));
+            let form = find_live(&rt, "routine-form").expect("routine form mounted");
+            assert_in_viewport(&form, vw, vh, vh, &format!("routine form ({vw}x{vh})"));
             send_key(&mut rt, Key::Escape);
             assert!(
-                !rt.state.routines.dialog_open,
-                "Escape must close the routine dialog ({vw}x{vh})"
+                !rt.state.routines.editor_open && rt.state.tab == Tab::Routines,
+                "Escape closes the form before it leaves the page ({vw}x{vh})"
             );
 
             // Offline create validates, then saves locally without the network.
@@ -2569,15 +2555,16 @@ mod verification {
                 s.open_new_routine();
                 s.save_routine();
             });
-            assert!(rt.state.routines.dialog_open, "an unnamed routine stays open");
+            assert!(rt.state.routines.editor_open, "an unnamed routine stays open");
             assert!(rt.state.routines.draft.error.is_some());
             rt.update(|s, _| {
                 s.routines.draft.name = TextEdit::new("Evening digest");
+                s.routines.draft.prompt = TextEdit::new("What happened today?");
                 s.routines.draft.time = TextEdit::new("18:15");
                 s.save_routine();
             });
             settle(&mut rt);
-            assert!(!rt.state.routines.dialog_open);
+            assert!(!rt.state.routines.editor_open);
             assert_eq!(rt.state.routines.routines.len(), before + 1);
             let created = rt
                 .state
@@ -2603,7 +2590,6 @@ mod verification {
         let live = AppState::live();
         assert!(live.routines.routines.is_empty());
         assert!(live.routines.runs.is_empty());
-        assert!(live.routines.log.is_empty());
         assert!(live.routines.clock.is_none());
         assert!(live.usage.summary.is_none());
         assert!(live.usage.clock.is_none());
@@ -2633,7 +2619,6 @@ mod verification {
         let s = &rt.state;
         assert!(s.routines.routines.is_empty(), "demo routines leaked");
         assert!(s.routines.runs.is_empty(), "demo routine runs leaked");
-        assert!(s.routines.log.is_empty(), "demo routine log leaked");
         assert!(s.routines.clock.is_none(), "demo routine clock leaked");
         assert!(s.usage.summary.is_none(), "demo usage summary leaked");
         assert!(s.usage.clock.is_none(), "demo usage clock leaked");
@@ -2641,9 +2626,9 @@ mod verification {
     }
 
     #[test]
-    fn sidebar_close_button_lives_inside_row_and_reveals_on_hover() {
+    fn sidebar_titles_use_the_full_row_and_a_middle_click_asks_to_close() {
         let mut rt = demo_rt(1280.0, 800.0);
-        // Pick an unselected session row so we can verify clicking Close doesn't switch to it.
+        // Pick an unselected session row so we can verify a middle click doesn't switch to it.
         let selected_id = rt.state.selected_session_id.clone().expect("selected session");
         let target_id = rt
             .state
@@ -2659,35 +2644,25 @@ mod verification {
             .clone();
 
         let row_key = format!("sess-{target_id}");
-        let close_key = format!("sess-close-{target_id}");
-        let row_el = find_live(&rt, &row_key).expect("sidebar session row mounted");
-        let close_el = find_live(&rt, &close_key).expect("inline close button mounted");
-
-        // Inline close sits strictly inside the row bounds (not a split sibling button).
-        let [rx, ry, rw, rh] = row_el.target;
-        let [cx, cy, cw, ch] = close_el.target;
+        let row = find_live(&rt, &row_key).expect("sidebar session row mounted");
         assert!(
-            cx >= rx - 0.5 && cx + cw <= rx + rw + 0.5 && cy >= ry - 0.5 && cy + ch <= ry + rh + 0.5,
-            "close button {:?} must live inside row {:?}",
-            close_el.target,
-            row_el.target
+            !rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sess-close-"))),
+            "no close button takes room from the title"
         );
+        let title = find_live(&rt, &format!("sess-title-{target_id}")).expect("title");
+        let right = |el: &rune::ElementInfo| el.target[0] + el.target[2];
+        assert!(right(&row) - right(&title) <= 8.5, "the title runs to the row's padding: {:?}", title.target);
 
-        // Hover the row so group_opacity reveals the close button, then click it.
-        rt.pointer_move(cx + cw * 0.5, cy + ch * 0.5);
+        let [x, y, w, h] = row.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.button_down(x + w * 0.5, y + h * 0.5, rune::PointerButton::Middle);
+        rt.button_up(x + w * 0.5, y + h * 0.5, rune::PointerButton::Middle);
         settle(&mut rt);
-        rt.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
-        rt.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
-        settle(&mut rt);
-
-        assert!(
-            rt.state.shell.confirm.is_some(),
-            "clicking inline close opens the close confirmation dialog"
-        );
+        assert!(rt.state.shell.confirm.is_some(), "a middle click asks before closing");
         assert_eq!(
             rt.state.selected_session_id.as_deref(),
             Some(selected_id.as_str()),
-            "clicking inline close must not also select the hovered row"
+            "and never selects the row"
         );
     }
 
@@ -2856,7 +2831,7 @@ mod verification {
             .collect();
         assert_eq!(
             rest,
-            ["Threads", "Bots", "Projects", "Search or jump to", "Scheduled", "Usage", "Settings"],
+            ["Threads", "Bots", "Projects", "Search or jump to", "Automations", "Usage", "Settings"],
             "rail holds the three modes and Vue's foot utilities, in order"
         );
         for gone in ["Terminals", "Diff Review", "Figures", "Library", "Reconnect to server", "Toggle session context"] {
@@ -4304,39 +4279,65 @@ mod verification {
     }
 
     #[test]
-    fn subagent_families_start_collapsed_and_expand_on_click() {
+    fn subagent_families_fold_idle_members_and_expand_on_click() {
         let mut rt = demo_rt(1280.0, 800.0);
+        let set = |rt: &mut Runtime<AppState>, id: &'static str, activity: &'static str| {
+            rt.update(move |s, _| {
+                let sess = s.sessions.iter_mut().find(|x| x.id == id).unwrap();
+                sess.activity = activity.into();
+                sess.asking = None;
+                sess.close_request = None;
+            });
+            settle(rt);
+        };
+        set(&mut rt, "sess_review", "idle");
+        set(&mut rt, "sess_snap", "idle");
         assert!(find_live(&rt, "sess-sess_rune_spike").is_some());
         for kid in ["sess-sess_review", "sess-sess_snap"] {
-            assert!(find_live(&rt, kid).is_none(), "{kid} hides in a folded family");
+            assert!(find_live(&rt, kid).is_none(), "{kid} folds away while idle");
         }
-        let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("member toggle");
-        assert_eq!(toggle.label.as_deref(), Some("Show 2 subagents"));
+        let label = |rt: &Runtime<AppState>| {
+            find_live(rt, "sess-fam-sess_rune_spike").and_then(|e| e.label)
+        };
+        assert_eq!(label(&rt).as_deref(), Some("Show 2 idle subagents"));
 
         click(&mut rt, "sess-fam-sess_rune_spike");
         for kid in ["sess-sess_review", "sess-sess_snap"] {
             assert!(find_live(&rt, kid).is_some(), "{kid} shows once opened");
         }
-        let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("member toggle");
-        assert_eq!(toggle.label.as_deref(), Some("Hide 2 subagents"));
-
+        assert_eq!(label(&rt).as_deref(), Some("Hide 2 idle subagents"));
         click(&mut rt, "sess-fam-sess_rune_spike");
         assert!(find_live(&rt, "sess-sess_review").is_none(), "folds again");
+
+        // One at work, waiting or failed keeps its row in a folded family.
+        for activity in ["working", "question", "error"] {
+            set(&mut rt, "sess_review", activity);
+            assert!(find_live(&rt, "sess-sess_review").is_some(), "{activity} stays in view");
+            assert!(find_live(&rt, "sess-sess_snap").is_none());
+            assert_eq!(label(&rt).as_deref(), Some("Show 1 idle subagent"));
+        }
+        // With none idle there is nothing to fold.
+        set(&mut rt, "sess_snap", "working");
+        assert!(label(&rt).is_none());
+        // The open thread keeps its row even when idle.
+        set(&mut rt, "sess_review", "idle");
+        set(&mut rt, "sess_snap", "idle");
+        rt.update(|s, _| s.select_session("sess_snap"));
+        settle(&mut rt);
+        assert!(find_live(&rt, "sess-sess_snap").is_some() && find_live(&rt, "sess-sess_review").is_none());
+        assert_eq!(label(&rt).as_deref(), Some("Show 1 idle subagent"));
     }
 
     #[test]
-    fn status_ring_is_16px_with_thin_ring_and_count_inside() {
+    fn status_ring_is_16px_with_thin_ring_and_the_idle_count_sits_on_its_own_line() {
         let mut rt = demo_rt(1280.0, 800.0);
-        // A root at rest with subagents: its count sits in the ring, the toggle is a chevron.
         rt.update(|s, _| {
-            let root = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike").unwrap();
-            root.activity = "idle".into();
-            root.asking = None;
-            root.close_request = None;
-            for kid in s.sessions.iter_mut().filter(|x| x.parent_id.as_deref() == Some("sess_rune_spike")) {
-                kid.activity = "idle".into();
-                kid.asking = None;
-                kid.close_request = None;
+            for sess in s.sessions.iter_mut().filter(|x| {
+                x.id == "sess_rune_spike" || x.parent_id.as_deref() == Some("sess_rune_spike")
+            }) {
+                sess.activity = "idle".into();
+                sess.asking = None;
+                sess.close_request = None;
             }
         });
         settle(&mut rt);
@@ -4353,37 +4354,10 @@ mod verification {
             .expect("idle ring");
         assert!((ring.target[2] - 14.0).abs() < 0.01, "14px ring: {:?}", ring.target);
         assert_eq!(super::components::chips::IDLE_RING_STROKE, 1.25);
-        let count = find_live(&rt, "sess-lead-status-sess_rune_spike-count").expect("ring count");
-        for i in 0..4 {
-            assert!((count.target[i] - status.target[i]).abs() < 0.5, "count centred in the ring");
-        }
-        let digit = elements
-            .iter()
-            .find(|e| e.text.as_deref() == Some("2") && {
-                let [x, y, w, h] = e.target;
-                x >= status.target[0] && y >= status.target[1]
-                    && x + w <= status.target[0] + 16.5 && y + h <= status.target[1] + 16.5
-            })
-            .expect("count digit inside the ring");
-        assert!(digit.text_style.as_ref().is_some_and(|t| t.size < 9.0));
-        // The member toggle is a bare chevron: no number beside the title.
+        let title = find_live(&rt, "sess-title-sess_rune_spike").expect("title");
         let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("toggle");
-        assert!(
-            !elements.iter().any(|e| e.text.as_deref() == Some("2") && {
-                let [x, y, w, h] = e.target;
-                x >= toggle.target[0] && x + w <= toggle.target[0] + toggle.target[2] + 0.5
-                    && y >= toggle.target[1] && y + h <= toggle.target[1] + toggle.target[3] + 0.5
-            }),
-            "the count moved into the ring"
-        );
-        assert!(toggle.target[2] <= 16.0, "bare toggle is narrow: {:?}", toggle.target);
-
-        // A `?` holds the column: no count in it; the toggle shows the count again.
-        rt.update(|s, _| {
-            s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike").unwrap().activity = "question".into();
-        });
-        settle(&mut rt);
-        assert!(find_live(&rt, "sess-lead-status-sess_rune_spike-count").is_none());
+        assert!(toggle.target[1] >= title.target[1] + title.target[3] - 0.5, "below the title");
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("2 idle")));
     }
 
     #[test]

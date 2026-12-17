@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.
+- Create or edit an automation in Rune by filling in a sentence: when it runs, who it asks and in which project. The form shows the next three runs before you save, and can start a new agent with a saved preset or send its report to a bot.
+- “Scheduled” in Rune’s sidebar, command palette and phone Library is now “Automations”.
+- The project sidebar in Rune on desktop gives each thread more room. Idle subagents fold into a count, while working ones and any that need you stay visible. Close a thread from its context menu or with a middle click.
+
 ### Fixed
 
+- Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
+- Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.
+- Giving a finished one-off automation a new time in Rune schedules it again.
 - A prompt sent to Claude Code in Rune no longer appears twice while the harness confirms it.
 - Losing a local harness connection no longer restarts Patterm or disconnects paired hosts. The server refreshes the affected conversations without resending commands.
 - A large conversation snapshot can arrive alongside status updates without disconnecting the harness.

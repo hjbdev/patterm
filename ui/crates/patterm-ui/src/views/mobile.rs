@@ -1796,10 +1796,13 @@ fn context_section(s: &AppState) -> El {
         .child(library_row(
             "ctx-open-scheduled",
             &icons::CALENDAR_CLOCK,
-            "Scheduled",
+            "Automations",
             15.0,
             s.routines.routines.iter().filter(|r| r.status == AutomationStatus::Active).count(),
-            |st| st.open_mobile_tab(Tab::Routines),
+            |st| {
+                st.open_routines_list();
+                st.open_mobile_tab(Tab::Routines);
+            },
         ))
         .child(library_row("ctx-open-usage", &icons::GAUGE, "Usage", 15.0, 0, |st| {
             st.open_mobile_tab(Tab::Usage)
