@@ -271,6 +271,10 @@ pub struct SessionDto {
     pub activity: String,
     #[ts(type = "number")]
     pub background_tasks: i64,
+    /// Native children for family navigation. Excludes transcript and task output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<crate::conversation::Task>>")]
+    pub native_agents: Vec<crate::conversation::Task>,
     /// The status of the agent's open native goal.
     pub goal_status: Option<String>,
     /// When the process last changed activity, status or name.

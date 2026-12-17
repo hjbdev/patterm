@@ -248,12 +248,32 @@ pub enum TaskStatus {
     Stopped,
 }
 
+/// A harness-owned child. Its task ID is scoped to the owning agent, never a process ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "conversation.ts")]
+pub struct NativeAgent {
+    /// The immediate native parent, absent for direct children of the managed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_native_id: Option<String>,
+    /// Native delegation rows in the parent transcript, independent of the visible window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub tool_ids: Vec<String>,
+    /// The owner can read this child's output through the task output route.
+    pub readable: bool,
+}
+
 /// Work beside or after a turn: background shells, workflows, monitors and
 /// subagents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "conversation.ts")]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub native_agent: Option<NativeAgent>,
     pub id: String,
     pub label: String,
     /// The harness's classification, such as `local_bash` or `subagent`.
