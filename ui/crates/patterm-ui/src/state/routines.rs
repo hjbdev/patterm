@@ -621,13 +621,15 @@ impl RoutinesUiState {
     }
 
     /// Which section an automation shows in. Repeated failures need the user until the
-    /// automation is paused, and a failed or blocked last run does for a day. The server's
-    /// `waiting_run` is left out: it names the last run ever blocked, even after others went
-    /// well.
+    /// automation is paused, and a failed last run does for a day. A blocked one does until
+    /// its agent reports again or another run follows. The server's `waiting_run` is left out:
+    /// it names the last run ever blocked, even after others went well.
     pub fn group(&self, a: &AutomationRecord) -> RoutineGroup {
-        let recent = |r: &AutomationRunRecord| self.now() - run_time(r) < 86_400;
-        let attention =
-            a.last_run.as_ref().is_some_and(|r| run_needs_attention(r) && recent(r));
+        let attention = a.last_run.as_ref().is_some_and(|r| {
+            let recent = self.now() - run_time(r) < 86_400;
+            r.report_status == Some(RoutineReportStatus::Blocked)
+                || run_needs_attention(r) && recent
+        });
         match a.status {
             AutomationStatus::Paused => RoutineGroup::Paused,
             AutomationStatus::Active if attention || a.consecutive_failures > 0 => {
@@ -3513,7 +3515,7 @@ mod tests {
         assert_eq!(line(&s, "routine_deps"), "Waiting for you");
         // One since recovered from does not, though the server still names it.
         let audit = s.routines.iter_mut().find(|a| a.id == "routine_audit").unwrap();
-        audit.waiting_run = Some(blocked);
+        audit.waiting_run = Some(blocked.clone());
         let audit = s.routine("routine_audit").unwrap();
         assert_eq!(s.group(audit), RoutineGroup::ComingUp);
         assert_eq!(s.shown_run(audit), s.runs_of("routine_audit").first());
@@ -3521,6 +3523,17 @@ mod tests {
         once.status = AutomationStatus::Done;
         once.consecutive_failures = 1;
         assert_eq!(s.groups().last().unwrap().0, RoutineGroup::Finished, "it will not run again");
+
+        // A one-off still blocked after a weekend needs the user; an old failure does not.
+        let once = s.routines.iter_mut().find(|a| a.id == "routine_followup").unwrap();
+        let mut old = blocked;
+        old.reported_at = Some(format_iso(DEMO_NOW - 3 * 86_400));
+        once.last_run = Some(old);
+        assert_eq!(s.group(s.routine("routine_followup").unwrap()), RoutineGroup::NeedsYou);
+        assert_eq!(line(&s, "routine_followup"), "Waiting for you");
+        let once = s.routines.iter_mut().find(|a| a.id == "routine_followup").unwrap();
+        once.last_run.as_mut().unwrap().report_status = Some(RoutineReportStatus::Failed);
+        assert_eq!(s.group(s.routine("routine_followup").unwrap()), RoutineGroup::Finished);
     }
 
     /// The newest runs cover every automation at once: they join each one's own list, and a
