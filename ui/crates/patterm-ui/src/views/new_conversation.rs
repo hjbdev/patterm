@@ -634,7 +634,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .self_center();
 
-        let mut send = if s.shell.launch_pending {
+        let starting = s.shell.launch_pending
+            && s.shell.launch_origin.as_ref().is_some_and(|(project, sent, _)| {
+                s.selected_project_id.as_ref() == Some(project) && s.shell.launch_prompt.text == *sent
+            });
+        let mut send = if starting {
             let spinner = Loader::new()
                 .size(16.0)
                 .color(c.primary_fg)
@@ -650,7 +654,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             round_icon_button(
                 "hero-send",
                 icon(&icons::ARROW_UP, 16.0).color(c.primary_fg),
-                "Send message",
+                if s.shell.launch_pending { "Waiting for another agent to start" } else { "Send message" },
                 true,
                 can_send,
             )

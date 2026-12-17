@@ -2455,7 +2455,14 @@ mod verification {
             settle(&mut rt);
             let keys = ["hero-send", "hero-card", "hero-pickers"];
             let before = keys.map(|key| find_live(&rt, key).unwrap().target);
-            rt.update(|s, _| s.shell.launch_pending = true);
+            rt.update(|s, _| {
+                s.shell.launch_pending = true;
+                s.shell.launch_origin = Some((
+                    s.selected_project_id.clone().unwrap(),
+                    s.shell.launch_prompt.text.clone(),
+                    Vec::new(),
+                ));
+            });
             settle(&mut rt);
             assert_eq!(before, keys.map(|key| find_live(&rt, key).unwrap().target));
             let button = find_live(&rt, "hero-send").unwrap();
@@ -2477,6 +2484,14 @@ mod verification {
             settle(&mut rt);
             assert_eq!(rt.state.shell.launch_prompt.text, "queued first message");
             assert!(find_live(&rt, "hero-starting").is_some());
+
+            rt.update(|s, _| {
+                s.shell.launch_origin.as_mut().unwrap().0 = "another-project".into();
+            });
+            settle(&mut rt);
+            assert!(find_live(&rt, "hero-starting").is_none());
+            assert_eq!(find_live(&rt, "hero-send").unwrap().label.as_deref(),
+                Some("Waiting for another agent to start"));
         }
     }
 

@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OpenCode opens a conversation while slower MCP servers connect. Rune shows progress in the send button and keeps the conversation corners rounded on phones.
+- On the Rust server, OpenCode opens a conversation while slower MCP servers connect. Rune shows progress in the send button and keeps the conversation corners rounded on phones.
 
 - Rune keeps the owning host when opening worktree diffs, loading media, updating project logos, checking bot restarts and running palette actions.
 - Resuming an Antigravity conversation restores its saved controls and permission policy.

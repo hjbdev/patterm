@@ -592,7 +592,7 @@ pub struct ShellUiState {
     pub launch_error: Option<String>,
     pub launch_pending: bool,
     pub(super) launch_drafts: std::collections::HashMap<String, TextEdit>,
-    pub(super) launch_origin: Option<(String, String, Vec<String>)>,
+    pub(crate) launch_origin: Option<(String, String, Vec<String>)>,
 
     pub new_project_open: bool,
     /// The explicit host chosen for a new project; this host when none is selected.

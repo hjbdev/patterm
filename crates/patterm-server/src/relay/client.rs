@@ -303,10 +303,11 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
     if let Some(body) = body {
         params["body"] = view.unqualify(body);
     }
-    // Give a paired launch the same startup window as a local one.
-    // The peer caps inbound requests at 120 seconds.
+    // Match the clients' launch budget. The peer caps admission at 120s,
+    // but once admitted it can spend 120s starting and another 120s
+    // reconciling a lost reply.
     let timeout = match (route.method, route.path) {
-        ("POST", "/api/agents") => crate::harness::START_TIMEOUT,
+        ("POST", "/api/agents") => std::time::Duration::from_secs(300),
         _ => RELAY_TIMEOUT,
     };
     let reply = app

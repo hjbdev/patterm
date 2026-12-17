@@ -37,7 +37,7 @@ use crate::hosts::{
 };
 
 /// Starting an agent can mean starting its CLI, a daemon, and MCP servers.
-pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(120);
+const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// A prompt returns once the agent took it, which can wait on the CLI.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
