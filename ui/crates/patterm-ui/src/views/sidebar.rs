@@ -4008,6 +4008,10 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("child_c"), "keyboard Enter opens a focused native child");
         assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+
+        tap(&mut rt, "sess-sess_rune_spike");
+        assert_eq!(rt.state.selected_native_agent(), None, "clicking the parent row returns to the parent");
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
     }
 
 }

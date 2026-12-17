@@ -19,9 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
-use super::types::{
-    SessionEntry, native_task_attention, native_task_working,
-};
+use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
 
@@ -2366,10 +2364,10 @@ impl AppState {
             .filter(|s| s.parent_id.as_deref() == Some(sess.id.as_str()))
             .map(PaletteSubagent::Session)
             .collect();
-        children.extend(sess.native_tasks().map(|task| PaletteSubagent::Native {
-            owner: sess,
-            task,
-        }));
+        children.extend(
+            sess.native_tasks()
+                .map(|task| PaletteSubagent::Native { owner: sess, task }),
+        );
         children
     }
 
@@ -3083,7 +3081,12 @@ impl AppState {
             PaletteAction::GotoNativeAgent { session_id, task_id } => {
                 self.open_native_agent(&session_id, &task_id);
             }
-            PaletteAction::GotoProject(id) => self.select_project(&id),
+            PaletteAction::GotoProject(id) => {
+                if self.conversation.native_agent.is_some() {
+                    self.close_task();
+                }
+                self.select_project(&id);
+            }
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
                 self.palette_send_run(&id, confirmation.is_some());
@@ -5448,6 +5451,14 @@ mod sidebar_view_tests {
             row.action,
             PaletteAction::CloseAgent(_) | PaletteAction::OpenRename | PaletteAction::StopResponse
         )), "a selected native child offers no managed actions");
+        s.nav.palette.query = rune::TextEdit::new("Go to parent agent");
+        s.nav.palette.highlighted = 0;
+        assert!(s.palette_key(&KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        }));
+        assert_eq!(s.selected_native_agent(), None);
+        assert_eq!(s.selected_session_id.as_deref(), Some("sess_rune_spike"));
 
         let mut single = AppState::demo();
         single.tab = Tab::Conversation;

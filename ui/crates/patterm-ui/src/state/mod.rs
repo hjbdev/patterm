@@ -1196,9 +1196,7 @@ impl AppState {
 
     pub fn select_session(&mut self, session_id: &str) {
         // Selecting the owner again skips the usual session switch.
-        if self.selected_session_id.as_deref() == Some(session_id)
-            && self.conversation.native_agent.is_some()
-        {
+        if self.conversation.native_agent.is_some() {
             self.close_task();
         }
         self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);

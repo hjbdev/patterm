@@ -177,7 +177,8 @@ impl SessionEntry {
                     .native_agent
                     .as_ref()
                     .and_then(|agent| agent.parent_native_id.as_deref());
-                let root = parent.is_none_or(|parent| parent == task.id.as_str() || !ids.contains(parent));
+                let root =
+                    parent.is_none_or(|parent| parent == task.id.as_str() || !ids.contains(parent));
                 root && seen.insert(task.id.as_str())
             })
             .collect()
