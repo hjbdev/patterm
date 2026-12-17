@@ -201,16 +201,17 @@ impl Claude {
             })));
         }
         let driver = self.driver.get()?;
-        {
-            let mut projection = lock(&self.projection);
-            projection.prompt(client_message_id, &text, (images, documents), &attachments);
-            self.publish(&mut projection);
-        }
+        // Hold the projection while the driver admits the prompt: a refusal
+        // must not publish a correlated row, and response events must not
+        // overtake the prompt's own row.
+        let mut projection = lock(&self.projection);
         // Claude takes the line once it's queued to its stdin; a refusal
         // means it never was.
         driver
             .prompt(client_message_id, content)
             .map_err(|error| error.to_string())?;
+        projection.prompt(client_message_id, &text, (images, documents), &attachments);
+        self.publish(&mut projection);
         outcome(PromptOutcome::Accepted {
             message_id: Some(format!("user_{client_message_id}")),
             turn_id: None,

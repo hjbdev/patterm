@@ -141,6 +141,7 @@ impl ClaudeProjection {
                 text.to_owned()
             },
         );
+        row.client_message_id = Some(client_message_id.to_string());
         row.attachments = attachments.iter().take(40).filter_map(attachment).collect();
         self.transcript.upsert(row, true, true);
     }
