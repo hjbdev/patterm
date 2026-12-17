@@ -32,8 +32,6 @@ pub mod uuid;
 mod video_notes;
 mod warm;
 mod wire;
-#[cfg(target_arch = "wasm32")]
-mod preview;
 #[cfg(target_os = "android")]
 mod cached;
 pub mod workbench;

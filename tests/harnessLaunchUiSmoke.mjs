@@ -145,6 +145,24 @@ test('launch tabs open before native readiness; independent completions preserve
     await tick(); await tick();
     assert.equal(router.currentRoute.value.params.sessionId, 'handoff');
     assert.equal(store.launches.length, 0, 'Navigation handoff retires the observed launch');
+
+    // A live workbench update can list the new session while the completion
+    // refresh is still waiting. Open the agent without waiting for that read.
+    launchHarness({ projectId: 'p1', targetProjectId: 'p1', harness: 'opencode' }); await tick();
+    const pendingId = router.currentRoute.value.params.launchId;
+    refreshGate = deferred();
+    native[native.length - 1].resolve({ session_id: 'patched' }); await tick();
+    assert.equal(router.currentRoute.value.params.launchId, pendingId, 'No navigation before the session is in the workbench');
+    const workbench = fixture.useWorkbench();
+    workbench.projects.value = workbench.projects.value.map((project, index) => index === 0
+      ? { ...project, projectSessions: [...project.projectSessions, { id: 'patched' }] }
+      : project);
+    await tick(); await tick();
+    assert.equal(router.currentRoute.value.params.sessionId, 'patched', 'A live workbench update opens the agent while a slow refresh waits');
+    assert.equal(store.launches.length, 0, 'The observed launch is retired after navigation');
+    projects[0].projectSessions.push({ id: 'patched' });
+    refreshGate.resolve(); refreshGate = null;
+    await tick(); await tick();
   } finally { stopSidebarWatch?.(); app.unmount(); delete globalThis.window; globalThis.fetch = realFetch; fs.unlinkSync(output); }
 });
 
@@ -197,6 +215,40 @@ test('a launch view that cannot load still opens the agent, unless the user move
     await settle(1, 'later');
     assert.equal(router.currentRoute.value.name, 'todos', 'Moving on before the launch finishes keeps the user there');
   } finally { app.unmount(); delete globalThis.window; globalThis.fetch = realFetch; fs.unlinkSync(output); }
+});
+
+test('slow launches do not inherit the generic API request timeout', async () => {
+  const output = path.resolve('dist/tests/harness-launch-timeout-fixture.cjs');
+  await build({ stdin: { contents: `export { harnessApi, projectsApi } from './resources/js/api/client';`, resolveDir: process.cwd() },
+    outfile: output, bundle: true, platform: 'node', format: 'cjs' });
+  globalThis.window = { patterm: { typedApi: true } };
+  const realTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => realTimeout.call(AbortSignal, ms === 60_000 ? 20 : ms);
+  const realFetch = globalThis.fetch;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let launchSignal;
+  globalThis.fetch = async (url, init) => {
+    if (url === '/api/agents') launchSignal = init.signal;
+    const response = await new Promise((resolve, reject) => {
+      if (init.signal?.aborted) return reject(init.signal.reason);
+      init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      void gate.then(() => resolve({ ok: true, status: 200, json: async () => ({ session_id: 'session_slow', process_id: 'process_slow', harness: 'opencode', name: 'OpenCode' }) }));
+    });
+    return response;
+  };
+  try {
+    const fixture = createRequire(import.meta.url)(output);
+    const launch = fixture.harnessApi.launch({ harness: 'opencode', project_id: 'p1' });
+    const ordinary = fixture.projectsApi.list().catch((error) => error);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const ordinaryResult = await ordinary;
+    assert.ok(ordinaryResult instanceof Error && /timeout|abort/i.test(ordinaryResult.message), 'ordinary API requests keep their timeout');
+    assert.ok(launchSignal instanceof AbortSignal && !launchSignal.aborted, 'a launch keeps its own longer timeout');
+    release();
+    const result = await launch;
+    assert.equal(result.session_id, 'session_slow', 'a launch still succeeds after the ordinary request would have timed out');
+  } finally { delete globalThis.window; AbortSignal.timeout = realTimeout; globalThis.fetch = realFetch; fs.unlinkSync(output); }
 });
 
 test('new conversation launches pass profile, overrides, and worktree for both local and remote targets', () => {

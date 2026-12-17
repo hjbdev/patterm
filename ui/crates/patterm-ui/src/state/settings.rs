@@ -5283,6 +5283,49 @@ mod tests {
     }
 
     #[test]
+    fn slow_launch_preserves_queued_input_and_does_not_yank_navigation() {
+        let mut s = AppState::demo();
+        let project = s.selected_project_id.clone().expect("project");
+        let current = s.selected_session_id.clone().expect("selected session");
+        let other = s
+            .sessions
+            .iter()
+            .find(|session| session.id != current)
+            .map(|session| session.id.clone())
+            .expect("another session");
+        s.open_new_conversation();
+        s.shell.launch_prompt = TextEdit::new("First message while the CLI boots");
+        s.shell.launch_pending = true;
+        s.shell.launch_origin = Some((
+            project,
+            "First message while the CLI boots".into(),
+            Vec::new(),
+        ));
+
+        // The launch holds the hero's queued message while the user reads another thread.
+        s.select_session(&other);
+        s.composer = TextEdit::new("keep this draft for the open thread");
+        s.open_tab(Tab::NewConversation);
+        assert_eq!(
+            s.shell.launch_prompt.text,
+            "First message while the CLI boots"
+        );
+        assert!(s.shell.launch_pending);
+
+        // Returning to the open thread and letting the launch finish late must not
+        // pull the user away or disturb their draft.
+        s.select_session(&other);
+        s.composer = TextEdit::new("keep this draft for the open thread");
+        s.launcher_on_launch_reply(true, Some(&serde_json::json!({"session_id":"new_launch"})));
+        s.apply_shell_rpc("launch_agent", true, Some(serde_json::json!({})), None);
+        assert_eq!(s.selected_session_id.as_deref(), Some(other.as_str()));
+        assert_eq!(s.tab, Tab::Conversation);
+        assert_eq!(s.composer.text, "keep this draft for the open thread");
+        assert!(s.shell.launch_prompt.text.is_empty());
+        assert!(!s.shell.launch_pending);
+    }
+
+    #[test]
     fn model_catalogue_reply_replaces_the_fixture_and_labels_providers() {
         let mut s = AppState::demo();
         s.settings_on_net_reply(

@@ -96,6 +96,9 @@ impl Daemon {
             );
         }
         if let Some(name) = path.strip_prefix("/api/experimental/mcp/") {
+            if let Some(reply) = self.stubs.get(&format!("{method} {path}")) {
+                return reply.clone();
+            }
             if let Some(name) = name.strip_suffix("/connect") {
                 let failed = self.failing.contains(name);
                 let status = if failed { "failed" } else { "connected" };

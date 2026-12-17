@@ -303,9 +303,16 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
     if let Some(body) = body {
         params["body"] = view.unqualify(body);
     }
+    // Match the clients' launch budget. The peer caps admission at 120s,
+    // but once admitted it can spend 120s starting and another 120s
+    // reconciling a lost reply.
+    let timeout = match (route.method, route.path) {
+        ("POST", "/api/agents") => std::time::Duration::from_secs(300),
+        _ => RELAY_TIMEOUT,
+    };
     let reply = app
         .peers
-        .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
+        .request(host_id, "client.api", Some(params), timeout)
         .await
         .map_err(|error| error.for_owner(name))?;
     let mut response = axum::Json(client_reply(&view, route.path, reply)).into_response();

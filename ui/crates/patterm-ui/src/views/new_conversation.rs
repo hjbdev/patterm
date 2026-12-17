@@ -4,7 +4,7 @@
 
 use patterm_protocol::harnesses::HarnessId;
 use rune::{Color, El, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement, TextArea};
+use rune_kit::{ComboboxOption, Kit, Loader, Placement, TextArea};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
@@ -120,23 +120,16 @@ fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
 
 fn round_icon_button(
     key: &str,
-    glyph: &'static rune::Icon,
+    content: El,
     label: &str,
     primary: bool,
     enabled: bool,
 ) -> El {
     let c = ds::c();
-    let (fill, fg) = if primary {
-        (
-            if enabled {
-                c.primary
-            } else {
-                c.primary.alpha(0.50)
-            },
-            c.primary_fg,
-        )
-    } else {
-        (Color::TRANSPARENT, c.text_muted)
+    let fill = match (primary, enabled) {
+        (true, true) => c.primary,
+        (true, false) => c.primary.alpha(0.50),
+        (false, _) => Color::TRANSPARENT,
     };
     let mut b = row()
         .key(key.to_owned())
@@ -149,7 +142,7 @@ fn round_icon_button(
         .radius(r::FULL)
         .center()
         .fill(fill)
-        .child(icon(glyph, 16.0).color(fg));
+        .child(content);
     if primary {
         b = b.hover_fill(if enabled { c.primary.alpha(0.90) } else { fill });
     } else {
@@ -641,13 +634,31 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .self_center();
 
-        let mut send = round_icon_button(
-            "hero-send",
-            &icons::ARROW_UP,
-            "Send message",
-            true,
-            can_send,
-        );
+        let starting = s.shell.launch_pending
+            && s.shell.launch_origin.as_ref().is_some_and(|(project, sent, _)| {
+                s.selected_project_id.as_ref() == Some(project) && s.shell.launch_prompt.text == *sent
+            });
+        let mut send = if starting {
+            let spinner = Loader::new()
+                .size(16.0)
+                .color(c.primary_fg)
+                .period(1.1)
+                .build(k)
+                .key("hero-starting")
+                .a11y_hidden();
+            let label = format!("Starting {}…", harness_label(current.as_str()));
+            round_icon_button("hero-send", spinner, &label, true, false)
+                .role("status")
+                .focusable(false)
+        } else {
+            round_icon_button(
+                "hero-send",
+                icon(&icons::ARROW_UP, 16.0).color(c.primary_fg),
+                if s.shell.launch_pending { "Waiting for another agent to start" } else { "Send message" },
+                true,
+                can_send,
+            )
+        };
         if can_send {
             send = send.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
@@ -669,7 +680,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .child(
                 round_icon_button(
                     "hero-attach",
-                    &icons::PAPERCLIP,
+                    icon(&icons::PAPERCLIP, 16.0).color(c.text_muted),
                     "Attach files",
                     false,
                     !s.shell.launch_pending,

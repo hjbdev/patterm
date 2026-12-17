@@ -86,14 +86,21 @@ export function errorMessage(payload: unknown, status: number): string {
   return body?.message ?? body?.error ?? `Request failed (${status})`;
 }
 
-export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown, background?: AbortSignal): Promise<T> {
+// Ordinary requests are bounded. A launch waits for the harness host to start
+// the CLI; the Rust server allows 120s for that and another 120s to reconcile
+// a lost start reply, so the client allows enough room for both.
+const REQUEST_TIMEOUT_MS = 60_000;
+const LAUNCH_TIMEOUT_MS = 300_000;
+
+export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown, background?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   const response = await fetch(path, {
     method,
     cache: 'no-store',
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? null : JSON.stringify(body),
     priority: background ? 'low' : 'auto',
-    signal: background ? AbortSignal.any([background, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000)
+    signal: background ? AbortSignal.any([background, timeout]) : timeout
   });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -354,7 +361,7 @@ export const harnessApi = {
   // Launches an agent for the user; its first message goes once it's ready.
   // A linked peer is named explicitly; records in the body keep their
   // qualified IDs for the relay's own check.
-  launch: (input: LaunchAgent, host?: Host) => apiRequest<LaunchedAgent>('POST', on('/api/agents', host), input),
+  launch: (input: LaunchAgent, host?: Host) => apiRequest<LaunchedAgent>('POST', on('/api/agents', host), input, undefined, LAUNCH_TIMEOUT_MS),
   // Installed harnesses; the shell scan runs where the host is.
   list: (host?: Host) => apiRequest<HarnessList>('GET', on('/api/harnesses', host)),
   presets: (host?: Host) => apiRequest<HarnessPresetSettings>('GET', on('/api/settings/harness-presets', host)),
