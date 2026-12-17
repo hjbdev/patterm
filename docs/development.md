@@ -195,6 +195,13 @@ a fresh conversation is not required. A browser refresh or reconnect to an
 already running native host does not replace its launch context. Newly started
 bots receive the guidance immediately.
 
+## Native subagents
+
+The [native subagent audit](native-subagents/README.md) compares Codex,
+OpenCode, Claude Code and Antigravity with Patterm’s adapters. It documents
+how paired hosts can break transcript nesting and proposes a shared sidebar
+for native and Patterm-managed children.
+
 ## OpenCode
 
 Install `opencode` on the service account's `PATH`. Integrated conversations
