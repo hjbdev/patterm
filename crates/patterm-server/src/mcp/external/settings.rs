@@ -106,13 +106,20 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<McpServerView> {
     if reset || !row.signs_in() {
         external.oauth.cancel(&row.id);
     }
+    if reset || !row.config().enabled {
+        app.external.stop_server_events(&row.id);
+    }
     external.hub.invalidate(&row.id);
+    if row.config().enabled {
+        app.external.sync_server(app, row.id.clone());
+    }
     changed(app).await?;
     view(app, &row, &permissions::policy_counts(&app.db).await?).await
 }
 
 pub async fn delete(app: &App, id: &str) -> AppResult<McpServerDeleted> {
     let external = app.external.get()?;
+    app.external.stop_server_events(id);
     external.oauth.cancel(id);
     external.hub.invalidate(id);
     let deleted = servers::delete(&app.db, id).await?;
@@ -192,11 +199,13 @@ pub async fn start_sign_in(app: &App, id: &str, via: McpSignInVia) -> AppResult<
 
 pub async fn cancel_sign_in(app: &App, id: &str) -> AppResult<()> {
     app.external.get()?.oauth.cancel(id);
+    app.external.sync_server(app, id.to_owned());
     changed(app).await
 }
 
 pub async fn sign_out(app: &App, id: &str) -> AppResult<()> {
     let external = app.external.get()?;
+    app.external.stop_server_events(id);
     external.hub.invalidate(id);
     external.oauth.sign_out(id).await.map_err(shown)?;
     changed(app).await

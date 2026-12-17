@@ -505,6 +505,7 @@ impl OAuth {
                 })?;
         core.save_tokens(&server.id, &flow.redirect_uri, None, response, &issuer)
             .await?;
+        core.bump_identity(&server.id);
         Ok(SignedIn {
             server_id: server.id,
             name: server.name,
@@ -520,6 +521,7 @@ impl OAuth {
     pub async fn sign_out(&self, server_id: &str) -> Result<(), Error> {
         self.cancel(server_id);
         self.core().clear(server_id).await?;
+        self.core().bump_identity(server_id);
         self.core().changed(server_id);
         Ok(())
     }

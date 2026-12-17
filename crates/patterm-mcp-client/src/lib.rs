@@ -16,6 +16,7 @@ pub mod config;
 pub mod connect;
 pub mod credentials;
 pub mod error;
+pub mod events;
 pub mod hub;
 pub mod oauth;
 pub mod tokens;
@@ -25,6 +26,7 @@ pub use config::{Auth, Delivery, ServerConfig, ServerSource, Transport};
 pub use connect::{CONNECT_TIMEOUT, ConnectOptions, RESPONSE_CAP, connect, probe};
 pub use credentials::{CredentialRecord, CredentialStore, StoreError};
 pub use error::Error;
+pub use events::{EVENTS_EXTENSION_ID, EventHook, ExternalEvent, ISSUE_MENTIONED_EVENT};
 pub use hub::{
     CallResult, Connection, ExternalImage, ExternalTool, Hub, HubOptions, PreparedCall,
     ToolAnnotations,

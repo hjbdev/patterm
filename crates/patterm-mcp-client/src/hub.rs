@@ -11,20 +11,26 @@ use regex::Regex;
 use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ClientRequest,
-    ContentBlock, Implementation, JsonObject, ListToolsRequest, PaginatedRequestParams,
-    ServerResult, Tool as McpTool,
+    ContentBlock, CustomRequest, CustomResult, ExtensionCapabilities, Implementation, JsonObject,
+    ListToolsRequest, PaginatedRequestParams, ServerResult, Tool as McpTool,
 };
 use rmcp::service::{
     NotificationContext, Peer, RoleClient, RunningServiceCancellationToken, ServiceError,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::ServerConfig;
 use crate::config::{ServerSource, Transport};
 use crate::connect::{ConnectOptions, connect};
 use crate::error::Error;
+use crate::events::{
+    DEFAULT_POLL_INTERVAL, EVENTS_EXTENSION_ID, EventHook, ExternalEvent, MAX_EVENTS_PER_POLL,
+    MAX_POLL_INTERVAL, MIN_POLL_INTERVAL, PollResponse, parse_pollable_events,
+    server_supports_events,
+};
 use crate::tokens::Tokens;
 
 const STDIO_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -81,6 +87,18 @@ pub struct HubOptions {
     pub stdio_idle: Duration,
     /// Called when a server says its tool list changed.
     pub on_catalog_changed: Option<CatalogHook>,
+    /// Called for each event polled from a server that advertised
+    /// `io.modelcontextprotocol/events`. When `None`, the hub neither
+    /// advertises the extension nor polls events.
+    pub on_event: Option<EventHook>,
+    /// Event names to subscribe to when listed with `"poll"` delivery.
+    pub event_names: Vec<String>,
+    /// Called when an event-capable connection closes unexpectedly (not
+    /// retired, invalidated, or disposed).
+    pub on_event_disconnect: Option<CatalogHook>,
+    pub min_poll_interval: Duration,
+    pub max_poll_interval: Duration,
+    pub default_poll_interval: Duration,
 }
 
 impl Default for HubOptions {
@@ -89,6 +107,12 @@ impl Default for HubOptions {
             connect: ConnectOptions::default(),
             stdio_idle: STDIO_IDLE,
             on_catalog_changed: None,
+            on_event: None,
+            event_names: Vec::new(),
+            on_event_disconnect: None,
+            min_poll_interval: MIN_POLL_INTERVAL,
+            max_poll_interval: MAX_POLL_INTERVAL,
+            default_poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
 }
@@ -106,6 +130,14 @@ pub struct Connection {
     closed: AtomicBool,
     /// Replaced by [`Hub::retire`]: closed when its last call finishes.
     retiring: AtomicBool,
+    /// Closed by [`Hub::invalidate`] or [`Hub::dispose`]: never triggers
+    /// unexpected-disconnect reconnects.
+    intentional_close: AtomicBool,
+    identity_generation: u64,
+    supports_events: bool,
+    events_list_unavailable: AtomicBool,
+    polling: AtomicBool,
+    poll_stop: watch::Sender<bool>,
 }
 
 impl Connection {
@@ -117,12 +149,17 @@ impl Connection {
         self.active.load(Ordering::SeqCst)
     }
 
+    pub fn supports_events(&self) -> bool {
+        self.supports_events
+    }
+
     fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
     }
 
     fn shut(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let _ = self.poll_stop.send(true);
         *lock(&self.tools) = None;
         if let Some(cancel) = lock(&self.cancel).take() {
             cancel.cancel();
@@ -154,10 +191,17 @@ struct HubInner {
     options: HubOptions,
     clients: Mutex<HashMap<String, Arc<Connection>>>,
     catalogues: Mutex<HashMap<String, Arc<Vec<ExternalTool>>>>,
+    cursors: Mutex<HashMap<(String, String), (u64, String)>>,
     connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     listing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     generation: AtomicU64,
     reaper: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HubInner {
+    fn events_enabled(&self) -> bool {
+        self.options.on_event.is_some() && !self.options.event_names.is_empty()
+    }
 }
 
 /// Pools connections to external servers. Cheap to clone. Create it inside
@@ -167,20 +211,25 @@ pub struct Hub {
     inner: Arc<HubInner>,
 }
 
-/// The hub's side of each connection: tool-list notifications, and no
-/// elicitation (the default handler declines, and nothing is advertised).
+/// The hub's side of each connection: tool-list notifications, optional
+/// MCP events extension advertisement (only when an event handler is wired),
+/// and no elicitation (the default handler declines, and nothing is advertised).
 struct HubHandler {
     hub: Weak<HubInner>,
     server_id: String,
     generation: u64,
+    advertise_events: bool,
 }
 
 impl ClientHandler for HubHandler {
     fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("patterm-hub", "0.1.0"),
-        )
+        let mut capabilities = ClientCapabilities::default();
+        if self.advertise_events {
+            let mut extensions = ExtensionCapabilities::new();
+            extensions.insert(EVENTS_EXTENSION_ID.to_owned(), JsonObject::new());
+            capabilities.extensions = Some(extensions);
+        }
+        ClientConfig::new(capabilities, Implementation::new("patterm-hub", "0.1.0"))
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
@@ -229,6 +278,7 @@ impl Hub {
             options,
             clients: Mutex::default(),
             catalogues: Mutex::default(),
+            cursors: Mutex::default(),
             connecting: Mutex::default(),
             listing: Mutex::default(),
             generation: AtomicU64::new(0),
@@ -249,12 +299,14 @@ impl Hub {
                     .iter()
                     .filter(|(_, entry)| {
                         matches!(entry.server.transport, Transport::Stdio { .. })
+                            && !entry.polling.load(Ordering::SeqCst)
                             && entry.active_calls() == 0
                             && idle_since.is_some_and(|cutoff| *lock(&entry.last_used) < cutoff)
                     })
                     .map(|(id, entry)| (id.clone(), entry.clone()))
                     .collect();
                 for (id, entry) in stale {
+                    entry.intentional_close.store(true, Ordering::SeqCst);
                     close(&inner, &id, &entry);
                 }
             }
@@ -345,12 +397,27 @@ impl Hub {
         self.dispatch_call(&entry, tool_name, arguments).await
     }
 
+    /// Connects (or reuses a live connection) so the server completes
+    /// `initialize` and starts event polling if negotiated. Returns whether
+    /// the connected server advertised `io.modelcontextprotocol/events`.
+    pub async fn connect_server(&self, server_id: &str) -> Result<bool, Error> {
+        let entry = self.client(server_id).await?;
+        Ok(entry.supports_events)
+    }
+
+    /// Drops saved event cursors for `server_id`, e.g. on sign-out, new
+    /// sign-in, deletion, or endpoint change.
+    pub fn clear_cursors(&self, server_id: &str) {
+        lock(&self.inner.cursors).retain(|(id, _), _| id != server_id);
+    }
+
     /// Forgets a server's tools and closes its connection, for when its
     /// configuration changes or it is signed out. The next use reconnects.
     pub fn invalidate(&self, server_id: &str) {
         lock(&self.inner.catalogues).remove(server_id);
         let existing = lock(&self.inner.clients).get(server_id).cloned();
         if let Some(entry) = existing {
+            entry.intentional_close.store(true, Ordering::SeqCst);
             close(&self.inner, server_id, &entry);
         }
     }
@@ -363,6 +430,7 @@ impl Hub {
             return;
         };
         entry.retiring.store(true, Ordering::SeqCst);
+        let _ = entry.poll_stop.send(true);
         if entry.active_calls() == 0 {
             entry.shut();
         }
@@ -375,12 +443,15 @@ impl Hub {
         }
         let entries: Vec<_> = lock(&self.inner.clients).drain().collect();
         for (_, entry) in entries {
+            entry.intentional_close.store(true, Ordering::SeqCst);
             entry.closed.store(true, Ordering::SeqCst);
+            let _ = entry.poll_stop.send(true);
             if let Some(cancel) = lock(&entry.cancel).take() {
                 cancel.cancel();
             }
         }
         lock(&self.inner.catalogues).clear();
+        lock(&self.inner.cursors).clear();
     }
 
     fn live(&self, server_id: &str) -> Option<Arc<Connection>> {
@@ -406,10 +477,13 @@ impl Hub {
             .await
             .ok_or_else(|| Error::UnknownServer(server_id.to_owned()))?;
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        let identity_generation = self.inner.tokens.identity_generation(server_id);
+        let advertise_events = self.inner.events_enabled();
         let handler = HubHandler {
             hub: Arc::downgrade(&self.inner),
             server_id: server_id.to_owned(),
             generation,
+            advertise_events,
         };
         let service = connect(
             &server,
@@ -418,6 +492,9 @@ impl Hub {
             &self.inner.options.connect,
         )
         .await?;
+        let supports_events =
+            advertise_events && server_supports_events(service.peer().peer_info().as_deref());
+        let (poll_stop, poll_rx) = watch::channel(false);
         let entry = Arc::new(Connection {
             generation,
             peer: service.peer().clone(),
@@ -428,13 +505,33 @@ impl Hub {
             last_used: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
+            intentional_close: AtomicBool::new(false),
+            identity_generation,
+            supports_events,
+            events_list_unavailable: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            poll_stop,
         });
         lock(&self.inner.clients).insert(server_id.to_owned(), entry.clone());
         let transport = match entry.server.transport {
             Transport::Http { .. } => "http",
             Transport::Stdio { .. } => "stdio",
         };
-        tracing::info!(server_id, name = %entry.server.name, transport, "MCP hub connected");
+        tracing::info!(
+            server_id,
+            name = %entry.server.name,
+            transport,
+            events = supports_events,
+            "MCP hub connected"
+        );
+        if supports_events {
+            tokio::spawn(poll_events(
+                Arc::downgrade(&self.inner),
+                server_id.to_owned(),
+                entry.clone(),
+                poll_rx,
+            ));
+        }
         // When the connection ends on its own, forget it.
         let weak = Arc::downgrade(&self.inner);
         let watched = entry.clone();
@@ -496,7 +593,8 @@ impl Hub {
 }
 
 fn close(inner: &HubInner, server_id: &str, entry: &Arc<Connection>) {
-    entry.closed.store(true, Ordering::SeqCst);
+    let first_close = !entry.closed.swap(true, Ordering::SeqCst);
+    let _ = entry.poll_stop.send(true);
     *lock(&entry.tools) = None;
     {
         let mut clients = lock(&inner.clients);
@@ -511,6 +609,359 @@ fn close(inner: &HubInner, server_id: &str, entry: &Arc<Connection>) {
     if let Some(cancel) = lock(&entry.cancel).take() {
         cancel.cancel();
     }
+    if first_close
+        && entry.supports_events
+        && !entry.events_list_unavailable.load(Ordering::SeqCst)
+        && !entry.retiring.load(Ordering::SeqCst)
+        && !entry.intentional_close.load(Ordering::SeqCst)
+        && let Some(hook) = &inner.options.on_event_disconnect
+    {
+        hook(server_id);
+    }
+}
+
+struct PollingGuard<'a>(&'a AtomicBool);
+
+impl Drop for PollingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct EventCursorState {
+    name: String,
+    cursor: Option<String>,
+    cursor_reset_retried: bool,
+    next_at: Instant,
+    backoff: Option<Duration>,
+}
+
+async fn poll_events(
+    weak: Weak<HubInner>,
+    server_id: String,
+    entry: Arc<Connection>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let Some(on_event) = inner.options.on_event.clone() else {
+        return;
+    };
+    let min_interval = inner.options.min_poll_interval;
+    let max_interval = inner.options.max_poll_interval.max(min_interval);
+    let default_interval = inner
+        .options
+        .default_poll_interval
+        .clamp(min_interval, max_interval);
+    let event_names = inner.options.event_names.clone();
+    drop(inner);
+
+    let mut list_backoff = min_interval;
+    let subscribed = loop {
+        if *stop.borrow() || entry.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let list_req =
+            ClientRequest::CustomRequest(CustomRequest::new("events/list", Some(json!({}))));
+        let listed = tokio::select! {
+            _ = wait_stopped(&mut stop) => return,
+            response = entry.peer.send_request(list_req) => response,
+        };
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        match listed {
+            Ok(ServerResult::CustomResult(CustomResult(value))) => {
+                let matched = parse_pollable_events(&value, &event_names);
+                if matched.is_empty() {
+                    entry.events_list_unavailable.store(true, Ordering::SeqCst);
+                    tracing::debug!(
+                        server_id,
+                        name = %entry.server.name,
+                        "MCP server listed no matching pollable events"
+                    );
+                    return;
+                }
+                break matched;
+            }
+            Ok(_) => {
+                entry.events_list_unavailable.store(true, Ordering::SeqCst);
+                tracing::debug!(
+                    server_id,
+                    name = %entry.server.name,
+                    "MCP events/list returned an unexpected result shape"
+                );
+                return;
+            }
+            Err(ServiceError::McpError(ref error)) if error.code.0 == -32601 => {
+                entry.events_list_unavailable.store(true, Ordering::SeqCst);
+                tracing::debug!(
+                    server_id,
+                    name = %entry.server.name,
+                    "MCP server does not implement events/list; skipping event polling"
+                );
+                return;
+            }
+            Err(error) => {
+                if entry.closed.load(Ordering::SeqCst) || transport_closed(&error) {
+                    close(&inner, &server_id, &entry);
+                    return;
+                }
+                tracing::warn!(
+                    server_id,
+                    name = %entry.server.name,
+                    %error,
+                    "MCP events/list failed; retrying"
+                );
+                drop(inner);
+                tokio::select! {
+                    _ = wait_stopped(&mut stop) => return,
+                    _ = tokio::time::sleep(list_backoff) => {}
+                }
+                list_backoff = (list_backoff * 2).min(max_interval);
+            }
+        }
+    };
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    entry.polling.store(true, Ordering::SeqCst);
+    let _guard = PollingGuard(&entry.polling);
+
+    let now = Instant::now();
+    let mut states: Vec<EventCursorState> = subscribed
+        .into_iter()
+        .map(|name| {
+            let key = (server_id.clone(), name.clone());
+            let cursor = {
+                let mut cursors = lock(&inner.cursors);
+                match cursors.get(&key) {
+                    Some((saved_gen, cursor)) if *saved_gen == entry.identity_generation => {
+                        Some(cursor.clone())
+                    }
+                    Some(_) => {
+                        cursors.remove(&key);
+                        None
+                    }
+                    None => None,
+                }
+            };
+            EventCursorState {
+                name,
+                cursor,
+                cursor_reset_retried: false,
+                next_at: now,
+                backoff: None,
+            }
+        })
+        .collect();
+    drop(inner);
+
+    while !states.is_empty() && !*stop.borrow() && !entry.closed.load(Ordering::SeqCst) {
+        let Some((index, next_at)) = states
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, state)| state.next_at)
+            .map(|(index, state)| (index, state.next_at))
+        else {
+            break;
+        };
+        let now = Instant::now();
+        if next_at > now {
+            tokio::select! {
+                _ = wait_stopped(&mut stop) => break,
+                _ = tokio::time::sleep(next_at - now) => {}
+            }
+        }
+        if *stop.borrow() || entry.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let params = json!({
+            "name": states[index].name,
+            "cursor": states[index].cursor,
+            "maxEvents": MAX_EVENTS_PER_POLL,
+        });
+        let request = ClientRequest::CustomRequest(CustomRequest::new("events/poll", Some(params)));
+        let response = tokio::select! {
+            _ = wait_stopped(&mut stop) => break,
+            response = entry.peer.send_request(request) => response,
+        };
+        match response {
+            Ok(ServerResult::CustomResult(CustomResult(value))) => {
+                match serde_json::from_value::<PollResponse>(value) {
+                    Ok(poll) => {
+                        let state = &mut states[index];
+                        state.backoff = None;
+                        if poll.truncated {
+                            tracing::warn!(
+                                server_id,
+                                name = %entry.server.name,
+                                event = %state.name,
+                                "MCP event cursor was truncated; resuming from server watermark"
+                            );
+                        }
+                        let prev_cursor = state.cursor.clone();
+                        let mut batch_failed = false;
+                        for item in &poll.events {
+                            if *stop.borrow() || entry.closed.load(Ordering::SeqCst) {
+                                batch_failed = true;
+                                break;
+                            }
+                            let event = ExternalEvent {
+                                server_id: server_id.clone(),
+                                server_name: entry.server.name.clone(),
+                                event_id: item.event_id.clone(),
+                                name: item.name.clone(),
+                                timestamp: item.timestamp.clone(),
+                                data: item.data.clone(),
+                                cursor: item.cursor.clone(),
+                            };
+                            match on_event(event).await {
+                                Ok(()) => {
+                                    if let Some(cursor) = item.cursor.clone() {
+                                        state.cursor = Some(cursor.clone());
+                                        state.cursor_reset_retried = false;
+                                        if !*stop.borrow()
+                                            && !entry.intentional_close.load(Ordering::SeqCst)
+                                            && inner.tokens.identity_generation(&server_id)
+                                                == entry.identity_generation
+                                        {
+                                            lock(&inner.cursors).insert(
+                                                (server_id.clone(), state.name.clone()),
+                                                (entry.identity_generation, cursor),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        server_id,
+                                        name = %entry.server.name,
+                                        event = %state.name,
+                                        event_id = %item.event_id,
+                                        %error,
+                                        "delivering MCP event failed; will retry on next poll"
+                                    );
+                                    batch_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !batch_failed && let Some(cursor) = poll.cursor {
+                            state.cursor = Some(cursor.clone());
+                            state.cursor_reset_retried = false;
+                            if !*stop.borrow()
+                                && !entry.intentional_close.load(Ordering::SeqCst)
+                                && inner.tokens.identity_generation(&server_id)
+                                    == entry.identity_generation
+                            {
+                                lock(&inner.cursors).insert(
+                                    (server_id.clone(), state.name.clone()),
+                                    (entry.identity_generation, cursor),
+                                );
+                            }
+                        }
+                        let progressed = !poll.events.is_empty() || state.cursor != prev_cursor;
+                        if !batch_failed && poll.has_more && progressed {
+                            state.next_at = Instant::now();
+                            tokio::task::yield_now().await;
+                        } else {
+                            let delay = poll
+                                .next_poll_ms
+                                .map(Duration::from_millis)
+                                .unwrap_or(default_interval)
+                                .clamp(min_interval, max_interval);
+                            state.next_at = Instant::now() + delay;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            server_id,
+                            name = %entry.server.name,
+                            event = %states[index].name,
+                            %error,
+                            "MCP events/poll returned an unreadable response"
+                        );
+                        schedule_backoff(&mut states[index], min_interval, max_interval);
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    server_id,
+                    name = %entry.server.name,
+                    event = %states[index].name,
+                    "MCP events/poll returned an unexpected result shape"
+                );
+                schedule_backoff(&mut states[index], min_interval, max_interval);
+            }
+            Err(ServiceError::McpError(ref error)) if error.code.0 == -32601 => {
+                tracing::debug!(
+                    server_id,
+                    name = %entry.server.name,
+                    event = %states[index].name,
+                    "MCP server does not support events/poll; stopping poll"
+                );
+                states.remove(index);
+            }
+            Err(ServiceError::McpError(ref error))
+                if error.code.0 == -32602
+                    && states[index].cursor.is_some()
+                    && !states[index].cursor_reset_retried =>
+            {
+                tracing::warn!(
+                    server_id,
+                    name = %entry.server.name,
+                    event = %states[index].name,
+                    "MCP server rejected saved event cursor; resetting to current watermark"
+                );
+                let state = &mut states[index];
+                state.cursor = None;
+                state.cursor_reset_retried = true;
+                state.next_at = Instant::now();
+                lock(&inner.cursors).remove(&(server_id.clone(), state.name.clone()));
+            }
+            Err(error) => {
+                if entry.closed.load(Ordering::SeqCst) || transport_closed(&error) {
+                    tracing::debug!(
+                        server_id,
+                        name = %entry.server.name,
+                        %error,
+                        "MCP events/poll transport closed"
+                    );
+                    close(&inner, &server_id, &entry);
+                    break;
+                }
+                tracing::warn!(
+                    server_id,
+                    name = %entry.server.name,
+                    event = %states[index].name,
+                    %error,
+                    "MCP events/poll failed"
+                );
+                schedule_backoff(&mut states[index], min_interval, max_interval);
+            }
+        }
+    }
+}
+
+fn schedule_backoff(state: &mut EventCursorState, min_interval: Duration, max_interval: Duration) {
+    let next = state
+        .backoff
+        .map_or(min_interval, |current| (current * 2).min(max_interval));
+    state.backoff = Some(next);
+    state.next_at = Instant::now() + next;
+}
+
+async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
+    let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
 static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
