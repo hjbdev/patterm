@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.
+
 ### Changed
 
 - Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.
@@ -15,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The project sidebar in Rune on desktop gives each thread more room. Idle subagents fold into a count, while working ones and any that need you stay visible. Close a thread from its context menu or with a middle click.
 
 ### Fixed
+
+- A paired host no longer breaks the links between native subagents and the tools that started them. Rune keeps child output out of the parent’s replies even when the tool has scrolled out of history.
 
 - Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
 - Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.

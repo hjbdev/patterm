@@ -4,7 +4,22 @@ Research and implementation plan · 17 December 2026 · Patterm `63241dd8`
 
 **Put native children in the same sidebar family as Patterm children.** Select a child to read its own transcript. Leave one compact, linked delegation entry in the parent and keep the parent’s answer intact. Never require a visible tool call to decide who wrote a message.
 
-This review covers all four [registered harnesses](../../crates/patterm-protocol/src/harnesses.rs). The linked audits separate the provider contract from the behaviour Patterm currently implements. The changes below are proposals.
+This review covers all four [registered harnesses](../../crates/patterm-protocol/src/harnesses.rs). The linked audits compare each provider contract with Patterm at `63241dd8`. The diagnosis and design below refer to that baseline.
+
+## What this branch implements
+
+Rune groups live native children with the session that owns them on desktop and mobile and in the palette. Their identity is the owning session and process plus the harness task ID. A native child has no Patterm process of its own. Selecting it opens the harness task output read-only. Selecting the parent returns to the draft. Interruption depends on the owning harness and the controlling connection.
+
+The server projects native task summaries into the workbench, omitting result detail. The paired relay qualifies the process and stored images while preserving native row references. The parent transcript links readable children. When metadata or output is unavailable, Rune keeps attributed rows in labelled detail, including rows whose parent step has left the window. Ordinary shell jobs and aggregate workflows stay in the task list.
+
+| Harness | Evidence and limits |
+| --- | --- |
+| Codex | Discovery reads one page of up to 100 descendants, with one direct-child fallback on rejection. Live thread events and visible spawn rows provide additional evidence. Direct children have an output reader. Deeper relationships can be displayed without granting access to another thread. |
+| OpenCode | A bounded direct session listing supplements tool metadata. Loaded child transcripts can reveal further descendants. Only a verified direct child can be interrupted. |
+| Claude Code | Stream events supply task, agent and tool references. Some task types lack local output and some CLI versions omit lineage. |
+| Antigravity | The existing tracker recognises direct children. A local transcript file enables reading. Role matching and private file formats remain fallible. |
+
+This change covers live presentation and routing. Hibernated sessions restored after server restart repopulate children on their next live snapshot. Durable history reconstruction, changes to approval policy or MCP identity, new native controls, and whole-family cancellation remain separate work. The checklist below covers those broader concerns as well as this implementation.
 
 ## A reproducible cause of the leak
 
@@ -94,4 +109,4 @@ Start with Codex, then OpenCode. For capable clients stop copying child bodies i
 4. Exercise a parent that finishes early, a child that asks for approval, failure, interrupt, resumed work, cold restart and missing history. Check desktop, mobile, palette, fold counts, draft retention and back navigation.
 5. Exercise a shell, a workflow, a managed Patterm child and a native child together. Confirm the right actions and no double counting. Count output reads with the parent closed, open and with a child selected. The sidebar must not trigger per-child transcript polling.
 
-Only the relay and nesting probe above was run for this comparison. These acceptance checks describe future implementation work. No live host, installed harness settings or user data were changed.
+The original comparison used the relay and nesting probe above. These checks are a validation plan, including scenarios that require live harnesses. No live host, installed harness settings or user data were changed.
