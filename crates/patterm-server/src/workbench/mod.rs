@@ -24,7 +24,6 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
 use crate::app::App;
-use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::DataChanged;
 use crate::{processes, projects};
@@ -311,7 +310,7 @@ impl Workbench {
             .chain(projects::list_hidden(&app.db).await?)
         {
             let project_sessions =
-                sessions::for_workbench(&app.db, &project.id, &since, &mut status_labels).await?;
+                sessions::for_workbench(app, &project.id, &since, &mut status_labels).await?;
             workbench.push(ProjectWorkbench {
                 worktrees: worktrees.remove(&project.id).unwrap_or_default(),
                 timers: timers.remove(&project.id).unwrap_or_default(),
@@ -335,13 +334,13 @@ impl Workbench {
 }
 
 /// A process whether or not the snapshot still lists it.
-pub async fn record(db: &Database, query: WorkbenchRecordQuery) -> AppResult<WorkbenchRecord> {
+pub async fn record(app: &App, query: WorkbenchRecordQuery) -> AppResult<WorkbenchRecord> {
     let process = match &query.process_id {
-        Some(process_id) => processes::in_project(db, &query.project_id, process_id).await?,
+        Some(process_id) => processes::in_project(&app.db, &query.project_id, process_id).await?,
         None => None,
     };
     let session = sessions::record(
-        db,
+        app,
         &query.project_id,
         query.session_id.as_deref(),
         query.process_id.as_deref(),

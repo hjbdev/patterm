@@ -1274,7 +1274,7 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
     use patterm_protocol::workbench::WorkbenchRecordQuery;
     async fn activity(app: &App, id: &str) -> String {
         crate::workbench::record(
-            &app.db,
+            app,
             WorkbenchRecordQuery {
                 project_id: "project_a".into(),
                 process_id: Some(id.into()),
