@@ -1178,27 +1178,13 @@ export class RemoteClientService {
   private qualifyMcpCallResult(payload: { tool?: unknown }, result: unknown, peer: PeerHost): unknown {
     switch (payload.tool) {
       case 'integrated_get':
-        return this.qualifyIntegratedConversation(result, peer);
       case 'integrated_history':
-        return this.qualifyOlderPage(result, peer);
+        return this.qualifyIntegratedPage(result, peer);
       case 'integrated_task_output':
         return this.qualifyTaskOutput(result, peer);
       default:
         return this.qualify(result, peer, 0);
     }
-  }
-
-  private qualifyIntegratedConversation(value: unknown, peer: PeerHost): unknown {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-    const conversation = { ...(value as Record<string, unknown>) };
-    if (typeof conversation.processId === 'string') conversation.processId = this.qualifyId(conversation.processId, peer);
-    const snapshot = conversation.snapshot;
-    if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
-      const copy = { ...(snapshot as Record<string, unknown>) };
-      if (Array.isArray(copy.messages)) copy.messages = copy.messages.map((message) => this.qualifyIntegratedMessage(message, peer));
-      conversation.snapshot = copy;
-    }
-    return conversation;
   }
 
   private qualifyIntegratedMessage(value: unknown, peer: PeerHost): unknown {
@@ -1249,10 +1235,19 @@ export class RemoteClientService {
     return message;
   }
 
-  private qualifyOlderPage(value: unknown, peer: PeerHost): unknown {
+  private qualifyIntegratedPage(value: unknown, peer: PeerHost): unknown {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     const page = { ...(value as Record<string, unknown>) };
-    if (Array.isArray(page.messages)) page.messages = page.messages.map((message) => this.qualifyIntegratedMessage(message, peer));
+    for (const key of ['processId', 'process_id', 'session_id']) {
+      if (typeof page[key] === 'string') page[key] = this.qualifyId(page[key], peer);
+    }
+    if (page.snapshot) page.snapshot = this.qualifyIntegratedPage(page.snapshot, peer);
+    const messages = page.messages;
+    if (Array.isArray(messages)) {
+      page.messages = messages.map((message) => this.qualifyIntegratedMessage(message, peer));
+    } else if (messages && typeof messages === 'object' && 'data' in messages && Array.isArray(messages.data)) {
+      page.messages = { ...messages, data: messages.data.map((message) => this.qualifyIntegratedMessage(message, peer)) };
+    }
     if (Array.isArray(page.archived_messages)) page.archived_messages = page.archived_messages.map((message) => this.qualifyArchivedMessage(message, peer));
     return page;
   }

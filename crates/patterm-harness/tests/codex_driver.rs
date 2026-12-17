@@ -756,6 +756,36 @@ async fn native_subagent_ownership() {
             .all(|message| !message.text.contains("hidden_child"))
     );
 
+    let mut resumed = driver.snapshot();
+    let idle = resumed
+        .subagents
+        .iter_mut()
+        .find(|t| t.thread_id == "child_d")
+        .unwrap();
+    idle.status = Some(CodexStatus::Idle);
+    idle.active_turn = None;
+    idle.last_turn = None;
+    let active = resumed
+        .subagents
+        .iter_mut()
+        .find(|t| t.thread_id == "child_c")
+        .unwrap();
+    active.status = Some(CodexStatus::Working);
+    active.active_turn = Some("next-turn".into());
+    let updated = projection.snapshot(&resumed);
+    assert!(
+        updated
+            .tasks
+            .iter()
+            .any(|t| t.id == "child_d" && t.status == TaskStatus::Completed)
+    );
+    assert!(
+        updated
+            .tasks
+            .iter()
+            .any(|t| t.id == "child_c" && t.status == TaskStatus::Running && t.stoppable)
+    );
+
     let subagents = driver_snapshot.subagents;
     let subagent = |id: &str| {
         subagents

@@ -3287,7 +3287,7 @@ mod tests {
             if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
                 session.native_agents.push(Task {
                     native_agent: Some(NativeAgent {
-                        parent_native_id: None,
+                        parent_native_id: Some("child_a".into()),
                         tool_ids: vec!["spawn_row_2".into()],
                         readable: false,
                     }),
@@ -3313,6 +3313,21 @@ mod tests {
         assert!(!rt.state.task_output_supported(), "an unreadable child is never read");
         assert!(live(&rt, "task-drawer-unreadable"));
         assert!(!live(&rt, "task-drawer-stop"), "stops_all is not a scoped interrupt");
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        rt.update(|s, _| {
+            for id in ["child_2:shared", "sibling:shared"] {
+                s.messages.push(crate::state::ChatRow {
+                    id: id.into(),
+                    parent_id: Some("child_a:spawn_row_2".into()),
+                    text: format!("captured {id}"),
+                    ..Default::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "task-drawer-transcript"));
+        assert!(live(&rt, "task-out-row-child_2:shared"));
+        assert!(!live(&rt, "task-out-row-sibling:shared"));
         assert!(rt.state.conversation.task_drawer.read.is_none());
         rt.update(|s, _| {
             if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {

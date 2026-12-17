@@ -766,7 +766,27 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             .child(child)
     };
 
-    let body: Option<El> = match drawer.format {
+    // A Codex grandchild has no direct read route. Its captured rows carry
+    // both the child thread prefix and the immediate parent's scoped tool ID.
+    let mut captured = Vec::new();
+    if let Some(agent) = root.native_agent.as_ref().filter(|a| !a.readable)
+        && let Some(parent) = &agent.parent_native_id
+    {
+        let prefix = format!("{}:", root.id);
+        let owner = format!("{parent}:");
+        for row in &s.messages {
+            if row.id.starts_with(&prefix)
+                && let Some(tool) = row.parent_id.as_deref().and_then(|id| id.strip_prefix(&owner))
+                && agent.tool_ids.iter().any(|id| id == tool)
+            {
+                let mut local = row.clone();
+                local.parent_id = None;
+                captured.push(local);
+            }
+        }
+    }
+    let format = if captured.is_empty() { drawer.format } else { Some(OutputFormat::Transcript) };
+    let body: Option<El> = match format {
         Some(OutputFormat::Workflow) => drawer.workflow.as_ref().map(|workflow| {
             scroller(
                 "task-drawer-body",
@@ -782,9 +802,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             )
         }),
         Some(OutputFormat::Transcript) => {
-            let items: Vec<TranscriptItem<'_>> = drawer
-                .rows
-                .iter()
+            let source = if captured.is_empty() { &drawer.rows } else { &captured };
+            let items: Vec<TranscriptItem<'_>> = source.iter()
                 .map(|row| TranscriptItem {
                     row,
                     send: SendDelivery::Sent,
@@ -852,6 +871,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     .key("task-drawer-transcript")
                     .pt(24.0)
                     .pb(24.0)
+                    .children((!captured.is_empty()).then(|| muted("Captured output from the parent conversation")))
                     .children(earlier)
                     .children(older_error)
                     .children(rows),

@@ -21,6 +21,12 @@ The server projects native task summaries into the workbench, omitting result de
 
 This change covers live presentation and routing. Hibernated sessions restored after server restart repopulate children on their next live snapshot. Durable history reconstruction, changes to approval policy or MCP identity, new native controls, and whole-family cancellation remain separate work. The checklist below covers those broader concerns as well as this implementation.
 
+### Review decisions
+
+* **Kept** the direct-read boundary for Codex. The driver scenario captures a grandchild row under a thread-scoped spawn ID even though its own endpoint is denied. Rune can show that captured subset in the grandchild drawer while it is still loaded.
+* **Kept** the active turn as the source of truth after an earlier wait completed. Projection tests cover a resumed child and a discovered idle thread with no recorded turn outcome.
+* **Kept** image and process routing for both message formats. The TypeScript service returns `messages.data` and the Rust service uses `snapshot.messages`. The remote merge smoke exercises both.
+
 ## A reproducible cause of the leak
 
 A paired host can break nesting even with the spawn tool still visible. The same field name has two meanings. A workbench session’s `parentId` names a Patterm session. A conversation message’s [parentId](../../crates/patterm-protocol/src/conversation.rs#L69-L73) names a native tool row. The [relay](../../crates/patterm-server/src/relay/ids.rs#L11-L26) treats both as host records. Native tool IDs usually pass through unchanged.

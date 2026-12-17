@@ -149,14 +149,19 @@ pub(super) fn tasks(
         let active = thread.is_some_and(|thread| thread.active_turn.is_some());
         // A thread whose own turn ended is not running, even if the parent
         // never asked for its state again.
-        if task.status == TaskStatus::Running
-            && !active
-            && let Some(ended) = thread.and_then(|thread| thread.last_turn.as_deref())
+        if active {
+            // A new child turn supersedes the last wait result in the parent.
+            task.status = TaskStatus::Running;
+            task.detail = None;
+        } else if task.status == TaskStatus::Running
+            && let Some(thread) = thread
         {
-            task.status = match ended {
-                "failed" => TaskStatus::Failed,
-                "interrupted" => TaskStatus::Stopped,
-                _ => TaskStatus::Completed,
+            task.status = match thread.last_turn.as_deref() {
+                Some("failed") => TaskStatus::Failed,
+                Some("interrupted") => TaskStatus::Stopped,
+                Some(_) => TaskStatus::Completed,
+                None if thread.status == Some(CodexStatus::Idle) => TaskStatus::Completed,
+                None => task.status,
             };
         }
         task.stoppable = task.status == TaskStatus::Running && active;

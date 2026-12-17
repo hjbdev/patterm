@@ -288,6 +288,9 @@ async function sharedBots(): Promise<void> {
       if (method === 'workbench.read' || method === 'bots.read') return [];
       if (method === 'client.rpc') {
         const tool = (params as { args?: { tool?: unknown } }).args?.tool;
+        if ((params as { args?: { arguments?: { process_id?: string } } }).args?.arguments?.process_id === 'process_8') {
+          return { process_id: 'process_8', session_id: 'session_8', messages: { data: integratedConversation.snapshot.messages } };
+        }
         if (tool === 'integrated_get') return integratedConversation;
         if (tool === 'integrated_history') return integratedOlder;
         if (tool === 'integrated_task_output') {
@@ -305,6 +308,15 @@ async function sharedBots(): Promise<void> {
     localWorkbench: () => ({ projects: [] }), terminal: { onFrame() {} }, invalidate() {}, notifyRemoteTopics() {}
   } as unknown as ConstructorParameters<typeof RemoteClientService>[3]);
 
+  for (const tool of ['integrated_get', 'integrated_history']) {
+    const page = await integratedService.relay(peer, 'patterm:mcp:call', {
+      tool, arguments: { process_id: 'workstation:process_8' }
+    }) as { process_id: string; session_id: string; messages: { data: typeof integratedConversation.snapshot.messages } };
+    assert.equal(page.process_id, 'workstation:process_8');
+    assert.equal(page.session_id, 'workstation:session_8');
+    assert.equal(page.messages.data[1]?.parentId, 'process_7');
+    assert.equal(page.messages.data[1]?.attachments?.[0]?.sha256, qualifiedIntegratedHash);
+  }
   const qualifiedConversation = await integratedService.relay(peer, 'patterm:mcp:call', {
     tool: 'integrated_get', arguments: { process_id: 'workstation:process_7' }
   }) as { processId: string; snapshot: { historyCursor: string; messages: Array<Record<string, any>>; permissions: Array<Record<string, any>>; tasks: Array<Record<string, any>>; queue: Array<Record<string, any>>; controls: { selectors: Array<Record<string, any>> } } };
