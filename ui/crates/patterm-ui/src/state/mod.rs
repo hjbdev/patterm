@@ -15,6 +15,9 @@ pub mod images;
 pub mod import_notices;
 pub mod launch_targets;
 pub mod palette;
+#[cfg(target_arch = "wasm32")]
+mod preview;
+pub mod resume;
 pub mod routines;
 pub mod settings;
 pub mod shell;
@@ -226,6 +229,7 @@ pub struct AppState {
     pub gallery: gallery::Gallery,
     pub browser: browser::BrowserPeek,
     pub context: context::ContextState,
+    pub resume: resume::ResumeState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
     pub settings: settings::SettingsUiState,
@@ -419,6 +423,7 @@ impl AppState {
             bots: BotsState::live(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            resume: Default::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
@@ -723,6 +728,7 @@ impl AppState {
             bots: BotsState::demo(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            resume: Default::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
@@ -828,6 +834,20 @@ impl AppState {
         self.conn == ConnState::AuthRequired
     }
 
+    /// One source per linked project, or just the owning peer on a standalone project.
+    pub(crate) fn history_projects(&self) -> Vec<String> {
+        let Some(id) = self.selected_project_id.as_ref() else {
+            return Vec::new();
+        };
+        let Some(project) = self.projects.iter().find(|p| &p.id == id) else {
+            return Vec::new();
+        };
+        self.launch_targets_for_project(project)
+            .into_iter()
+            .map(|target| target.target_project_id)
+            .collect()
+    }
+
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
@@ -863,6 +883,8 @@ impl AppState {
         changed |= self.typefaces_poll(tx);
         self.import_notices_poll(now, tx);
         changed |= self.history_search_poll(now, tx);
+        changed |= self.resume_poll(now, tx);
+        changed |= self.resume_picker_poll(now, tx);
         changed |= self.history_settings_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
@@ -1460,6 +1482,7 @@ impl AppState {
                 self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
+                self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
@@ -1544,6 +1567,7 @@ impl AppState {
                 self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
+                self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
@@ -1784,6 +1808,14 @@ impl AppState {
                     }
                     return;
                 }
+                if id.starts_with(resume::RESUME_REQUEST_PREFIX) {
+                    self.resume_on_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("paired_command:") {
+                    self.paired_command_reply(&id, ok, result, error);
+                    return;
+                }
                 if id.starts_with(shell::SIDEBAR_ACTION_ID) {
                     self.sidebar_action_on_reply(&id, ok, result, error);
                     return;
@@ -1847,6 +1879,12 @@ impl AppState {
                     || id.starts_with("resume_go:")
                 {
                     self.on_agent_workflow_reply(&id, ok, result, error);
+                    return;
+                }
+                if id
+                    .strip_prefix("diff:")
+                    .is_some_and(|rest| !self.expects_diff(rest))
+                {
                     return;
                 }
                 if !ok {
@@ -1955,14 +1993,18 @@ impl AppState {
                     self.apply_shell_push(kind.as_str(), payload);
                 }
                 "data-changed" => {
-                    if self.tab == Tab::ProjectPages
-                        && self.context.page == context::ProjectPageKind::Media
-                        && payload
+                    if payload
                             .get("topics")
                             .and_then(|v| v.as_array())
                             .is_some_and(|topics| topics.iter().any(|t| t == "history"))
                     {
-                        self.load_gallery(self.gallery.filter, self.gallery.offset);
+                        self.history_changed();
+                        self.resume_on_history_changed();
+                        if self.tab == Tab::ProjectPages
+                            && self.context.page == context::ProjectPageKind::Media
+                        {
+                            self.load_gallery(self.gallery.filter, self.gallery.offset);
+                        }
                     }
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
@@ -2227,6 +2269,7 @@ impl AppState {
                 self.bind_drawer_pty(&pty);
             }
         }
+        self.resume_after_sync();
         self.rebind_live_subscriptions();
         self.ensure_mention_host_data();
     }
@@ -2362,6 +2405,37 @@ mod tests {
     }
 
     #[test]
+    fn paired_diff_replies_keep_the_worktree_and_file_path_intact() {
+        let mut app = AppState::live();
+        let mut tx = rune::Tx::default();
+        for (scope, kind) in [
+            ("branch", DiffScope::Branch),
+            ("uncommitted", DiffScope::Uncommitted),
+        ] {
+            app.diff_loaded_for = Some(("desk:worktree_7".into(), kind));
+            assert!(!app.expects_diff(&format!("other:worktree_7:{scope}")));
+            app.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("diff:desk:worktree_7:{scope}"),
+                    ok: true,
+                    result: Some(serde_json::json!({
+                        "worktree": {"id":"desk:worktree_7","repoPath":"/p","worktreePath":"/wt"},
+                        "scope":scope, "base":{"commit":"abc"}, "files":[],
+                        "totals":{"files":0,"additions":5,"deletions":3}, "truncated":false
+                    })),
+                    error: None,
+                },
+                &mut tx,
+            );
+            assert_eq!(app.nav.worktree_stats["desk:worktree_7"], (5, 3));
+            app.on_diff_file_failed(&format!("other:worktree_7:{scope}:a:b"), "wrong".into());
+            assert!(app.diff_review.notes.is_empty());
+            app.on_diff_file_failed(&format!("desk:worktree_7:{scope}:a:b"), "missing".into());
+            assert_eq!(app.diff_review.notes["a:b"], "missing");
+        }
+    }
+
+    #[test]
     fn missing_peer_keeps_the_open_thread_until_the_owner_returns_or_the_user_moves() {
         let local = serde_json::json!({
             "project":{"id":"p","name":"Project","path":"/p","kind":"workspace","contextRevision":0},
@@ -2399,6 +2473,7 @@ mod tests {
         app.sync_from_held_workbench();
         app.select_session("desk:b");
         assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
+        assert_eq!(app.history_projects(), ["p", "desk:q"]);
         let children = &app.active_session().unwrap().native_agents;
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].id, "thread_child");

@@ -2133,6 +2133,13 @@ impl AppState {
         });
     }
 
+    /// The path for one bot's endpoint on the pinned host. A paired host's bot ID is bare
+    /// in its settings list, while the relayed `/api/bots/{bot}/...` route needs it qualified
+    /// with that host's name so the relay does not treat it as one of this host's bots.
+    fn settings_bots_bot_path(&self, pin: &HostPin, bot_id: &str, endpoint: &str) -> String {
+        bot_endpoint_path(pin.host.as_deref(), bot_id, endpoint)
+    }
+
     fn settings_bots_send_discord_token(
         &mut self,
         bot_id: &str,
@@ -2173,10 +2180,8 @@ impl AppState {
             }
             return;
         }
-        let Some(path) = self.settings_bots_write_path(
-            &pin,
-            &format!("/api/bots/{}/discord/token", url_encode_component(bot_id)),
-        ) else {
+        let path = self.settings_bots_bot_path(&pin, bot_id, "discord/token");
+        let Some(path) = self.settings_bots_write_path(&pin, &path) else {
             if let Some(ed) = self.settings.bot_editor.as_mut() {
                 ed.discord_token_busy = false;
             }
@@ -2231,7 +2236,7 @@ impl AppState {
         if !self.settings_bots_pin_usable_read(&pin) {
             return;
         }
-        let path = format!("/api/bots/{}/discord", url_encode_component(&bot_id));
+        let path = bot_endpoint_path(pin.host.as_deref(), &bot_id, "discord");
         if let Some(ed) = self.settings.bot_editor.as_mut() {
             ed.discord_status_loading = true;
         }
@@ -2346,7 +2351,7 @@ impl AppState {
             return;
         }
         let seq = self.settings.bots_ui.next_token();
-        let path = format!("/api/bots/{}/state", url_encode_component(bot_id));
+        let path = self.settings_bots_bot_path(&pin, bot_id, "state");
         self.settings.bots_ui.probes.insert(
             seq,
             RestartProbe {
@@ -2951,6 +2956,16 @@ impl BotsUi {
     }
 }
 
+/// A bot endpoint's owner path ID and suffix. A paired host's settings list carries bare
+/// bot IDs, while its relayed route needs the qualified ID (as Vue's `botsApi.state` sends).
+fn bot_endpoint_path(host: Option<&str>, bot_id: &str, endpoint: &str) -> String {
+    let owner_id = match host {
+        Some(host) if !bot_id.contains(':') => format!("{host}:{bot_id}"),
+        _ => bot_id.to_owned(),
+    };
+    format!("/api/bots/{}/{}", url_encode_component(&owner_id), endpoint)
+}
+
 fn parse_host_project(value: &Value) -> Option<BotProject> {
     let object = value.as_object()?;
     let id = object.get("id")?.as_str()?.to_owned();
@@ -3017,5 +3032,106 @@ impl BotEditor {
             || self.model.custom_model.focused
             || self.token.focused
             || self.discord_ids.focused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_endpoint_paths_qualify_remote_owner_ids_for_state_and_discord() {
+        assert_eq!(
+            bot_endpoint_path(None, "bot_scout", "state"),
+            "/api/bots/bot_scout/state"
+        );
+        assert_eq!(
+            bot_endpoint_path(None, "bot_scout", "discord"),
+            "/api/bots/bot_scout/discord"
+        );
+        assert_eq!(
+            bot_endpoint_path(None, "bot_scout", "discord/token"),
+            "/api/bots/bot_scout/discord/token"
+        );
+        assert_eq!(
+            bot_endpoint_path(Some("mac-studio"), "bot_scout", "state"),
+            "/api/bots/mac-studio%3Abot_scout/state"
+        );
+        assert_eq!(
+            bot_endpoint_path(Some("mac-studio"), "bot_scout", "discord"),
+            "/api/bots/mac-studio%3Abot_scout/discord"
+        );
+        assert_eq!(
+            bot_endpoint_path(Some("mac-studio"), "bot_scout", "discord/token"),
+            "/api/bots/mac-studio%3Abot_scout/discord/token"
+        );
+        assert_eq!(
+            bot_endpoint_path(Some("mac-studio"), "mac-studio:bot_scout", "state"),
+            "/api/bots/mac-studio%3Abot_scout/state",
+            "an already qualified owner id is not prefixed twice"
+        );
+    }
+
+    #[test]
+    fn changing_a_running_paired_bot_offers_its_qualified_restart_process() {
+        let demo = AppState::demo();
+        let mut s = AppState::live();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings.hosts = demo.settings.hosts.clone();
+        s.settings.host.select(Some("mac-studio".into()));
+        s.settings.section = SettingsSection::Bots;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().pin.host.as_deref(),
+            Some("mac-studio")
+        );
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches CI.");
+        s.settings_bot_save_about();
+
+        let saved = s.settings.bots.clone();
+        let save_id = s.settings.host.fence("settings:bots_save");
+        s.settings_on_net_reply(
+            &save_id,
+            true,
+            Some(json!({ "bots": saved, "revision": "r2", "userName": null })),
+            None,
+        );
+        let seq = *s
+            .settings
+            .bots_ui
+            .probes
+            .keys()
+            .next()
+            .expect("the paired save probes the owner for the bot's live process");
+        let probe_id = s.settings.host.fence(&format!("settings:bot_state:{seq}"));
+        s.settings_on_net_reply(
+            &probe_id,
+            true,
+            Some(json!({
+                "bot_id": "mac-studio:bot_scout",
+                "process_id": "mac-studio:process_scout",
+                "session_id": "mac-studio:session_scout"
+            })),
+            None,
+        );
+        let offer = s
+            .settings
+            .bots_ui
+            .restart("bot_scout")
+            .expect("paired bot restart offer");
+        assert_eq!(offer.process_id, "mac-studio:process_scout");
+        assert_eq!(offer.need, RestartNeed::Settings);
+        assert_eq!(offer.pin.host.as_deref(), Some("mac-studio"));
     }
 }
