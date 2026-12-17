@@ -166,6 +166,15 @@ pub enum DraftLaunch {
 }
 
 impl DraftLaunch {
+    /// What a saved target starts with; a model set over a preset shows as the model.
+    fn of(preset: Option<&String>, model: Option<&String>) -> Self {
+        match (model, preset) {
+            (Some(model), _) => Self::Model(model.clone()),
+            (None, Some(preset)) => Self::Preset(preset.clone()),
+            (None, None) => Self::Default,
+        }
+    }
+
     pub fn key(&self) -> String {
         match self {
             Self::Default => "default".into(),
@@ -264,7 +273,7 @@ pub enum RunTone {
     Quiet,
     /// Reported, or woke its target.
     Reported,
-    /// Running now, or waiting for an answer.
+    /// Running now, or blocked until someone answers.
     Active,
     Danger,
 }
@@ -398,11 +407,7 @@ impl RoutineDraft {
                 ..
             } => {
                 d.target = DraftTarget::Spawn(*harness);
-                d.launch = match (model, preset) {
-                    (Some(model), _) => DraftLaunch::Model(model.clone()),
-                    (None, Some(preset)) => DraftLaunch::Preset(preset.clone()),
-                    (None, None) => DraftLaunch::Default,
-                };
+                d.launch = DraftLaunch::of(preset.as_ref(), model.as_ref());
                 d.delivery = *delivery;
                 d.delivery_bot = delivery_bot_id.clone();
             }
@@ -410,12 +415,6 @@ impl RoutineDraft {
         d
     }
 
-    /// Whether leaving the form would lose something the user wrote.
-    fn written(&self) -> bool {
-        !(self.name.text.trim().is_empty()
-            && self.prompt.text.trim().is_empty()
-            && self.code.text.trim().is_empty())
-    }
 }
 
 /// Where a run's conversation opens.
@@ -553,8 +552,8 @@ impl RoutinesUiState {
         self.runs.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// The run the open automation shows: the picked one, or else the one waiting for an
-    /// answer, or the newest. A picked run that is not held shows nothing rather than another.
+    /// The run the open automation shows: the picked one, or the newest. A picked run that is
+    /// not held shows nothing rather than another run.
     pub fn shown_run<'a>(&'a self, a: &'a AutomationRecord) -> Option<&'a AutomationRunRecord> {
         match self.selected_run.as_deref() {
             Some(id) => self.runs_of(&a.id).iter().find(|r| r.id == id),
@@ -562,10 +561,8 @@ impl RoutinesUiState {
         }
     }
 
-    /// The run an automation opens on when none is picked.
     fn followed_run<'a>(&'a self, a: &'a AutomationRecord) -> Option<&'a AutomationRunRecord> {
-        let newest = self.runs_of(&a.id).first().or(a.last_run.as_ref());
-        a.waiting_run.as_ref().or(newest)
+        self.runs_of(&a.id).first().or(a.last_run.as_ref())
     }
 
     fn replace(&mut self, record: AutomationRecord) {
@@ -623,29 +620,22 @@ impl RoutinesUiState {
         self.merge_runs(vec![run]);
     }
 
-    /// Which section an automation shows in. A run waiting for an answer needs the user
-    /// whatever its schedule; repeated failures do until the automation is paused; any other
-    /// failed or blocked run does for a day.
+    /// Which section an automation shows in. Repeated failures need the user until the
+    /// automation is paused, and a failed or blocked last run does for a day. The server's
+    /// `waiting_run` is left out: it names the last run ever blocked, even after others went
+    /// well.
     pub fn group(&self, a: &AutomationRecord) -> RoutineGroup {
-        let last = a.last_run.as_ref();
-        if a.waiting_run.is_some() || last.is_some_and(|r| r.needs_you) {
-            return RoutineGroup::NeedsYou;
-        }
+        let recent = |r: &AutomationRunRecord| self.now() - run_time(r) < 86_400;
+        let attention =
+            a.last_run.as_ref().is_some_and(|r| run_needs_attention(r) && recent(r));
         match a.status {
             AutomationStatus::Paused => RoutineGroup::Paused,
-            status => {
-                let recent = |r: &AutomationRunRecord| self.now() - run_time(r) < 86_400;
-                let failing = status == AutomationStatus::Active && a.consecutive_failures > 0;
-                if failing
-                    || last.is_some_and(|r| run_needs_attention(r) && recent(r))
-                {
-                    RoutineGroup::NeedsYou
-                } else if status == AutomationStatus::Done {
-                    RoutineGroup::Finished
-                } else {
-                    RoutineGroup::ComingUp
-                }
+            AutomationStatus::Active if attention || a.consecutive_failures > 0 => {
+                RoutineGroup::NeedsYou
             }
+            AutomationStatus::Active => RoutineGroup::ComingUp,
+            AutomationStatus::Done if attention => RoutineGroup::NeedsYou,
+            AutomationStatus::Done => RoutineGroup::Finished,
         }
     }
 
@@ -710,6 +700,13 @@ impl AppState {
             .filter(|b| b.host.as_deref() == host)
             .map(|b| (b.id.clone(), b.name.clone()))
             .collect()
+    }
+
+    /// The bots a new agent's report may go to, by the ids `delivery_bot_id` takes. The relay
+    /// passes that field on as it is, so a paired host's bots go by their own ids here.
+    pub fn routine_report_bots(&self) -> Vec<(String, String)> {
+        let own = |id: String| id.split_once(':').map(|(_, own)| own.to_owned()).unwrap_or(id);
+        self.routine_bots().into_iter().map(|(id, name)| (own(id), name)).collect()
     }
 
     /// Agents running on the page's host, which an automation may wake.
@@ -858,12 +855,12 @@ impl AppState {
     /// Leaves the page for the conversation a run started or woke.
     pub fn open_run_conversation(&mut self, run_id: &str) {
         let r = &self.routines;
-        let latest = r.routines.iter().flat_map(|a| [&a.record.last_run, &a.record.waiting_run]);
+        let latest = r.routines.iter().filter_map(|a| a.last_run.as_ref());
         let conversation = r
             .runs
             .values()
             .flatten()
-            .chain(latest.flatten())
+            .chain(latest)
             .find(|run| run.id == run_id)
             .and_then(|run| self.run_conversation(run));
         match conversation {
@@ -1168,11 +1165,11 @@ impl AppState {
         self.routines.pickers.close();
     }
 
-    /// Opening something else closes the form but keeps what was written in it.
+    /// Opening something else closes the form but keeps its draft.
     fn leave_routine_editor(&mut self) {
         let r = &mut self.routines;
         if std::mem::take(&mut r.editor_open) {
-            r.draft_kept = r.draft.written();
+            r.draft_kept = true;
             r.pickers.close();
         }
     }
@@ -1319,13 +1316,14 @@ impl AppState {
             }
             DraftTarget::Spawn(harness) => *harness,
         };
-        let (preset, model) = match &d.launch {
+        let (mut preset, mut model) = match &d.launch {
             DraftLaunch::Default => (None, None),
             DraftLaunch::Preset(name) => (Some(name.clone()), None),
             DraftLaunch::Model(id) => (None, Some(id.clone())),
         };
-        // Settings the form does not show stay as saved while what they belong to does:
-        // reasoning and service tier with the model, the worktree with the project.
+        // Settings the form does not show stay as saved while what they belong to does: the
+        // preset under a model, reasoning and service tier with the choice of either, the
+        // worktree with the project.
         let (mut reasoning, mut service_tier, mut worktree_id) = (None, None, None);
         if let Some(AutomationTarget::SpawnAgent {
             harness: was,
@@ -1337,7 +1335,10 @@ impl AppState {
             ..
         }) = &d.saved_target
         {
-            if *was == harness && *was_preset == preset && *was_model == model {
+            let was_launch = DraftLaunch::of(was_preset.as_ref(), was_model.as_ref());
+            if *was == harness && was_launch == d.launch {
+                preset = was_preset.clone();
+                model = was_model.clone();
                 reasoning = was_reasoning.clone();
                 service_tier = was_tier.clone();
             }
@@ -1960,9 +1961,6 @@ pub fn running(run: &AutomationRunRecord) -> bool {
 
 /// How a run went, in a word, and how it is coloured.
 pub fn run_result(run: &AutomationRunRecord) -> (&'static str, RunTone) {
-    if run.needs_you {
-        return ("Needs you", RunTone::Active);
-    }
     if running(run) {
         return ("Running", RunTone::Active);
     }
@@ -1970,7 +1968,7 @@ pub fn run_result(run: &AutomationRunRecord) -> (&'static str, RunTone) {
         return ("Failed", RunTone::Danger);
     }
     match run.report_status {
-        Some(RoutineReportStatus::Blocked) => return ("Blocked", RunTone::Danger),
+        Some(RoutineReportStatus::Blocked) => return ("Blocked", RunTone::Active),
         Some(RoutineReportStatus::Failed) => return ("Failed", RunTone::Danger),
         Some(RoutineReportStatus::NoFindings) => return ("Quiet", RunTone::Quiet),
         Some(RoutineReportStatus::Completed) => return ("Reported", RunTone::Reported),
@@ -1990,14 +1988,11 @@ pub fn run_result(run: &AutomationRunRecord) -> (&'static str, RunTone) {
 pub fn run_heading(run: &AutomationRunRecord, now: i64) -> String {
     let (result, _) = run_result(run);
     let started = run.started_at.as_deref().and_then(parse_iso);
-    if running(run) && !run.needs_you {
+    if running(run) {
         return match started {
             Some(t) => format!("Running for {}", short_span(now - t)),
             None => "Running".into(),
         };
-    }
-    if run.needs_you {
-        return format!("Waiting for you, started {}", ago(started.unwrap_or_else(|| run_time(run)), now));
     }
     let mut heading = format!("{result} {}", ago(run_time(run), now));
     if let Some(took) = run_duration(run, now).filter(|_| started.is_some()) {
@@ -2011,7 +2006,7 @@ pub fn routine_line(a: &AutomationRecord, group: RoutineGroup, now: i64) -> Stri
     let next = (a.status == AutomationStatus::Active)
         .then(|| a.next_run_at.as_deref().and_then(parse_iso))
         .flatten();
-    if let Some(run) = a.last_run.as_ref().filter(|r| running(r) && !r.needs_you) {
+    if let Some(run) = a.last_run.as_ref().filter(|r| running(r)) {
         let started = run.started_at.as_deref().and_then(parse_iso);
         return match started {
             Some(t) => format!("Running now, {}", short_span(now - t)),
@@ -2020,7 +2015,8 @@ pub fn routine_line(a: &AutomationRecord, group: RoutineGroup, now: i64) -> Stri
     }
     match group {
         RoutineGroup::NeedsYou => {
-            if a.waiting_run.is_some() || a.last_run.as_ref().is_some_and(|r| r.needs_you) {
+            let reported = a.last_run.as_ref().and_then(|r| r.report_status);
+            if reported == Some(RoutineReportStatus::Blocked) {
                 return "Waiting for you".into();
             }
             let what = match a.consecutive_failures {
@@ -2127,8 +2123,7 @@ fn short_span(secs: i64) -> String {
 
 /// `automationRunNeedsAttention` from `lib/automations.ts`.
 pub fn run_needs_attention(run: &AutomationRunRecord) -> bool {
-    run.needs_you
-        || run.outcome == Some(AutomationOutcome::Failed)
+    run.outcome == Some(AutomationOutcome::Failed)
         || run.status == RoutineRunStatus::Failed
         || matches!(
             run.report_status,
@@ -2360,22 +2355,28 @@ impl Cron {
             );
             let day_matches = if self.either_day { day || weekday } else { day && weekday };
             if day_matches && self.month.contains(&date.month()) {
+                let mut day = Vec::new();
                 for hour in &self.hour {
                     for minute in &self.minute {
-                        // A time the clocks skip does not run; a repeated one is shown once.
+                        // A time the clocks skip does not run; one they repeat runs twice.
                         let local = date.at(*hour, *minute, 0, 0);
-                        let at = zone
-                            .to_ambiguous_timestamp(local)
-                            .earlier()
-                            .ok()
-                            .filter(|t| zone.to_datetime(*t) == local);
-                        if let Some(at) = at.map(|t| t.as_second()).filter(|t| *t > now) {
-                            runs.push(at);
-                            if runs.len() == count {
-                                return runs;
-                            }
-                        }
+                        let at = zone.to_ambiguous_timestamp(local);
+                        let both = [at.clone().earlier(), at.later()];
+                        day.extend(
+                            both.into_iter()
+                                .flatten()
+                                .filter(|t| zone.to_datetime(*t) == local)
+                                .map(|t| t.as_second())
+                                .filter(|t| *t > now),
+                        );
                     }
+                }
+                day.sort_unstable();
+                day.dedup();
+                runs.extend(day);
+                if runs.len() >= count {
+                    runs.truncate(count);
+                    return runs;
                 }
             }
             let Ok(next) = date.tomorrow() else { break };
@@ -3152,6 +3153,11 @@ mod tests {
             ["2026-12-13T00:00:00Z", "2026-12-15T00:00:00Z"]
         );
         assert_eq!(next("0 0 29 2 *", "UTC", now, 1), ["2028-02-29T00:00:00Z"]);
+        // 02:30 comes twice on the night Berlin's clocks go back, as on the server.
+        assert_eq!(
+            next("30 2 * * *", "Europe/Berlin", "2026-10-24T12:00:00Z", 3),
+            ["2026-10-25T00:30:00Z", "2026-10-25T01:30:00Z", "2026-10-26T01:30:00Z"]
+        );
         // 02:30 does not exist on the night Berlin's clocks go forward.
         assert_eq!(
             next("30 2 * * *", "Europe/Berlin", "2027-03-27T12:00:00Z", 1),
@@ -3286,6 +3292,8 @@ mod tests {
         s.routines.draft.name = TextEdit::new("Ask work");
         s.routines.draft.prompt = TextEdit::new("Hello");
         assert_eq!(s.draft_changes().unwrap()["target"], json!(wake));
+        // A report bot goes by its own id: the relay leaves that field alone.
+        assert_eq!(s.routine_report_bots()[0].0, "assistant");
         s.close_routine_editor();
 
         // A form opened on work: the page moving away drops its save and its reply.
@@ -3492,14 +3500,23 @@ mod tests {
         assert_eq!(line(&s, "routine_audit"), "In 5m");
         assert_eq!(line(&s, "routine_tidy"), "Weekends at 11:00");
 
-        // Pausing a failing one settles it; a run waiting for an answer still needs the user.
+        // Pausing a failing one settles it. A blocked last run needs the user.
         let ci = s.routines.iter_mut().find(|a| a.id == "routine_ci").unwrap();
         ci.status = AutomationStatus::Paused;
         assert_eq!(s.group(s.routine("routine_ci").unwrap()), RoutineGroup::Paused);
         let deps = s.routines.iter_mut().find(|a| a.id == "routine_deps").unwrap();
-        deps.last_run.as_mut().unwrap().needs_you = true;
+        let blocked = deps.last_run.as_mut().unwrap();
+        blocked.status = RoutineRunStatus::Reported;
+        blocked.report_status = Some(RoutineReportStatus::Blocked);
+        let blocked = blocked.clone();
         assert_eq!(s.group(s.routine("routine_deps").unwrap()), RoutineGroup::NeedsYou);
         assert_eq!(line(&s, "routine_deps"), "Waiting for you");
+        // One since recovered from does not, though the server still names it.
+        let audit = s.routines.iter_mut().find(|a| a.id == "routine_audit").unwrap();
+        audit.waiting_run = Some(blocked);
+        let audit = s.routine("routine_audit").unwrap();
+        assert_eq!(s.group(audit), RoutineGroup::ComingUp);
+        assert_eq!(s.shown_run(audit), s.runs_of("routine_audit").first());
         let once = s.routines.iter_mut().find(|a| a.id == "routine_followup").unwrap();
         once.status = AutomationStatus::Done;
         once.consecutive_failures = 1;
@@ -3537,13 +3554,6 @@ mod tests {
         assert_eq!(shown(&s).as_deref(), Some(older.id.as_str()), "a picked run outlives its page");
         s.select_routine_run("routine_audit", &run.id);
         assert!(s.routines.selected_run.is_none(), "picking the newest follows it again");
-
-        // A run waiting for an answer opens first, though a newer one has come.
-        let a = s.routines.routines.iter_mut().find(|a| a.id == "routine_audit").unwrap();
-        a.waiting_run = Some(older.clone());
-        assert_eq!(shown(&s).as_deref(), Some(older.id.as_str()));
-        s.select_routine_run("routine_audit", &run.id);
-        assert_eq!(shown(&s).as_deref(), Some("run_next"), "the newest can still be picked");
     }
 
     #[test]
@@ -3693,6 +3703,14 @@ mod tests {
         s.open_edit_routine("routine_roundup");
         s.routines.draft.name = TextEdit::new("Renamed");
         assert_eq!(s.draft_changes().unwrap()["target"], json!(saved), "a rename changes nothing else");
+        // A model set over a preset keeps both, though the form names only the model.
+        let mut both = saved.clone();
+        if let AutomationTarget::SpawnAgent { model, .. } = &mut both {
+            *model = Some("claude-sonnet-4-6".into());
+        }
+        s.routines.draft.saved_target = Some(both.clone());
+        s.routines.draft.launch = DraftLaunch::Model("claude-sonnet-4-6".into());
+        assert_eq!(s.draft_changes().unwrap()["target"], json!(both));
         s.routines.draft.launch = DraftLaunch::Model("claude-opus-4-6".into());
         s.routines.draft.delivery = RoutineDelivery::None;
         let body = s.draft_changes().unwrap();
@@ -3723,11 +3741,12 @@ mod tests {
         let mut s = AppState::demo();
         s.open_tab(super::super::Tab::Routines);
         s.open_new_routine();
-        s.routines.draft.prompt = TextEdit::new("Half a thought");
+        s.set_draft_trigger(TriggerKind::Once);
         s.open_routine("routine_roundup");
         assert!(!s.routines.editor_open);
         s.open_new_routine();
-        assert_eq!(s.routines.draft.prompt.text, "Half a thought");
+        assert_eq!(s.routines.draft.trigger, TriggerKind::Once, "choices count as work too");
+        s.routines.draft.prompt = TextEdit::new("Half a thought");
         assert!(s.routines_step_back(), "Escape closes the form");
         s.open_new_routine();
         assert_eq!(s.routines.draft.prompt.text, "", "and drops what was in it");

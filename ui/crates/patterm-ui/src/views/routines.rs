@@ -316,7 +316,12 @@ fn routine_row(
     let line = routine_line(a, group, now);
     let live = a.last_run.as_ref().is_some_and(running);
     let line_color = match group {
-        RoutineGroup::NeedsYou if a.consecutive_failures > 0 => c.danger,
+        RoutineGroup::NeedsYou
+            if a.consecutive_failures > 0
+                || a.last_run.as_ref().is_some_and(|r| run_result(r).1 == RunTone::Danger) =>
+        {
+            c.danger
+        }
         RoutineGroup::NeedsYou => c.warning,
         _ if live => c.warning,
         _ => c.text_muted,
@@ -1245,10 +1250,10 @@ impl Form<'_, '_> {
             SelectOption::new("notification", "a notification"),
             SelectOption::new("assistant", "Assistant"),
         ];
-        let mut bots = self.s.routine_bots();
-        bots.retain(|(id, _)| id.rsplit(':').next() != Some("assistant"));
+        let mut bots = self.s.routine_report_bots();
+        bots.retain(|(id, _)| id != "assistant");
         if let Some(id) = d.delivery_bot.as_ref().filter(|id| bots.iter().all(|(b, _)| b != *id)) {
-            bots.push((id.clone(), self.s.routine_bot_name(id)));
+            bots.push((id.clone(), id.clone()));
         }
         options.extend(bots.into_iter().map(|(id, name)| SelectOption::new(format!("bot:{id}"), name)));
         options.push(SelectOption::new("none", "this page only"));
