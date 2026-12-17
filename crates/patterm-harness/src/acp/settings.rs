@@ -5,6 +5,7 @@
 //! name and shape stay as the TypeScript host wrote them.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -48,12 +49,88 @@ pub enum McpPolicy {
     Ask,
 }
 
-pub(crate) fn read(directory: &Path, session_id: &str) -> std::io::Result<SavedControls> {
-    match std::fs::read(path(directory, session_id)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SavedControls::default()),
+/// Reads the controls of a resumed native session. The stable file wins; only
+/// when it is missing are older Rust per-session files under
+/// `<data>/agents/<session>/settings/` considered, so a saved Ask policy is
+/// not lost at the cutover. Links and unexpected entries are ignored.
+pub(crate) fn read_resume(
+    directory: &Path,
+    session_id: &str,
+) -> std::io::Result<(SavedControls, bool)> {
+    match read_file(&path(directory, session_id)) {
+        Ok(controls) => Ok((controls, false)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match legacy_path(directory, session_id)? {
+                Some(legacy) => read_file(&legacy).map(|controls| (controls, true)),
+                None => Ok((SavedControls::default(), false)),
+            }
+        }
         Err(error) => Err(error),
     }
+}
+
+fn read_file(path: &Path) -> std::io::Result<SavedControls> {
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+}
+
+fn legacy_path(directory: &Path, session_id: &str) -> std::io::Result<Option<PathBuf>> {
+    let Some(agents) = legacy_agents_directory(directory) else {
+        return Ok(None);
+    };
+    match std::fs::symlink_metadata(&agents) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "legacy Antigravity settings path is not a directory",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut chosen: Option<(SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(&agents)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let settings = entry.path().join("settings");
+        match std::fs::symlink_metadata(&settings) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let candidate = settings.join(name(session_id));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if chosen
+                    .as_ref()
+                    .is_none_or(|(at, path)| (modified, &candidate) > (*at, path))
+                {
+                    chosen = Some((modified, candidate));
+                }
+            }
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(chosen.map(|(_, path)| path))
+}
+
+// `<data>/harness/acp/settings` is the shared location; before it, the Rust
+// server kept one copy in each Patterm session's files.
+fn legacy_agents_directory(directory: &Path) -> Option<PathBuf> {
+    if directory.file_name()? != "settings"
+        || directory.parent()?.file_name()? != "acp"
+        || directory.parent()?.parent()?.file_name()? != "harness"
+    {
+        return None;
+    }
+    let data = directory.parent()?.parent()?.parent()?;
+    Some(data.join("agents"))
 }
 
 pub(crate) fn write(

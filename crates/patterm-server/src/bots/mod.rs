@@ -798,6 +798,7 @@ impl Bots {
                 app,
                 request(Some(Resume {
                     resume_id: resume_id.clone(),
+                    resumed_conversation_id: None,
                     source_session_id: Some(previous.session_id.clone()),
                     reconnect_mcp: false,
                     restore_saved_settings: false,

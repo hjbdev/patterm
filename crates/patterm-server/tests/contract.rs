@@ -12743,12 +12743,36 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     .await
     .expect("append bot message on B");
 
+    // Import only on B. A should learn that history changed, then query B
+    // directly over the paired route, without a local history index.
+    let data = host_b._data.path();
+    let root = data.to_str().expect("UTF-8 path");
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(data.join(project)).expect("project");
+    }
+    run_sql(&host_b.app.db, &mcp_fixture(root)).await.expect("projects");
+    let home = data.join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
+        &home,
+        root,
+    );
+    let running = host_b.app.history.start(
+        &host_b.app, data, &patterm_server::history::HistoryHome::Isolated(home), false,
+    ).await.expect("peer history");
+    running.queue.run_now(patterm_server::history::Action::Import(Default::default()))
+        .await.expect("import on B");
+
+    let mut saw_history = false;
     let mut saw_presence = false;
     let mut saw_message = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while (!saw_presence || !saw_message) && tokio::time::Instant::now() < deadline {
+    while (!saw_presence || !saw_message || !saw_history) && tokio::time::Instant::now() < deadline {
         if let Some(Message::Text(text)) = client.message().await {
             let val: serde_json::Value = serde_json::from_str(&text).expect("event json");
+            if val["event"] == "data-changed" && val["payload"]["topics"] == json!(["history"]) {
+                saw_history = true;
+            }
             if val["event"] == "assistant-event" {
                 let payload = &val["payload"];
                 if payload["type"] == "presence" && payload["presence"]["botId"] == "workstation:assistant" {
@@ -12766,4 +12790,14 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     }
     assert!(saw_presence, "expected qualified BotEvent::Presence over relay");
     assert!(saw_message, "expected qualified BotEvent::Message over relay");
+    assert!(saw_history, "expected history invalidation from B");
+    let search: serde_json::Value = host_a.app
+        .get("/api/projects/workstation%3Aproject_alpha/history/search?query=invoices&resumable=true&provider=codex")
+        .header("host", format!("127.0.0.1:{port_a}"))
+        .await.assert_ok().json();
+    let row = &search["conversations"][0];
+    assert!(row["id"].as_str().is_some_and(|id| id.starts_with("workstation:")), "{search}");
+    assert_eq!(row["projectId"], "workstation:project_alpha");
+    assert_eq!(row["providerConversationId"], "019a0000-0000-7000-8000-000000000003");
+    running.stop().await;
 }

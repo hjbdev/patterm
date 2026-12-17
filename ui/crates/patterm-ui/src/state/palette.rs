@@ -23,6 +23,8 @@ use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
 
+mod paired_commands;
+
 /// Request IDs this module owns on the shared `RpcReply` channel.
 pub const PALETTE_LIST_ID: &str = "palette_commands:";
 pub const PALETTE_RUN_ID: &str = "palette_run";
@@ -213,6 +215,14 @@ pub enum PaletteAction {
     OpenConversations,
     /// Resume a saved conversation in a new agent.
     ResumeConversation(String),
+    /// Choose the host filter for saved conversations (empty is all hosts).
+    ChooseConversationHost(String),
+    /// Show the host filter choices for saved conversations.
+    OpenConversationHosts,
+    /// Retry loading one host's saved conversations.
+    RetryConversations(String),
+    /// Fetch the next page of recent conversations from each host.
+    LoadMoreConversations,
     /// Resume the open agent's conversation in a new process.
     RestartAgent,
     /// Drill into a row's further actions (`Command.actions`).
@@ -391,6 +401,8 @@ pub enum PalettePage {
     LaunchField(PaletteLaunchField),
     /// The open project's saved conversations.
     Conversations,
+    /// Host filter choices for the saved-conversation page.
+    ConversationHosts,
     /// A row's further actions, found by its command ID.
     Actions {
         command: String,
@@ -410,6 +422,7 @@ impl PalettePage {
             Self::Launch => "Launch agent",
             Self::LaunchField(field) => field.title(),
             Self::Conversations => "Resume conversation",
+            Self::ConversationHosts => "Conversation host",
             Self::Actions { title, .. } => title,
             Self::Entry(entry) => &entry.title,
         }
@@ -504,6 +517,8 @@ pub struct PaletteState {
     rename_attempt: Option<u64>,
     rename_seq: u64,
     pending_renames: Vec<PendingRename>,
+    /// In-flight typed owner commands for paired palette rows.
+    paired_commands: paired_commands::PairedCommandState,
 }
 
 impl PaletteState {
@@ -525,6 +540,7 @@ impl PaletteState {
             rename_attempt: None,
             rename_seq: 0,
             pending_renames: Vec::new(),
+            paired_commands: paired_commands::PairedCommandState::default(),
         }
     }
 
@@ -1120,6 +1136,7 @@ impl AppState {
     // ── Command palette ────────────────────────────────────────────────────
 
     pub fn open_palette(&mut self) {
+        self.resume_palette_close();
         let p = &mut self.nav.palette;
         p.open = true;
         p.query = TextEdit::new("");
@@ -1137,6 +1154,7 @@ impl AppState {
     }
 
     pub fn close_palette(&mut self) {
+        self.resume_palette_close();
         let p = &mut self.nav.palette;
         p.open = false;
         p.armed = None;
@@ -1296,6 +1314,10 @@ impl AppState {
 
     /// Back one page, with its query and highlight as they were.
     pub fn palette_pop(&mut self) {
+        let was_resume_page = matches!(
+            self.nav.palette.page(),
+            PalettePage::Conversations | PalettePage::ConversationHosts
+        );
         let p = &mut self.nav.palette;
         if p.pages.pop().is_none() {
             return;
@@ -1311,6 +1333,14 @@ impl AppState {
         p.armed = None;
         p.error = None;
         self.clamp_palette_highlight();
+        if was_resume_page
+            && !matches!(
+                self.nav.palette.page(),
+                PalettePage::Conversations | PalettePage::ConversationHosts
+            )
+        {
+            self.resume_palette_close();
+        }
     }
 
     pub fn toggle_palette(&mut self) {
@@ -1323,6 +1353,7 @@ impl AppState {
 
     /// `GET /api/commands` with the client's routed context as its query.
     fn request_palette_commands(&mut self) {
+        self.palette_paired_capture_peers();
         if self.conn != ConnState::Live {
             return;
         }
@@ -1713,6 +1744,7 @@ impl AppState {
         self.nav.palette.rename_draft = None;
         self.nav.palette.rename_attempt = None;
         self.nav.palette.loading = false;
+        self.palette_paired_on_disconnect();
     }
 
     fn palette_on_rename_page(&self) -> bool {
@@ -2449,31 +2481,8 @@ impl AppState {
             }
             PalettePage::Launch => self.palette_launch_rows(),
             PalettePage::LaunchField(field) => self.palette_launch_field_rows(*field),
-            PalettePage::Conversations => self
-                .context
-                .history
-                .iter()
-                .take(20)
-                .map(|entry| {
-                    let harness = harness_label(&entry.provider);
-                    let messages = entry.message_count;
-                    PaletteRow {
-                        hint_below: true,
-                        ..row(
-                            format!("history:resume:{}", entry.id),
-                            entry.display_title(),
-                            Some(if messages > 0 {
-                                format!("{harness} · {messages} messages")
-                            } else {
-                                harness.to_owned()
-                            }),
-                            PaletteGlyph::History,
-                            false,
-                            PaletteAction::ResumeConversation(entry.id.clone()),
-                        )
-                    }
-                })
-                .collect(),
+            PalettePage::Conversations => self.resume_palette_rows(),
+            PalettePage::ConversationHosts => self.resume_conversation_host_rows(),
             PalettePage::Actions { command, .. } => {
                 let Some(opened) = self
                     .nav
@@ -2843,6 +2852,11 @@ impl AppState {
         } else {
             self.palette_page_rows(page)
         };
+        // The saved-conversation page already merged, ordered and filtered its
+        // host results (including server-side body matches), so do not re-rank them.
+        if *page == PalettePage::Conversations {
+            return source;
+        }
         let mut scored: Vec<(u8, usize, PaletteRow)> = source
             .into_iter()
             .enumerate()
@@ -2915,6 +2929,7 @@ impl AppState {
     pub fn palette_query_changed(&mut self) {
         self.nav.palette.highlighted = 0;
         self.nav.palette.armed = None;
+        self.resume_palette_query_changed();
     }
 
     pub fn palette_move(&mut self, delta: i32) {
@@ -2925,6 +2940,12 @@ impl AppState {
         let p = &mut self.nav.palette;
         p.armed = None;
         p.highlighted = ((p.highlighted as i32 + delta).rem_euclid(len)) as usize;
+        let highlighted = p.highlighted;
+        if matches!(self.nav.palette.page(), PalettePage::Conversations)
+            && highlighted + 3 >= len as usize
+        {
+            self.resume_palette_load_more();
+        }
     }
 
     pub fn palette_hover(&mut self, index: usize) {
@@ -2948,6 +2969,7 @@ impl AppState {
     }
 
     fn palette_run(&mut self, row: PaletteRow) {
+        let row_id = row.id.clone();
         if row.confirmation.is_some() && self.nav.palette.armed.as_deref() != Some(row.id.as_str())
         {
             self.nav.palette.armed = Some(row.id.clone());
@@ -2980,6 +3002,23 @@ impl AppState {
                 self.shell.launch_worktree = id;
                 self.nav.palette.armed = None;
                 self.palette_pop();
+                return;
+            }
+            PaletteAction::ChooseConversationHost(project) => {
+                self.resume_set_host_filter(&project);
+                self.nav.palette.armed = None;
+                self.palette_pop();
+                self.nav.palette.highlighted = 0;
+                return;
+            }
+            PaletteAction::RetryConversations(project) => {
+                self.nav.palette.armed = None;
+                self.resume_retry_source(&project);
+                return;
+            }
+            PaletteAction::LoadMoreConversations => {
+                self.nav.palette.armed = None;
+                self.resume_palette_load_more();
                 return;
             }
             _ => {}
@@ -3055,6 +3094,16 @@ impl AppState {
         if let Some(id) = command_id {
             self.usage_telemetry_record_command(&id);
         }
+        if self.palette_try_paired_command(&row, entry.as_ref(), &text) {
+            return;
+        }
+        if let PaletteAction::ResumeConversation(id) = &row.action {
+            let id = id.clone();
+            if self.resume_from_palette(&row_id, &id) {
+                self.close_palette();
+            }
+            return;
+        }
         self.close_palette();
         match row.action {
             PaletteAction::Configure { selector, value } => {
@@ -3097,9 +3146,7 @@ impl AppState {
             PaletteAction::OpenUsage => self.open_tab(Tab::Usage),
             PaletteAction::OpenRoutines => self.open_routines_list(),
             PaletteAction::LaunchAgent => self.palette_launch_agent(&text),
-            PaletteAction::ResumeConversation(id) => {
-                self.palette_send_run(&format!("history:resume:{id}"), false);
-            }
+            PaletteAction::ResumeConversation(_) => {}
             PaletteAction::RestartAgent => self.restart_agent(),
             PaletteAction::SubmitEntry => self.palette_submit_entry(entry.as_ref(), &text, false),
             PaletteAction::SubmitEntryRestart => {
@@ -3118,6 +3165,10 @@ impl AppState {
             | PaletteAction::ChoosePreset(_)
             | PaletteAction::ChooseWorktree(_)
             | PaletteAction::OpenConversations
+            | PaletteAction::ChooseConversationHost(_)
+            | PaletteAction::OpenConversationHosts
+            | PaletteAction::RetryConversations(_)
+            | PaletteAction::LoadMoreConversations
             | PaletteAction::OpenActions { .. }
             | PaletteAction::OpenEntry(_) => {}
         }
@@ -3144,8 +3195,11 @@ impl AppState {
                 self.palette_push(PalettePage::LaunchField(*field))
             }
             PaletteAction::OpenConversations => {
-                self.ensure_context_loaded();
-                self.palette_push(PalettePage::Conversations)
+                self.palette_push(PalettePage::Conversations);
+                self.resume_palette_open();
+            }
+            PaletteAction::OpenConversationHosts => {
+                self.palette_push(PalettePage::ConversationHosts);
             }
             PaletteAction::OpenActions { command, title } => {
                 self.palette_push(PalettePage::Actions {
@@ -4267,7 +4321,7 @@ impl AppState {
 
     /// Record a worktree's `+additions -deletions` from a `diff:` reply.
     pub(crate) fn note_worktree_stats(&mut self, request: &str, additions: u64, deletions: u64) {
-        let wt = request.split_once(':').map(|(w, _)| w).unwrap_or(request);
+        let wt = request.rsplit_once(':').map(|(w, _)| w).unwrap_or(request);
         self.nav
             .worktree_stats
             .insert(wt.to_owned(), (additions, deletions));
@@ -5487,5 +5541,387 @@ mod sidebar_view_tests {
             goto.action,
             PaletteAction::GotoNativeAgent { ref task_id, .. } if task_id == "only_child"
         ));
+    }
+
+    #[test]
+    fn paired_palette_commands_use_owner_routes_and_refuse_stale_hosts() {
+        use patterm_protocol::workbench::{WorkbenchRead, WorkbenchSnapshot};
+
+        let projects = serde_json::json!([
+                {
+                    "project": {
+                        "id": "proj_local", "name": "Local", "path": "/srv/local",
+                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0,
+                        "host": null,
+                        "remotes": [{
+                            "host": "workstation", "hostId": "host_a",
+                            "projectId": "workstation:proj_remote", "contextRevision": 0
+                        }]
+                    },
+                    "projectSessions": [{
+                        "id": "workstation:session_1",
+                        "parentId": null,
+                        "processId": "workstation:process_7",
+                        "processStatus": "running",
+                        "sessionRole": "agent",
+                        "resumeStatus": "resumable",
+                        "activity": "idle",
+                        "backgroundTasks": 0,
+                        "startedAt": "2026-12-15T09:00:00Z",
+                        "exitedAt": null,
+                        "title": "Remote",
+                        "harness": "claude",
+                        "host": "workstation"
+                    }],
+                    "processes": [{
+                        "id": "workstation:process_9",
+                        "parentProcessId": null,
+                        "kind": "command",
+                        "name": "Build",
+                        "command": "cargo build",
+                        "cwd": null,
+                        "argv": [],
+                        "status": "running",
+                        "activity": "idle",
+                        "ptyProcessId": "workstation:pty_9",
+                        "worktreeId": null,
+                        "autoRestart": false,
+                        "exitedAt": null,
+                        "exitCode": null,
+                        "host": "workstation"
+                    }],
+                    "worktrees": [{
+                        "id": "workstation:worktree_1",
+                        "repoPath": "/srv/repo",
+                        "worktreePath": "/srv/wt",
+                        "branch": "patterm/x",
+                        "host": "workstation"
+                    }],
+                    "timers": []
+                },
+                {
+                    "project": {
+                        "id": "desk:proj_desk", "name": "Desk", "path": "/srv/desk",
+                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0,
+                        "host": "desk", "hostId": "host_desk"
+                    },
+                    "projectSessions": [], "processes": [], "worktrees": [], "timers": []
+                }
+        ]);
+        let snapshot = WorkbenchSnapshot {
+            projects: serde_json::from_value(projects).unwrap(),
+            harnesses: Vec::new(),
+            sidebar_state: Default::default(),
+            terminal_available: false,
+        };
+        let mut app = AppState::live();
+        let mut held = None;
+        assert_eq!(
+            crate::state::workbench::apply_read(
+                &mut held,
+                WorkbenchRead::Snapshot {
+                    epoch: "e1".into(),
+                    version: 1,
+                    snapshot,
+                }
+            ),
+            (true, false)
+        );
+        app.held_workbench = held;
+        app.sync_from_held_workbench();
+        app.conn = ConnState::Live;
+        app.palette_paired_capture_peers();
+        assert_eq!(
+            app.peers.get("workstation").map(String::as_str),
+            Some("host_a")
+        );
+        assert_eq!(app.peers.get("desk").map(String::as_str), Some("host_desk"));
+
+        app.nav.palette.server_commands = [
+            "process:stop:workstation:process_9",
+            "process:close:workstation:process_9",
+            "process:restart:workstation:process_9",
+            "process:stop:process_1",
+            "worktree:shell:workstation:worktree_1",
+            "worktree:abandon:workstation:worktree_1",
+            "spawn:terminal",
+        ]
+        .into_iter()
+        .map(|id| ServerCommand {
+            id: id.into(),
+            label: id.into(),
+            ..Default::default()
+        })
+        .collect();
+        let rows: std::collections::HashMap<_, _> = app
+            .palette_rows()
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let confirmed = PaletteRow {
+            confirmation: Some("Close?".into()),
+            ..rows["process:close:workstation:process_9"].clone()
+        };
+        let submit = PaletteRow {
+            action: PaletteAction::SubmitEntry,
+            ..rows["spawn:terminal"].clone()
+        };
+        let restart_entry = PaletteRow {
+            action: PaletteAction::SubmitEntryRestart,
+            ..submit.clone()
+        };
+
+        // Process actions use the owner's process routes, with the qualified id encoded as
+        // one path segment and close still requiring its confirmation.
+        let stop = app
+            .paired_action(&rows["process:stop:workstation:process_9"], None, "")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop.host, "workstation");
+        assert_eq!(stop.host_id, "host_a");
+        match stop.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/processes/workstation%3Aprocess_9/stop");
+                assert!(body.is_none());
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        assert!(matches!(
+            super::paired_commands::paired_candidate(
+                &app,
+                &rows["process:close:workstation:process_9"],
+                None,
+                ""
+            ),
+            Err(message) if message == "Confirm closing it first."
+        ));
+        let close = app.paired_action(&confirmed, None, "").unwrap().unwrap();
+        match close.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/processes/workstation%3Aprocess_9/close");
+                assert!(body.is_none());
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let restart = app
+            .paired_action(&rows["process:restart:workstation:process_9"], None, "")
+            .unwrap()
+            .unwrap();
+        match restart.command {
+            NetCommand::HttpPost { path, .. } => {
+                assert_eq!(path, "/api/processes/workstation%3Aprocess_9/restart")
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        // Worktree rows route shell launches through POST /api/processes with the
+        // displayed project (the relay maps a linked local project to the owner) and
+        // unlink through DELETE /api/worktrees/{id}.
+        let shell = app
+            .paired_action(&rows["worktree:shell:workstation:worktree_1"], None, "")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &shell.outcome,
+            super::paired_commands::PairedOutcome::Spawned { project_id }
+                if project_id.as_str() == "proj_local"
+        ));
+        match shell.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/processes");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({
+                        "project_id": "proj_local",
+                        "worktree_id": "workstation:worktree_1"
+                    }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let abandon = app
+            .paired_action(&rows["worktree:abandon:workstation:worktree_1"], None, "")
+            .unwrap()
+            .unwrap();
+        match abandon.command {
+            NetCommand::HttpDelete { path, .. } => {
+                assert_eq!(path, "/api/worktrees/workstation%3Aworktree_1")
+            }
+            other => panic!("expected DELETE, got {other:?}"),
+        }
+
+        // Create rows for a standalone paired project use that project's owner routes.
+        app.selected_project_id = Some("desk:proj_desk".into());
+        let terminal = app
+            .paired_action(&rows["spawn:terminal"], None, "")
+            .unwrap()
+            .unwrap();
+        match terminal.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/processes");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({ "project_id": "desk:proj_desk" }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let process_entry = PaletteEntry {
+            command: "spawn:process".into(),
+            title: "New process".into(),
+            placeholder: String::new(),
+            kind: PaletteEntryKind::Process,
+            value: String::new(),
+        };
+        let process = app
+            .paired_action(&restart_entry, Some(&process_entry), "pnpm dev")
+            .unwrap()
+            .unwrap();
+        match process.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/processes");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({
+                        "project_id": "desk:proj_desk",
+                        "command": "pnpm dev",
+                        "auto_restart": true
+                    }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let create_entry = PaletteEntry {
+            command: "worktree:create".into(),
+            title: "Create worktree".into(),
+            placeholder: String::new(),
+            kind: PaletteEntryKind::Text,
+            value: String::new(),
+        };
+        let created = app
+            .paired_action(&submit, Some(&create_entry), "feature")
+            .unwrap()
+            .unwrap();
+        match created.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/projects/desk%3Aproj_desk/worktrees");
+                assert_eq!(body, Some(serde_json::json!({ "name": "feature" })));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let link_entry = PaletteEntry {
+            command: "worktree:link".into(),
+            title: "Link worktree".into(),
+            placeholder: String::new(),
+            kind: PaletteEntryKind::Text,
+            value: String::new(),
+        };
+        let linked = app
+            .paired_action(&submit, Some(&link_entry), "/srv/wt")
+            .unwrap()
+            .unwrap();
+        match linked.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/projects/desk%3Aproj_desk/worktrees/link");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({ "worktree_path": "/srv/wt" }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        // Timers for a paired agent's qualified owner route to its host; local owners
+        // keep the existing path and are not intercepted.
+        let timer_entry = PaletteEntry {
+            command: "timer:set:workstation:process_7".into(),
+            title: "Set timer".into(),
+            placeholder: String::new(),
+            kind: PaletteEntryKind::Timer,
+            value: String::new(),
+        };
+        let timer = app
+            .paired_action(&submit, Some(&timer_entry), "5m check build")
+            .unwrap()
+            .unwrap();
+        match timer.command {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/timers");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({
+                        "seconds": 300.0,
+                        "owner_process_id": "workstation:process_7",
+                        "label": "check build",
+                        "body": "check build"
+                    }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        let local_timer = PaletteEntry {
+            command: "timer:set:process_1".into(),
+            ..timer_entry.clone()
+        };
+        assert!(matches!(
+            super::paired_commands::paired_candidate(&app, &submit, Some(&local_timer), "5m"),
+            Ok(None)
+        ));
+        assert!(matches!(
+            super::paired_commands::paired_candidate(
+                &app,
+                &rows["process:stop:process_1"],
+                None,
+                ""
+            ),
+            Ok(None)
+        ));
+
+        // A re-paired host reusing the name refuses the old row before sending.
+        app.peers
+            .insert("workstation".into(), "host_replacement".into());
+        let stale = super::paired_commands::paired_candidate(
+            &app,
+            &rows["process:stop:workstation:process_9"],
+            None,
+            "",
+        )
+        .unwrap()
+        .unwrap();
+        let error = app.prepare_paired_command(stale).err().unwrap();
+        assert_eq!(
+            error,
+            "The paired host workstation changed while the palette was open. Reopen the palette to try again."
+        );
+
+        // A delayed reply from the old identity never navigates after replacement.
+        app.peers.insert("workstation".into(), "host_a".into());
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.tab = Tab::Conversation;
+        let original_pty = app.selected_pty_id.clone();
+        assert!(app.palette_try_paired_command(
+            &rows["worktree:shell:workstation:worktree_1"],
+            None,
+            ""
+        ));
+        app.peers
+            .insert("workstation".into(), "host_replacement".into());
+        assert!(app.paired_command_reply(
+            "paired_command:1",
+            true,
+            Some(serde_json::json!({ "pty_process_id": "workstation:pty_new" })),
+            None
+        ));
+        assert!(matches!(
+            &app.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("host changed")
+        ));
+        assert_eq!(app.tab, Tab::Conversation);
+        assert_eq!(app.selected_pty_id, original_pty);
     }
 }

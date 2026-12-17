@@ -99,6 +99,9 @@ impl AppState {
         }
         self.invalidate_attachment_picker();
         self.figures.reset();
+        // A pending /resume launch belongs to this client, not the thread we leave.
+        let resume_launch = self.conversation.resume_launch.take();
+        let resume_next_token = self.conversation.resume_next_token;
         // Leaving a thread keeps what streamed since the last checkpoint.
         #[cfg(target_os = "android")]
         self.checkpoint();
@@ -150,6 +153,8 @@ impl AppState {
         self.composer = draft.editor;
         self.messages = draft.outgoing;
         self.conversation = draft.ui;
+        self.conversation.resume_launch = resume_launch;
+        self.conversation.resume_next_token = resume_next_token;
         // Vue's `answered` is component state: a different thread starts unanswered.
         self.conversation.answered_interaction = false;
         self.conversation.observing = self.conn != ConnState::Demo;
@@ -389,6 +394,12 @@ pub struct ConversationUiState {
     pub starting_new: bool,
     /// `/resume`'s picker (`ResumeConversationDialog.vue`), open for this agent only.
     pub resume: Option<ResumePicker>,
+    /// A `/resume` activation the server accepted, kept outside the picker so closing
+    /// the dialog never drops its outcome.
+    resume_launch: Option<ResumeLaunch>,
+    /// Monotonic token across picker lifetimes, so a late reply cannot collide with a
+    /// reopened dialog.
+    resume_next_token: u64,
     /// The recovery block's Details disclosure.
     pub recovery_details_open: bool,
     /// A prompt whose delivery the host could not confirm (Vue `submission.state === 'uncertain'`).
@@ -495,6 +506,50 @@ pub struct ResumePicker {
     pub highlighted: usize,
     /// Only the newest read may land (Vue `loadToken`).
     pub seq: u64,
+    /// The paired host named by the qualified project/process, and its permanent id
+    /// when the picker opened. Reads and activation belong to that identity.
+    pub(super) host: Option<String>,
+    pub(super) peer_id: Option<String>,
+    /// Query change waiting for the 150ms debounce, and when the first poll lands.
+    search_pending: bool,
+    search_due_at: Option<f64>,
+    /// The activation request sent by this picker, if its reply may still update it.
+    activation: Option<u64>,
+}
+
+/// An accepted `/resume` activation in flight, independent of the picker dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResumeLaunch {
+    anchor: super::resume::FocusAnchor,
+    token: u64,
+    host: Option<String>,
+    peer_id: Option<String>,
+}
+
+/// A search preview segment. Markers 0x02/0x03 fence matched spans, alternating.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchSegment {
+    pub text: String,
+    pub matched: bool,
+}
+
+pub fn match_segments(preview: &str) -> Vec<MatchSegment> {
+    preview
+        .split(|ch| ch == '\u{2}' || ch == '\u{3}')
+        .enumerate()
+        .filter(|(_, part)| !part.is_empty())
+        .map(|(index, part)| MatchSegment {
+            text: part.to_owned(),
+            matched: index % 2 == 1,
+        })
+        .collect()
+}
+
+impl ConversationUiState {
+    fn next_resume_token(&mut self) -> u64 {
+        self.resume_next_token = self.resume_next_token.wrapping_add(1).max(1);
+        self.resume_next_token
+    }
 }
 
 /// A resumable conversation, as `GET /api/projects/{id}/history` and `/history/search`
@@ -595,6 +650,11 @@ impl ResumePicker {
 
 const RESUME_PAGE: usize = 50;
 const RESUME_SEARCH_LIMIT: usize = 30;
+const RESUME_SEARCH_DEBOUNCE_S: f64 = 0.15;
+const RESUME_OFFLINE_ERROR: &str = "No connection to the server.";
+const RESUME_UNLINKED_ERROR: &str = "This project is not linked to the agent\u{2019}s host.";
+const RESUME_HOST_CHANGED: &str =
+    "This host changed while Resume was open. Reopen /resume to try again.";
 
 /// Kind of entity offered in the inline `@` mention popup, in the menu's group order
 /// (`IntegratedComposer.vue:24-107`): Agents, Bots, Processes, New agents.
@@ -3638,6 +3698,15 @@ impl AppState {
         }
     }
 
+    /// Whether a qualified host still names the permanent peer id captured when the
+    /// request was made. A local host has no peer id.
+    fn resume_peer_matches(&self, host: Option<&str>, peer_id: Option<&str>) -> bool {
+        match host {
+            Some(host) => self.peers.get(host).map(String::as_str) == peer_id,
+            None => peer_id.is_none(),
+        }
+    }
+
     /// `/resume [query]`: the picker of this harness's resumable conversations in this
     /// project, on the agent's host.
     fn open_resume(&mut self, query: &str) {
@@ -3654,6 +3723,14 @@ impl AppState {
             .as_deref()
             .filter(|project| host(project) == host(&process_id))
             .map(|_| process_id.clone());
+        let host = history_project
+            .as_deref()
+            .and_then(host)
+            .or_else(|| host(&process_id));
+        let peer_id = host
+            .as_deref()
+            .and_then(|name| self.peers.get(name).cloned());
+        let seq = self.conversation.next_resume_token();
         let mut query = TextEdit::new(query);
         query.set_selection(query.text.len(), query.text.len());
         self.conversation.resume = Some(ResumePicker {
@@ -3663,9 +3740,19 @@ impl AppState {
             replace_process_id,
             provider,
             current_ended: self.conversation_ended(),
+            seq,
+            host,
+            peer_id,
             ..ResumePicker::default()
         });
-        self.resume_reload();
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let picker = self.conversation.resume.as_ref().expect("resume picker");
+        if !live || picker.history_project.is_none() || !picker.searching() {
+            self.resume_reload();
+        } else if let Some(picker) = &mut self.conversation.resume {
+            picker.search_pending = true;
+            picker.search_due_at = None;
+        }
     }
 
     /// `historyProjectId`: a qualified project reads its own host; a remote tab reads the
@@ -3694,47 +3781,121 @@ impl AppState {
         self.conversation.resume = None;
     }
 
-    /// The query changed: read again from the top. Replies to older reads are dropped.
+    /// The query changed: drop older reads, reset the highlight, and debounce a search.
     pub fn resume_query_changed(&mut self) {
-        if let Some(picker) = &mut self.conversation.resume {
+        if self.conversation.resume.is_none() {
+            return;
+        }
+        let token = self.conversation.next_resume_token();
+        {
+            let picker = self.conversation.resume.as_mut().expect("checked above");
             picker.highlighted = 0;
+            picker.seq = token;
+            picker.search_pending = false;
+            picker.search_due_at = None;
+        }
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let reload = {
+            let picker = self.conversation.resume.as_ref().expect("checked above");
+            !live || picker.history_project.is_none() || !picker.searching()
+        };
+        if reload {
+            self.resume_reload();
+        } else if let Some(picker) = &mut self.conversation.resume {
+            picker.search_pending = true;
+            picker.search_due_at = None;
+        }
+    }
+
+    /// Debounce ticks for the picker's search field. Returns whether anything changed.
+    pub(crate) fn resume_picker_poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(picker) = self.conversation.resume.as_ref() else {
+            return false;
+        };
+        let pending = picker.search_pending;
+        let empty = picker.query.text.trim().is_empty();
+        let due = picker.search_due_at;
+        if !pending {
+            return false;
+        }
+        if empty {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.search_pending = false;
+                picker.search_due_at = None;
+            }
+            return false;
+        }
+        let at = match due {
+            Some(at) => at,
+            None => {
+                let at = now + RESUME_SEARCH_DEBOUNCE_S;
+                if let Some(picker) = &mut self.conversation.resume {
+                    picker.search_due_at = Some(at);
+                }
+                tx.wake_after(std::time::Duration::from_secs_f64(RESUME_SEARCH_DEBOUNCE_S));
+                return false;
+            }
+        };
+        if now < at {
+            tx.wake_after(std::time::Duration::from_secs_f64((at - now).max(0.01)));
+            return false;
         }
         self.resume_reload();
+        true
     }
 
     /// `reload`: recent conversations, or the server's search across the whole history.
     fn resume_reload(&mut self) {
-        let live = self.conn == ConnState::Live;
+        let Some(snapshot) = self.conversation.resume.as_ref() else {
+            return;
+        };
+        let host = snapshot.host.clone();
+        let peer_id = snapshot.peer_id.clone();
+        let project = snapshot.history_project.clone();
+        let provider = snapshot.provider.clone();
+        let text = snapshot.query.text.trim().to_owned();
+        let live = self.conn == ConnState::Live && self.net.is_some();
         let net = self.net.clone();
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let seq = self.conversation.next_resume_token();
         let Some(picker) = &mut self.conversation.resume else { return };
-        picker.seq += 1;
+        picker.seq = seq;
+        picker.search_pending = false;
+        picker.search_due_at = None;
         picker.error = None;
-        let Some(project) = picker.history_project.clone() else {
+        if project.is_none() {
             picker.loading = false;
             picker.results.clear();
             picker.has_more = false;
-            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+            picker.error = Some(RESUME_UNLINKED_ERROR.into());
             return;
-        };
+        }
+        if !peer_ok {
+            picker.loading = false;
+            picker.results.clear();
+            picker.has_more = false;
+            picker.error = Some(RESUME_HOST_CHANGED.into());
+            return;
+        }
         let (Some(net), true) = (net, live) else {
-            // Offline there is no history to read.
             picker.loading = false;
             picker.results.clear();
             picker.has_more = false;
+            picker.error = Some(RESUME_OFFLINE_ERROR.into());
             return;
         };
+        let project = project.expect("checked above");
         picker.loading = true;
         let base = format!("/api/projects/{}/history", url_encode_component(&project));
-        let provider = url_encode_component(&picker.provider);
-        let text = picker.query.text.trim().to_owned();
+        let provider = url_encode_component(&provider);
         let (id, path) = if text.is_empty() {
             (
-                format!("resume_pick:{}:0", picker.seq),
+                format!("resume_pick:{seq}:0"),
                 format!("{base}?provider={provider}&resumable=true&limit={RESUME_PAGE}&offset=0"),
             )
         } else {
             (
-                format!("resume_pick:{}:search", picker.seq),
+                format!("resume_pick:{seq}:search"),
                 format!(
                     "{base}/search?query={}&provider={provider}&resumable=true&limit={RESUME_SEARCH_LIMIT}",
                     url_encode_component(&text)
@@ -3746,24 +3907,48 @@ impl AppState {
 
     /// `loadMore`: the next page of recent conversations. Search returns one page.
     pub fn resume_load_more(&mut self) {
-        let net = self.net.clone();
-        let live = self.conn == ConnState::Live;
-        let Some(picker) = &mut self.conversation.resume else { return };
-        if picker.searching() || !picker.has_more || picker.loading || !live {
-            return;
-        }
-        let (Some(net), Some(project)) = (net, picker.history_project.clone()) else {
+        let Some(snapshot) = self.conversation.resume.as_ref() else {
             return;
         };
-        picker.seq += 1;
+        if snapshot.searching() || !snapshot.has_more || snapshot.loading {
+            return;
+        }
+        let host = snapshot.host.clone();
+        let peer_id = snapshot.peer_id.clone();
+        let project = snapshot.history_project.clone();
+        let provider = snapshot.provider.clone();
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let net = self.net.clone();
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let seq = self.conversation.next_resume_token();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
+        let Some(project) = project else {
+            picker.loading = false;
+            picker.error = Some(RESUME_UNLINKED_ERROR.into());
+            return;
+        };
+        if !peer_ok {
+            picker.loading = false;
+            picker.error = Some(RESUME_HOST_CHANGED.into());
+            return;
+        }
+        let (Some(net), true) = (net, live) else {
+            picker.loading = false;
+            picker.error = Some(RESUME_OFFLINE_ERROR.into());
+            return;
+        };
+        picker.seq = seq;
         picker.loading = true;
+        picker.error = None;
         let offset = picker.results.len();
         net.send(NetCommand::HttpGet {
-            id: format!("resume_pick:{}:{offset}", picker.seq),
+            id: format!("resume_pick:{seq}:{offset}"),
             path: format!(
                 "/api/projects/{}/history?provider={}&resumable=true&limit={RESUME_PAGE}&offset={offset}",
                 url_encode_component(&project),
-                url_encode_component(&picker.provider)
+                url_encode_component(&provider)
             ),
         });
     }
@@ -3786,25 +3971,63 @@ impl AppState {
     /// so, like Vue against them, a stopped agent's own conversation resumes from history.
     pub fn resume_pick(&mut self, conversation_id: &str) {
         let net = self.net.clone();
-        let live = self.conn == ConnState::Live;
+        let live = self.conn == ConnState::Live && net.is_some();
         let controlling = self.conversation_controlling();
-        let Some(picker) = &mut self.conversation.resume else { return };
-        if picker.busy || !controlling {
-            return;
-        }
-        let Some(project) = picker.history_project.clone() else {
-            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+        let Some(picker) = self.conversation.resume.as_ref() else {
             return;
         };
-        let (Some(net), true) = (net, live) else { return };
+        if picker.busy {
+            return;
+        }
+        let host = picker.host.clone();
+        let peer_id = picker.peer_id.clone();
+        let project = picker.history_project.clone();
+        let replace = picker.replace_process_id.clone();
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let Some(project) = project else {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_UNLINKED_ERROR.into());
+            }
+            return;
+        };
+        if !live {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_OFFLINE_ERROR.into());
+            }
+            return;
+        }
+        if !controlling {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some("Take control of this agent to resume a conversation.".into());
+            }
+            return;
+        }
+        if !peer_ok {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_HOST_CHANGED.into());
+            }
+            return;
+        }
+        let Some(net) = net else { return };
+        let token = self.conversation.next_resume_token();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
         picker.busy = true;
+        picker.activation = Some(token);
         picker.error = None;
         let mut body = serde_json::json!({ "conversation_id": conversation_id, "project_id": project });
-        if let Some(replace) = &picker.replace_process_id {
-            body["replace_process_id"] = Value::String(replace.clone());
+        if let Some(replace) = replace {
+            body["replace_process_id"] = Value::String(replace);
         }
+        self.conversation.resume_launch = Some(ResumeLaunch {
+            anchor: self.resume_anchor(),
+            token,
+            host,
+            peer_id,
+        });
         net.send(NetCommand::HttpPost {
-            id: format!("resume_go:{}", picker.process_id),
+            id: format!("resume_go:{token}"),
             path: "/api/history/resume".into(),
             body: Some(body),
         });
@@ -3820,36 +4043,86 @@ impl AppState {
         }
     }
 
+    fn fail_resume_activation(&mut self, token: u64, error: String) {
+        self.conversation.resume_launch = None;
+        if let Some(picker) = self
+            .conversation
+            .resume
+            .as_mut()
+            .filter(|picker| picker.activation == Some(token))
+        {
+            picker.busy = false;
+            picker.activation = None;
+            picker.error = Some(error);
+        } else {
+            self.shell.feedback = Some((super::shell::Feedback::ActionFailed(error), None));
+        }
+    }
+
     fn on_resume_reply(&mut self, id: &str, ok: bool, result: Option<Value>, error: String) {
-        if let Some(origin) = id.strip_prefix("resume_go:") {
-            let Some(picker) = self
+        if let Some(token) = id.strip_prefix("resume_go:") {
+            let Some(token) = token.parse::<u64>().ok() else {
+                return;
+            };
+            let Some(launch) = self
                 .conversation
-                .resume
-                .as_mut()
-                .filter(|picker| picker.process_id == origin)
+                .resume_launch
+                .as_ref()
+                .filter(|launch| launch.token == token)
+                .cloned()
             else {
                 return;
             };
-            picker.busy = false;
             if !ok {
-                picker.error = Some(error);
+                self.fail_resume_activation(token, error);
                 return;
             }
-            self.conversation.resume = None;
-            if let Some(session) = result
+            if !self.resume_peer_matches(launch.host.as_deref(), launch.peer_id.as_deref()) {
+                self.fail_resume_activation(token, RESUME_HOST_CHANGED.into());
+                return;
+            }
+            let session = result
                 .as_ref()
                 .and_then(|value| value.get("session_id"))
                 .and_then(Value::as_str)
+                .filter(|session| !session.is_empty())
+                .map(str::to_owned);
+            let Some(session) = session else {
+                self.fail_resume_activation(
+                    token,
+                    "The server did not return the resumed conversation.".into(),
+                );
+                return;
+            };
+            // The accepted launch matters even if the dialog was closed meanwhile.
+            self.conversation.resume_launch = None;
+            if self
+                .conversation
+                .resume
+                .as_ref()
+                .is_some_and(|picker| picker.activation != Some(token))
             {
-                self.open_launched(session.to_owned());
+                // A new picker supersedes navigation, even before its first selection.
+                self.request_workbench_sync(false);
+                return;
             }
+            self.conversation.resume = None;
+            self.resume_session_ready(session, launch.anchor);
             return;
         }
         let Some(rest) = id.strip_prefix("resume_pick:") else { return };
         let Some((seq, offset)) = rest.split_once(':') else { return };
-        let Some(picker) = &mut self.conversation.resume else { return };
+        let Some(seq) = seq.parse::<u64>().ok() else { return };
+        let Some(picker) = self.conversation.resume.as_ref() else { return };
         // A newer read, or a closed picker, supersedes this one.
-        if seq.parse::<u64>().ok() != Some(picker.seq) {
+        if picker.seq != seq {
+            return;
+        }
+        let peer_ok = self.resume_peer_matches(picker.host.as_deref(), picker.peer_id.as_deref());
+        let Some(picker) = &mut self.conversation.resume else { return };
+        if !peer_ok {
+            picker.loading = false;
+            picker.error = Some(RESUME_HOST_CHANGED.into());
             return;
         }
         picker.loading = false;
@@ -3863,10 +4136,16 @@ impl AppState {
             }
             return;
         }
-        let page = result
-            .and_then(|value| serde_json::from_value::<ResumeList>(value).ok())
-            .unwrap_or_default()
-            .conversations;
+        let Some(value) = result else {
+            picker.error = Some("Could not read the conversation list.".into());
+            return;
+        };
+        let Ok(list) = serde_json::from_value::<ResumeList>(value) else {
+            picker.error = Some("Could not read the conversation list.".into());
+            return;
+        };
+        picker.error = None;
+        let page = list.conversations;
         match offset {
             "search" => {
                 picker.results = page;
@@ -3918,7 +4197,15 @@ impl AppState {
     ) {
         // No reason at all says nothing about whether the agent took it.
         let unexplained = error.is_none();
-        let error = error.unwrap_or_else(|| "The agent did not answer".into());
+        let error = error.unwrap_or_else(|| {
+            if id.starts_with("resume_pick:") {
+                "Could not load conversations.".into()
+            } else if id.starts_with("resume_go:") {
+                "Could not resume the conversation.".into()
+            } else {
+                "The agent did not answer".into()
+            }
+        });
         if id.starts_with("resume_pick:") || id.starts_with("resume_go:") {
             self.on_resume_reply(id, ok, result, error);
             return;
@@ -5493,6 +5780,26 @@ mod upload_tests {
         assert_eq!(picker.provider, session.harness);
         assert_eq!(picker.history_project.as_deref(), Some(session.project_id.as_str()));
         assert_eq!(picker.replace_process_id.as_deref(), Some(session.process_id.as_str()));
+        assert_eq!(picker.error.as_deref(), Some(RESUME_OFFLINE_ERROR));
+        let segments = match_segments("before \u{2}match\u{3} after");
+        assert_eq!(
+            segments,
+            vec![
+                MatchSegment {
+                    text: "before ".into(),
+                    matched: false
+                },
+                MatchSegment {
+                    text: "match".into(),
+                    matched: true
+                },
+                MatchSegment {
+                    text: " after".into(),
+                    matched: false
+                },
+            ],
+            "search markers split matched spans instead of showing raw control characters"
+        );
         let own = session.process_id.clone();
         let seq = picker.seq;
         let page = |ids: &[(&str, Option<&str>)]| {
@@ -5524,7 +5831,241 @@ mod upload_tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, ["other"], "a live agent's own conversation is already open");
+
+        let previous = app.conversation.resume.as_ref().unwrap().seq;
         app.close_resume();
+        app.run_patterm_command("resume", " parity ");
+        let fresh = app.conversation.resume.as_ref().expect("reopened picker");
+        assert_ne!(fresh.seq, previous, "reopening never reuses a read token");
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{previous}:search"),
+            true,
+            Some(page(&[("late", None)])),
+            None,
+        );
+        assert!(
+            app.conversation.resume.as_ref().unwrap().results.is_empty(),
+            "a closed picker's read cannot land after reopening"
+        );
+        app.close_resume();
+
+        // A read or activation belongs to the paired host identity captured when it began.
+        app.run_patterm_command("resume", "");
+        let picker = app.conversation.resume.as_mut().unwrap();
+        picker.host = Some("work".into());
+        picker.peer_id = Some("peer_a".into());
+        picker.seq += 1;
+        let guarded_seq = picker.seq;
+        app.peers.insert("work".into(), "peer_a".into());
+        app.peers.insert("work".into(), "peer_b".into());
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{guarded_seq}:search"),
+            true,
+            Some(page(&[("wrong_host", None)])),
+            None,
+        );
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert!(
+            picker.results.is_empty(),
+            "a replaced paired host's read is dropped"
+        );
+        assert_eq!(picker.error.as_deref(), Some(RESUME_HOST_CHANGED));
+        app.close_resume();
+        app.peers.clear();
+
+        // Offline resume reports why instead of sending an activation.
+        app.run_patterm_command("resume", "");
+        app.resume_pick("conv_offline");
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert_eq!(picker.error.as_deref(), Some(RESUME_OFFLINE_ERROR));
+        assert!(!picker.busy && app.conversation.resume_launch.is_none());
+        app.close_resume();
+
+        // Typed searches wait for the debounce, and stale reads or activations never land.
+        let mut live = AppState::demo();
+        live.conn = ConnState::Live;
+        live.net = Some(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut tx = rune::Tx::default();
+        live.run_patterm_command("resume", "deploy");
+        let picker = live.conversation.resume.as_ref().expect("live picker");
+        assert!(picker.search_pending && !picker.loading);
+        let first_seq = picker.seq;
+        assert!(
+            !live.resume_picker_poll(0.0, &mut tx),
+            "debounce starts on the first poll"
+        );
+        assert_eq!(live.conversation.resume.as_ref().unwrap().seq, first_seq);
+        assert!(!live.resume_picker_poll(0.14, &mut tx));
+        assert!(
+            live.resume_picker_poll(0.15, &mut tx),
+            "the due search sends"
+        );
+        let picker = live.conversation.resume.as_ref().unwrap();
+        assert!(picker.loading && !picker.search_pending);
+        assert_ne!(picker.seq, first_seq);
+        live.on_agent_workflow_reply(
+            &format!("resume_pick:{first_seq}:search"),
+            true,
+            Some(page(&[("stale_debounce", None)])),
+            None,
+        );
+        assert!(
+            live.conversation
+                .resume
+                .as_ref()
+                .unwrap()
+                .results
+                .is_empty()
+        );
+        let seq = live.conversation.resume.as_ref().unwrap().seq;
+        live.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:search"),
+            true,
+            Some(page(&[("fresh", None)])),
+            None,
+        );
+        assert_eq!(
+            live.conversation
+                .resume
+                .as_ref()
+                .unwrap()
+                .results
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fresh"]
+        );
+
+        live.resume_pick("conv_fresh");
+        let first_token = live
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .activation
+            .expect("activation");
+        assert!(live.conversation.resume.as_ref().unwrap().busy);
+        live.close_resume();
+        assert!(
+            live.conversation.resume.is_none() && live.conversation.resume_launch.is_some(),
+            "a pending launch outlives the dialog"
+        );
+        live.run_patterm_command("resume", "");
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{first_token}"),
+            true,
+            Some(serde_json::json!({ "session_id": "previous_launch" })),
+            None,
+        );
+        assert!(
+            live.conversation.resume.is_some(),
+            "a fresh picker survives an earlier reply"
+        );
+        live.resume_pick("conv_next");
+        let next_token = live
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .activation
+            .expect("second activation");
+        assert_ne!(next_token, first_token);
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{first_token}"),
+            true,
+            Some(serde_json::json!({ "session_id": "stale_sess" })),
+            None,
+        );
+        let picker = live
+            .conversation
+            .resume
+            .as_ref()
+            .expect("newer dialog stays open");
+        assert_eq!(
+            picker.activation,
+            Some(next_token),
+            "a stale activation reply is ignored"
+        );
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{next_token}"),
+            false,
+            None,
+            Some("refused".into()),
+        );
+        let picker = live.conversation.resume.as_ref().unwrap();
+        assert!(!picker.busy && picker.activation.is_none());
+        assert_eq!(picker.error.as_deref(), Some("refused"));
+        assert!(live.conversation.resume_launch.is_none());
+
+        live.close_resume();
+        live.run_patterm_command("resume", "");
+        {
+            let picker = live.conversation.resume.as_mut().unwrap();
+            picker.host = Some("work".into());
+            picker.peer_id = Some("peer_a".into());
+        }
+        live.peers.insert("work".into(), "peer_a".into());
+        live.resume_pick("conv_peer");
+        let peer_token = live
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .activation
+            .expect("peer activation");
+        live.close_resume();
+        live.peers.insert("work".into(), "peer_b".into());
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{peer_token}"),
+            true,
+            Some(serde_json::json!({ "session_id": "peer_a:sess" })),
+            None,
+        );
+        assert!(
+            live.conversation.resume_launch.is_none(),
+            "a replaced paired host's activation is dropped before navigation"
+        );
+
+        // An accepted launch still navigates after the dialog closed.
+        live.close_resume();
+        live.run_patterm_command("resume", "");
+        live.resume_pick("conv_closed");
+        let closed_token = live
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .activation
+            .expect("closed activation");
+        live.close_resume();
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{closed_token}"),
+            true,
+            Some(serde_json::json!({ "session_id": "sess_resumed" })),
+            None,
+        );
+        assert!(live.conversation.resume_launch.is_none());
+        assert!(live.conversation.resume.is_none());
+
+        live.run_patterm_command("resume", "");
+        live.resume_pick("conv_background");
+        let token = live.conversation.resume_launch.as_ref().unwrap().token;
+        let original = live.active_session().unwrap().clone();
+        let mut other = original.clone();
+        other.id = "other_session".into();
+        other.process_id = "other_process".into();
+        live.sessions.push(other);
+        live.select_session("other_session");
+        live.on_agent_workflow_reply(
+            &format!("resume_go:{token}"),
+            true,
+            Some(serde_json::json!({ "session_id": original.id })),
+            None,
+        );
+        assert_eq!(live.selected_session_id.as_deref(), Some("other_session"));
 
         // A stopped agent offers only /restart and /resume, and sends nothing else.
         let session = app.selected_session_id.clone().unwrap();

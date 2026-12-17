@@ -221,6 +221,7 @@ async fn restart(
                     initial_attachments: Vec::new(),
                     resume: Some(Resume {
                         resume_id: source.resume_id.clone().unwrap_or_default(),
+                        resumed_conversation_id: None,
                         source_session_id: Some(source.session_id.clone()),
                         reconnect_mcp: true,
                         restore_saved_settings,

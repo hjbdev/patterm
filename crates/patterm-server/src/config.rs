@@ -175,6 +175,12 @@ impl ServerConfig {
         self.data_dir.join("transcript-images")
     }
 
+    /// Antigravity's saved controls, shared across Patterm sessions and
+    /// keyed inside the directory by native session ID.
+    pub fn acp_settings_dir(&self) -> PathBuf {
+        self.data_dir.join("harness/acp/settings")
+    }
+
     pub fn app_database(&self) -> PathBuf {
         self.data_dir.join("app.db")
     }
@@ -273,6 +279,15 @@ mod tests {
             service_data_dir: false,
             history_home: crate::history::HistoryHome::Isolated(PathBuf::from("/tmp/history-home")),
         }
+    }
+
+    #[test]
+    fn acp_settings_live_under_the_data_directory() {
+        let config = server_config(8787, "http://127.0.0.1:8787");
+        assert_eq!(
+            config.acp_settings_dir(),
+            PathBuf::from("/tmp/data/harness/acp/settings")
+        );
     }
 
     #[test]

@@ -188,22 +188,30 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             .pointer("/models/currentModelId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let saved = if launch.resume_id.is_some() {
-            settings::read(&launch.settings_directory, &session_id).unwrap_or_else(|error| {
-                // Fail closed, so a resumed Auto session cannot silently
-                // auto-approve MCP calls after an Ask policy was lost.
-                state.emit(AcpEvent::Notice(AcpNotice::SettingsUnreadable(
-                    error.to_string(),
-                )));
-                SavedControls {
-                    mcp_policy: Some(McpPolicy::Ask),
-                    ..SavedControls::default()
+        let (saved, migrated) = if launch.resume_id.is_some() {
+            match settings::read_resume(&launch.settings_directory, &session_id) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    // Fail closed, so a resumed Auto session cannot silently
+                    // auto-approve MCP calls after an Ask policy was lost.
+                    state.emit(AcpEvent::Notice(AcpNotice::SettingsUnreadable(
+                        error.to_string(),
+                    )));
+                    (
+                        SavedControls {
+                            mcp_policy: Some(McpPolicy::Ask),
+                            ..SavedControls::default()
+                        },
+                        false,
+                    )
                 }
-            })
+            }
         } else {
-            SavedControls::default()
+            (SavedControls::default(), false)
         };
-        state.saved = Some(saved.clone());
+        // A legacy per-session file is copied into the stable directory by
+        // save_settings below.
+        state.saved = (!migrated).then(|| saved.clone());
         state.mcp_policy = saved.mcp_policy.unwrap_or_default();
         (session_id, saved)
     };

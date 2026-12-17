@@ -25,7 +25,7 @@ use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
-    AttachmentStatus, ComposerAttachment, MentionKind, mention_match,
+    AttachmentStatus, ComposerAttachment, MentionKind, match_segments, mention_match,
 };
 use crate::views::conversation_cards::{self, compact_tokens, context_percent, usage_tone};
 
@@ -1300,7 +1300,10 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .get_or_insert_with(Default::default)
                 .query
         })
-        .on_change(|st: &mut AppState, _| st.resume_query_changed())
+        .on_change(|st: &mut AppState, tx| {
+            st.resume_query_changed();
+            tx.request_poll();
+        })
         .on_key_preview(|st: &mut AppState, ev, _| {
             let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
             match ev.key {
@@ -1377,16 +1380,39 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                     .w_full()
                     .truncate(),
             );
-        if let Some(preview) = entry.matched.as_ref().and_then(|m| m.preview.clone()) {
-            let related = entry.matched.as_ref().and_then(|m| m.semantic) == Some(true);
-            body = body.child(
-                text(if related { format!("Related \u{b7} {preview}") } else { preview })
-                    .mt(2.0)
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .w_full()
-                    .truncate(),
-            );
+        if let Some(matched) = entry.matched.as_ref()
+            && let Some(preview) = matched
+                .preview
+                .as_deref()
+                .filter(|preview| !preview.trim().is_empty())
+        {
+            let mut line = row().w_full().min_w(0.0).clip_soft(0.0);
+            if matched.semantic == Some(true) {
+                line = line.child(
+                    text("Related \u{b7} ")
+                        .font(ty::caption())
+                        .color(c.text_muted_80)
+                        .single_line(),
+                );
+            }
+            let strong = TextStyle::new(12.0, 600.0).lh(16.5);
+            for segment in match_segments(preview) {
+                line = line.child(
+                    text(segment.text)
+                        .font(if segment.matched {
+                            strong
+                        } else {
+                            ty::caption()
+                        })
+                        .color(if segment.matched {
+                            c.primary
+                        } else {
+                            c.text_muted
+                        })
+                        .single_line(),
+                );
+            }
+            body = body.child(line.mt(2.0).w_full().min_w(0.0));
         }
         let mut item = row()
             .key(format!("resume-row-{index}"))

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::automations::AutomationRunRecord;
 
+use super::hosts::{self, HostScope};
 use super::settings::SettingsSection;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
@@ -485,6 +486,13 @@ struct PendingProjectRename {
     requested_name: String,
 }
 
+/// The host and permanent peer id a project creation was sent for, kept until its reply so
+/// the response's peer identity does not depend on the picker or a workbench refresh.
+struct PendingProjectCreate {
+    host: Option<String>,
+    host_id: Option<String>,
+}
+
 /// `Project logo`: pick a file already in the project, or go back to the monogram.
 pub struct ProjectLogoUi {
     host: Option<String>,
@@ -587,6 +595,12 @@ pub struct ShellUiState {
     pub(super) launch_origin: Option<(String, String, Vec<String>)>,
 
     pub new_project_open: bool,
+    /// The explicit host chosen for a new project; this host when none is selected.
+    pub project_host: HostScope,
+    /// The permanent id of the paired host captured when choosing it.
+    project_host_id: Option<String>,
+    /// The pinned target of the create request in flight.
+    pending_project_create: Option<PendingProjectCreate>,
     pub project_path: TextEdit,
     pub project_name: TextEdit,
     pub project_create_dir: bool,
@@ -670,6 +684,9 @@ impl ShellUiState {
             launch_drafts: Default::default(),
             launch_origin: None,
             new_project_open: false,
+            project_host: HostScope::default(),
+            project_host_id: None,
+            pending_project_create: None,
             project_path: TextEdit::new(""),
             project_name: TextEdit::new(""),
             project_create_dir: true,
@@ -810,6 +827,9 @@ impl ShellUiState {
             launch_drafts: Default::default(),
             launch_origin: None,
             new_project_open: false,
+            project_host: HostScope::default(),
+            project_host_id: None,
+            pending_project_create: None,
             project_path: TextEdit::new(""),
             project_name: TextEdit::new(""),
             project_create_dir: true,
@@ -856,6 +876,9 @@ impl ShellUiState {
         self.launch_error = None;
         self.launch_pending = false;
         self.new_project_open = false;
+        self.project_host = HostScope::default();
+        self.project_host_id = None;
+        self.pending_project_create = None;
         self.project_path = TextEdit::new("");
         self.project_name = TextEdit::new("");
         self.project_error = None;
@@ -1406,9 +1429,14 @@ impl AppState {
     }
 
     pub fn open_new_project(&mut self) {
+        if self.conn == ConnState::Live {
+            self.ensure_hosts_loaded();
+        }
         self.shell.new_project_open = true;
         self.shell.project_error = None;
         self.shell.project_pending = false;
+        self.shell.project_host = HostScope::default();
+        self.shell.project_host_id = None;
         self.shell.project_path = TextEdit::new("");
         self.shell.project_name = TextEdit::new("");
     }
@@ -1417,6 +1445,64 @@ impl AppState {
         self.shell.new_project_open = false;
         self.shell.project_pending = false;
         self.shell.project_error = None;
+    }
+
+    /// The paired host's permanent id from the host list or the held workbench's peer mapping.
+    fn project_peer_host_id(&self, host: &str) -> Option<String> {
+        self.settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone())
+            .or_else(|| self.peers.get(host).cloned())
+    }
+
+    /// Choose which host a new project belongs to (`null` is this host). The permanent id
+    /// is captured with the choice so a same-name replacement host is refused on submit.
+    pub fn choose_project_host(&mut self, host: Option<String>) {
+        if self.shell.project_pending {
+            return;
+        }
+        let host = host.filter(|host| !host.is_empty());
+        self.shell.project_host.select(host.clone());
+        self.shell.project_host_id = host
+            .as_deref()
+            .and_then(|name| self.project_peer_host_id(name));
+        self.shell.project_path = TextEdit::new("");
+        self.shell.project_error = None;
+    }
+
+    fn project_create_target(&self) -> Result<PendingProjectCreate, String> {
+        let Some(name) = self.shell.project_host.selected() else {
+            return Ok(PendingProjectCreate {
+                host: None,
+                host_id: None,
+            });
+        };
+        let Some(overview) = self.settings.hosts.as_ref() else {
+            return Err("Still checking paired hosts. Try again in a moment.".into());
+        };
+        let Some(peer) = overview.peers.iter().find(|peer| peer.name == name) else {
+            return Err(format!(
+                "The paired host {name} is no longer paired. Choose another host."
+            ));
+        };
+        if let Some(expected) = self.shell.project_host_id.as_deref()
+            && peer.host_id != expected
+        {
+            return Err(format!(
+                "The paired host {name} was replaced. Choose the host again."
+            ));
+        }
+        if peer.link.state != patterm_protocol::hosts::PeerLinkState::Connected {
+            return Err(format!(
+                "The paired host {name} is offline. Reconnect it or choose This host."
+            ));
+        }
+        Ok(PendingProjectCreate {
+            host: Some(name.to_owned()),
+            host_id: Some(peer.host_id.clone()),
+        })
     }
 
     pub fn create_project(&mut self) {
@@ -1435,6 +1521,13 @@ impl AppState {
         let create_directory = self.shell.project_create_dir;
 
         if self.conn == ConnState::Live {
+            let target = match self.project_create_target() {
+                Ok(target) => target,
+                Err(error) => {
+                    self.shell.project_error = Some(error);
+                    return;
+                }
+            };
             let Some(net) = self.net.clone() else {
                 self.shell.project_error = Some("No connection to the server.".into());
                 return;
@@ -1444,9 +1537,11 @@ impl AppState {
                 "name": name,
                 "createDirectory": create_directory,
             });
+            let path = hosts::on_host("/api/projects", target.host.as_deref());
+            self.shell.pending_project_create = Some(target);
             net.send(NetCommand::HttpPost {
                 id: "create_project".into(),
-                path: "/api/projects".into(),
+                path,
                 body: Some(payload),
             });
             self.shell.project_error = None;
@@ -2001,14 +2096,26 @@ impl AppState {
         }
     }
 
-    /// Mirror a typed `Project` from a rename or logo response.
+    /// Mirror a typed `Project` from a rename or logo response. A paired host's reply omits
+    /// `host`, so keep the project's peer identity unless the response names one.
     fn apply_project_update(&mut self, project: &Project) {
+        let next_host_id = project
+            .host
+            .as_deref()
+            .and_then(|host| self.project_peer_host_id(host));
         if let Some(entry) = self.projects.iter_mut().find(|p| p.id == project.id) {
             entry.name = project.name.clone();
             entry.path = project.path.clone();
             entry.logo = project.logo.clone();
             entry.kind = project.kind;
-            entry.host = project.host.clone();
+            if let Some(host) = &project.host {
+                if entry.host.as_deref() != Some(host.as_str()) {
+                    entry.host = Some(host.clone());
+                    entry.host_id = next_host_id;
+                }
+            } else if entry.host.is_none() {
+                entry.host_id = None;
+            }
         }
     }
 
@@ -4152,6 +4259,7 @@ impl AppState {
             }
             "create_project" => {
                 self.shell.project_pending = false;
+                let target = self.shell.pending_project_create.take();
                 if ok {
                     if let Some(val) = result {
                         if let Some(project) = val
@@ -4159,14 +4267,26 @@ impl AppState {
                             .cloned()
                             .and_then(|v| serde_json::from_value::<Project>(v).ok())
                         {
+                            let host = project
+                                .host
+                                .clone()
+                                .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
+                            let host_id = target
+                                .as_ref()
+                                .filter(|t| t.host.is_some() && t.host == host)
+                                .and_then(|t| t.host_id.clone())
+                                .or_else(|| {
+                                    host.as_deref()
+                                        .and_then(|name| self.project_peer_host_id(name))
+                                });
                             if !self.projects.iter().any(|p| p.id == project.id) {
                                 self.projects.push(ProjectEntry {
                                     id: project.id.clone(),
                                     name: project.name.clone(),
                                     path: project.path.clone(),
                                     kind: project.kind,
-                                    host: project.host.clone(),
-                                    host_id: None,
+                                    host,
+                                    host_id,
                                     remotes: Vec::new(),
                                     logo: project.logo.clone(),
                                 });
@@ -4255,7 +4375,11 @@ impl AppState {
                         .cloned()
                         .and_then(|v| serde_json::from_value::<Project>(v).ok())
                     {
-                        self.apply_project_update(&project);
+                        // A held workbench snapshot is authoritative; wait for its refresh
+                        // rather than overwriting it with the acknowledgement.
+                        if self.held_workbench.is_none() {
+                            self.apply_project_update(&project);
+                        }
                         self.shell.project_action = None;
                         self.request_workbench_sync(false);
                     } else {
@@ -5301,6 +5425,285 @@ mod project_tests {
                 .iter()
                 .any(|s| s.project_id == "proj_patterm")
         );
+    }
+
+    #[test]
+    fn remote_project_creation_pins_the_peer_identity_and_survives_a_delayed_workbench() {
+        let demo = AppState::demo();
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.settings.hosts = demo.settings.hosts.clone();
+        state.open_new_project();
+        assert_eq!(state.shell.project_host.selected(), None);
+        state.shell.project_path = TextEdit::new("/srv/old");
+        state.shell.project_error = Some("old".into());
+        state.choose_project_host(Some("mac-studio".into()));
+        assert_eq!(state.shell.project_host.selected(), Some("mac-studio"));
+        assert!(state.shell.project_path.text.is_empty());
+        assert!(state.shell.project_error.is_none());
+
+        // A same-name replacement is refused rather than creating on the new host.
+        state
+            .settings
+            .hosts
+            .as_mut()
+            .unwrap()
+            .peers
+            .iter_mut()
+            .find(|peer| peer.name == "mac-studio")
+            .unwrap()
+            .host_id = "host_other".into();
+        state.shell.project_path = TextEdit::new("/srv/new");
+        state.shell.project_name = TextEdit::new("New");
+        state.create_project();
+        assert!(!state.shell.project_pending);
+        assert!(
+            state
+                .shell
+                .project_error
+                .as_deref()
+                .unwrap()
+                .contains("replaced")
+        );
+        assert!(state.shell.pending_project_create.is_none());
+
+        // Choosing it again pins the current permanent id and sends the create.
+        state.choose_project_host(Some("mac-studio".into()));
+        state.shell.project_path = TextEdit::new("/srv/new");
+        state.shell.project_name = TextEdit::new("New");
+        state.create_project();
+        assert!(state.shell.project_pending);
+        let target = state.shell.pending_project_create.as_ref().unwrap();
+        assert_eq!(target.host.as_deref(), Some("mac-studio"));
+        assert_eq!(target.host_id.as_deref(), Some("host_other"));
+
+        // The create reply omits host; the pinned target supplies it. A replaced mapping
+        // while in flight does not become the project's permanent id.
+        state
+            .settings
+            .hosts
+            .as_mut()
+            .unwrap()
+            .peers
+            .iter_mut()
+            .find(|peer| peer.name == "mac-studio")
+            .unwrap()
+            .host_id = "host_never".into();
+        state.apply_shell_rpc(
+            "create_project",
+            true,
+            Some(json!({
+                "project": {
+                    "id": "mac-studio:project_new",
+                    "name": "New",
+                    "path": "/srv/new",
+                    "kind": "workspace",
+                    "logo": null
+                }
+            })),
+            None,
+        );
+        assert!(!state.shell.project_pending && !state.shell.new_project_open);
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == "mac-studio:project_new")
+            .expect("created project");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_other"));
+        assert_eq!(
+            state.selected_project_id.as_deref(),
+            Some("mac-studio:project_new")
+        );
+
+        // The delayed authoritative workbench record replaces the provisional row and keeps
+        // its peer identity and selection.
+        state.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "now".into(),
+            version: 4,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![
+                    serde_json::from_value(json!({
+                        "project": {
+                            "id": "mac-studio:project_new",
+                            "name": "New authoritative",
+                            "path": "/srv/new",
+                            "logo": null,
+                            "kind": "workspace",
+                            "contextRevision": 0,
+                            "host": "mac-studio",
+                            "hostId": "host_other"
+                        },
+                        "processes": [],
+                        "worktrees": [],
+                        "timers": []
+                    }))
+                    .unwrap(),
+                ],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        state.sync_from_held_workbench();
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == "mac-studio:project_new")
+            .unwrap();
+        assert_eq!(project.name, "New authoritative");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_other"));
+        assert_eq!(
+            state.selected_project_id.as_deref(),
+            Some("mac-studio:project_new")
+        );
+    }
+
+    #[test]
+    fn remote_rename_and_logo_updates_keep_the_peer_identity_and_wait_for_the_workbench() {
+        use patterm_protocol::projects::ProjectKind;
+        let demo = AppState::demo();
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.settings.hosts = demo.settings.hosts.clone();
+        state.peers.insert("mac-studio".into(), "host_mac".into());
+        state.projects.push(ProjectEntry {
+            id: "mac-studio:project_x".into(),
+            name: "Old".into(),
+            path: "/srv/old".into(),
+            kind: ProjectKind::Workspace,
+            host: Some("mac-studio".into()),
+            host_id: Some("host_mac".into()),
+            remotes: Vec::new(),
+            logo: None,
+        });
+        state.selected_project_id = Some("mac-studio:project_x".into());
+
+        state.open_project_rename("mac-studio:project_x");
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Renamed");
+        }
+        state.submit_project_rename();
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_rename:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": null
+            })),
+            None,
+        );
+        let project = &state.projects[0];
+        assert_eq!(project.name, "Renamed");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_mac"));
+
+        let logo = "data:image/png;base64,iVBORw0KGgo=";
+        state.open_project_logo("mac-studio:project_x");
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_logo_candidates:{dialog}"),
+            true,
+            Some(json!({ "candidates": [] })),
+            None,
+        );
+        state.submit_project_logo(Some(logo.into()));
+        state.apply_shell_rpc(
+            &format!("project_logo:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": logo
+            })),
+            None,
+        );
+        let project = &state.projects[0];
+        assert_eq!(project.logo.as_deref(), Some(logo));
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_mac"));
+        assert!(state.held_workbench.is_none());
+
+        // With a held snapshot, an acknowledgement waits for the authoritative refresh.
+        state.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "now".into(),
+            version: 5,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![
+                    serde_json::from_value(json!({
+                        "project": {
+                            "id": "mac-studio:project_x",
+                            "name": "Renamed",
+                            "path": "/srv/old",
+                            "logo": null,
+                            "kind": "workspace",
+                            "contextRevision": 0,
+                            "host": "mac-studio",
+                            "hostId": "host_mac"
+                        },
+                        "processes": [],
+                        "worktrees": [],
+                        "timers": []
+                    }))
+                    .unwrap(),
+                ],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        state.sync_from_held_workbench();
+        assert_eq!(state.projects[0].logo, None);
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
+        state.open_project_logo("mac-studio:project_x");
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_logo_candidates:{dialog}"),
+            true,
+            Some(json!({ "candidates": [] })),
+            None,
+        );
+        state.submit_project_logo(Some(logo.into()));
+        state.apply_shell_rpc(
+            &format!("project_logo:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": logo
+            })),
+            None,
+        );
+        assert_eq!(state.projects[0].logo, None);
+        assert!(state.shell.project_action.is_none());
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
+        state.held_workbench.as_mut().unwrap().snapshot.projects[0]
+            .project
+            .project
+            .logo = Some(logo.into());
+        state.sync_from_held_workbench();
+        assert_eq!(state.projects[0].logo.as_deref(), Some(logo));
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
     }
 }
 

@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::worktrees::{Worktree, WorktreeList};
 use rune::TextEdit;
+use rune_kit::SelectState;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -101,6 +102,14 @@ pub struct HistoryEntry {
     pub status: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// The project it belongs to, qualified on another host.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// The native conversation ID a resume starts from.
+    #[serde(default)]
+    pub provider_conversation_id: Option<String>,
+    #[serde(default)]
+    pub process_id: Option<String>,
     /// Search hit metadata from `GET /api/projects/{id}/history/search`.
     #[serde(default, rename = "match")]
     pub matched: Option<HistoryMatch>,
@@ -108,6 +117,9 @@ pub struct HistoryEntry {
     pub root: Option<HistoryRoot>,
     #[serde(default)]
     pub thread_role: Option<String>,
+    /// The paired host this row was read from; absent for this host's records.
+    #[serde(skip)]
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -143,6 +155,27 @@ impl HistoryEntry {
         self.matched
             .as_ref()
             .is_some_and(|matched| matched.semantic)
+    }
+
+    /// A live Resume needs a native conversation ID and a provider that can resume it,
+    /// and the row must belong to the selected project. The server checks again.
+    pub fn is_resumable(&self, selected_project: Option<&str>) -> bool {
+        matches!(
+            self.provider.as_str(),
+            "claude" | "codex" | "opencode" | "agy" | "antigravity"
+        ) && self
+            .provider_conversation_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && match (self.project_id.as_deref(), selected_project) {
+                (Some(row), Some(selected)) => row == selected,
+                _ => true,
+            }
+    }
+
+    /// The host name shown beside a paired host's result.
+    pub fn host_label(&self) -> Option<&str> {
+        self.host.as_deref().filter(|host| !host.is_empty())
     }
 
     pub fn display_title(&self) -> String {
@@ -341,8 +374,43 @@ impl HistoryMessage {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct HistoryConversationPage {
     #[serde(default)]
+    conversation: Option<HistoryEntry>,
+    #[serde(default)]
     messages: Vec<HistoryMessage>,
+    #[serde(default)]
+    offset: Option<i64>,
 }
+
+/// One History source: this host's project or a linked project on a paired host.
+#[derive(Clone, Debug, Default)]
+struct HistorySourceState {
+    project: String,
+    host: Option<String>,
+    /// The paired host's permanent ID when the read was sent.
+    peer: Option<String>,
+    entries: Vec<HistoryEntry>,
+    has_more: bool,
+    list_pending: bool,
+    list_appending: bool,
+    list_error: Option<String>,
+    search_entries: Vec<HistoryEntry>,
+    search_pending: bool,
+    search_error: Option<String>,
+}
+
+impl HistorySourceState {
+    fn error_label(&self) -> String {
+        self.host.clone().unwrap_or_else(|| "History".into())
+    }
+}
+
+/// The history providers the filter offers, in the server's order.
+pub const HISTORY_PROVIDERS: [(&str, &str); 4] = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+    ("agy", "Antigravity"),
+];
 
 /// A day heading over imported conversations (`groupByDay` in `historyFamilies.ts`).
 pub struct HistoryGroup<'a> {
@@ -398,6 +466,19 @@ pub struct ContextState {
     pub more: HashSet<String>,
     search_query: String,
     search_hits: Vec<HistoryEntry>,
+    /// One entry per selected project and linked paired-host project.
+    history_sources: Vec<HistorySourceState>,
+    /// Whether the History page is showing; peer history is only read while visible.
+    history_visible: bool,
+    /// The source projects and peer identities the current history read was made against.
+    history_sources_key: Option<String>,
+    /// Filter applied to both list and search reads.
+    pub history_provider: Option<String>,
+    pub history_provider_select: SelectState,
+    /// Whether History searches include Codex Guardian approval reviews.
+    pub history_search_reviews: bool,
+    history_list_token: u64,
+    history_search_token: u64,
     /// Query change waiting for the 180ms search debounce, or for the previous
     /// request to finish so the newest query can be sent.
     history_search_pending: bool,
@@ -463,6 +544,13 @@ pub struct ContextState {
     pub history_rows_loading: bool,
     pub history_rows_error: Option<String>,
     pub history_expanded: HashSet<String>,
+    /// The anchor message a search hit opened around, if any.
+    pub history_open_anchor: Option<String>,
+    /// The first message index in `history_rows`.
+    pub history_window_offset: i64,
+    pub history_older_loading: bool,
+    pub history_older_error: Option<String>,
+    history_read_seq: u64,
 }
 
 impl ContextState {
@@ -479,6 +567,14 @@ impl ContextState {
             more: HashSet::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
+            history_sources: Vec::new(),
+            history_visible: false,
+            history_sources_key: None,
+            history_provider: None,
+            history_provider_select: SelectState::default(),
+            history_search_reviews: false,
+            history_list_token: 0,
+            history_search_token: 0,
             history_search_pending: false,
             history_search_due_at: None,
             history_search_inflight: None,
@@ -528,6 +624,11 @@ impl ContextState {
             history_rows_loading: false,
             history_rows_error: None,
             history_expanded: HashSet::new(),
+            history_open_anchor: None,
+            history_window_offset: 0,
+            history_older_loading: false,
+            history_older_error: None,
+            history_read_seq: 0,
         }
     }
 
@@ -548,9 +649,18 @@ impl ContextState {
         self.more.clear();
         self.search_query.clear();
         self.search_hits.clear();
+        self.history_sources.clear();
+        self.history_visible = false;
+        self.history_sources_key = None;
+        self.history_provider = None;
+        self.history_provider_select = SelectState::default();
+        self.history_search_reviews = false;
+        self.history_list_token = self.history_list_token.wrapping_add(1);
+        self.history_search_token = self.history_search_token.wrapping_add(1);
         self.history_search_pending = false;
         self.history_search_due_at = None;
         self.history_search_inflight = None;
+        self.history_read_seq = self.history_read_seq.wrapping_add(1);
         self.session_error = None;
         self.session_loading = false;
         self.history_loading = false;
@@ -595,11 +705,16 @@ impl ContextState {
 
     /// Clears the history reader.
     pub fn close_history(&mut self) {
+        self.history_read_seq = self.history_read_seq.wrapping_add(1);
         self.history_open = None;
         self.history_rows.clear();
         self.history_rows_loading = false;
         self.history_rows_error = None;
         self.history_expanded.clear();
+        self.history_open_anchor = None;
+        self.history_window_offset = 0;
+        self.history_older_loading = false;
+        self.history_older_error = None;
     }
 
     /// The visible todos under their status headings, in working order: In progress, Open,
@@ -752,6 +867,11 @@ impl ContextState {
     }
 
     pub fn history_entry(&self, id: &str) -> Option<&HistoryEntry> {
+        if self.showing_search()
+            && let Some(hit) = self.search_hits.iter().find(|row| row.id == id)
+        {
+            return Some(hit);
+        }
         self.history
             .iter()
             .chain(&self.search_hits)
@@ -777,9 +897,17 @@ impl ContextState {
         self.history
             .iter()
             .filter(|h| {
+                self.history_provider
+                    .as_deref()
+                    .is_none_or(|provider| h.provider == provider)
+            })
+            .filter(|h| {
                 query.is_empty()
                     || h.display_title().to_ascii_lowercase().contains(&query)
                     || h.provider.to_ascii_lowercase().contains(&query)
+                    || h.host
+                        .as_deref()
+                        .is_some_and(|host| host.to_ascii_lowercase().contains(&query))
                     || h.cwd
                         .as_deref()
                         .is_some_and(|c| c.to_ascii_lowercase().contains(&query))
@@ -846,8 +974,19 @@ impl AppState {
         let Some(project_id) = self.context_project_id() else {
             return;
         };
+        let history_visible =
+            self.tab == super::Tab::ProjectPages && self.context.page == ProjectPageKind::History;
+        if !history_visible {
+            self.context.history_visible = false;
+        }
+        if self.context.loaded_key.as_ref().map(|(id, _)| id) != Some(&project_id) {
+            self.history_resume_clear_error();
+        }
         let key = (project_id.clone(), self.context_revision_for(&project_id));
         if self.context.loaded_key.as_ref() == Some(&key) {
+            if history_visible {
+                self.ensure_history_loaded();
+            }
             return;
         }
         if self.conn == ConnState::Demo {
@@ -856,6 +995,9 @@ impl AppState {
                 self.selected_session_id.as_deref().unwrap_or("sess_local"),
             );
             self.context.loaded_key = Some(key);
+            if history_visible {
+                self.ensure_history_loaded();
+            }
             return;
         }
         let Some(net) = self.net.clone() else { return };
@@ -865,18 +1007,18 @@ impl AppState {
         self.context.loaded_key = Some(key);
         self.context.pending_lists.clear();
         self.context.more.clear();
-        let repeat_search = self.context.showing_search();
         self.context.search_query.clear();
         self.context.search_hits.clear();
+        self.context.history_sources.clear();
+        self.context.history_sources_key = None;
+        self.context.history_list_token = self.context.history_list_token.wrapping_add(1);
+        self.context.history_search_token = self.context.history_search_token.wrapping_add(1);
         self.context.history_search_pending = false;
         self.context.history_search_due_at = None;
         self.context.history_search_inflight = None;
-        if repeat_search {
-            self.more_context("search");
-        }
         self.context.error = None;
 
-        for op in ["todo_list", "scratchpad_list", "history"] {
+        for op in ["todo_list", "scratchpad_list"] {
             self.read_list(op, 0);
         }
         net.send(NetCommand::HttpGet {
@@ -886,6 +1028,66 @@ impl AppState {
                 url_encode_component(&project_id)
             ),
         });
+        if history_visible {
+            self.ensure_history_loaded();
+        }
+    }
+
+    fn history_source_signature(&self) -> String {
+        self.history_source_projects()
+            .into_iter()
+            .map(|project| {
+                let host = Self::history_host(&project);
+                let peer = host
+                    .as_deref()
+                    .and_then(|name| self.peers.get(name).cloned())
+                    .unwrap_or_default();
+                format!("{project}@{peer}")
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// Read history only while the History page is visible. Re-entry, a link change or a
+    /// replaced peer identity reloads every source; other pages never fan out to peers.
+    fn ensure_history_loaded(&mut self) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
+        let visible =
+            self.tab == super::Tab::ProjectPages && self.context.page == ProjectPageKind::History;
+        if !visible
+            || self.context_project_id().is_none()
+            || self.context.loaded_key.as_ref().map(|(p, _)| p) != self.selected_project_id.as_ref()
+        {
+            self.context.history_visible = false;
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            self.context.history_visible = true;
+            return;
+        }
+        let signature = self.history_source_signature();
+        let reentry = !self.context.history_visible;
+        let changed = self.context.history_sources_key.as_deref() != Some(signature.as_str());
+        let missing = self.context.history_sources.is_empty()
+            && !self.context.pending_lists.contains("history")
+            && !self.context.pending_lists.contains("search");
+        self.context.history_visible = true;
+        self.context.history_sources_key = Some(signature);
+        if !(reentry || changed || missing) {
+            return;
+        }
+        let searching = !self.context.history_query.text.trim().is_empty();
+        self.cancel_history_search();
+        self.context.search_query.clear();
+        self.context.search_hits.clear();
+        self.context.history_search_pending = false;
+        self.context.history_search_due_at = None;
+        self.send_history_list(false);
+        if searching {
+            self.history_search_refresh();
+        }
     }
 
     pub fn more_context(&mut self, op: &str) {
@@ -893,13 +1095,319 @@ impl AppState {
             self.history_search_now();
             return;
         }
+        if op == "history" {
+            self.send_history_list(true);
+            return;
+        }
         let offset = match op {
-            "history" => self.context.history.len(),
             "todo_list" => self.context.todos.len(),
             "scratchpad_list" => self.context.scratchpads.len(),
             _ => return,
         };
         self.read_list(op, offset);
+    }
+
+    fn history_source_projects(&self) -> Vec<String> {
+        let mut projects = self.history_projects();
+        if projects.is_empty()
+            && let Some(id) = &self.selected_project_id
+        {
+            projects.push(id.clone());
+        }
+        projects
+    }
+
+    fn history_host(project: &str) -> Option<String> {
+        project
+            .split_once(':')
+            .map(|(host, _)| host)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn init_history_sources(&mut self) {
+        let projects = self.history_source_projects();
+        self.context.history_sources = projects
+            .into_iter()
+            .map(|project| {
+                let host = Self::history_host(&project);
+                let peer = host
+                    .as_deref()
+                    .and_then(|name| self.peers.get(name).cloned());
+                HistorySourceState {
+                    project,
+                    host,
+                    peer,
+                    ..HistorySourceState::default()
+                }
+            })
+            .collect();
+    }
+
+    fn seed_legacy_history_sources(&mut self) {
+        if self.context.history_sources.is_empty() {
+            self.init_history_sources();
+        }
+        if self.context.history_sources.is_empty() {
+            self.context
+                .history_sources
+                .push(HistorySourceState::default());
+        }
+    }
+
+    fn history_source_still_current(&self, source: &HistorySourceState) -> bool {
+        let projects = self.history_source_projects();
+        if !projects.iter().any(|project| project == &source.project) {
+            return false;
+        }
+        match &source.host {
+            Some(host) => self.peers.get(host) == source.peer.as_ref(),
+            None => true,
+        }
+    }
+
+    fn attach_history_source(entry: &mut HistoryEntry, host: Option<&str>) {
+        if let Some(host) = host {
+            if !entry.id.contains(':') {
+                entry.id = format!("{host}:{}", entry.id);
+            }
+            if let Some(root) = &mut entry.root
+                && !root.id.is_empty()
+                && !root.id.contains(':')
+            {
+                root.id = format!("{host}:{}", root.id);
+            }
+        }
+        entry.host = host.map(str::to_owned);
+    }
+
+    fn rebuild_history_list(&mut self) {
+        let mut merged = Vec::new();
+        for source in &self.context.history_sources {
+            merged.extend(source.entries.iter().cloned());
+        }
+        // Newest first across hosts; equal times keep source order, so the selected
+        // project wins ties. A host's rows are never reordered by another host's clock.
+        merged.sort_by(|a, b| b.time().cmp(a.time()));
+        let mut seen = HashSet::new();
+        merged.retain(|row| seen.insert(row.id.clone()));
+        self.context.history = merged;
+    }
+
+    fn rebuild_history_search(&mut self) {
+        let mut merged = Vec::new();
+        for source in &self.context.history_sources {
+            merged.extend(source.search_entries.iter().cloned());
+        }
+        // Each host's relevance order stays intact; scores from different machines
+        // are not compared. The selected project's hits come first.
+        let mut seen = HashSet::new();
+        merged.retain(|row| seen.insert(row.id.clone()));
+        self.context.search_hits = merged;
+    }
+
+    fn history_source_error(source: &HistorySourceState, message: &str) -> String {
+        if source.host.is_none() {
+            message.to_owned()
+        } else {
+            format!("{}: {message}", source.error_label())
+        }
+    }
+
+    fn sync_history_status(&mut self) {
+        let list_pending = self.context.history_sources.iter().any(|s| s.list_pending);
+        let search_pending = self
+            .context
+            .history_sources
+            .iter()
+            .any(|s| s.search_pending);
+        if list_pending {
+            self.context.pending_lists.insert("history".into());
+            self.context.history_loading = true;
+        } else {
+            self.context.pending_lists.remove("history");
+            self.context.history_loading = false;
+        }
+        if search_pending {
+            self.context.pending_lists.insert("search".into());
+        } else {
+            self.context.pending_lists.remove("search");
+        }
+        if self.context.history_sources.iter().any(|s| s.has_more) {
+            self.context.more.insert("history".into());
+        } else {
+            self.context.more.remove("history");
+        }
+        let searching = !self.context.history_query.text.trim().is_empty()
+            || self.context.showing_search()
+            || search_pending;
+        let errors: Vec<String> = self
+            .context
+            .history_sources
+            .iter()
+            .filter_map(|source| {
+                let error = if searching {
+                    source.search_error.as_deref()
+                } else {
+                    source.list_error.as_deref()
+                }?;
+                Some(Self::history_source_error(source, error))
+            })
+            .collect();
+        self.context.error = (!errors.is_empty()).then(|| errors.join(" · "));
+    }
+
+    /// Read stashed history changed: refresh only while the History page is visible.
+    pub fn history_changed(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let visible =
+            self.tab == super::Tab::ProjectPages && self.context.page == ProjectPageKind::History;
+        if !visible {
+            return;
+        }
+        let Some(project) = self.context_project_id() else {
+            return;
+        };
+        if self.context.loaded_key.as_ref().map(|(p, _)| p) != Some(&project) {
+            return;
+        }
+        let searching = !self.context.history_query.text.trim().is_empty();
+        self.context.history_sources_key = Some(self.history_source_signature());
+        self.cancel_history_search();
+        self.context.search_query.clear();
+        self.context.search_hits.clear();
+        self.context.history_search_pending = false;
+        self.context.history_search_due_at = None;
+        self.send_history_list(false);
+        if searching {
+            self.history_search_refresh();
+        }
+    }
+
+    fn history_search_refresh(&mut self) {
+        let query = self.context.history_query.text.trim().to_owned();
+        if self.conn != ConnState::Live || query.is_empty() {
+            return;
+        }
+        self.cancel_history_search();
+        if self.context.history_sources.is_empty() {
+            self.init_history_sources();
+        }
+        self.send_history_search();
+    }
+
+    fn cancel_history_search(&mut self) {
+        self.context.history_search_token = self.context.history_search_token.wrapping_add(1);
+        self.context.history_search_inflight = None;
+        self.context.pending_lists.remove("search");
+        for source in &mut self.context.history_sources {
+            source.search_pending = false;
+        }
+    }
+
+    fn clear_history_search_results(&mut self) {
+        self.cancel_history_search();
+        self.context.search_query.clear();
+        self.context.search_hits.clear();
+        self.context.history_search_pending = false;
+        self.context.history_search_due_at = None;
+        for source in &mut self.context.history_sources {
+            source.search_entries.clear();
+            source.search_error = None;
+        }
+        self.sync_history_status();
+    }
+
+    /// Choose a harness filter for history list and search reads; reloads what is visible.
+    pub fn set_history_provider(&mut self, provider: Option<String>) {
+        if self.context.history_provider == provider {
+            return;
+        }
+        self.context.history_provider = provider;
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let searching = !self.context.history_query.text.trim().is_empty();
+        self.cancel_history_search();
+        self.context.search_query.clear();
+        self.context.search_hits.clear();
+        self.send_history_list(false);
+        if searching {
+            self.history_search_refresh();
+        }
+    }
+
+    /// Include or leave out Codex Guardian approval reviews in history search.
+    pub fn set_history_search_reviews(&mut self, enabled: bool) {
+        if self.context.history_search_reviews == enabled {
+            return;
+        }
+        self.context.history_search_reviews = enabled;
+        if self.conn == ConnState::Live && !self.context.history_query.text.trim().is_empty() {
+            self.history_search_refresh();
+        }
+    }
+
+    fn send_history_list(&mut self, append: bool) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        if self.selected_project_id.is_none() {
+            return;
+        }
+        if !append {
+            self.init_history_sources();
+            self.context.history_list_token = self.context.history_list_token.wrapping_add(1);
+            self.context.history.clear();
+            self.context.more.remove("history");
+        }
+        if self.context.history_sources.is_empty() {
+            self.sync_history_status();
+            return;
+        }
+        let token = self.context.history_list_token;
+        let seq = self.context.seq;
+        let provider = self
+            .context
+            .history_provider
+            .as_deref()
+            .map(|provider| format!("&provider={}", url_encode_component(provider)))
+            .unwrap_or_default();
+        let mut sent = false;
+        for (index, source) in self.context.history_sources.iter_mut().enumerate() {
+            if append && !source.has_more {
+                continue;
+            }
+            if !append {
+                source.entries.clear();
+                source.has_more = false;
+            }
+            source.list_pending = true;
+            source.list_appending = append;
+            source.list_error = None;
+            let offset = if append { source.entries.len() } else { 0 };
+            let suffix = if offset == 0 {
+                String::new()
+            } else {
+                format!("&offset={offset}")
+            };
+            net.send(NetCommand::HttpGet {
+                id: format!("ctx:{seq}:history:{token}:{index}"),
+                path: format!(
+                    "/api/projects/{}/history?limit=40{suffix}{provider}",
+                    url_encode_component(&source.project)
+                ),
+            });
+            sent = true;
+        }
+        if sent {
+            self.context.pending_lists.insert("history".into());
+            self.context.history_loading = true;
+        }
+        self.sync_history_status();
     }
 
     /// The history search field changed: wait 180ms before reading the
@@ -909,11 +1417,9 @@ impl AppState {
             return;
         }
         if self.context.history_query.text.trim().is_empty() {
-            self.context.history_search_pending = false;
-            self.context.history_search_due_at = None;
-            self.context.search_query.clear();
-            self.context.search_hits.clear();
+            self.clear_history_search_results();
         } else {
+            self.cancel_history_search();
             self.context.history_search_pending = true;
             self.context.history_search_due_at = None;
         }
@@ -927,10 +1433,7 @@ impl AppState {
         }
         let text = self.context.history_query.text.trim().to_owned();
         if text.is_empty() {
-            self.context.history_search_pending = false;
-            self.context.history_search_due_at = None;
-            self.context.search_query.clear();
-            self.context.search_hits.clear();
+            self.clear_history_search_results();
             return;
         }
         if self.context.pending_lists.contains("search")
@@ -944,56 +1447,88 @@ impl AppState {
     }
 
     fn send_history_search(&mut self) -> bool {
-        let (Some(net), Some(project)) = (&self.net, &self.selected_project_id) else {
-            return false;
-        };
         if self.conn != ConnState::Live {
             return false;
         }
+        let Some(net) = self.net.clone() else {
+            return false;
+        };
         let query = self.context.history_query.text.trim().to_owned();
-        if query.is_empty() {
+        if query.is_empty() || self.selected_project_id.is_none() {
             return false;
         }
-        if !self.context.pending_lists.insert("search".into()) {
+        if self.context.history_sources.is_empty() {
+            self.init_history_sources();
+        }
+        if self.context.history_sources.is_empty() {
             return false;
         }
+        let token = self.context.history_search_token.wrapping_add(1);
+        self.context.history_search_token = token;
         self.context.history_search_pending = false;
         self.context.history_search_due_at = None;
         self.context.search_query = query.clone();
         self.context.search_hits.clear();
         self.context.history_search_inflight = Some(query.clone());
-        let base = format!("/api/projects/{}", url_encode_component(project));
-        net.send(NetCommand::HttpGet {
-            id: format!("ctx:{}:search", self.context.seq),
-            path: format!(
-                "{base}/history/search?query={}&include_duplicates=false&include_approval_reviews=false&limit=40",
-                url_encode_component(&query)
-            ),
-        });
-        true
+        let seq = self.context.seq;
+        let provider = self
+            .context
+            .history_provider
+            .as_deref()
+            .map(|provider| format!("&provider={}", url_encode_component(provider)))
+            .unwrap_or_default();
+        let reviews = if self.context.history_search_reviews {
+            "true"
+        } else {
+            "false"
+        };
+        let mut sent = false;
+        for (index, source) in self.context.history_sources.iter_mut().enumerate() {
+            source.search_entries.clear();
+            source.search_error = None;
+            source.search_pending = true;
+            net.send(NetCommand::HttpGet {
+                id: format!("ctx:{seq}:search:{token}:{index}"),
+                path: format!(
+                    "/api/projects/{}/history/search?query={}&include_duplicates=false&include_approval_reviews={reviews}&limit=40{provider}",
+                    url_encode_component(&source.project),
+                    url_encode_component(&query)
+                ),
+            });
+            sent = true;
+        }
+        if sent {
+            self.context.pending_lists.insert("search".into());
+            self.sync_history_status();
+        }
+        sent
     }
 
     /// Debounce ticks for the history search field. Returns whether a request
     /// was sent (callers need no repaint of their own).
     pub(crate) fn history_search_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if self.conn != ConnState::Live {
-            return false;
-        }
-        let on_page = self.tab == super::Tab::ProjectPages
-            && self.context.page == ProjectPageKind::History;
+        let on_page =
+            self.tab == super::Tab::ProjectPages && self.context.page == ProjectPageKind::History;
         if !on_page {
+            self.context.history_visible = false;
+            if self.conn != ConnState::Live {
+                return false;
+            }
             self.context.history_search_pending = false;
             self.context.history_search_due_at = None;
             return false;
+        }
+        if self.conn != ConnState::Live {
+            return false;
+        }
+        if !self.context.history_visible {
+            self.ensure_history_loaded();
         }
         if !self.context.history_search_pending {
             return false;
         }
         if self.context.history_query.text.trim().is_empty() {
-            self.context.history_search_pending = false;
-            self.context.history_search_due_at = None;
-            self.context.search_query.clear();
-            self.context.search_hits.clear();
+            self.clear_history_search_results();
             return false;
         }
         let at = match self.context.history_search_due_at {
@@ -1019,6 +1554,10 @@ impl AppState {
     }
 
     fn read_list(&mut self, op: &str, offset: usize) {
+        if op == "history" {
+            self.send_history_list(offset > 0);
+            return;
+        }
         let (Some(net), Some(project)) = (&self.net, &self.selected_project_id) else {
             return;
         };
@@ -1028,18 +1567,6 @@ impl AppState {
         let base = format!("/api/projects/{}", url_encode_component(project));
         let id = format!("ctx:{}:{op}", self.context.seq);
         match op {
-            "history" => {
-                self.context.history_loading = true;
-                let suffix = if offset == 0 {
-                    String::new()
-                } else {
-                    format!("&offset={offset}")
-                };
-                net.send(NetCommand::HttpGet {
-                    id,
-                    path: format!("{base}/history?limit=40{suffix}"),
-                });
-            }
             "todo_list" | "scratchpad_list" => net.send(NetCommand::HttpPost {
                 id,
                 path: format!("{base}/context/{op}"),
@@ -1139,6 +1666,14 @@ impl AppState {
     /// Drop live reads after a reconnect; demo data stays put.
     pub fn context_invalidate(&mut self) {
         self.context.recent_sessions.clear();
+        self.context.history_sources.clear();
+        self.context.history_visible = false;
+        self.context.history_sources_key = None;
+        self.context.history_list_token = self.context.history_list_token.wrapping_add(1);
+        self.context.history_search_token = self.context.history_search_token.wrapping_add(1);
+        self.context.history_search_inflight = None;
+        self.context.history_search_pending = false;
+        self.context.history_search_due_at = None;
         if self.conn == ConnState::Live {
             self.context.loaded_key = None;
             self.context.session_key = None;
@@ -1878,16 +2413,33 @@ impl AppState {
         self.bind_drawer_pty(&pty);
     }
 
-    /// Opens an imported conversation in the reader, reading its newest page.
+    /// Opens an imported conversation in the reader, reading its newest page or around a
+    /// search hit's matched message.
     pub fn open_history(&mut self, id: &str) {
+        self.open_history_at(id, None);
+    }
+
+    pub fn open_history_at(&mut self, id: &str, anchor: Option<&str>) {
         if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
             return;
         }
-        if self.context.history_open.as_deref() == Some(id) {
+        let anchor = anchor.map(str::to_owned).or_else(|| {
+            if !self.context.showing_search() {
+                return None;
+            }
+            self.context
+                .history_entry(id)
+                .and_then(|entry| entry.matched.as_ref())
+                .and_then(|matched| matched.message_id.clone())
+        });
+        if self.context.history_open.as_deref() == Some(id)
+            && self.context.history_open_anchor == anchor
+        {
             return;
         }
         self.context.close_history();
         self.context.history_open = Some(id.to_owned());
+        self.context.history_open_anchor = anchor.clone();
         if self.conn != ConnState::Live {
             self.context.history_rows = demo_history_messages(id)
                 .iter()
@@ -1901,13 +2453,55 @@ impl AppState {
             .history_entry(id)
             .map_or(0, |h| h.message_count);
         const PAGE: i64 = 200;
-        let offset = (count - PAGE).max(0);
+        let offset = if anchor.is_some() {
+            0
+        } else {
+            (count - PAGE).max(0)
+        };
+        self.context.history_window_offset = offset;
+        self.context.history_read_seq = self.context.history_read_seq.wrapping_add(1);
+        let token = self.context.history_read_seq;
         self.context.history_rows_loading = true;
+        let anchor_query = anchor
+            .as_deref()
+            .map(|anchor| format!("&anchor_message_id={}", url_encode_component(anchor)))
+            .unwrap_or_default();
         net.send(NetCommand::HttpGet {
-            id: format!("ctxh:{id}"),
+            id: format!("ctxh:{token}:{id}"),
             path: format!(
-                "/api/history/conversations/{}?limit={PAGE}&offset={offset}",
+                "/api/history/conversations/{}?limit={PAGE}&offset={offset}{anchor_query}",
                 url_encode_component(id)
+            ),
+        });
+    }
+
+    /// Read the page before the loaded transcript window.
+    pub fn load_older_history(&mut self) {
+        if self.conn != ConnState::Live
+            || self.context.history_older_loading
+            || self.context.history_rows_loading
+        {
+            return;
+        }
+        let Some(id) = self.context.history_open.clone() else {
+            return;
+        };
+        let offset = self.context.history_window_offset;
+        if offset <= 0 {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        const PAGE: i64 = 200;
+        let next = (offset - PAGE).max(0);
+        let limit = offset - next;
+        self.context.history_older_loading = true;
+        self.context.history_older_error = None;
+        let token = self.context.history_read_seq;
+        net.send(NetCommand::HttpGet {
+            id: format!("ctxo:{token}:{next}:{id}"),
+            path: format!(
+                "/api/history/conversations/{}?limit={limit}&offset={next}",
+                url_encode_component(&id)
             ),
         });
     }
@@ -1918,26 +2512,341 @@ impl AppState {
         }
     }
 
-    pub fn resume_history(&mut self, id: &str) {
-        if !self.can_mutate() {
+    fn on_history_page_reply(
+        &mut self,
+        rest: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some((token, conversation)) = rest.split_once(':') else {
+            return;
+        };
+        let Some(token) = token.parse::<u64>().ok() else {
+            return;
+        };
+        if token != self.context.history_read_seq
+            || self.context.history_open.as_deref() != Some(conversation)
+        {
             return;
         }
-        let project_id = self.context_project_id().unwrap_or_default();
-        if self.conn == ConnState::Live {
-            let Some(net) = self.net.clone() else { return };
-            net.send(NetCommand::HttpPost {
-                id: format!("ctxr:{}:resume", self.context.seq),
-                path: "/api/history/resume".into(),
-                body: Some(json!({
-                    "conversation_id": id,
-                    "project_id": project_id,
-                })),
-            });
-            self.context.notice = Some("Resuming conversation...".into());
+        self.context.history_rows_loading = false;
+        if !ok {
+            self.context.history_rows_error =
+                Some(error.unwrap_or_else(|| "This conversation could not be read.".into()));
+            return;
+        }
+        let page = result
+            .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
+            .unwrap_or_default();
+        const PAGE: i64 = 200;
+        let count = page
+            .conversation
+            .as_ref()
+            .map_or(0, |conversation| conversation.message_count);
+        // Without a known count the first read may have opened the oldest window; the
+        // newest window is what the reader shows unless a search anchor asked otherwise.
+        if self.context.history_open_anchor.is_none()
+            && page.offset == Some(0)
+            && count > PAGE
+            && page.messages.len() as i64 == PAGE
+            && (page.messages.len() as i64) < count
+        {
+            let offset = (count - PAGE).max(0);
+            if let Some(net) = self.net.clone() {
+                self.context.history_window_offset = offset;
+                self.context.history_rows_loading = true;
+                let id = self.context.history_open.clone().unwrap_or_default();
+                let token = self.context.history_read_seq;
+                net.send(NetCommand::HttpGet {
+                    id: format!("ctxh:{token}:{id}"),
+                    path: format!(
+                        "/api/history/conversations/{}?limit={PAGE}&offset={offset}",
+                        url_encode_component(&id)
+                    ),
+                });
+                return;
+            }
+        }
+        self.context.history_rows = page
+            .messages
+            .iter()
+            .filter_map(HistoryMessage::to_row)
+            .collect();
+        self.context.history_window_offset = page.offset.unwrap_or(0);
+        self.context.history_rows_error = None;
+        self.context.history_older_error = None;
+    }
+
+    fn on_history_older_reply(
+        &mut self,
+        rest: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some((token, rest)) = rest.split_once(':') else {
+            return;
+        };
+        let Some((offset, conversation)) = rest.split_once(':') else {
+            return;
+        };
+        let (Ok(token), Ok(offset)) = (token.parse::<u64>(), offset.parse::<i64>()) else {
+            return;
+        };
+        if token != self.context.history_read_seq
+            || self.context.history_open.as_deref() != Some(conversation)
+        {
+            return;
+        }
+        self.context.history_older_loading = false;
+        if !ok {
+            self.context.history_older_error =
+                Some(error.unwrap_or_else(|| "Older messages could not be read.".into()));
+            return;
+        }
+        let page = result
+            .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
+            .unwrap_or_default();
+        let older: Vec<ChatRow> = page
+            .messages
+            .iter()
+            .filter_map(HistoryMessage::to_row)
+            .collect();
+        let mut merged = older;
+        merged.extend(std::mem::take(&mut self.context.history_rows));
+        let mut seen = HashSet::new();
+        merged.retain(|row| seen.insert(row.id.clone()));
+        self.context.history_rows = merged;
+        self.context.history_window_offset = page.offset.unwrap_or(offset);
+        self.context.history_older_error = None;
+    }
+
+    fn on_history_list_reply(
+        &mut self,
+        args: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let (legacy, token, index) = match args {
+            "" => (true, None, 0),
+            _ => {
+                let mut parts = args.split(':');
+                let (Some(token), Some(index)) = (
+                    parts.next().and_then(|v| v.parse::<u64>().ok()),
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                ) else {
+                    return;
+                };
+                (false, Some(token), index)
+            }
+        };
+        if legacy && self.context.history_sources.is_empty() {
+            self.seed_legacy_history_sources();
+        }
+        if !legacy {
+            if token != Some(self.context.history_list_token) {
+                return;
+            }
+            let Some(source) = self.context.history_sources.get(index) else {
+                return;
+            };
+            let current = self.history_source_still_current(source);
+            let pending = source.list_pending;
+            if !current {
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.list_pending = false;
+                }
+                self.sync_history_status();
+                return;
+            }
+            if !pending {
+                return;
+            }
+        }
+        let Some(source) = self.context.history_sources.get(index).cloned() else {
+            return;
+        };
+        let append = if legacy {
+            if source.list_pending {
+                source.list_appending
+            } else {
+                !source.entries.is_empty() && self.context.more.contains("history")
+            }
         } else {
-            // Demo mode never starts a live agent.
-            self.context.notice =
-                Some("Demo mode: resume is disabled. Open a live server to continue.".into());
+            source.list_appending
+        };
+        if !ok {
+            let message = error.unwrap_or_else(|| "Could not load conversations".into());
+            if let Some(source) = self.context.history_sources.get_mut(index) {
+                source.list_pending = false;
+                source.list_error = Some(message);
+            }
+            self.sync_history_status();
+            return;
+        }
+        let value = result.unwrap_or(Value::Null);
+        match serde_json::from_value::<ConversationListResponse>(value) {
+            Ok(list) => {
+                let mut rows = list.conversations;
+                for row in &mut rows {
+                    Self::attach_history_source(row, source.host.as_deref());
+                }
+                let full = rows.len() == 40;
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.list_pending = false;
+                    source.list_error = None;
+                    if !append {
+                        source.entries.clear();
+                    }
+                    for row in rows {
+                        if let Some(existing) =
+                            source.entries.iter_mut().find(|entry| entry.id == row.id)
+                        {
+                            *existing = row;
+                        } else {
+                            source.entries.push(row);
+                        }
+                    }
+                    source.has_more = full;
+                }
+                self.rebuild_history_list();
+                self.sync_history_status();
+            }
+            Err(_) => {
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.list_pending = false;
+                    source.list_error = Some("Invalid response for history".into());
+                }
+                self.sync_history_status();
+            }
+        }
+    }
+
+    fn finish_history_search_source(&mut self) {
+        let any_pending = self
+            .context
+            .history_sources
+            .iter()
+            .any(|source| source.search_pending);
+        if !any_pending {
+            self.context.history_search_inflight = None;
+            self.context.history_search_pending = false;
+            self.context.history_search_due_at = None;
+            self.context.pending_lists.remove("search");
+        }
+        self.rebuild_history_search();
+        self.sync_history_status();
+    }
+
+    fn on_history_search_reply(
+        &mut self,
+        args: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let (legacy, token, index) = match args {
+            "" => (true, None, 0),
+            _ => {
+                let mut parts = args.split(':');
+                let (Some(token), Some(index)) = (
+                    parts.next().and_then(|v| v.parse::<u64>().ok()),
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                ) else {
+                    return;
+                };
+                (false, Some(token), index)
+            }
+        };
+        if legacy && self.context.history_sources.is_empty() {
+            self.seed_legacy_history_sources();
+        }
+        if !legacy {
+            if token != Some(self.context.history_search_token) {
+                return;
+            }
+            let Some(source) = self.context.history_sources.get(index) else {
+                return;
+            };
+            let current = self.history_source_still_current(source);
+            let pending = source.search_pending;
+            if !current {
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.search_pending = false;
+                }
+                self.finish_history_search_source();
+                return;
+            }
+            if !pending {
+                return;
+            }
+        }
+        let Some(source) = self.context.history_sources.get(index).cloned() else {
+            return;
+        };
+        let current_query = self.context.history_query.text.trim().to_owned();
+        let stale = if legacy {
+            let expected = self.context.history_search_inflight.clone();
+            current_query.is_empty()
+                || current_query != self.context.search_query
+                || expected
+                    .as_deref()
+                    .is_some_and(|query| query != current_query)
+        } else {
+            let expected = self.context.history_search_inflight.clone();
+            current_query.is_empty()
+                || current_query != self.context.search_query
+                || expected
+                    .as_deref()
+                    .is_some_and(|query| query != current_query)
+        };
+        if stale {
+            if let Some(source) = self.context.history_sources.get_mut(index) {
+                source.search_pending = false;
+            }
+            if legacy && self.context.history_search_inflight.is_none() {
+                // An old reply crossed a query change; drop its rows.
+                self.context.search_query.clear();
+                self.context.search_hits.clear();
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.search_entries.clear();
+                }
+            }
+            self.sync_history_status();
+            return;
+        }
+        if !ok {
+            let message = error.unwrap_or_else(|| "Search failed".into());
+            if let Some(source) = self.context.history_sources.get_mut(index) {
+                source.search_pending = false;
+                source.search_error = Some(message);
+            }
+            self.finish_history_search_source();
+            return;
+        }
+        let value = result.unwrap_or(Value::Null);
+        match serde_json::from_value::<ConversationListResponse>(value) {
+            Ok(list) => {
+                let mut rows = list.conversations;
+                for row in &mut rows {
+                    Self::attach_history_source(row, source.host.as_deref());
+                }
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.search_pending = false;
+                    source.search_error = None;
+                    source.search_entries = rows;
+                }
+                self.finish_history_search_source();
+            }
+            Err(_) => {
+                if let Some(source) = self.context.history_sources.get_mut(index) {
+                    source.search_pending = false;
+                    source.search_error = Some("Invalid response for search".into());
+                }
+                self.finish_history_search_source();
+            }
         }
     }
 
@@ -1949,46 +2858,50 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        if let Some(conversation) = id.strip_prefix("ctxh:") {
-            if self.context.history_open.as_deref() != Some(conversation) {
-                return;
-            }
-            self.context.history_rows_loading = false;
-            if !ok {
-                self.context.history_rows_error =
-                    Some(error.unwrap_or_else(|| "This conversation could not be read.".into()));
-                return;
-            }
-            let page = result
-                .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
-                .unwrap_or_default();
-            self.context.history_rows = page
-                .messages
-                .iter()
-                .filter_map(HistoryMessage::to_row)
-                .collect();
+        if let Some(rest) = id.strip_prefix("ctxh:") {
+            self.on_history_page_reply(rest, ok, result, error);
             return;
         }
-        if let Some((kind, rest)) = id.split_once(':') {
-            if let Some((seq, op)) = rest.split_once(':') {
-                let current = match kind {
-                    "ctx" if op != "mutate" => Some(self.context.seq),
-                    "ctxs" => Some(self.context.session_seq),
-                    _ => None,
-                };
-                if current.is_some_and(|n| seq.parse::<u64>().ok() != Some(n)) {
-                    return;
-                }
+        if let Some(rest) = id.strip_prefix("ctxo:") {
+            self.on_history_older_reply(rest, ok, result, error);
+            return;
+        }
+        let mut op_name = id.rsplit(':').next().unwrap_or_default();
+        if let Some((kind, rest)) = id.split_once(':')
+            && let Some((seq, after)) = rest.split_once(':')
+        {
+            let op = after.split(':').next().unwrap_or(after);
+            op_name = op;
+            let current = match kind {
+                "ctx" if op != "mutate" => Some(self.context.seq),
+                "ctxs" => Some(self.context.session_seq),
+                _ => None,
+            };
+            if current.is_some_and(|n| seq.parse::<u64>().ok() != Some(n)) {
+                return;
+            }
+            if kind == "ctx" && op == "history" {
+                let args = after
+                    .strip_prefix("history")
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .unwrap_or("");
+                self.on_history_list_reply(args, ok, result, error);
+                return;
+            }
+            if kind == "ctx" && op == "search" {
+                let args = after
+                    .strip_prefix("search")
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .unwrap_or("");
+                self.on_history_search_reply(args, ok, result, error);
+                return;
             }
         }
-        let op = id.rsplit(':').next().unwrap_or_default();
+        let op = op_name;
         let mut append = false;
         if id.starts_with("ctx:") {
             self.context.pending_lists.remove(op);
             append = self.context.more.contains(op);
-            if op == "history" {
-                self.context.history_loading = false;
-            }
         }
         if id.starts_with("ctxs:") {
             self.context.session_loading = false;
@@ -1998,22 +2911,7 @@ impl AppState {
             if id.starts_with("ctxs:") {
                 self.context.session_error = Some(message);
             } else {
-                let mut superseded_search = false;
-                if op == "search" {
-                    let inflight = self.context.history_search_inflight.take();
-                    let current = self.context.history_query.text.trim().to_owned();
-                    if inflight.as_deref().is_some_and(|query| query != current) {
-                        superseded_search = true;
-                    } else {
-                        self.context.search_query.clear();
-                        self.context.search_hits.clear();
-                        self.context.history_search_pending = false;
-                        self.context.history_search_due_at = None;
-                    }
-                }
-                if !superseded_search {
-                    self.context.error = Some(message);
-                }
+                self.context.error = Some(message);
             }
             return;
         }
@@ -2023,6 +2921,7 @@ impl AppState {
             let Some((_, op)) = rest.split_once(':') else {
                 return;
             };
+            let op = op.split(':').next().unwrap_or(op);
             if op == "mutate" {
                 self.context_bump();
                 if self.conn == ConnState::Live {
@@ -2031,38 +2930,8 @@ impl AppState {
                 }
                 return;
             }
-            if op == "search" {
-                let expected = self.context.history_search_inflight.take();
-                let current = self.context.history_query.text.trim().to_owned();
-                let stale = expected
-                    .as_deref()
-                    .is_some_and(|query| query != current)
-                    || current.is_empty()
-                    || current != self.context.search_query;
-                if stale {
-                    // The query changed while this reply was in flight; the
-                    // poll sends the newest one.
-                    self.context.search_query.clear();
-                    self.context.search_hits.clear();
-                    return;
-                }
-                match serde_json::from_value::<ConversationListResponse>(value) {
-                    Ok(list) => {
-                        self.context.search_hits = list.conversations;
-                        self.context.history_search_pending = false;
-                        self.context.history_search_due_at = None;
-                        self.context.error = None;
-                    }
-                    Err(_) => {
-                        self.context.error = Some("Invalid response for search".into());
-                        self.context.history_search_pending = false;
-                        self.context.history_search_due_at = None;
-                    }
-                }
-                return;
-            }
             match op {
-                "todo_list" | "scratchpad_list" | "history" => {
+                "todo_list" | "scratchpad_list" => {
                     let ctx = &mut self.context;
                     let more = match op {
                         "todo_list" => serde_json::from_value::<Page<Todo>>(value).map(|page| {
@@ -2072,25 +2941,13 @@ impl AppState {
                             ctx.todos.extend(page.items);
                             (ctx.todos.len() as i64) < page.total
                         }),
-                        "scratchpad_list" => {
-                            serde_json::from_value::<Page<Scratchpad>>(value).map(|page| {
-                                if !append {
-                                    ctx.scratchpads.clear();
-                                }
-                                ctx.scratchpads.extend(page.items);
-                                (ctx.scratchpads.len() as i64) < page.total
-                            })
-                        }
-                        _ => {
-                            serde_json::from_value::<ConversationListResponse>(value).map(|list| {
-                                let full = list.conversations.len() == 40;
-                                if !append {
-                                    ctx.history.clear();
-                                }
-                                ctx.history.extend(list.conversations);
-                                full
-                            })
-                        }
+                        _ => serde_json::from_value::<Page<Scratchpad>>(value).map(|page| {
+                            if !append {
+                                ctx.scratchpads.clear();
+                            }
+                            ctx.scratchpads.extend(page.items);
+                            (ctx.scratchpads.len() as i64) < page.total
+                        }),
                     };
                     match more {
                         Ok(true) => {
@@ -2152,13 +3009,10 @@ impl AppState {
             return;
         }
 
-        if id.starts_with("ctxw:") || id.starts_with("ctxr:") {
+        if id.starts_with("ctxw:") {
             self.context_bump();
             self.ensure_context_loaded();
             self.ensure_session_context_loaded();
-            if id.starts_with("ctxr:") {
-                self.context.notice = Some("Conversation resumed".into());
-            }
         }
     }
 }
@@ -2672,9 +3526,13 @@ fn demo_history_entry(
         message_count: messages,
         status: status.into(),
         session_id: Some("sess_rune_spike".into()),
+        project_id: None,
+        provider_conversation_id: Some(format!("native_{id}")),
+        process_id: None,
         matched: None,
         root: None,
         thread_role: None,
+        host: None,
     }
 }
 
@@ -2881,12 +3739,11 @@ mod tests {
             "reasoning stays hidden"
         );
 
-        app.resume_history("conv_ctx");
         assert!(
             app.context
-                .notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Demo mode"))
+                .history_entry("conv_ctx")
+                .is_some_and(|entry| entry.is_resumable(app.selected_project_id.as_deref())),
+            "demo rows carry a native resume ID"
         );
 
         // A lazy re-open must keep the local edits rather than reload fixtures.
@@ -2966,5 +3823,339 @@ mod tests {
         );
         assert!(app.context.showing_search());
         assert_eq!(app.context.visible_history()[0].id, "conv_new");
+    }
+
+    #[test]
+    fn history_merges_linked_hosts_retains_qualified_rows_and_drops_stale_peers() {
+        use crate::state::Tab;
+        use crate::state::types::{ProjectEntry, RemoteProjectEntry};
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.selected_project_id = Some("project_local".into());
+        app.projects = vec![ProjectEntry {
+            id: "project_local".into(),
+            name: "local".into(),
+            path: "/local".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            host_id: None,
+            remotes: vec![RemoteProjectEntry {
+                host: "desk".into(),
+                host_id: Some("peer-old".into()),
+                project_id: "desk:project_remote".into(),
+            }],
+            logo: None,
+        }];
+        app.peers.insert("desk".into(), "peer-old".into());
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::History;
+        app.ensure_context_loaded();
+        assert_eq!(
+            app.history_projects(),
+            ["project_local", "desk:project_remote"]
+        );
+        assert_eq!(app.context.history_sources.len(), 2);
+        assert_eq!(app.context.history_sources[1].host.as_deref(), Some("desk"));
+        assert_eq!(
+            app.context.history_sources[1].peer.as_deref(),
+            Some("peer-old")
+        );
+        let seq = app.context.seq;
+        let token = app.context.history_list_token;
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{token}:0"),
+            true,
+            Some(json!({"conversations":[{
+                "id": "conv_local", "provider": "codex",
+                "updatedAt": "2026-12-08T12:00:00Z",
+                "providerConversationId": "native_local",
+                "projectId": "project_local"
+            }]})),
+            None,
+        );
+        assert!(app.context.history_loading);
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{token}:1"),
+            true,
+            Some(json!({"conversations":[
+                {"id": "desk:conv_remote", "provider": "claude",
+                 "updatedAt": "2026-12-08T11:00:00Z"},
+                {"id": "conv_bare", "provider": "claude",
+                 "updatedAt": "2026-12-08T10:00:00Z"}
+            ]})),
+            None,
+        );
+        assert!(!app.context.history_loading);
+        let ids: Vec<&str> = app.context.history.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["conv_local", "desk:conv_remote", "desk:conv_bare"]);
+        assert_eq!(app.context.history[0].host_label(), None);
+        assert_eq!(app.context.history[1].host_label(), Some("desk"));
+        assert_eq!(app.context.history[2].host_label(), Some("desk"));
+
+        // A replaced peer refused the old reply, then a changed identity in flight refuses too.
+        app.peers.insert("desk".into(), "peer-new".into());
+        app.ensure_history_loaded();
+        let new_token = app.context.history_list_token;
+        assert!(new_token != token);
+        assert_eq!(
+            app.context.history_sources[1].peer.as_deref(),
+            Some("peer-new")
+        );
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{token}:1"),
+            true,
+            Some(json!({"conversations":[{"id": "desk:conv_old","updatedAt":"2026-12-09T00:00:00Z"}]})),
+            None,
+        );
+        assert!(app.context.history.is_empty());
+        app.peers.insert("desk".into(), "peer-newer".into());
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{new_token}:1"),
+            true,
+            Some(json!({"conversations":[{"id": "desk:conv_new","updatedAt":"2026-12-09T00:00:00Z"}]})),
+            None,
+        );
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{new_token}:0"),
+            true,
+            Some(json!({"conversations":[{"id": "conv_local_new","updatedAt":"2026-12-08T12:00:00Z"}]})),
+            None,
+        );
+        let ids: Vec<&str> = app.context.history.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["conv_local_new"],
+            "stale remote rows never reach History"
+        );
+    }
+
+    #[test]
+    fn history_remote_only_project_uses_its_host_and_anchor_reads_load_older() {
+        use crate::state::Tab;
+        use crate::state::types::ProjectEntry;
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.selected_project_id = Some("desk:project_remote".into());
+        app.projects = vec![ProjectEntry {
+            id: "desk:project_remote".into(),
+            name: "remote".into(),
+            path: "/remote".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: Some("desk".into()),
+            host_id: Some("peer-desk".into()),
+            remotes: Vec::new(),
+            logo: None,
+        }];
+        app.peers.insert("desk".into(), "peer-desk".into());
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::History;
+        app.ensure_context_loaded();
+        assert_eq!(app.history_projects(), ["desk:project_remote"]);
+        assert_eq!(app.context.history_sources.len(), 1);
+        assert_eq!(app.context.history_sources[0].host.as_deref(), Some("desk"));
+        let seq = app.context.seq;
+        let token = app.context.history_list_token;
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{token}:0"),
+            true,
+            Some(json!({"conversations":[{
+                "id": "desk:conv_1", "provider": "codex",
+                "updatedAt": "2026-12-08T12:00:00Z",
+                "projectId": "desk:project_remote",
+                "providerConversationId": "native_1",
+                "messageCount": 500
+            }]})),
+            None,
+        );
+        assert_eq!(app.context.history.len(), 1);
+        assert_eq!(app.context.history[0].host_label(), Some("desk"));
+        assert!(app.context.history[0].is_resumable(Some("desk:project_remote")));
+        assert!(!app.context.history[0].is_resumable(Some("other")));
+
+        // A search hit opens around its anchor message, then older pages prepend.
+        let mut hit = app.context.history[0].clone();
+        hit.matched = Some(HistoryMatch {
+            message_id: Some("msg_9".into()),
+            preview: Some("match".into()),
+            semantic: false,
+        });
+        app.context.history_query = TextEdit::new("find");
+        app.context.search_query = "find".into();
+        app.context.search_hits = vec![hit];
+        app.open_history("desk:conv_1");
+        assert_eq!(app.context.history_open_anchor.as_deref(), Some("msg_9"));
+        let read = app.context.history_read_seq;
+        app.on_context_reply(
+            &format!("ctxh:{read}:desk:conv_1"),
+            true,
+            Some(json!({"offset": 10, "messages": [{
+                "id": "m2", "role": "user", "kind": "text", "text": "newer"
+            }]})),
+            None,
+        );
+        assert_eq!(app.context.history_rows.len(), 1);
+        assert_eq!(app.context.history_window_offset, 10);
+        app.load_older_history();
+        assert!(app.context.history_older_loading);
+        app.on_context_reply(
+            &format!("ctxo:{read}:0:desk:conv_1"),
+            true,
+            Some(json!({"offset": 0, "messages": [{
+                "id": "m1", "role": "assistant", "kind": "text", "text": "older"
+            }]})),
+            None,
+        );
+        let ids: Vec<&str> = app
+            .context
+            .history_rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        assert_eq!(app.context.history_window_offset, 0);
+        assert!(!app.context.history_older_loading);
+    }
+
+    #[test]
+    fn history_search_merges_hosts_keeps_partial_results_and_drops_stale_query() {
+        use crate::state::Tab;
+        use crate::state::types::{ProjectEntry, RemoteProjectEntry};
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.selected_project_id = Some("project_local".into());
+        app.projects = vec![ProjectEntry {
+            id: "project_local".into(),
+            name: "local".into(),
+            path: "/local".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            host_id: None,
+            remotes: vec![RemoteProjectEntry {
+                host: "desk".into(),
+                host_id: Some("peer-desk".into()),
+                project_id: "desk:project_remote".into(),
+            }],
+            logo: None,
+        }];
+        app.peers.insert("desk".into(), "peer-desk".into());
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::History;
+        app.ensure_context_loaded();
+        app.set_history_provider(Some("codex".into()));
+        app.set_history_search_reviews(true);
+        assert_eq!(app.context.history_provider.as_deref(), Some("codex"));
+        assert!(app.context.history_search_reviews);
+        app.context.history_query = TextEdit::new("deploy");
+        let mut tx = rune::Tx::default();
+        app.history_query_changed(&mut tx);
+        assert!(!app.history_search_poll(0.0, &mut tx));
+        assert!(app.history_search_poll(0.2, &mut tx));
+        let seq = app.context.seq;
+        let token = app.context.history_search_token;
+        app.on_context_reply(
+            &format!("ctx:{seq}:search:{token}:0"),
+            true,
+            Some(json!({"conversations":[{"id":"local_hit","updatedAt":"2026-12-08T12:00:00Z"}]})),
+            None,
+        );
+        app.on_context_reply(
+            &format!("ctx:{seq}:search:{token}:1"),
+            false,
+            None,
+            Some("offline".into()),
+        );
+        assert!(!app.context.history_search_pending());
+        assert_eq!(app.context.search_hits.len(), 1);
+        assert_eq!(app.context.search_hits[0].id, "local_hit");
+        assert!(
+            app.context
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("desk: offline"))
+        );
+        assert!(app.context.showing_search());
+
+        // A reply for the superseded query is ignored after the query changes.
+        app.context.history_query = TextEdit::new("other");
+        app.history_query_changed(&mut tx);
+        app.on_context_reply(
+            &format!("ctx:{seq}:search:{token}:0"),
+            true,
+            Some(json!({"conversations":[{"id":"local_stale"}]})),
+            None,
+        );
+        assert!(
+            app.context
+                .search_hits
+                .iter()
+                .all(|hit| hit.id != "local_stale"),
+            "stale search rows are dropped"
+        );
+    }
+
+    #[test]
+    fn history_changed_only_refreshes_visible_history_and_reentry_refreshes() {
+        use crate::state::Tab;
+        use crate::state::types::{ProjectEntry, RemoteProjectEntry};
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.selected_project_id = Some("project_local".into());
+        app.projects = vec![ProjectEntry {
+            id: "project_local".into(),
+            name: "local".into(),
+            path: "/local".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            host_id: None,
+            remotes: vec![RemoteProjectEntry {
+                host: "desk".into(),
+                host_id: Some("peer-desk".into()),
+                project_id: "desk:project_remote".into(),
+            }],
+            logo: None,
+        }];
+        app.peers.insert("desk".into(), "peer-desk".into());
+        app.context.loaded_key = Some(("project_local".into(), 0));
+        app.tab = Tab::Conversation;
+        app.context.page = ProjectPageKind::History;
+        app.history_changed();
+        assert!(app.context.history_sources.is_empty(), "no fanout off-page");
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::Todos;
+        app.history_changed();
+        assert!(app.context.history_sources.is_empty());
+        app.context.page = ProjectPageKind::History;
+        app.history_changed();
+        assert_eq!(app.context.history_sources.len(), 2);
+        assert!(app.context.pending_lists.contains("history"));
+        let first_token = app.context.history_list_token;
+        let mut tx = rune::Tx::default();
+        app.tab = Tab::Conversation;
+        assert!(!app.history_search_poll(0.0, &mut tx));
+        assert!(!app.context.history_visible);
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::History;
+        app.ensure_history_loaded();
+        assert!(app.context.history_visible);
+        assert!(
+            app.context.history_list_token != first_token,
+            "re-entry refreshes"
+        );
     }
 }

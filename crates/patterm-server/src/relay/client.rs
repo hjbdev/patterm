@@ -96,6 +96,68 @@ fn target<'n>(
     Ok(chosen)
 }
 
+/// History reads and resume name records on one owning host. A stale
+/// selection whose host was unpaired must not fall back to this host;
+/// opaque message anchors and search text are never inspected here.
+fn reject_unknown_history_owners(
+    names: &Names,
+    path: &str,
+    segments: &[(&str, String)],
+    query: &Map<String, Value>,
+    body: Option<&Value>,
+) -> AppResult<()> {
+    if !matches!(
+        path,
+        "/api/projects/{project}/history"
+            | "/api/projects/{project}/history/search"
+            | "/api/projects/{project}/history/families"
+            | "/api/projects/{project}/media"
+            | "/api/projects/{project}/media/{sha256}"
+            | "/api/history/conversations/{conversation}"
+            | "/api/history/resume"
+            | "/api/search"
+    ) {
+        return Ok(());
+    }
+    let mut values = Vec::new();
+    if let Some((_, project)) = segments.iter().find(|(key, _)| *key == "project") {
+        values.push(project.as_str());
+    }
+    if let Some((_, conversation)) = segments.iter().find(|(key, _)| *key == "conversation") {
+        values.push(conversation.as_str());
+    }
+    if let Some(Value::String(session)) = query.get("session_id") {
+        values.push(session.as_str());
+    }
+    if path == "/api/search"
+        && let Some(Value::String(project)) = query.get("project_id")
+    {
+        values.push(project.as_str());
+    }
+    if path == "/api/history/resume"
+        && let Some(Value::Object(fields)) = body
+    {
+        for key in ["conversation_id", "project_id", "replace_process_id"] {
+            if let Some(Value::String(value)) = fields.get(key) {
+                values.push(value.as_str());
+            }
+        }
+    }
+    for value in values {
+        if let Some((host, _)) = value.split_once(':')
+            && !host.is_empty()
+            && host != names.me
+            && names.host_named(host).is_none()
+        {
+            return Err(AppError::http(
+                StatusCode::BAD_REQUEST,
+                format!("No paired host is called {host}."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn client_reply(view: &View, path: &str, reply: Value) -> Value {
     // Native pages and their examples contain arbitrary, schema-validated
     // JSON. Even fields named project_id or sha256 belong to the figure.
@@ -108,6 +170,16 @@ fn client_reply(view: &View, path: &str, reply: Value) -> Value {
         "/api/agents/{process}/conversation" => view.qualify_integrated_conversation(reply),
         "/api/agents/{process}/older" => view.qualify_older_page(reply),
         "/api/agents/{process}/tasks/{task}/output" => view.qualify_task_output(reply),
+        // History payloads reuse ID-like names inside provider metadata and
+        // native message anchors, so only their typed record fields change.
+        "/api/projects/{project}/history" => view.qualify_history_list(reply),
+        "/api/projects/{project}/history/search" => view.qualify_history_search(reply),
+        "/api/projects/{project}/history/families" => view.qualify_history_families(reply),
+        "/api/history/conversations/{conversation}" => view.qualify_history_page(reply),
+        "/api/history/resume" => view.qualify_history_resumed(reply),
+        "/api/projects/{project}/media" => view.qualify_media_list(reply),
+        "/api/projects/{project}/media/{sha256}" => reply,
+        "/api/search" => view.qualify_search(reply),
         _ => view.qualify(reply),
     }
 }
@@ -149,9 +221,31 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
     ids::prefixes(&Value::Object(query.clone()), &mut found);
     let host = query.get("host").and_then(Value::as_str).map(str::to_owned);
     let names = names(&app).await?;
+    reject_unknown_history_owners(&names, route.path, &segments, &query, None)?;
     if names.peers.is_empty() {
         let _ = target(&names, &[], host.as_deref())?;
         let mut request = request;
+        // History resume names its owner in the body; parse it here so a
+        // stale qualified owner is refused even when no peers remain.
+        if method == "POST" && route.path == "/api/history/resume" {
+            let (parts, body) = request.into_parts();
+            let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+                AppError::http(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+            })?;
+            let parsed = if bytes.is_empty() {
+                None
+            } else {
+                serde_json::from_slice(&bytes).ok()
+            };
+            reject_unknown_history_owners(
+                &names,
+                route.path,
+                &segments,
+                &query,
+                parsed.as_ref(),
+            )?;
+            request = Request::from_parts(parts, Body::from(bytes));
+        }
         if host.as_deref() == Some(names.me.as_str()) {
             strip_host(request.uri_mut());
         }
@@ -175,6 +269,7 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         }
         (parsed, Body::from(bytes))
     };
+    reject_unknown_history_owners(&names, route.path, &segments, &query, body.as_ref())?;
     let Some((name, host_id)) = target(&names, &found, host.as_deref())? else {
         if host.as_deref() == Some(names.me.as_str()) {
             // `host` naming this host is this host.
@@ -1279,6 +1374,295 @@ mod tests {
         let ordinary = client_reply(&view, "/api/projects", page);
         assert_eq!(ordinary["data"]["project_id"], "project_local");
         assert_eq!(ordinary["data"]["session_id"], "peer:session_1");
+    }
+
+    #[test]
+    fn history_replies_use_typed_transforms_without_rewriting_provider_fields() {
+        let view = View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: vec![("project_local".to_owned(), "project_remote".to_owned())],
+        };
+        let hash = "a".repeat(64);
+        let metadata = json!({
+            "parentId": "native_parent",
+            "session_id": "metadata_session",
+            "project_id": "metadata_project",
+            "sha256": hash.clone()
+        });
+        let list = client_reply(
+            &view,
+            "/api/projects/{project}/history",
+            json!({
+                "conversations": [{
+                    "id": "conversation_1",
+                    "providerConversationId": "ses_provider:1",
+                    "projectId": "project_remote",
+                    "sessionId": "session_2",
+                    "metadata": metadata.clone()
+                }]
+            }),
+        );
+        assert_eq!(list["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(list["conversations"][0]["projectId"], "project_local");
+        assert_eq!(list["conversations"][0]["sessionId"], "workstation:session_2");
+        assert_eq!(list["conversations"][0]["providerConversationId"], "ses_provider:1");
+        assert_eq!(list["conversations"][0]["metadata"], metadata);
+
+        let search = client_reply(
+            &view,
+            "/api/projects/{project}/history/search",
+            json!({
+                "conversations": [{
+                    "id": "conversation_1",
+                    "projectId": "project_remote",
+                    "root": { "id": "conversation_0", "title": "Root" },
+                    "match": { "messageId": "native:message", "preview": "hit" },
+                    "metadata": metadata.clone()
+                }],
+                "semantic": false
+            }),
+        );
+        assert_eq!(search["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(search["conversations"][0]["root"]["id"], "workstation:conversation_0");
+        assert_eq!(
+            search["conversations"][0]["match"],
+            json!({ "messageId": "native:message", "preview": "hit" })
+        );
+        assert_eq!(search["conversations"][0]["metadata"], metadata);
+
+        let page = client_reply(
+            &view,
+            "/api/history/conversations/{conversation}",
+            json!({
+                "conversation": {
+                    "id": "conversation_1",
+                    "projectId": "project_remote",
+                    "metadata": metadata.clone()
+                },
+                "messages": [{
+                    "id": "message_1",
+                    "conversationId": "conversation_1",
+                    "providerMessageId": "native:message",
+                    "parentProviderMessageId": "native:parent",
+                    "turnId": "native:turn",
+                    "metadata": metadata.clone(),
+                    "media": [{ "sha256": hash.clone() }]
+                }]
+            }),
+        );
+        assert_eq!(page["conversation"]["id"], "workstation:conversation_1");
+        assert_eq!(page["messages"][0]["id"], "message_1");
+        assert_eq!(page["messages"][0]["conversationId"], "workstation:conversation_1");
+        assert_eq!(page["messages"][0]["providerMessageId"], "native:message");
+        assert_eq!(page["messages"][0]["parentProviderMessageId"], "native:parent");
+        assert_eq!(page["messages"][0]["turnId"], "native:turn");
+        assert_eq!(page["messages"][0]["metadata"], metadata);
+        assert_eq!(
+            page["messages"][0]["media"][0]["sha256"],
+            format!("workstation:{hash}")
+        );
+
+        let families = client_reply(
+            &view,
+            "/api/projects/{project}/history/families",
+            json!({
+                "conversations": [{
+                    "id": "conversation_1",
+                    "parentConversationId": null,
+                    "metadata": metadata.clone()
+                }],
+                "descendants": [{
+                    "id": "conversation_2",
+                    "parentConversationId": "conversation_1",
+                    "metadata": metadata.clone()
+                }],
+                "total": 1,
+                "hasMore": false
+            }),
+        );
+        assert_eq!(families["descendants"][0]["parentConversationId"], "workstation:conversation_1");
+        assert_eq!(families["descendants"][0]["metadata"], metadata);
+
+        let media = client_reply(
+            &view,
+            "/api/projects/{project}/media",
+            json!({ "items": [{
+                "sha256": hash.clone(),
+                "conversationId": "conversation_1",
+                "sessionId": "session_2",
+                "messageId": "message_3"
+            }], "total": 1 }),
+        );
+        assert_eq!(
+            media["items"][0]["sha256"],
+            format!("workstation:{hash}")
+        );
+        assert_eq!(media["items"][0]["conversationId"], "workstation:conversation_1");
+        assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
+        assert_eq!(media["items"][0]["messageId"], "message_3");
+
+        let data = json!({ "mime": "image/png", "data": "aGVsbG8=" });
+        assert_eq!(
+            client_reply(&view, "/api/projects/{project}/media/{sha256}", data.clone()),
+            data
+        );
+
+        let resumed = client_reply(
+            &view,
+            "/api/history/resume",
+            json!({
+                "session_id": "session_new",
+                "process_id": "process_new",
+                "harness": "codex",
+                "name": "Resumed",
+                "replaced_process_id": "process_old"
+            }),
+        );
+        assert_eq!(resumed["session_id"], "workstation:session_new");
+        assert_eq!(resumed["process_id"], "workstation:process_new");
+        assert_eq!(resumed["replaced_process_id"], "workstation:process_old");
+
+        let workspace = client_reply(
+            &view,
+            "/api/search",
+            json!({
+                "query": "needle",
+                "results": [{
+                    "kind": "conversation_message",
+                    "owner_id": "native:message_1",
+                    "project_id": "project_remote",
+                    "target": {
+                        "project_id": "project_remote",
+                        "tab": "history",
+                        "terminal_process_id": null,
+                        "conversation_id": "conversation_1",
+                        "conversation_message_id": "native:message_1"
+                    }
+                }],
+                "groups": {
+                    "session": [{
+                        "kind": "session",
+                        "owner_id": "session_1",
+                        "project_id": "project_remote",
+                        "target": {
+                            "project_id": "project_remote",
+                            "tab": "agents",
+                            "terminal_process_id": "process_7"
+                        }
+                    }]
+                }
+            }),
+        );
+        assert_eq!(workspace["results"][0]["owner_id"], "native:message_1");
+        assert_eq!(workspace["results"][0]["project_id"], "project_local");
+        assert_eq!(
+            workspace["results"][0]["target"]["conversation_id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            workspace["results"][0]["target"]["conversation_message_id"],
+            "native:message_1"
+        );
+        assert_eq!(workspace["groups"]["session"][0]["owner_id"], "workstation:session_1");
+        assert_eq!(
+            workspace["groups"]["session"][0]["target"]["terminal_process_id"],
+            "workstation:process_7"
+        );
+    }
+
+    #[test]
+    fn stale_qualified_history_owners_are_refused_without_rejecting_opaque_colons() {
+        let names = Names {
+            me: "laptop".to_owned(),
+            peers: vec![("workstation".to_owned(), "host_a".to_owned(), true)],
+        };
+        let query = json!({});
+        let empty = query.as_object().unwrap();
+        let project = |value: &str| vec![("project", value.to_owned())];
+        let conversation = |value: &str| vec![("conversation", value.to_owned())];
+        for allowed in ["project_local", "workstation:project_remote", "laptop:project_remote"] {
+            reject_unknown_history_owners(&names, "/api/projects/{project}/history", &project(allowed), empty, None)
+                .unwrap_or_else(|error| panic!("{allowed} should be allowed: {error}"));
+        }
+        let error = reject_unknown_history_owners(
+            &names,
+            "/api/projects/{project}/history",
+            &project("gone:project_a"),
+            empty,
+            None,
+        )
+        .expect_err("a stale project owner is refused");
+        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        let error = reject_unknown_history_owners(
+            &names,
+            "/api/history/conversations/{conversation}",
+            &conversation("gone:conversation_1"),
+            empty,
+            None,
+        )
+        .expect_err("a stale conversation owner is refused");
+        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+
+        // Opaque search text and message anchors may contain colons.
+        let search_query = json!({ "query": "gone:needle" });
+        reject_unknown_history_owners(
+            &names,
+            "/api/projects/{project}/history/search",
+            &project("project_local"),
+            search_query.as_object().unwrap(),
+            None,
+        )
+        .expect("search query text is not an owner");
+        let anchor = json!({ "anchor_message_id": "gone:message_1" });
+        reject_unknown_history_owners(
+            &names,
+            "/api/history/conversations/{conversation}",
+            &conversation("conversation_1"),
+            anchor.as_object().unwrap(),
+            None,
+        )
+        .expect("an opaque anchor is not an owner");
+
+        let resume = json!({
+            "conversation_id": "gone:conversation_1",
+            "project_id": "project_local"
+        });
+        let error = reject_unknown_history_owners(
+            &names,
+            "/api/history/resume",
+            &[],
+            empty,
+            Some(&resume),
+        )
+        .expect_err("a stale resume owner is refused");
+        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        let resume = json!({
+            "conversation_id": "workstation:conversation_1",
+            "project_id": "project_local"
+        });
+        reject_unknown_history_owners(&names, "/api/history/resume", &[], empty, Some(&resume))
+            .expect("a known peer owner is allowed");
+        let media_query = json!({ "session_id": "gone:session_1" });
+        let error = reject_unknown_history_owners(
+            &names,
+            "/api/projects/{project}/media",
+            &project("project_local"),
+            media_query.as_object().unwrap(),
+            None,
+        )
+        .expect_err("a stale media session owner is refused");
+        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        let workspace_query = json!({ "project_id": "gone:project_a" });
+        let error = reject_unknown_history_owners(
+            &names,
+            "/api/search",
+            &[],
+            workspace_query.as_object().unwrap(),
+            None,
+        )
+        .expect_err("a stale workspace project owner is refused");
+        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
     }
 
     #[test]

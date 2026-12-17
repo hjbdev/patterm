@@ -59,6 +59,9 @@ pub struct Plan {
 #[derive(Clone, Debug, Default)]
 pub struct Resume {
     pub resume_id: String,
+    /// The imported history conversation this resume came from, named in
+    /// the session's startup event without storing the provider's native ID.
+    pub resumed_conversation_id: Option<String>,
     /// The session it came from, whose todos and links it inherits.
     pub source_session_id: Option<String>,
     /// A restart picks up changed MCP servers.
@@ -169,7 +172,7 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
         name,
     };
 
-    let started = async {
+    let started: Result<SessionInfo, AttemptFailure> = async {
         let files = SessionFiles::create(config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
         let saved = saved_settings(&app.db, &plan, &launched.session_id).await?;
@@ -212,23 +215,52 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             .bind(instructions)
             .bind(&launched.session_id)
             .execute(app.db.write())
-            .await?;
+            .await
+            .map_err(AppError::from)?;
         }
         harnesses
-            .start(supervisor, start)
+            .start_checked(supervisor, start)
             .await
-            .map_err(launch_failure)
+            .map_err(|failure| match failure {
+                crate::harness::StartFailure::Failed(error) => AttemptFailure::failed(launch_failure(error)),
+                crate::harness::StartFailure::Uncertain(error) => {
+                    AttemptFailure::uncertain(launch_failure(error))
+                }
+            })
     }
     .await;
     match started {
         Ok(info) => {
-            if let Some(predecessor) = &registered.predecessor {
-                inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+            let booked: AppResult<()> = async {
+                if let Some(predecessor) = &registered.predecessor {
+                    inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+                }
+                record_started(app, &plan, &launched, &info).await
             }
-            record_started(app, &plan, &launched, &info).await?;
-            Ok((launched, info))
+            .await;
+            match booked {
+                Ok(()) => Ok((launched, info)),
+                Err(error) => {
+                    abandon_started(app, &launched, &error).await;
+                    Err(error)
+                }
+            }
         }
-        Err(error) => {
+        Err(AttemptFailure {
+            error,
+            uncertain: true,
+        }) => {
+            // The host may have started the CLI after losing its reply.
+            // Keep the rows, files and resume reservation so a retry cannot
+            // start the conversation a second time; boot or host
+            // reconciliation can still adopt it.
+            tracing::warn!(%error, session = %launched.session_id, "a launch acknowledgement was lost and could not be reconciled");
+            Err(error)
+        }
+        Err(AttemptFailure {
+            error,
+            uncertain: false,
+        }) => {
             ended(app, &launched, "failed", Some(&error.to_string())).await?;
             // It never held the conversation, so a later resume takes
             // context from the session that did.
@@ -240,6 +272,72 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             Err(error)
         }
     }
+}
+
+/// A launch error and whether the host might still hold the started CLI.
+struct AttemptFailure {
+    error: AppError,
+    uncertain: bool,
+}
+
+impl AttemptFailure {
+    fn failed(error: AppError) -> Self {
+        Self {
+            error,
+            uncertain: false,
+        }
+    }
+
+    fn uncertain(error: AppError) -> Self {
+        Self {
+            error,
+            uncertain: true,
+        }
+    }
+}
+
+impl From<AppError> for AttemptFailure {
+    fn from(error: AppError) -> Self {
+        Self::failed(error)
+    }
+}
+
+/// The CLI is live but its session could not be recorded. Stop it before
+/// ending the rows or clearing the resume reservation; if the stop itself
+/// cannot be confirmed, keep the reservation conservative.
+async fn abandon_started(app: &App, launched: &Launched, error: &AppError) {
+    if let Err(stop) = app.harnesses.stop(&launched.session_id).await {
+        tracing::warn!(
+            %stop,
+            session = %launched.session_id,
+            "an agent whose session could not be recorded would not stop; keeping its reservation"
+        );
+        return;
+    }
+    let ended_ok = match ended(app, launched, "failed", Some(&error.to_string())).await {
+        Ok(()) => true,
+        Err(end) => {
+            tracing::warn!(
+                %end,
+                session = %launched.session_id,
+                "a stopped launch's rows could not be ended"
+            );
+            false
+        }
+    };
+    if ended_ok
+        && let Err(clear) = sqlx::query("update sessions set resume_id = null where id = ?")
+            .bind(&launched.session_id)
+            .execute(app.db.write())
+            .await
+    {
+        tracing::warn!(
+            %clear,
+            session = %launched.session_id,
+            "a failed launch's resume reservation stayed"
+        );
+    }
+    SessionFiles::existing(&app.config, &launched.session_id).remove();
 }
 
 /// Starts a hibernated agent's CLI again under its own session, MCP
@@ -314,6 +412,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         name: row.display_name,
         resume: Some(Resume {
             resume_id,
+            resumed_conversation_id: None,
             source_session_id: None,
             reconnect_mcp: false,
             restore_saved_settings: true,
@@ -380,7 +479,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     };
     // Decided by the write: a session that ended while its CLI started
     // keeps its end, and the CLI stops again.
-    let woken = sqlx::query(
+    let woken = match sqlx::query(
         "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
            coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
          where id = ? and exited_at is null",
@@ -396,7 +495,14 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     )
     .bind(session_id)
     .execute(app.db.write())
-    .await?;
+    .await
+    {
+        Ok(woken) => woken,
+        Err(error) => {
+            stop_woken(app, session_id).await;
+            return Err(error.into());
+        }
+    };
     if woken.rows_affected() == 0 {
         if let Err(error) = harnesses.stop(session_id).await {
             tracing::warn!(%error, session_id, "a woken agent whose session ended would not stop");
@@ -404,9 +510,20 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         return Err(unwakeable("it has ended".to_owned()));
     }
     if let Some(saved) = &info.saved {
-        save_settings(&app.db, session_id, saved).await?;
+        if let Err(error) = save_settings(&app.db, session_id, saved).await {
+            stop_woken(app, session_id).await;
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+/// Stops a CLI whose wake could not record its session; it stays
+/// hibernated so a later wake can try again.
+async fn stop_woken(app: &App, session_id: &str) {
+    if let Err(error) = app.harnesses.stop(session_id).await {
+        tracing::warn!(%error, session_id, "a woken agent whose bookkeeping failed would not stop");
+    }
 }
 
 /// Compare with a digest the harness actually applied to this native thread.
@@ -580,7 +697,7 @@ fn assemble(
                     }
                     servers
                 },
-                settings_directory: files.dir.join("settings"),
+                settings_directory: config.acp_settings_dir(),
                 brain: antigravity_brain(),
             })
         }
@@ -709,14 +826,15 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
     let process_id = match &plan.replacing {
         Some(replacing) => {
             sqlx::query(
-                "update processes set status = 'running', name = ?, cwd = ?, exited_at = null,
-                   exit_code = null, activity = 'idle', asking = null, turn_started_at = null,
-                   background_tasks = 0, close_requested_at = null,
+                "update processes set status = 'running', name = ?, cwd = ?, worktree_id = ?,
+                   exited_at = null, exit_code = null, activity = 'idle', asking = null,
+                   turn_started_at = null, background_tasks = 0, close_requested_at = null,
                    close_request_summary = null, goal_status = null, updated_at = ?
                  where id = ?",
             )
             .bind(name)
             .bind(&plan.cwd)
+            .bind(plan.worktree_id.as_deref())
             .bind(&now)
             .bind(&replacing.process_id)
             .execute(&mut *tx)
@@ -730,14 +848,15 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
             let process_id = crate::processes::next_id(&mut tx).await?;
             sqlx::query(
                 "insert into processes (id, project_id, parent_process_id, kind, name, status,
-                   cwd, argv, created_at, updated_at)
-                 values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?)",
+                   cwd, argv, worktree_id, created_at, updated_at)
+                 values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?, ?)",
             )
             .bind(&process_id)
             .bind(&plan.project_id)
             .bind(plan.parent_process_id.as_deref())
             .bind(name)
             .bind(&plan.cwd)
+            .bind(plan.worktree_id.as_deref())
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
@@ -807,7 +926,12 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
             session_id: None,
             process_id: Some(&process_id),
             actor: &system(),
-            metadata: json!({ "name": name, "kind": "agent", "auto_restart": false }),
+            metadata: json!({
+                "name": name,
+                "kind": "agent",
+                "auto_restart": false,
+                "worktree_id": plan.worktree_id,
+            }),
         }
         .append_in(&mut tx)
         .await?;
@@ -817,6 +941,7 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
         "session_role": plan.session_role,
         "process_id": process_id,
         "worktree_id": plan.worktree_id,
+        "resume_status": resume_status,
     });
     for (key, value) in [
         ("model", &plan.model),
@@ -826,6 +951,17 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
         if let Some(value) = value {
             metadata[key] = json!(value);
         }
+    }
+    if let Some(resume) = &plan.resume {
+        if let Some(conversation) = &resume.resumed_conversation_id {
+            metadata["resumed_conversation_id"] = json!(conversation);
+        }
+        if let Some(source) = &resume.source_session_id {
+            metadata["source_session_id"] = json!(source);
+        }
+    }
+    if let Some(predecessor) = &predecessor {
+        metadata["resumed_from_session_id"] = json!(predecessor);
     }
     TimelineEvent {
         event_type: "session.started",

@@ -11,16 +11,18 @@
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
 use patterm_protocol::worktrees::Worktree;
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption,
+    TextArea, TextInput,
 };
 
 use crate::components;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
 use crate::state::context::{
-    HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days, todo_status_label,
+    HISTORY_PROVIDERS, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    todo_status_label,
 };
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
@@ -100,7 +102,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
         ProjectPageKind::Todos => todos_page(s, k, mobile, layer),
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
         ProjectPageKind::Worktrees => worktrees_page(s, k, mobile, layer),
-        ProjectPageKind::History => history_page(s, k, mobile),
+        ProjectPageKind::History => history_page(s, k, mobile, layer),
         ProjectPageKind::Media => super::gallery::view(s, k, mobile),
     };
     col()
@@ -1473,13 +1475,22 @@ fn harness_name(provider: &str) -> &'static str {
     }
 }
 
-fn history_page(s: &AppState, k: &Kit, mobile: bool) -> El {
+fn history_provider_access(st: &mut AppState) -> &mut rune_kit::SelectState {
+    &mut st.context.history_provider_select
+}
+
+fn history_choose_provider(st: &mut AppState, value: &str, _: &mut rune::Tx) {
+    let provider = (value != "all").then(|| value.to_owned());
+    st.set_history_provider(provider);
+}
+
+fn history_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let reading = s.context.history_open.is_some();
     if mobile {
         return if reading {
             history_reader(s, k, true)
         } else {
-            history_list(s, k, true)
+            history_list(s, k, true, layer)
         };
     }
     row()
@@ -1488,13 +1499,13 @@ fn history_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(history_list(s, k, false))
+        .child(history_list(s, k, false, layer))
         .child(history_reader(s, k, false))
 }
 
 /// `HistoryTree.vue`: day headings (`h-7 text-[12.5px] font-medium` + count) over `34px`
 /// rows of harness icon, title and corner time.
-fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
+fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let today = today_days();
     let groups = s.context.history_groups(today);
@@ -1503,10 +1514,24 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
         if s.context.history_search_pending() {
             rows = rows.child(text("Searching…").font(ty::caption()));
         } else if s.context.showing_search() {
-            rows = rows.child(text("Project search · up to 50 results").font(ty::caption()));
+            rows = rows.child(text("Search · up to 50 results per host").font(ty::caption()));
         }
     }
     rows = rows.children(error_line(s));
+    if s.context.history_open.is_none()
+        && let Some(error) = s.history_resume_error()
+    {
+        rows = rows.child(
+            text(error.to_owned())
+                .key("history-resume-error")
+                .role("alert")
+                .px(10.0)
+                .py(6.0)
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap(),
+        );
+    }
     if groups.is_empty() && !s.context.pending_lists.contains("search") {
         let searching = !s.context.history_query.text.trim().is_empty();
         rows = rows.child(
@@ -1580,6 +1605,61 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
             k,
         ));
     }
+    let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
+    provider_options.extend(
+        HISTORY_PROVIDERS
+            .iter()
+            .map(|(value, label)| SelectOption::new(*value, *label)),
+    );
+    let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
+    let provider_select = if mobile {
+        components::inline_select_mobile(
+            "history-provider-filter",
+            &s.context.history_provider_select,
+            &provider_options,
+            history_provider_access,
+            Some(current_provider),
+            "Filter history",
+            Placement::BottomStart,
+            history_choose_provider,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::inline_select(
+            "history-provider-filter",
+            &s.context.history_provider_select,
+            &provider_options,
+            history_provider_access,
+            Some(current_provider),
+            "Filter history",
+            Placement::BottomStart,
+            history_choose_provider,
+            k,
+            layer,
+        )
+    };
+    let filters = row()
+        .key("history-filters")
+        .w_full()
+        .min_w(0.0)
+        .px(if mobile { 4.0 } else { 8.0 })
+        .pb(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(provider_select)
+        .child(spacer())
+        .child(components::forms::checkbox(
+            s.context.history_search_reviews,
+            "Approval reviews",
+            None,
+            |st: &mut AppState| {
+                let enabled = !st.context.history_search_reviews;
+                st.set_history_search_reviews(enabled);
+            },
+            k,
+        ));
     let list = col()
         .key("history-list")
         .h_full()
@@ -1594,6 +1674,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .pb(6.0)
                 .child(history_search_field(&s.context.history_query, k)),
         )
+        .child(filters)
         .child(
             col()
                 .key("history-scroll")
@@ -1622,18 +1703,33 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         entry.provider.as_str()
     };
     let title = entry.display_title();
-    let preview = entry.preview().map(|preview| {
+    let can_resume = entry.is_resumable(s.selected_project_id.as_deref());
+    let resume_busy = s.history_resume_busy(&entry.id);
+    let mut preview_text = String::new();
+    let mut preview_spans = Vec::new();
+    if let Some(raw) = entry.preview() {
         if entry.is_semantic() {
-            format!("Related · {preview}")
-        } else {
-            preview.to_owned()
+            preview_text.push_str("Related · ");
         }
-    });
-    let has_preview = preview.is_some();
-    let mut body = col()
-        .grow(1.0)
+        // Search previews mark matches with control characters; only spans carry the mark.
+        for (index, part) in raw.split(['\u{2}', '\u{3}']).enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            let start = preview_text.len();
+            preview_text.push_str(part);
+            let end = preview_text.len();
+            if index % 2 == 1 {
+                preview_spans.push(Span::new(start, end).bg(c.warning.alpha(0.22), 1.0));
+            }
+        }
+    }
+    let has_preview = !preview_text.is_empty();
+    let title_line = row()
+        .w_full()
         .min_w(0.0)
-        .gap(2.0)
+        .gap(6.0)
+        .center_y()
         .child(
             text(title.clone())
                 .font(ty::ui_row())
@@ -1642,20 +1738,30 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
                 } else {
                     c.primary.alpha(0.85)
                 })
-                .w_full()
+                .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
-        );
-    if let Some(preview) = preview {
-        body = body.child(
-            text(preview)
-                .key(format!("history-preview-{}", entry.id))
-                .font(ty::caption())
+        )
+        .children(entry.host_label().map(|host| {
+            text(host.to_owned())
+                .key(format!("history-host-{}", entry.id))
+                .font(ty::meta_11())
                 .color(c.text_muted)
-                .w_full()
-                .min_w(0.0)
-                .truncate(),
-        );
+                .single_line()
+        }));
+    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(title_line);
+    if has_preview {
+        let mut preview = text(preview_text)
+            .key(format!("history-preview-{}", entry.id))
+            .font(ty::caption())
+            .color(c.text_muted)
+            .w_full()
+            .min_w(0.0)
+            .truncate();
+        if !preview_spans.is_empty() {
+            preview = preview.spans(preview_spans);
+        }
+        body = body.child(preview);
     }
     let base = row()
         .key(format!("history-{}", entry.id))
@@ -1674,6 +1780,37 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
     } else {
         base.h(34.0)
     };
+    let mut time_text = text(entry.corner_time(today))
+        .font(TextStyle::new(12.0, 400.0).lh(20.0))
+        .color(c.text_muted.alpha(0.80))
+        .align(rune::Align::End)
+        .w_full()
+        .single_line();
+    if can_resume {
+        time_text = time_text.group_opacity(1.0, 0.0);
+    }
+    let mut corner = el().key("corner").min_w(38.0).h(20.0).child(time_text);
+    if can_resume {
+        let mut resume = row()
+            .key(format!("history-resume-{}", entry.id))
+            .role("button")
+            .label(format!("Resume {}", entry.display_title()))
+            .help(format!("Resume in a new {} agent", harness_name(provider)))
+            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+            .w(24.0)
+            .radius(r::BASE)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.chip_hover)
+            .group_opacity(0.0, 1.0)
+            .child(icon(&glyphs::PLAY, 12.0).color(c.text_muted));
+        if resume_busy {
+            resume = resume.opacity(0.5);
+        } else {
+            resume = resume.on_press(move |st: &mut AppState| st.resume_from_history(&resume_id));
+        }
+        corner = corner.child(resume);
+    }
     base.radius(r::TAB)
         .center_y()
         .hover_group()
@@ -1690,36 +1827,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         .on_press(move |st: &mut AppState| st.open_history(&id))
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
         .child(body)
-        .child(
-            el().key("corner")
-                .min_w(38.0)
-                .h(20.0)
-                .child(
-                    text(entry.corner_time(today))
-                        .font(TextStyle::new(12.0, 400.0).lh(20.0))
-                        .color(c.text_muted.alpha(0.80))
-                        .group_opacity(1.0, 0.0)
-                        .align(rune::Align::End)
-                        .w_full()
-                        .single_line(),
-                )
-                .child(
-                    row()
-                        .key(format!("history-resume-{}", entry.id))
-                        .role("button")
-                        .label(format!("Resume {}", entry.display_title()))
-                        .help(format!("Resume in a new {} agent", harness_name(provider)))
-                        .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                        .w(24.0)
-                        .radius(r::BASE)
-                        .center()
-                        .fill(Color::TRANSPARENT)
-                        .hover_fill(c.chip_hover)
-                        .group_opacity(0.0, 1.0)
-                        .on_press(move |st: &mut AppState| st.resume_history(&resume_id))
-                        .child(icon(&glyphs::PLAY, 12.0).color(c.text_muted)),
-                ),
-        )
+        .child(corner)
 }
 
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
@@ -1750,6 +1858,9 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         entry.provider.as_str()
     };
     let resume_id = entry.id.clone();
+    let can_resume = entry.is_resumable(s.selected_project_id.as_deref());
+    let resume_busy = s.history_resume_busy(&entry.id);
+    let resume_error = s.history_resume_error().map(str::to_owned);
 
     let mut title_row = row().w_full().h(41.0).gap(12.0).center_y();
     if mobile {
@@ -1761,24 +1872,26 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             |st: &mut AppState| st.context.close_history(),
         ));
     }
-    title_row = title_row
-        .child(
-            text(entry.display_title())
-                .font(ty::context_header())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            Button::new("Resume")
+    title_row = title_row.child(
+        text(entry.display_title())
+            .font(ty::context_header())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if can_resume {
+        title_row = title_row.child(
+            Button::new(if resume_busy { "Resuming…" } else { "Resume" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .icon(&glyphs::PLAY)
-                .on_press(move |st: &mut AppState| st.resume_history(&resume_id))
+                .disabled(resume_busy)
+                .on_press(move |st: &mut AppState| st.resume_from_history(&resume_id))
                 .build(k)
                 .key("history-reader-resume"),
         );
+    }
 
     let mut meta = row()
         .key("history-reader-meta")
@@ -1794,6 +1907,22 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .color(c.text_muted)
                 .single_line(),
         );
+    if let Some(host) = entry.host_label() {
+        meta = meta
+            .child(
+                text("·")
+                    .font(ty::tool_row())
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+            .child(
+                text(host.to_owned())
+                    .key("history-reader-host")
+                    .font(ty::tool_row())
+                    .color(c.text_muted)
+                    .single_line(),
+            );
+    }
     let started = crate::state::context::short_time(entry.started_at.as_deref().unwrap_or(""));
     let mut first = !started.is_empty();
     for part in [
@@ -1833,6 +1962,14 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .pb(12.0)
         .child(title_row)
         .child(meta)
+        .children(resume_error.map(|error| {
+            text(error)
+                .key("history-resume-error")
+                .role("alert")
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap()
+        }))
         .children(
             s.context
                 .notice
@@ -1880,6 +2017,38 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         None
     };
 
+    let older = if s.context.history_older_loading {
+        Some(
+            text("Loading older messages…")
+                .key("history-older-loading")
+                .py(16.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+    } else if let Some(error) = &s.context.history_older_error {
+        Some(
+            text(error.clone())
+                .key("history-older-error")
+                .role("alert")
+                .py(16.0)
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap(),
+        )
+    } else if s.context.history_window_offset > 0 {
+        Some(
+            components::forms::xs_ghost_button(
+                "Load older messages",
+                |st: &mut AppState| st.load_older_history(),
+                k,
+            )
+            .key("history-load-older"),
+        )
+    } else {
+        None
+    };
+
     col()
         .key("history-reader")
         .grow(1.0)
@@ -1911,6 +2080,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                                 .color(if danger { c.danger } else { c.text_muted })
                                 .wrap()
                         }))
+                        .children(older)
                         .children(rows),
                 ),
         )
@@ -2074,6 +2244,7 @@ mod tests {
     #[test]
     fn history_rows_open_a_transcript() {
         let mut rt = open(ProjectPageKind::History, (1280.0, 800.0));
+        assert!(live(&rt, "history-filters").is_some());
         let row = live(&rt, "history-conv_ctx").expect("history row");
         assert!(
             (row.target[3] - 34.0).abs() < 0.5,
@@ -2089,6 +2260,24 @@ mod tests {
             live(&rt, "history-transcript-status").is_none(),
             "transcript rows render"
         );
+
+        // Remote rows are host-labelled and rows without a native ID cannot resume.
+        rt.update(|s, _| {
+            s.context.history[0].host = Some("desk".into());
+            if let Some(entry) = s
+                .context
+                .history
+                .iter_mut()
+                .find(|entry| entry.id == "conv_protocol")
+            {
+                entry.provider_conversation_id = None;
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "history-host-conv_ctx").is_some());
+        assert!(live(&rt, "history-resume-conv_ctx").is_some());
+        assert!(live(&rt, "history-resume-conv_protocol").is_none());
+        assert!(live(&rt, "history-reader-host").is_some());
     }
 
     #[test]

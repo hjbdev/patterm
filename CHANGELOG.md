@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
+- Choose a connected host when creating a project in Rune.
+
 - Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.
 
 ### Changed
@@ -19,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The project sidebar in Rune on desktop gives each thread more room. Idle subagents fold into a count, while working ones and any that need you stay visible. Close a thread from its context menu or with a middle click.
 
 ### Fixed
+
+- Rune keeps the owning host when opening worktree diffs, loading media, updating project logos, checking bot restarts and running palette actions.
+- Resuming an Antigravity conversation restores its saved controls and permission policy.
 
 - A paired host no longer breaks the links between native subagents and the tools that started them. Rune keeps child output out of the parent’s replies even when the tool has scrolled out of history.
 

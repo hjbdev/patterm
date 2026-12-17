@@ -35,6 +35,15 @@ pub struct Conversation {
 }
 
 pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed> {
+    // Service-owned: an HTTP or MCP disconnect while the resumed CLI starts
+    // must still finish recording it and closing a replaced empty tab.
+    let app = app.clone();
+    tokio::spawn(async move { resume_agent(&app, input).await })
+        .await
+        .map_err(AppError::internal)?
+}
+
+async fn resume_agent(app: &App, input: Conversation) -> AppResult<HistoryResumed> {
     let conversation = app
         .history
         .get()?
@@ -134,6 +143,7 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
             initial_prompt: input.initial_prompt,
             resume: Some(Resume {
                 resume_id,
+                resumed_conversation_id: Some(conversation.id.clone()),
                 source_session_id: None,
                 reconnect_mcp: false,
                 restore_saved_settings: false,

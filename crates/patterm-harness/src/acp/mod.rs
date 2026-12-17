@@ -76,7 +76,8 @@ pub struct AcpLaunch {
     pub restore_saved_settings: bool,
     /// ACP `McpServer` entries, passed through as given.
     pub mcp_servers: Vec<Value>,
-    /// Where per-session controls are saved, `harness/acp/settings/`.
+    /// Where per-native-session controls are saved, `harness/acp/settings/`,
+    /// stable across Patterm sessions.
     pub settings_directory: PathBuf,
     /// agy's private session store, `~/.gemini/antigravity-cli/brain`.
     pub brain: PathBuf,

@@ -51,6 +51,20 @@ impl Item {
     }
 }
 
+pub(super) fn media_path(project: &str, hash: &str) -> Option<String> {
+    if !super::images::valid_image_hash(hash)
+        || hash.split_once(':').map(|(host, _)| host)
+            != project.split_once(':').map(|(host, _)| host)
+    {
+        return None;
+    }
+    Some(format!(
+        "/api/projects/{}/media/{}",
+        url_encode_component(project),
+        url_encode_component(hash)
+    ))
+}
+
 impl AppState {
     pub(super) fn sync_gallery(&mut self) {
         if self.tab != Tab::ProjectPages
@@ -145,18 +159,14 @@ impl AppState {
             let i = g.next;
             g.next += 1;
             let item = &mut g.items[i];
-            if item.sha256.len() != 64 || !item.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let Some(path) = media_path(&g.project, &item.sha256) else {
                 item.unavailable = true;
                 continue;
-            }
+            };
             g.pending += 1;
             net.send(NetCommand::HttpGet {
                 id: format!("gallery:{}:{i}", g.generation),
-                path: format!(
-                    "/api/projects/{}/media/{}",
-                    url_encode_component(&g.project),
-                    item.sha256
-                ),
+                path,
             });
         }
     }

@@ -981,6 +981,19 @@ mod tests {
 
         let s = AppState::live();
         let hash = format!("workstation:{IMAGE_SHA}");
+        use crate::state::gallery::media_path;
+        assert_eq!(
+            media_path("workstation:p", &hash),
+            Some(format!(
+                "/api/projects/workstation%3Ap/media/workstation%3A{IMAGE_SHA}"
+            ))
+        );
+        assert_eq!(
+            media_path("p", IMAGE_SHA),
+            Some(format!("/api/projects/p/media/{IMAGE_SHA}"))
+        );
+        assert!(media_path("desk:p", &hash).is_none());
+        assert!(media_path("p", &hash).is_none());
         let reply = json!({ "mime": "image/png", "data": png_payload() });
         s.media_response(&format!("{}:{hash}", s.media.generation), true, Some(&reply), None);
         assert!(s.transcript_image(&hash, None).is_some());

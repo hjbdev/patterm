@@ -8,6 +8,7 @@ use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
 use crate::ds::ty;
+use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
 
@@ -291,21 +292,50 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
         return;
     }
     let c = theme::c();
+    let selected_host = s.shell.project_host.selected().map(str::to_owned);
     let desc = if s.conn == ConnState::Demo {
-        "Demo mode registers the project locally."
+        "Demo mode registers the project locally.".to_owned()
+    } else if let Some(host) = selected_host.as_deref() {
+        format!("Register a project using a directory on {host}.")
     } else {
-        "Register a folder on the server as a project."
+        "Register a folder on the server as a project.".to_owned()
     };
+    let mut picker_layer = Vec::new();
+    let host_picker = if s.conn == ConnState::Live {
+        components::host_picker(
+            "new-project-host",
+            s,
+            HostList::SharingAgents,
+            &s.shell.project_host,
+            |st: &mut AppState| &mut st.shell.project_host,
+            |st: &mut AppState, host, _: &mut rune::Tx| st.choose_project_host(host),
+            k,
+            &mut picker_layer,
+        )
+    } else {
+        None
+    };
+    let path_label = selected_host
+        .as_ref()
+        .map(|host| format!("Path on {host}"))
+        .unwrap_or_else(|| "Path".into());
 
     let body = col()
         .key("project-form")
         .w_full()
         .gap(12.0)
+        .children(host_picker.map(|picker| {
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(forms::field_label("Host"))
+                .child(picker)
+        }))
         .child(
             col()
                 .w_full()
                 .gap(5.0)
-                .child(forms::field_label("Path"))
+                .child(forms::field_label(path_label))
                 .child(
                     TextInput::new(&s.shell.project_path)
                         .placeholder("/path/to/repo")
@@ -375,7 +405,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
     components::modal_dialog(
         "new-project-dialog",
         "New project",
-        Some(desc.into()),
+        Some(desc),
         true,
         if mobile { 366.0 } else { 480.0 },
         body,
@@ -384,6 +414,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
         k,
         layer,
     );
+    layer.extend(picker_layer);
 }
 
 /// Mounts the Close Confirmation modal (`rune_kit::Dialog`) into `layer` when active.

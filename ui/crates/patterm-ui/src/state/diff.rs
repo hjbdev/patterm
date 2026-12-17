@@ -59,6 +59,14 @@ impl AppState {
         }
     }
 
+    pub(super) fn expects_diff(&self, rest: &str) -> bool {
+        self.diff_loaded_for
+            .as_ref()
+            .is_some_and(|(worktree, scope)| {
+                rest.rsplit_once(':') == Some((worktree.as_str(), scope_name(*scope)))
+            })
+    }
+
     pub(crate) fn apply_diff_summary(&mut self, rest: &str, summary: DiffSummary) {
         self.diff_loading = false;
         self.diff_error = None;
@@ -72,7 +80,7 @@ impl AppState {
         self.diff_file_diffs.clear();
         self.diff_review.notes.clear();
         self.diff_review.truncated = summary.truncated;
-        let (wt_id, scope_str) = rest.split_once(':').unwrap_or((rest, "branch"));
+        let (wt_id, scope_str) = rest.rsplit_once(':').unwrap_or((rest, "branch"));
         self.diff_review.source = Some((wt_id.to_owned(), scope_str.to_owned()));
         self.diff_review.files = summary.files;
         let keep = self
@@ -86,14 +94,12 @@ impl AppState {
     }
 
     fn diff_file_reply_matches<'a>(&self, rest: &'a str) -> Option<&'a str> {
-        let (wt_id, after_wt) = rest.split_once(':')?;
-        let (scope, path) = after_wt.split_once(':')?;
-        let (cur_wt, cur_scope) = self.diff_review.source.as_ref()?;
-        if cur_wt == wt_id && cur_scope == scope {
-            Some(path)
-        } else {
-            None
-        }
+        let (worktree, scope) = self.diff_review.source.as_ref()?;
+        // Both a paired worktree ID and a file path can contain colons.
+        rest.strip_prefix(worktree)?
+            .strip_prefix(':')?
+            .strip_prefix(scope)?
+            .strip_prefix(':')
     }
 
     pub(crate) fn on_diff_file_failed(&mut self, rest: &str, error: String) {
@@ -479,11 +485,15 @@ const TESTS_NEW: &str = "import { filterDiffFiles } from '../resources/js/lib/wo
 const COMPOSITOR_OLD: &str = "impl Compositor<AppState> for TerminalCompositor {\n    fn animating(&self) -> bool {\n        true\n    }\n}\n";
 const COMPOSITOR_NEW: &str = "impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {\n    fn animating(&self) -> bool {\n        false // 0% idle GPU & CPU when terminal is at rest\n    }\n    fn draws_own(&self) -> bool {\n        self.drew_terminal\n    }\n}\n";
 
-fn fetch_diff(net: &NetClient, worktree_id: &str, scope: DiffScope) {
-    let scope_str = match scope {
+fn scope_name(scope: DiffScope) -> &'static str {
+    match scope {
         DiffScope::Branch => "branch",
         DiffScope::Uncommitted => "uncommitted",
-    };
+    }
+}
+
+fn fetch_diff(net: &NetClient, worktree_id: &str, scope: DiffScope) {
+    let scope_str = scope_name(scope);
     net.send(NetCommand::HttpGet {
         id: format!("diff:{worktree_id}:{scope_str}"),
         path: format!(

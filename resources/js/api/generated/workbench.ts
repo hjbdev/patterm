@@ -62,7 +62,12 @@ hostId?: string,
 /**
  * Qualified with the host's name.
  */
-projectId: string, contextRevision: number, };
+projectId: string, contextRevision: number,
+/**
+ * Set when the paired host announces its history changes here, so its
+ * history reads can be cached.
+ */
+sharesHistory?: boolean, };
 
 /**
  * An agent session as the workbench shows it, with what its process is
@@ -156,7 +161,12 @@ remotes?: Array<RemoteProject>,
  * can be renamed or reused; clients key anything they keep by this.
  * Absent for this host's own projects.
  */
-hostId?: string, id: string, name: string,
+hostId?: string,
+/**
+ * Set on a paired host's records when that host announces its history
+ * changes here, so its history reads can be cached.
+ */
+sharesHistory?: boolean, id: string, name: string,
 /**
  * The project's folder on the server.
  */
