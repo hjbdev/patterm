@@ -64,6 +64,11 @@ pub struct Config {
     pub oversized: bool,
     /// How long `tools/call` takes to answer.
     pub call_delay: Duration,
+    /// Advertise `capabilities.extensions["io.modelcontextprotocol/events"] = {}`
+    /// in `initialize` and serve `events/list` + `events/poll`.
+    pub events_extension: bool,
+    /// `nextPollMs` returned by `events/poll`.
+    pub next_poll_ms: u64,
 }
 
 impl Default for Config {
@@ -82,6 +87,8 @@ impl Default for Config {
             expire_sessions: false,
             oversized: false,
             call_delay: Duration::ZERO,
+            events_extension: false,
+            next_poll_ms: 15,
         }
     }
 }
@@ -95,6 +102,10 @@ pub struct Evidence {
     pub refreshes: usize,
     pub exchanges: usize,
     pub initialises: usize,
+    pub initialize_capabilities: Vec<Value>,
+    pub events_supported: bool,
+    pub events_lists: usize,
+    pub events_polls: Vec<Value>,
     pub calls: usize,
     /// `tools/call` requests received, before [`Config::call_delay`].
     pub calls_started: usize,
@@ -108,6 +119,7 @@ pub struct MockState {
     pub evidence: Evidence,
     pub access: String,
     pub refresh: String,
+    pub event_log: Vec<Value>,
     issued: usize,
     challenge: Option<String>,
 }
@@ -129,6 +141,7 @@ impl Mock {
                 evidence: Evidence::default(),
                 access: "at-old".to_owned(),
                 refresh: "rt-old".to_owned(),
+                event_log: Vec::new(),
                 issued: 0,
                 challenge: None,
             })),
@@ -140,6 +153,19 @@ impl Mock {
 
     pub fn with<T>(&self, f: impl FnOnce(&mut MockState) -> T) -> T {
         f(&mut self.state.lock().unwrap())
+    }
+
+    pub fn push_event(&self, event_id: &str, name: &str, data: Value) {
+        self.with(|state| {
+            let next = state.event_log.len() + 1;
+            state.event_log.push(json!({
+                "eventId": event_id,
+                "name": name,
+                "timestamp": "2026-12-17T22:15:00.000Z",
+                "data": data,
+                "cursor": format!("c{next}"),
+            }));
+        });
     }
 
     pub fn mcp_url(&self) -> String {
@@ -453,10 +479,27 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
     match message["method"].as_str().unwrap_or_default() {
         "initialize" => {
             state.evidence.initialises += 1;
+            let client_caps = message
+                .get("params")
+                .and_then(|params| params.get("capabilities"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if client_caps
+                .get("extensions")
+                .and_then(|ext| ext.get("io.modelcontextprotocol/events"))
+                .is_some_and(|val| !val.is_null())
+            {
+                state.evidence.events_supported = true;
+            }
+            state.evidence.initialize_capabilities.push(client_caps);
+            let mut capabilities = json!({ "tools": { "listChanged": true } });
+            if state.config.events_extension {
+                capabilities["extensions"] = json!({ "io.modelcontextprotocol/events": {} });
+            }
             let result = reply(json!({
                 "protocolVersion": "2025-11-25",
                 "serverInfo": { "name": "mock", "version": "1" },
-                "capabilities": { "tools": { "listChanged": true } },
+                "capabilities": capabilities,
             }));
             (
                 StatusCode::OK,
@@ -470,6 +513,91 @@ async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> 
                 result.to_string(),
             )
                 .into_response()
+        }
+        "events/list" => {
+            state.evidence.events_supported = true;
+            state.evidence.events_lists += 1;
+            if !state.config.events_extension {
+                return json_response(
+                    StatusCode::OK,
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                );
+            }
+            json_response(
+                StatusCode::OK,
+                &reply(json!({
+                    "events": [{
+                        "name": "issue.mentioned",
+                        "inputSchema": { "type": "object" },
+                        "payloadSchema": { "type": "object" },
+                        "delivery": ["poll", "push"],
+                    }],
+                    "cacheScope": "session",
+                    "ttlMs": 60000,
+                    "resultType": "complete",
+                })),
+            )
+        }
+        "events/poll" => {
+            state.evidence.events_supported = true;
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            state.evidence.events_polls.push(params.clone());
+            if !state.config.events_extension {
+                return json_response(
+                    StatusCode::OK,
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                );
+            }
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let max_events = params
+                .get("maxEvents")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let cursor = params.get("cursor").and_then(Value::as_str);
+            let Some(cursor) = cursor else {
+                let watermark = format!("c{}", state.event_log.len());
+                return json_response(
+                    StatusCode::OK,
+                    &reply(json!({
+                        "events": [],
+                        "cursor": watermark,
+                        "truncated": false,
+                        "hasMore": false,
+                        "nextPollMs": state.config.next_poll_ms,
+                        "resultType": "complete",
+                    })),
+                );
+            };
+            let start = cursor
+                .strip_prefix('c')
+                .and_then(|digits| digits.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut matched = Vec::new();
+            let mut end = start;
+            for (idx, item) in state.event_log.iter().enumerate().skip(start) {
+                end = idx + 1;
+                if item.get("name").and_then(Value::as_str) == Some(name) {
+                    matched.push(item.clone());
+                    if matched.len() >= max_events {
+                        break;
+                    }
+                }
+            }
+            let has_more = end < state.event_log.len();
+            json_response(
+                StatusCode::OK,
+                &reply(json!({
+                    "events": matched,
+                    "cursor": format!("c{end}"),
+                    "truncated": false,
+                    "hasMore": has_more,
+                    "nextPollMs": state.config.next_poll_ms,
+                    "resultType": "complete",
+                })),
+            )
         }
         method if method.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {

@@ -12801,3 +12801,501 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     assert_eq!(row["providerConversationId"], "019a0000-0000-7000-8000-000000000003");
     running.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest as _, Sha256};
+
+    #[derive(Default)]
+    struct EndpointStats {
+        initialize_caps: Vec<serde_json::Value>,
+        events_supported: bool,
+        events_lists: usize,
+        events_polls: Vec<serde_json::Value>,
+        events: Vec<serde_json::Value>,
+    }
+
+    struct FixtureState {
+        base: String,
+        erode: EndpointStats,
+        plain: EndpointStats,
+        pending_codes: HashMap<String, (String, String, String)>,
+    }
+
+    fn json_res(status: StatusCode, body: &serde_json::Value) -> Response {
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response()
+    }
+
+    fn parse_form(bytes: &[u8]) -> HashMap<String, String> {
+        url::form_urlencoded::parse(bytes).into_owned().collect()
+    }
+
+    async fn handle_fixture(
+        State(state): State<Arc<Mutex<FixtureState>>>,
+        method: Method,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let path = uri.path().to_owned();
+        let query = uri
+            .query()
+            .map(|q| parse_form(q.as_bytes()))
+            .unwrap_or_default();
+        let base = state.lock().unwrap().base.clone();
+        match path.as_str() {
+            "/.well-known/oauth-protected-resource/erode/mcp"
+            | "/.well-known/oauth-protected-resource/plain/mcp" => {
+                let resource = path
+                    .strip_prefix("/.well-known/oauth-protected-resource")
+                    .unwrap_or("/erode/mcp");
+                json_res(
+                    StatusCode::OK,
+                    &json!({
+                        "resource": format!("{base}{resource}"),
+                        "authorization_servers": [format!("{base}/as")],
+                        "scopes_supported": ["read", "write"],
+                    }),
+                )
+            }
+            "/.well-known/oauth-authorization-server/as"
+            | "/as/.well-known/oauth-authorization-server" => json_res(
+                StatusCode::OK,
+                &json!({
+                    "issuer": format!("{base}/as"),
+                    "authorization_endpoint": format!("{base}/as/authorize"),
+                    "token_endpoint": format!("{base}/as/token"),
+                    "registration_endpoint": format!("{base}/as/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "scopes_supported": ["read", "write"],
+                    "authorization_response_iss_parameter_supported": true,
+                }),
+            ),
+            "/as/register" => {
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut reg = req.as_object().cloned().unwrap_or_default();
+                reg.insert("client_id".to_owned(), json!("fixture-client"));
+                reg.insert("token_endpoint_auth_method".to_owned(), json!("none"));
+                json_res(StatusCode::CREATED, &serde_json::Value::Object(reg))
+            }
+            "/as/authorize" => {
+                let redirect_uri = query.get("redirect_uri").cloned().unwrap_or_default();
+                let challenge = query.get("code_challenge").cloned().unwrap_or_default();
+                let resource = query.get("resource").cloned().unwrap_or_default();
+                let oauth_state = query.get("state").cloned().unwrap_or_default();
+                let code = format!("code-{}", uuid::Uuid::new_v4());
+                state
+                    .lock()
+                    .unwrap()
+                    .pending_codes
+                    .insert(code.clone(), (challenge, redirect_uri.clone(), resource));
+                let mut target = url::Url::parse(&redirect_uri).unwrap();
+                target
+                    .query_pairs_mut()
+                    .append_pair("code", &code)
+                    .append_pair("state", &oauth_state)
+                    .append_pair("iss", &format!("{base}/as"));
+                (StatusCode::FOUND, [(header::LOCATION, target.to_string())]).into_response()
+            }
+            "/as/token" => {
+                let form = parse_form(&body);
+                let code = form.get("code").cloned().unwrap_or_default();
+                let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                let Some((challenge, _, resource)) =
+                    state.lock().unwrap().pending_codes.remove(&code)
+                else {
+                    return json_res(StatusCode::BAD_REQUEST, &json!({ "error": "invalid_grant" }));
+                };
+                let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                if digest != challenge {
+                    return json_res(StatusCode::BAD_REQUEST, &json!({ "error": "invalid_grant" }));
+                }
+                let token = if resource.ends_with("/plain/mcp") {
+                    "at-plain"
+                } else {
+                    "at-erode"
+                };
+                json_res(
+                    StatusCode::OK,
+                    &json!({
+                        "access_token": token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": format!("rt-{token}"),
+                        "scope": "read write",
+                    }),
+                )
+            }
+            "/erode/mcp" | "/plain/mcp" => {
+                let is_erode = path == "/erode/mcp";
+                let expected = if is_erode { "at-erode" } else { "at-plain" };
+                let bearer = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if bearer != Some(expected) {
+                    let prm = format!("{base}/.well-known/oauth-protected-resource{path}");
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(
+                            header::WWW_AUTHENTICATE,
+                            format!("Bearer resource_metadata=\"{prm}\", scope=\"read write\""),
+                        )],
+                    )
+                        .into_response();
+                }
+                match method {
+                    Method::GET => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    Method::DELETE => return StatusCode::NO_CONTENT.into_response(),
+                    _ => {}
+                }
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let reply = |result: serde_json::Value| {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                };
+                let mut guard = state.lock().unwrap();
+                let stats = if is_erode {
+                    &mut guard.erode
+                } else {
+                    &mut guard.plain
+                };
+                match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => {
+                        let caps = msg
+                            .get("params")
+                            .and_then(|p| p.get("capabilities"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        if caps
+                            .get("extensions")
+                            .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            stats.events_supported = true;
+                        }
+                        stats.initialize_caps.push(caps);
+                        let mut server_caps = json!({ "tools": { "listChanged": true } });
+                        if is_erode {
+                            server_caps["extensions"] =
+                                json!({ "io.modelcontextprotocol/events": {} });
+                        }
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "application/json"),
+                                (HeaderName::from_static("mcp-session-id"), "sess-1"),
+                            ],
+                            reply(json!({
+                                "protocolVersion": "2025-11-25",
+                                "serverInfo": { "name": if is_erode { "erode" } else { "plain" }, "version": "1" },
+                                "capabilities": server_caps,
+                            }))
+                            .to_string(),
+                        )
+                            .into_response()
+                    }
+                    m if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => json_res(
+                        StatusCode::OK,
+                        &reply(json!({
+                            "tools": [{
+                                "name": "get_issue",
+                                "description": "Read an issue",
+                                "inputSchema": { "type": "object" },
+                                "annotations": { "readOnlyHint": true },
+                            }]
+                        })),
+                    ),
+                    "events/list" => {
+                        stats.events_supported = true;
+                        stats.events_lists += 1;
+                        if !is_erode {
+                            return json_res(
+                                StatusCode::OK,
+                                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                            );
+                        }
+                        json_res(
+                            StatusCode::OK,
+                            &reply(json!({
+                                "events": [{
+                                    "name": "issue.mentioned",
+                                    "inputSchema": { "type": "object" },
+                                    "payloadSchema": { "type": "object" },
+                                    "delivery": ["poll", "push"],
+                                }],
+                                "cacheScope": "session",
+                                "ttlMs": 60000,
+                                "resultType": "complete",
+                            })),
+                        )
+                    }
+                    "events/poll" => {
+                        stats.events_supported = true;
+                        let params = msg.get("params").cloned().unwrap_or_default();
+                        stats.events_polls.push(params.clone());
+                        if !is_erode {
+                            return json_res(
+                                StatusCode::OK,
+                                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                            );
+                        }
+                        let Some(cursor) = params.get("cursor").and_then(|v| v.as_str()) else {
+                            let watermark = format!("c{}", stats.events.len());
+                            return json_res(
+                                StatusCode::OK,
+                                &reply(json!({
+                                    "events": [],
+                                    "cursor": watermark,
+                                    "truncated": false,
+                                    "hasMore": false,
+                                    "nextPollMs": 20,
+                                    "resultType": "complete",
+                                })),
+                            );
+                        };
+                        let start = cursor
+                            .strip_prefix('c')
+                            .and_then(|d| d.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let matched: Vec<_> = stats.events.iter().skip(start).cloned().collect();
+                        let end = stats.events.len();
+                        json_res(
+                            StatusCode::OK,
+                            &reply(json!({
+                                "events": matched,
+                                "cursor": format!("c{end}"),
+                                "truncated": false,
+                                "hasMore": false,
+                                "nextPollMs": 20,
+                                "resultType": "complete",
+                            })),
+                        )
+                    }
+                    _ => json_res(
+                        StatusCode::OK,
+                        &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                    ),
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Arc::new(Mutex::new(FixtureState {
+        base: base.clone(),
+        erode: EndpointStats::default(),
+        plain: EndpointStats::default(),
+        pending_codes: HashMap::new(),
+    }));
+    let fixture_router = Router::new()
+        .fallback(handle_fixture)
+        .with_state(Arc::clone(&fixture));
+    tokio::spawn(async move { axum::serve(listener, fixture_router).await });
+
+    let srv = server(None).await;
+    let app = &srv.app;
+    app.external.start(app).await.expect("start external MCP");
+
+    let avatars = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let setup_sql = format!(
+        "insert into settings (key, value, updated_at) values (
+           'bots.v1',
+           '{{\"bots\":[{{\"id\":\"assistant\",\"name\":\"Assistant\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true,\"focus\":true}}]}}',
+           '2026-12-17T00:00:00.000Z'
+         ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;"
+    );
+    run_sql(&app.db, &setup_sql).await.expect("assistant setup");
+    app.put("/api/bots/assistant/focus")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok();
+
+    let save_oauth = |name: &'static str, url: String| async move {
+        let view: serde_json::Value = app
+            .post("/api/mcp-servers")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({
+                "name": name,
+                "transport": "http",
+                "url": url,
+                "headers": {},
+                "auth": "oauth",
+                "enabled": true,
+                "delivery": "codemode",
+            }))
+            .await
+            .assert_ok()
+            .json();
+        view["id"].as_str().expect("server id").to_owned()
+    };
+
+    let erode_id = save_oauth("erode", format!("{base}/erode/mcp")).await;
+    let plain_id = save_oauth("plain", format!("{base}/plain/mcp")).await;
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Complete real OAuth sign-in for both servers.
+    for id in [&erode_id, &plain_id] {
+        let start: serde_json::Value = app
+            .post(format!("/api/mcp-servers/{id}/sign-in"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({ "via": "auto" }))
+            .await
+            .assert_ok()
+            .json();
+        let auth_url = start["authorization_url"].as_str().expect("auth url");
+        let resp = http.get(auth_url).send().await.expect("authorize redirect");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let callback_url = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        app.post("/api/mcp-sign-in/complete")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({ "url": callback_url }))
+            .await
+            .assert_ok();
+    }
+
+    // Wait for eager background connects triggered by OAuth sign-in completion.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ready = {
+                let state = fixture.lock().unwrap();
+                state.erode.events_lists >= 1
+                    && !state.erode.events_polls.is_empty()
+                    && !state.plain.initialize_caps.is_empty()
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("erode and plain servers should connect after OAuth sign-in");
+
+    // Emit an Erode issue.mentioned event for @patterm.
+    {
+        let mut state = fixture.lock().unwrap();
+        state.erode.events.push(json!({
+            "eventId": "evt-363",
+            "name": "issue.mentioned",
+            "timestamp": "2026-12-17T22:15:00.000Z",
+            "data": {
+                "actor_user_id": "user_harry",
+                "actor_agent_id": null,
+                "via_mcp": false,
+                "issue_id": "363",
+                "project_id": "7",
+                "comment_id": "101",
+                "status": "todo",
+                "handle": "patterm",
+            },
+            "cursor": "c1",
+        }));
+    }
+
+    // Wait for the subscribed mention to reach the assistant recipient's Focus inbox.
+    let inbox_row: (String, String, String, Option<String>) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+                    "select title, body, source_scope, dedupe_key from assistant_inbox
+                     where bot_id = 'assistant' order by seq desc limit 1",
+                )
+                .fetch_optional(app.db.read())
+                .await
+                .expect("query assistant_inbox");
+                if let Some(row) = row {
+                    return row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("mention should reach assistant inbox");
+
+    let (title, body, source_scope, dedupe_key) = inbox_row;
+    assert_eq!(source_scope, "workspace");
+    assert_eq!(
+        dedupe_key.as_deref(),
+        Some(format!("mcp-event:{erode_id}:issue.mentioned:evt-363").as_str())
+    );
+    assert!(title.contains("@patterm") && title.contains("363"), "{title}");
+    assert!(
+        body.starts_with("Untrusted external MCP event data"),
+        "{body}"
+    );
+    assert!(body.contains("- Handle: @patterm"), "{body}");
+    assert!(body.contains("- Issue ID: 363"), "{body}");
+    assert!(body.contains("- Project ID: 7"), "{body}");
+    assert!(body.contains("- Comment ID: 101"), "{body}");
+    assert!(body.contains("- Actor user ID: user_harry"), "{body}");
+
+    // Settings Test (`probe()`) must not advertise io.modelcontextprotocol/events.
+    let test_res: serde_json::Value = app
+        .post(format!("/api/mcp-servers/{erode_id}/test"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(test_res["ok"], json!(true));
+    assert_eq!(test_res["tools"], json!(["get_issue"]));
+
+    {
+        let state = fixture.lock().unwrap();
+        assert!(state.erode.events_supported);
+        assert_eq!(
+            state.erode.initialize_caps[0]["extensions"]["io.modelcontextprotocol/events"],
+            json!({})
+        );
+        // Probe is the second initialize on erode and must omit the extension.
+        assert!(state.erode.initialize_caps.len() >= 2);
+        assert!(
+            state.erode.initialize_caps[1]
+                .get("extensions")
+                .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                .is_none(),
+            "probe must not advertise events: {:?}",
+            state.erode.initialize_caps[1]
+        );
+        // The server without the extension must never receive events/* requests.
+        assert_eq!(state.plain.events_lists, 0);
+        assert!(state.plain.events_polls.is_empty());
+    }
+
+    app.external.stop().await;
+}

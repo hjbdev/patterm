@@ -472,6 +472,7 @@ async fn serve() -> anyhow::Result<u8> {
         ready_app.bots.ready(&ready_app);
         patterm_server::bots::relay::Relay::start(&ready_app);
         patterm_server::bots::discord::Discord::start(&ready_app);
+        ready_app.external.start_event_subscriptions(&ready_app);
     });
     let secret_proxy = Proxy::start(app.clone(), &config.data_dir)
         .await

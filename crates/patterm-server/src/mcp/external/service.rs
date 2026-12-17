@@ -2,16 +2,19 @@
 //! HTTP proxy and the helpers, sign-in, the hub of connections, and the
 //! helper ops agents' harnesses use.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use patterm_mcp_client::{
-    ConnectOptions, Hub, HubOptions, OAuth, OAuthOptions, ServerConfig, ServerSource, Tokens,
-    TokensOptions, Transport, client_metadata_url_from_env,
+    ConnectOptions, ExternalEvent, Hub, HubOptions, ISSUE_MENTIONED_EVENT, OAuth, OAuthOptions,
+    ServerConfig, ServerSource, Tokens, TokensOptions, Transport, client_metadata_url_from_env,
 };
 use patterm_protocol::changes::ChangeTopic;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::credentials::SqliteCredentials;
 use super::proxy::{self, Endpoint, McpHttpProxy, Upstream};
@@ -21,6 +24,10 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::mcp::callers::Caller;
 use crate::mcp::code_mode::CODE_MODE_HARNESSES;
+use crate::util::lock;
+
+const RECONNECT_MIN: Duration = Duration::from_secs(2);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 /// The registry as the MCP client reads it, on every use.
 struct Registry(Weak<AppState>);
@@ -44,6 +51,34 @@ pub struct Inner {
     pub oauth: OAuth,
     pub hub: Hub,
     pub proxy: Option<McpHttpProxy>,
+    stopping: AtomicBool,
+    watchers: Mutex<HashMap<String, watch::Sender<bool>>>,
+}
+
+impl Inner {
+    fn replace_watcher(&self, server_id: &str) -> Option<watch::Receiver<bool>> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (tx, rx) = watch::channel(false);
+        let previous = lock(&self.watchers).insert(server_id.to_owned(), tx);
+        if let Some(previous) = previous {
+            let _ = previous.send(true);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            if let Some(current) = lock(&self.watchers).remove(server_id) {
+                let _ = current.send(true);
+            }
+            return None;
+        }
+        Some(rx)
+    }
+
+    fn cancel_watcher(&self, server_id: &str) {
+        if let Some(previous) = lock(&self.watchers).remove(server_id) {
+            let _ = previous.send(true);
+        }
+    }
 }
 
 /// Started once the application can reach its database; see [`start`].
@@ -71,6 +106,10 @@ impl External {
         let on_changed = Arc::new(move |server_id: &str| {
             if let Some(hub) = changed_hub.get() {
                 hub.invalidate(server_id);
+                hub.clear_cursors(server_id);
+            }
+            if let Some(app) = changed_app.upgrade() {
+                app.external.sync_server(&app, server_id.to_owned());
             }
             announce(changed_app.clone());
         });
@@ -95,12 +134,33 @@ impl External {
         )
         .map_err(|error| AppError::msg(error.to_string()))?;
         let catalog_app = Arc::downgrade(app);
+        let event_app = Arc::downgrade(app);
+        let disconnect_app = Arc::downgrade(app);
         let hub = Hub::new(
             source,
             tokens.clone(),
             HubOptions {
                 connect: ConnectOptions::default(),
                 on_catalog_changed: Some(Arc::new(move |_| announce(catalog_app.clone()))),
+                on_event: Some(Arc::new(move |event: ExternalEvent| {
+                    let weak = event_app.clone();
+                    Box::pin(async move {
+                        let Some(app) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        app.bots_relay
+                            .deliver_mcp_event(&app, &event)
+                            .await
+                            .map(drop)
+                            .map_err(|error| error.to_string())
+                    })
+                })),
+                event_names: vec![ISSUE_MENTIONED_EVENT.to_owned()],
+                on_event_disconnect: Some(Arc::new(move |server_id: &str| {
+                    if let Some(app) = disconnect_app.upgrade() {
+                        app.external.schedule_reconnect(&app, server_id.to_owned());
+                    }
+                })),
                 ..HubOptions::default()
             },
         );
@@ -127,18 +187,142 @@ impl External {
             oauth,
             hub,
             proxy,
+            stopping: AtomicBool::new(false),
+            watchers: Mutex::default(),
         }));
         Ok(())
     }
 
+    /// Connects enabled HTTP MCP servers that are ready to authenticate so
+    /// servers advertising `io.modelcontextprotocol/events` negotiate the
+    /// extension and begin polling without waiting for a tool call.
+    pub fn start_event_subscriptions(&self, app: &App) {
+        let Ok(inner) = self.get() else {
+            return;
+        };
+        if inner.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Ok(rows) = servers::list(&app).await else {
+                return;
+            };
+            for row in rows {
+                if row.config().enabled && matches!(row.config().transport, Transport::Http { .. })
+                {
+                    app.external.sync_server(&app, row.id);
+                }
+            }
+        });
+    }
+
+    /// Cancels any existing watcher for `server_id` and connects in the
+    /// background if the server is an enabled HTTP server ready to authenticate.
+    pub fn sync_server(&self, app: &App, server_id: String) {
+        let Ok(inner) = self.get() else {
+            return;
+        };
+        let Some(stop) = inner.replace_watcher(&server_id) else {
+            return;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if !server_ready_for_events(&app, &inner, &server_id).await {
+                return;
+            }
+            if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Err(error) = inner.hub.connect_server(&server_id).await {
+                tracing::debug!(
+                    server_id,
+                    %error,
+                    "background external MCP connect for events did not succeed"
+                );
+            }
+        });
+    }
+
+    /// Stops any reconnect loop and clears saved event cursors for `server_id`.
+    pub fn stop_server_events(&self, server_id: &str) {
+        if let Ok(inner) = self.get() {
+            inner.cancel_watcher(server_id);
+            inner.hub.clear_cursors(server_id);
+        }
+    }
+
+    fn schedule_reconnect(&self, app: &App, server_id: String) {
+        let Ok(inner) = self.get() else {
+            return;
+        };
+        let Some(mut stop) = inner.replace_watcher(&server_id) else {
+            return;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut delay = RECONNECT_MIN;
+            while !*stop.borrow() && !inner.stopping.load(Ordering::SeqCst) {
+                tokio::select! {
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !server_ready_for_events(&app, &inner, &server_id).await {
+                    break;
+                }
+                match inner.hub.connect_server(&server_id).await {
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::debug!(
+                            server_id,
+                            %error,
+                            retry_secs = delay.as_secs(),
+                            "reconnecting event-capable MCP server failed"
+                        );
+                        delay = (delay * 2).min(RECONNECT_MAX);
+                    }
+                }
+            }
+        });
+    }
+
     pub async fn stop(&self) {
         if let Some(inner) = self.0.get() {
+            inner.stopping.store(true, Ordering::SeqCst);
+            let watchers: Vec<_> = lock(&inner.watchers).drain().collect();
+            for (_, stop) in watchers {
+                let _ = stop.send(true);
+            }
             inner.oauth.dispose();
             inner.hub.dispose();
             if let Some(proxy) = &inner.proxy {
                 proxy.stop().await;
             }
         }
+    }
+}
+
+async fn server_ready_for_events(app: &App, inner: &Inner, server_id: &str) -> bool {
+    let Ok(Some(row)) = servers::find(app, server_id).await else {
+        return false;
+    };
+    let config = row.config();
+    if !config.enabled || !matches!(config.transport, Transport::Http { .. }) {
+        return false;
+    }
+    if row.signs_in() {
+        match inner.oauth.status(&row.id).await {
+            Ok(status) => status.signed_in && status.pending.is_none(),
+            Err(_) => false,
+        }
+    } else {
+        true
     }
 }
 
