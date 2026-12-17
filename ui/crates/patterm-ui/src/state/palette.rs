@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::context::SessionWorktree;
+use patterm_protocol::conversation::Task;
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::NotificationUrgency;
 use rune::{Key, KeyEvent, TextEdit};
@@ -18,7 +19,9 @@ use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
-use super::types::SessionEntry;
+use super::types::{
+    SessionEntry, native_task_attention, native_task_working,
+};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
 
@@ -162,6 +165,12 @@ pub enum PaletteAction {
     ToggleSessionContext,
     ProjectPage(ProjectPageKind),
     GotoSession(String),
+    /// Open a harness-owned native child in the conversation area. The managed parent
+    /// session stays active.
+    GotoNativeAgent {
+        session_id: String,
+        task_id: String,
+    },
     GotoProject(String),
     GotoTerminal(String),
     /// Drill into one of the open conversation's selectors.
@@ -900,6 +909,66 @@ fn session_subject(sess: &SessionEntry) -> String {
         }
     };
     format!("{} · {state}", harness_label(&sess.harness))
+}
+
+/// A native child row's detail: its owner's provider and the child's own task state.
+fn native_subject(owner: &SessionEntry, task: &Task) -> String {
+    format!(
+        "{} · {} · Read only",
+        harness_label(&owner.harness),
+        super::conversation::task_status_label(task.status)
+    )
+}
+
+/// A direct subagent of the open managed session, either a Patterm session or a native child.
+enum PaletteSubagent<'a> {
+    Session(&'a SessionEntry),
+    Native {
+        owner: &'a SessionEntry,
+        task: &'a Task,
+    },
+}
+
+impl PaletteSubagent<'_> {
+    fn row_id(&self) -> String {
+        match self {
+            Self::Session(child) => format!("goto:{}", child.id),
+            Self::Native { owner, task } => {
+                format!("goto-native:{}:{}", owner.id, task.id)
+            }
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Self::Session(child) => child.title.clone(),
+            Self::Native { task, .. } => task.label.clone(),
+        }
+    }
+
+    fn subject(&self) -> String {
+        match self {
+            Self::Session(child) => session_subject(child),
+            Self::Native { owner, task } => native_subject(owner, task),
+        }
+    }
+
+    fn harness(&self) -> String {
+        match self {
+            Self::Session(child) => child.harness.clone(),
+            Self::Native { owner, .. } => owner.harness.clone(),
+        }
+    }
+
+    fn action(&self) -> PaletteAction {
+        match self {
+            Self::Session(child) => PaletteAction::GotoSession(child.id.clone()),
+            Self::Native { owner, task } => PaletteAction::GotoNativeAgent {
+                session_id: owner.id.clone(),
+                task_id: task.id.clone(),
+            },
+        }
+    }
 }
 
 /// The armed row's line: the server's confirmation, then how to finish it.
@@ -1810,6 +1879,9 @@ impl AppState {
         let current = (self.tab == Tab::Conversation)
             .then(|| self.active_session())
             .flatten();
+        let selected_native = (self.tab == Tab::Conversation)
+            .then(|| self.selected_native_agent().map(str::to_owned))
+            .flatten();
         let row = |id: String,
                    label: &str,
                    section: PaletteSection,
@@ -1830,69 +1902,82 @@ impl AppState {
         };
 
         if let Some(sess) = current {
-            // Vue's `RESPONDING`: working, thinking, a permission prompt, or a question.
-            let responding = matches!(
-                sess.activity.as_str(),
-                "working" | "thinking" | "permission" | "question"
-            );
-            if responding {
-                rows.push(row(
-                    format!("integrated:interrupt:{}", sess.process_id),
-                    "Stop response",
+            if selected_native.is_some() {
+                // A native child is read-only and never a managed process: only way back.
+                let mut parent = row(
+                    format!("goto:{}", sess.id),
+                    "Go to parent agent",
                     PaletteSection::Current,
-                    PaletteGlyph::Stop,
-                    PaletteAction::StopResponse,
-                ));
-            }
-            // A top-level agent resumes its conversation in a new process (`integrated:restart`).
-            if sess.parent_id.is_none() {
-                let mut restart = row(
-                    format!("integrated:restart:{}", sess.process_id),
-                    "Restart agent",
-                    PaletteSection::Current,
-                    PaletteGlyph::Restart,
-                    PaletteAction::RestartAgent,
+                    PaletteGlyph::Harness(sess.harness.clone()),
+                    PaletteAction::GotoSession(sess.id.clone()),
                 );
-                restart.hint = Some("Resume this conversation in a new process".into());
+                parent.hint = Some(sess.title.clone());
+                rows.push(parent);
+            } else {
+                // Vue's `RESPONDING`: working, thinking, a permission prompt, or a question.
+                let responding = matches!(
+                    sess.activity.as_str(),
+                    "working" | "thinking" | "permission" | "question"
+                );
                 if responding {
-                    restart.confirmation = Some(palette_confirmation_text(
-                        "This agent is responding, and restarting stops it.",
-                        Some("restart it"),
+                    rows.push(row(
+                        format!("integrated:interrupt:{}", sess.process_id),
+                        "Stop response",
+                        PaletteSection::Current,
+                        PaletteGlyph::Stop,
+                        PaletteAction::StopResponse,
                     ));
                 }
-                rows.push(restart);
-            }
-            if let Some(wt) = self
-                .worktrees
-                .iter()
-                .find(|w| Some(&w.id) == self.selected_worktree_id.as_ref())
-            {
-                let mut review = row(
-                    format!("renderer:review:{}", sess.id),
-                    "Review changes",
+                // A top-level agent resumes its conversation in a new process (`integrated:restart`).
+                if sess.parent_id.is_none() {
+                    let mut restart = row(
+                        format!("integrated:restart:{}", sess.process_id),
+                        "Restart agent",
+                        PaletteSection::Current,
+                        PaletteGlyph::Restart,
+                        PaletteAction::RestartAgent,
+                    );
+                    restart.hint = Some("Resume this conversation in a new process".into());
+                    if responding {
+                        restart.confirmation = Some(palette_confirmation_text(
+                            "This agent is responding, and restarting stops it.",
+                            Some("restart it"),
+                        ));
+                    }
+                    rows.push(restart);
+                }
+                if let Some(wt) = self
+                    .worktrees
+                    .iter()
+                    .find(|w| Some(&w.id) == self.selected_worktree_id.as_ref())
+                {
+                    let mut review = row(
+                        format!("renderer:review:{}", sess.id),
+                        "Review changes",
+                        PaletteSection::Current,
+                        PaletteGlyph::Review,
+                        PaletteAction::ReviewChanges,
+                    );
+                    review.hint = Some(
+                        wt.branch
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&wt.branch)
+                            .to_owned(),
+                    );
+                    rows.push(review);
+                }
+                let mut context = row(
+                    format!("renderer:session-context:{}", sess.id),
+                    "Open session context",
                     PaletteSection::Current,
-                    PaletteGlyph::Review,
-                    PaletteAction::ReviewChanges,
+                    PaletteGlyph::SessionContext,
+                    PaletteAction::ToggleSessionContext,
                 );
-                review.hint = Some(
-                    wt.branch
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&wt.branch)
-                        .to_owned(),
-                );
-                rows.push(review);
+                context.hint = Some("Worktrees, todos, scratchpads, and links".into());
+                rows.push(context);
+                rows.extend(self.palette_session_rows(sess));
             }
-            let mut context = row(
-                format!("renderer:session-context:{}", sess.id),
-                "Open session context",
-                PaletteSection::Current,
-                PaletteGlyph::SessionContext,
-                PaletteAction::ToggleSessionContext,
-            );
-            context.hint = Some("Worktrees, todos, scratchpads, and links".into());
-            rows.push(context);
-            rows.extend(self.palette_session_rows(sess));
         }
 
         if project_id.is_some() {
@@ -2231,12 +2316,12 @@ impl AppState {
         match children.as_slice() {
             [] => {}
             [child] => rows.push(row(
-                format!("goto:{}", child.id),
+                child.row_id(),
                 "Go to subagent",
-                Some(child.title.clone()),
-                PaletteGlyph::Harness(child.harness.clone()),
+                Some(child.title()),
+                PaletteGlyph::Harness(child.harness()),
                 false,
-                PaletteAction::GotoSession(child.id.clone()),
+                child.action(),
             )),
             many => rows.push(row(
                 format!("page:subagents:{}", sess.id),
@@ -2272,12 +2357,20 @@ impl AppState {
             .flatten()
     }
 
-    /// The open agent's direct subagents.
-    fn palette_subagents(&self, sess: &SessionEntry) -> Vec<&SessionEntry> {
-        self.sessions
+    /// The open agent's direct Patterm subagents and its native children (at any native
+    /// depth, so a grandchild stays reachable from the managed parent's palette page).
+    fn palette_subagents<'a>(&'a self, sess: &'a SessionEntry) -> Vec<PaletteSubagent<'a>> {
+        let mut children: Vec<PaletteSubagent<'a>> = self
+            .sessions
             .iter()
             .filter(|s| s.parent_id.as_deref() == Some(sess.id.as_str()))
-            .collect()
+            .map(PaletteSubagent::Session)
+            .collect();
+        children.extend(sess.native_tasks().map(|task| PaletteSubagent::Native {
+            owner: sess,
+            task,
+        }));
+        children
     }
 
     /// The rows of the page the palette has drilled into.
@@ -2346,12 +2439,12 @@ impl AppState {
                     .map(|child| PaletteRow {
                         hint_below: true,
                         ..row(
-                            format!("goto:{}", child.id),
-                            child.title.clone(),
-                            Some(session_subject(child)),
-                            PaletteGlyph::Harness(child.harness.clone()),
+                            child.row_id(),
+                            child.title(),
+                            Some(child.subject()),
+                            PaletteGlyph::Harness(child.harness()),
                             false,
-                            PaletteAction::GotoSession(child.id.clone()),
+                            child.action(),
                         )
                     })
                     .collect()
@@ -2987,6 +3080,9 @@ impl AppState {
                 self.open_tab(Tab::ProjectPages);
             }
             PaletteAction::GotoSession(id) => self.select_session(&id),
+            PaletteAction::GotoNativeAgent { session_id, task_id } => {
+                self.open_native_agent(&session_id, &task_id);
+            }
             PaletteAction::GotoProject(id) => self.select_project(&id),
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
@@ -3659,10 +3755,12 @@ impl AppState {
     }
 
     /// Whether anyone in the family rooted at `root` waits on the user (`familyAttention`),
-    /// counting a stopped member that is kept for its subagents.
+    /// counting a stopped member that is kept for its subagents and native children that
+    /// failed. Native children contribute once per child.
     pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn needs(x: &SessionEntry) -> bool {
             session_attention(x)
+                || x.native_tasks().any(native_task_attention)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope.iter().any(|x| {
@@ -3726,6 +3824,7 @@ impl AppState {
     pub fn family_working(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn busy(x: &SessionEntry) -> bool {
             matches!(x.activity.as_str(), "working" | "thinking")
+                || x.native_tasks().any(native_task_working)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope
@@ -4187,6 +4286,7 @@ mod sidebar_view_tests {
         parent: Option<&str>,
     ) -> SessionEntry {
         SessionEntry {
+            native_agents: Vec::new(),
             id: id.into(),
             project_id: project.into(),
             title: id.into(),
@@ -5266,5 +5366,115 @@ mod sidebar_view_tests {
             s.usage_telemetry.commands.get("spawn:agent:claude"),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn palette_lists_and_opens_native_children_with_keyboard() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut s = AppState::demo();
+        s.tab = Tab::Conversation;
+        s.sessions.retain(|x| x.id == "sess_rune_spike");
+        s.sessions[0].asking = None;
+        s.sessions[0].activity = "idle".into();
+        s.sessions[0].native_agents = vec![Task {
+            native_agent: Some(NativeAgent {
+                parent_native_id: None,
+                tool_ids: Vec::new(),
+                readable: true,
+            }),
+            id: "palette_child".into(),
+            label: "Palette child".into(),
+            kind: Some("subagent".into()),
+            status: TaskStatus::Running,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+        }];
+        assert!(AppState::family_working(&[&s.sessions[0]], &s.sessions[0]));
+        assert!(!AppState::family_waiting(&[&s.sessions[0]], &s.sessions[0]));
+        s.sessions[0].native_agents.push(Task {
+            native_agent: Some(NativeAgent {
+                parent_native_id: Some("palette_child".into()),
+                tool_ids: Vec::new(),
+                readable: true,
+            }),
+            id: "palette_grandchild".into(),
+            label: "Palette grandchild".into(),
+            kind: Some("subagent".into()),
+            status: TaskStatus::Failed,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+        });
+        assert!(AppState::family_waiting(&[&s.sessions[0]], &s.sessions[0]));
+        s.open_palette();
+        let rows = s.palette_visible();
+        let subagents = rows
+            .iter()
+            .find(|row| row.id == "page:subagents:sess_rune_spike")
+            .expect("native children fold into the subagent page");
+        assert_eq!(subagents.label, "Go to subagent…");
+        assert_eq!(subagents.hint.as_deref(), Some("2 subagents"));
+
+        s.palette_push(PalettePage::Subagents);
+        let rows = s.palette_visible();
+        let nested = rows
+            .iter()
+            .find(|row| row.label == "Palette grandchild")
+            .expect("nested native child listed on the subagent page");
+        assert_eq!(nested.hint.as_deref(), Some("Codex · Failed · Read only"));
+        assert!(matches!(
+            &nested.action,
+            PaletteAction::GotoNativeAgent { session_id, task_id }
+                if session_id == "sess_rune_spike" && task_id == "palette_grandchild"
+        ));
+
+        s.nav.palette.query = rune::TextEdit::new("Palette grandchild");
+        s.nav.palette.highlighted = 0;
+        assert!(s.palette_key(&KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        }));
+        assert!(!s.nav.palette.open);
+        assert_eq!(s.selected_native_agent(), Some("palette_grandchild"));
+        assert_eq!(s.selected_session_id.as_deref(), Some("sess_rune_spike"));
+
+        s.open_palette();
+        let rows = s.palette_visible();
+        assert!(rows.iter().any(|row| row.label == "Go to parent agent"));
+        assert!(!rows.iter().any(|row| matches!(
+            row.action,
+            PaletteAction::CloseAgent(_) | PaletteAction::OpenRename | PaletteAction::StopResponse
+        )), "a selected native child offers no managed actions");
+
+        let mut single = AppState::demo();
+        single.tab = Tab::Conversation;
+        single.sessions.retain(|x| x.id == "sess_rune_spike");
+        single.sessions[0].native_agents = vec![Task {
+            native_agent: Some(NativeAgent {
+                parent_native_id: None,
+                tool_ids: Vec::new(),
+                readable: true,
+            }),
+            id: "only_child".into(),
+            label: "Only native child".into(),
+            kind: Some("subagent".into()),
+            status: TaskStatus::Running,
+            detail: None,
+            stoppable: false,
+            stops_all: false,
+        }];
+        single.open_palette();
+        let goto = single
+            .palette_visible()
+            .into_iter()
+            .find(|row| row.label == "Go to subagent")
+            .expect("one native child is the direct subagent jump");
+        assert!(matches!(
+            goto.action,
+            PaletteAction::GotoNativeAgent { ref task_id, .. } if task_id == "only_child"
+        ));
     }
 }

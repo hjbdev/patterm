@@ -1,5 +1,6 @@
 //! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
+use patterm_protocol::conversation::Task;
 use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::projects::ProjectKind;
 use rune::{
@@ -12,8 +13,13 @@ use crate::components;
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
 use crate::components::status::{ProjectAgentState, WashSide};
-use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
+use crate::state::palette::{
+    DayGroup, SidebarSection, SidebarViewOption, command_port, harness_label,
+};
 use crate::state::settings::SettingsSection;
+use crate::state::types::{
+    native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
+};
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
     ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, describe_project_wake,
@@ -1537,7 +1543,7 @@ fn row_activity(sess: &SessionEntry) -> &str {
 
 /// `projectOverview.ts` `agentState` folded over a project's agents for its logo's status bar:
 /// any agent at a prompt or failed makes the project wait; otherwise any working agent makes
-/// it work.
+/// it work. Native children contribute to their owning session's state.
 fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentState> {
     let hidden = s.closing_sessions();
     let agents = s
@@ -1546,10 +1552,11 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
         .filter(|x| x.project_id == project_id && !hidden.contains(&x.id));
     let mut working = false;
     for sess in agents {
-        if session_attention(sess) {
+        if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= matches!(sess.activity.as_str(), "working" | "thinking");
+        working |= matches!(sess.activity.as_str(), "working" | "thinking")
+            || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1566,15 +1573,92 @@ fn holds_row(sess: &SessionEntry) -> bool {
     session_attention(sess) || matches!(row_activity(sess), "working" | "thinking")
 }
 
+fn native_fold_id(session_id: &str, task_id: &str) -> String {
+    format!("native:{session_id}:{task_id}")
+}
+
+/// Native children below the managed session, not including the session itself.
+fn family_native_holds(sess: &SessionEntry) -> bool {
+    sess.native_tasks().any(native_task_holds_row)
+}
+
+fn family_native_count(sess: &SessionEntry) -> usize {
+    sess.native_tasks().count()
+}
+
+/// The path from the selected native child up to its native root, when it belongs to `sess`.
+fn selected_native_path(s: &AppState, sess: &SessionEntry) -> Option<Vec<String>> {
+    if s.tab != Tab::Conversation || s.selected_session_id.as_deref() != Some(sess.id.as_str()) {
+        return None;
+    }
+    let mut id = s.selected_native_agent()?.to_owned();
+    let mut path = vec![id.clone()];
+    while let Some(parent) = sess
+        .native_tasks()
+        .find(|task| task.id == id)
+        .and_then(|task| task.native_agent.as_ref())
+        .and_then(|agent| agent.parent_native_id.clone())
+    {
+        path.push(parent.clone());
+        id = parent;
+        if path.len() > 64 {
+            break;
+        }
+    }
+    Some(path)
+}
+
 /// The subagents below one row, split by what folding the idle ones leaves on screen.
 struct Members<'a> {
     /// Direct subagents with a row, in spawn order.
     shown: Vec<&'a SessionEntry>,
     /// Every subagent folded away, at any depth.
     hidden: Vec<&'a SessionEntry>,
+    /// Direct native children with a row, in spawn order.
+    natives: Vec<&'a Task>,
     /// How many the toggle shows or hides.
     idle: usize,
     open: bool,
+}
+
+/// Native children below one native row or a managed session, split by folding.
+struct NativeMembers<'a> {
+    shown: Vec<&'a Task>,
+    idle: usize,
+    open: bool,
+}
+
+fn native_members_of<'a>(
+    s: &AppState,
+    sess: &'a SessionEntry,
+    parent: Option<&str>,
+    native_path: Option<&[String]>,
+) -> NativeMembers<'a> {
+    let open = match parent {
+        Some(id) => family_open(s, &native_fold_id(&sess.id, id)),
+        None => family_open(s, &sess.id),
+    };
+    let on_path = |task: &Task| native_path.is_some_and(|p| p.contains(&task.id));
+    let kids = match parent {
+        Some(id) => sess.native_children_of(id),
+        None => sess.native_root_tasks(),
+    };
+    let mut out = NativeMembers {
+        shown: Vec::new(),
+        idle: 0,
+        open,
+    };
+    for kid in kids {
+        let below = sess.native_descendants_of(&kid.id);
+        let idle = !native_task_holds_row(kid) && !below.iter().any(|x| native_task_holds_row(x));
+        if idle && (open || !on_path(kid)) {
+            out.idle += 1 + below.len();
+        }
+        if open || !idle || on_path(kid) {
+            out.shown.push(kid);
+        }
+    }
+    out
 }
 
 /// Folded, a family still shows each subagent that is at work, needs the user or is open in
@@ -1587,12 +1671,26 @@ fn members_of<'a>(
 ) -> Members<'a> {
     let open = family_open(s, parent);
     let on_path = |kid: &SessionEntry| path.is_some_and(|p| p.contains(&kid.id));
-    let mut out = Members { shown: Vec::new(), hidden: Vec::new(), idle: 0, open };
+    let mut out = Members {
+        shown: Vec::new(),
+        hidden: Vec::new(),
+        natives: Vec::new(),
+        idle: 0,
+        open,
+    };
     for kid in children_of(scope, parent) {
         let below = descendants(scope, &kid.id);
-        let idle = !holds_row(kid) && !below.iter().any(|x| holds_row(x));
+        let native_below = std::iter::once(kid)
+            .chain(below.iter().copied())
+            .any(family_native_holds);
+        let idle = !holds_row(kid) && !native_below && !below.iter().any(|x| holds_row(x));
         if idle && (open || !on_path(kid)) {
-            out.idle += 1 + below.len();
+            out.idle += 1
+                + below.len()
+                + std::iter::once(kid)
+                    .chain(below.iter().copied())
+                    .map(family_native_count)
+                    .sum::<usize>();
         }
         if open || !idle || on_path(kid) {
             out.shown.push(kid);
@@ -1600,6 +1698,12 @@ fn members_of<'a>(
             out.hidden.push(kid);
             out.hidden.extend(below);
         }
+    }
+    if let Some(sess) = scope.iter().copied().find(|x| x.id == parent) {
+        let native_path = selected_native_path(s, sess);
+        let native = native_members_of(s, sess, None, native_path.as_deref());
+        out.idle += native.idle;
+        out.natives = native.shown;
     }
     out
 }
@@ -1638,6 +1742,38 @@ fn member_toggle(sess: &SessionEntry, members: &Members) -> Option<El> {
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.animated();
                 st.toggle_family(&id);
+            })
+            .child(
+                text(format!("{idle} idle"))
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+            .child(
+                icon(
+                    if members.open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                    10.0,
+                )
+                .color(c.text_muted),
+            ),
+    )
+}
+
+/// The `N idle ›` toggle for a native child's own nested children.
+fn native_member_toggle(sess: &SessionEntry, task: &Task, members: &NativeMembers) -> Option<El> {
+    let c = theme::c();
+    let idle = members.idle;
+    if idle == 0 {
+        return None;
+    }
+    let noun = if idle == 1 { "subagent" } else { "subagents" };
+    let label = format!("{} {idle} idle {noun}", if members.open { "Hide" } else { "Show" });
+    let fold_id = native_fold_id(&sess.id, &task.id);
+    Some(
+        detail_button(format!("native-fam-{}-{}", sess.id, task.id), label)
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.animated();
+                st.toggle_family(&fold_id);
             })
             .child(
                 text(format!("{idle} idle"))
@@ -1730,8 +1866,84 @@ fn member_tree(
 ) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
     let c = theme::c();
-    let last = kids.shown.len().checked_sub(1)?;
+    let total = kids.shown.len() + kids.natives.len();
+    let last = total.checked_sub(1)?;
     let indent = depth <= MAX_INDENT_DEPTH;
+    let native_path = selected_native_path(s, parent);
+    let native_path = native_path.as_deref();
+    let mut members: Vec<El> = Vec::with_capacity(total);
+    for (i, kid) in kids.shown.iter().enumerate() {
+        let below = members_of(s, scope, &kid.id, path);
+        let mut member = col()
+            .key(format!("sb-member-{}", kid.id))
+            .w_full()
+            .pl(if indent { 4.0 } else { 0.0 });
+        if indent {
+            let vertical = if i == last {
+                el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
+            } else {
+                el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+            };
+            member = member
+                .child(vertical.fill(c.tree_line).a11y_hidden())
+                .child(
+                    el().pin(Some(1.0), Some(16.0), None, None)
+                        .w(9.0)
+                        .h(1.0)
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                );
+        }
+        member = member
+            .child(agent_row(s, scope, kid, &below, parent.host.as_deref(), path, true))
+            .children(member_tree(s, scope, kid, &below, depth + 1, path));
+        members.push(crate::motion::apply_accordion(member));
+    }
+    for (offset, task) in kids.natives.iter().copied().enumerate() {
+        let i = kids.shown.len() + offset;
+        let below = native_members_of(s, parent, Some(&task.id), native_path);
+        let mut member = col()
+            .key(format!("sb-member-native-{}-{}", parent.id, task.id))
+            .w_full()
+            .pl(if indent { 4.0 } else { 0.0 });
+        if indent {
+            let vertical = if i == last {
+                el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
+            } else {
+                el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+            };
+            member = member
+                .child(vertical.fill(c.tree_line).a11y_hidden())
+                .child(
+                    el().pin(Some(1.0), Some(16.0), None, None)
+                        .w(9.0)
+                        .h(1.0)
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                );
+        }
+        member = member
+            .child(native_row(
+                s,
+                parent,
+                task,
+                &below,
+                parent.host.as_deref(),
+                path,
+                native_path,
+                true,
+            ))
+            .children(native_member_tree(
+                s,
+                parent,
+                task,
+                &below,
+                depth + 1,
+                path,
+                native_path,
+            ));
+        members.push(crate::motion::apply_accordion(member));
+    }
     Some(
         col()
             .key(format!("sb-tree-{}", parent.id))
@@ -1739,34 +1951,218 @@ fn member_tree(
             .growth(rune::GrowthSpec::default())
             .w_full()
             .pl(if indent { 16.0 } else { 0.0 })
-            .children(kids.shown.iter().enumerate().map(|(i, kid)| {
-                let below = members_of(s, scope, &kid.id, path);
-                let mut member = col()
-                    .key(format!("sb-member-{}", kid.id))
-                    .w_full()
-                    .pl(if indent { 4.0 } else { 0.0 });
-                if indent {
-                    let vertical = if i == last {
-                        el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
-                    } else {
-                        el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
-                    };
-                    member = member
-                        .child(vertical.fill(c.tree_line).a11y_hidden())
-                        .child(
-                            el().pin(Some(1.0), Some(16.0), None, None)
-                                .w(9.0)
-                                .h(1.0)
-                                .fill(c.tree_line)
-                                .a11y_hidden(),
-                        );
-                }
-                member = member
-                    .child(agent_row(s, scope, kid, &below, parent.host.as_deref(), path, true))
-                    .children(member_tree(s, scope, kid, &below, depth + 1, path));
-                crate::motion::apply_accordion(member)
-            })),
+            .children(members),
     )
+}
+
+/// The native children below one native child, indented like the managed tree.
+fn native_member_tree(
+    s: &AppState,
+    sess: &SessionEntry,
+    parent: &Task,
+    kids: &NativeMembers,
+    depth: usize,
+    path: Option<&[String]>,
+    native_path: Option<&[String]>,
+) -> Option<El> {
+    const MAX_INDENT_DEPTH: usize = 5;
+    let c = theme::c();
+    let last = kids.shown.len().checked_sub(1)?;
+    let indent = depth <= MAX_INDENT_DEPTH;
+    let members: Vec<El> = kids
+        .shown
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, kid)| {
+            let below = native_members_of(s, sess, Some(&kid.id), native_path);
+            let mut member = col()
+                .key(format!("sb-member-native-{}-{}", sess.id, kid.id))
+                .w_full()
+                .pl(if indent { 4.0 } else { 0.0 });
+            if indent {
+                let vertical = if i == last {
+                    el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
+                } else {
+                    el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+                };
+                member = member
+                    .child(vertical.fill(c.tree_line).a11y_hidden())
+                    .child(
+                        el().pin(Some(1.0), Some(16.0), None, None)
+                            .w(9.0)
+                            .h(1.0)
+                            .fill(c.tree_line)
+                            .a11y_hidden(),
+                    );
+            }
+            member = member
+                .child(native_row(
+                    s,
+                    sess,
+                    kid,
+                    &below,
+                    sess.host.as_deref(),
+                    path,
+                    native_path,
+                    true,
+                ))
+                .children(native_member_tree(
+                    s,
+                    sess,
+                    kid,
+                    &below,
+                    depth + 1,
+                    path,
+                    native_path,
+                ));
+            crate::motion::apply_accordion(member)
+        })
+        .collect();
+    Some(
+        col()
+            .key(format!("sb-tree-native-{}-{}", sess.id, parent.id))
+            .animated_changes()
+            .growth(rune::GrowthSpec::default())
+            .w_full()
+            .pl(if indent { 16.0 } else { 0.0 })
+            .children(members),
+    )
+}
+
+/// One native child row: read-only, selecting it opens its own output. It has no managed
+/// session actions (no context menu, close request or timer).
+fn native_row(
+    s: &AppState,
+    sess: &SessionEntry,
+    task: &Task,
+    members: &NativeMembers,
+    parent_host: Option<&str>,
+    path: Option<&[String]>,
+    native_path: Option<&[String]>,
+    subagent: bool,
+) -> El {
+    let c = theme::c();
+    let own = native_task_activity(task);
+    let working = native_task_working(task)
+        || sess
+            .native_descendants_of(&task.id)
+            .iter()
+            .any(|x| native_task_working(x));
+    let marked = matches!(own, "error" | "dead");
+    let selected = s.tab == Tab::Conversation
+        && s.selected_session_id.as_deref() == Some(sess.id.as_str())
+        && s.selected_native_agent() == Some(task.id.as_str());
+    let on_path = native_path.is_some_and(|p| p.contains(&task.id));
+    let leading = theme::status_dot(if !marked && working { "working" } else { own })
+        .key(format!("native-status-{}-{}", sess.id, task.id));
+    let title_color = if selected {
+        c.primary
+    } else if subagent && path.is_some() && !on_path {
+        c.text_muted.alpha(0.80)
+    } else {
+        c.text_soft
+    };
+    let title = row()
+        .key(format!("native-line-{}-{}", sess.id, task.id))
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(task.label.clone())
+                .key(format!("native-title-{}-{}", sess.id, task.id))
+                .font(ty::ui_row())
+                .color(title_color)
+                .group_color(if selected { c.primary } else { c.text_soft })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    let mut details = row()
+        .key(format!("native-details-{}-{}", sess.id, task.id))
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(format!("{} · Read only", harness_label(&sess.harness)))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(host) = sess.host.as_deref().filter(|h| Some(*h) != parent_host) {
+        details = details
+            .child(
+                text("·")
+                    .font(ty::caption())
+                    .color(c.text_faint)
+                    .single_line()
+                    .a11y_hidden(),
+            )
+            .child(components::host_badge(host).key(format!("native-host-{}-{}", sess.id, task.id)));
+    }
+    if let Some(toggle) = native_member_toggle(sess, task, members) {
+        details = details
+            .child(
+                text("·")
+                    .font(ty::caption())
+                    .color(c.text_faint)
+                    .single_line()
+                    .a11y_hidden(),
+            )
+            .child(toggle);
+    }
+    let session_id = sess.id.clone();
+    let task_id = task.id.clone();
+    row()
+        .key(format!("native-{}-{}", sess.id, task.id))
+        .hover_group()
+        .role("button")
+        .label(task.label.clone())
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .min_w(0.0)
+        .min_h(sz::SIDEBAR_ROW_H)
+        .px(8.0)
+        .py(7.0)
+        .gap(10.0)
+        .radius(r::TAB)
+        .items_start()
+        .fill(row_rest(selected))
+        .hover_fill(row_hover(selected))
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.open_native_agent(&session_id, &task_id);
+        })
+        .children(
+            components::status::tab_wash(
+                if native_task_attention(task) { "error" } else { own },
+                WashSide::Start,
+            )
+            .filter(|_| native_task_attention(task))
+            .map(|wash| wash.key(format!("native-wash-{}-{}", sess.id, task.id))),
+        )
+        .child(
+            row()
+                .key(format!("native-lead-{}-{}", sess.id, task.id))
+                .w(16.0)
+                .h(20.0)
+                .center()
+                .child(leading),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(title)
+                .child(details),
+        )
 }
 
 /// The servers a thread runs, as `:5331`, the process's name or a count; pressing it opens the
@@ -1915,12 +2311,17 @@ fn agent_row(
     let c = theme::c();
     let own = row_activity(sess);
     let marked = matches!(own, "permission" | "question" | "error" | "closing" | "dead");
+    let below = descendants(scope, &sess.id);
     let working = matches!(own, "working" | "thinking")
-        || descendants(scope, &sess.id)
+        || below
             .iter()
-            .any(|x| matches!(row_activity(x), "working" | "thinking"));
-    let selected =
-        s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
+            .any(|x| matches!(row_activity(x), "working" | "thinking"))
+        || std::iter::once(sess)
+            .chain(below.iter().copied())
+            .any(family_native_holds);
+    let selected = s.tab == Tab::Conversation
+        && s.selected_session_id.as_deref() == Some(sess.id.as_str())
+        && s.selected_native_agent().is_none();
     let on_path = path.is_some_and(|p| p.contains(&sess.id));
     let project = (!subagent && s.nav.sidebar.all_agents)
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
@@ -3029,6 +3430,7 @@ mod tests {
         use crate::state::{ConnState, MobileScreen, ProjectEntry, SessionEntry};
         use patterm_protocol::projects::ProjectKind;
         let row = |id: &str, parent: Option<&str>, process: &str, activity: &str| SessionEntry {
+            native_agents: Vec::new(),
             id: id.into(),
             project_id: "proj_close".into(),
             title: id.into(),
@@ -3238,6 +3640,7 @@ mod tests {
         use crate::state::{ConnState, MobileScreen, ProjectEntry, SessionEntry};
         use patterm_protocol::projects::ProjectKind;
         let row = |id: &str, parent: Option<&str>, process: &str, activity: &str| SessionEntry {
+            native_agents: Vec::new(),
             id: id.into(),
             project_id: "proj_close".into(),
             title: id.into(),
@@ -3495,6 +3898,116 @@ mod tests {
         assert!(find(&rt, "sess-wash-sess_rune_spike").is_some());
         assert_eq!(rt.state.sidebar_waiting_count(), 1);
         assert_eq!(rt.state.phone_waiting_count(), 1);
+    }
+
+    #[test]
+    fn native_children_nest_fold_select_and_keep_the_managed_parent() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_rune_spike")
+            .unwrap()
+            .native_agents = vec![
+            Task {
+                native_agent: Some(NativeAgent {
+                    parent_native_id: None,
+                    tool_ids: vec!["spawn_a".into()],
+                    readable: true,
+                }),
+                id: "child_a".into(),
+                label: "Audit sidebar".into(),
+                kind: Some("subagent".into()),
+                status: TaskStatus::Running,
+                detail: None,
+                stoppable: false,
+                stops_all: false,
+            },
+            Task {
+                native_agent: Some(NativeAgent {
+                    parent_native_id: None,
+                    tool_ids: vec!["spawn_c".into()],
+                    readable: true,
+                }),
+                id: "child_c".into(),
+                label: "Fetch notes".into(),
+                kind: Some("subagent".into()),
+                status: TaskStatus::Running,
+                detail: None,
+                stoppable: false,
+                stops_all: false,
+            },
+            Task {
+                native_agent: Some(NativeAgent {
+                    parent_native_id: Some("child_a".into()),
+                    tool_ids: vec!["spawn_b".into()],
+                    readable: false,
+                }),
+                id: "child_b".into(),
+                label: "Nested check".into(),
+                kind: Some("subagent".into()),
+                status: TaskStatus::Failed,
+                detail: None,
+                stoppable: false,
+                stops_all: false,
+            },
+            Task {
+                native_agent: Some(NativeAgent {
+                    parent_native_id: Some("child_a".into()),
+                    tool_ids: Vec::new(),
+                    readable: true,
+                }),
+                id: "child_d".into(),
+                label: "Idle follow-up".into(),
+                kind: Some("subagent".into()),
+                status: TaskStatus::Completed,
+                detail: None,
+                stoppable: false,
+                stops_all: false,
+            },
+        ];
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 900.0), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+
+        let root = find(&rt, "sess-sess_rune_spike").expect("managed root row").target;
+        let child_a = find(&rt, "native-sess_rune_spike-child_a")
+            .expect("native child row")
+            .target;
+        let child_b = find(&rt, "native-sess_rune_spike-child_b")
+            .expect("nested failed child stays visible while folded")
+            .target;
+        assert!(child_a[0] > root[0] + 15.0, "native child indents under the session");
+        assert!(child_b[0] > child_a[0] + 15.0, "native grandchild indents under its native parent");
+        assert!(find(&rt, "native-sess_rune_spike-child_d").is_none(), "idle native child is folded away");
+        assert!(find(&rt, "native-wash-sess_rune_spike-child_b").is_some(), "failed native child carries attention");
+        assert!(find(&rt, "native-wash-sess_rune_spike-child_a").is_none());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Codex · Read only") && !e.exiting));
+
+        tap(&mut rt, "native-fam-sess_rune_spike-child_a");
+        assert!(find(&rt, "native-sess_rune_spike-child_d").is_some(), "toggling a native parent shows its idle child");
+
+        tap(&mut rt, "native-sess_rune_spike-child_a");
+        assert_eq!(rt.state.selected_native_agent(), Some("child_a"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"), "active session stays the managed parent");
+        let c = crate::theme::c();
+        assert_eq!(find(&rt, "native-title-sess_rune_spike-child_a").unwrap().text_color, Some(c.primary));
+        assert_ne!(find(&rt, "sess-title-sess_rune_spike").unwrap().text_color, Some(c.primary), "parent row yields selection to its child");
+
+        right_click(&mut rt, "native-sess_rune_spike-child_a");
+        assert!(rt.state.shell.sidebar_menu.is_none(), "native rows have no managed context menu");
+        assert_eq!(rt.state.selected_native_agent(), Some("child_a"));
+
+        rt.focus_by_role("button", "Fetch notes");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_c"), "keyboard Enter opens a focused native child");
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
     }
 
 }

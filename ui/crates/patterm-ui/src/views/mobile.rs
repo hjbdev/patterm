@@ -3,6 +3,7 @@
 //! wave plugs into.
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
+use patterm_protocol::conversation::Task;
 use patterm_protocol::notifications::NotificationUrgency;
 use rune::{
     Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text,
@@ -18,6 +19,9 @@ use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{MobileSection, session_attention, session_waiting};
+use crate::state::types::{
+    native_task_activity, native_task_attention, native_task_working,
+};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::theme::{self, icons};
 use patterm_protocol::projects::ProjectKind;
@@ -692,6 +696,26 @@ fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
         .find(|want| acts.contains(want))
 }
 
+fn native_fold_id(session_id: &str, task_id: &str) -> String {
+    format!("native:{session_id}:{task_id}")
+}
+
+/// The native children of one session row and its managed descendants.
+fn family_native_tasks<'a>(scope: &[&'a SessionEntry], sess: &'a SessionEntry) -> Vec<&'a Task> {
+    let mut tasks: Vec<&Task> = sess.native_tasks().collect();
+    for kid in descendants(scope, &sess.id) {
+        tasks.extend(kid.native_tasks());
+    }
+    tasks
+}
+
+fn native_pulse(tasks: &[&Task]) -> Option<&'static str> {
+    tasks
+        .iter()
+        .any(|task| native_task_attention(task))
+        .then_some("error")
+}
+
 /// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
 fn subagent_count_color(pulse: Option<&str>) -> Color {
     let c = theme::c();
@@ -713,12 +737,16 @@ fn row_urgency(
     s: &AppState,
     sess: &SessionEntry,
     below: &[&SessionEntry],
+    native_below: &[&Task],
     folded: bool,
 ) -> Option<NotificationUrgency> {
     if !folded {
         return s.unread_urgency(&sess.process_id);
     }
-    if session_attention(sess) || below.iter().any(|x| session_attention(x)) {
+    if session_attention(sess)
+        || below.iter().any(|x| session_attention(x))
+        || native_below.iter().any(|x| native_task_attention(x))
+    {
         return Some(NotificationUrgency::High);
     }
     std::iter::once(sess)
@@ -800,10 +828,13 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     let c = theme::c();
     let folded = !family_open(s, &sess.id);
     let below = descendants(scope, &sess.id);
-    let members = below.len();
+    let native_below = family_native_tasks(scope, sess);
+    let members = below.len() + native_below.len();
     let own = row_activity(sess);
-    let pulse = subagent_pulse(&below);
-    let working = is_working(own) || below.iter().any(|x| is_working(row_activity(x)));
+    let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
+    let working = is_working(own)
+        || below.iter().any(|x| is_working(row_activity(x)))
+        || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let project = all
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
@@ -864,7 +895,10 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .children((members > 0).then(|| {
             member_toggle(&sess.id, members, folded, in_ring, subagent_count_color(pulse))
         }))
-        .child(unread_slot(&sess.id, row_urgency(s, sess, &below, folded)));
+        .child(unread_slot(
+            &sess.id,
+            row_urgency(s, sess, &below, &native_below, folded),
+        ));
 
     let id = sess.id.clone();
     let menu_id = sess.id.clone();
@@ -929,11 +963,86 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
     const STUB_Y: f32 = PHONE_MEMBER_H / 2.0;
     let c = theme::c();
     let kids = children_of(scope, &parent.id);
-    if kids.is_empty() {
+    let natives = parent.native_root_tasks();
+    let total = kids.len() + natives.len();
+    if total == 0 {
         return None;
     }
     let indent = depth <= MAX_INDENT_DEPTH;
-    let last = kids.len() - 1;
+    let last = total - 1;
+    let managed = kids.len();
+    let mut members: Vec<El> = Vec::with_capacity(total);
+    for (i, kid) in kids.into_iter().enumerate() {
+        let folded = !family_open(s, &kid.id);
+        let mut member = col()
+            .key(format!("m-member-{}", kid.id))
+            .w_full()
+            .pl(if indent { 4.0 } else { 0.0 });
+        if indent {
+            let vertical = if i == last {
+                el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(STUB_Y + 1.0)
+            } else {
+                el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+            };
+            member = member
+                .child(vertical.key(format!("m-tree-line-{}", kid.id)).fill(c.tree_line).a11y_hidden())
+                .child(
+                    el().key(format!("m-tree-stub-{}", kid.id))
+                        .pin(Some(1.0), Some(STUB_Y), None, None)
+                        .w(9.0)
+                        .h(1.0)
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                );
+        }
+        member = member.child(member_row(s, scope, kid, parent.host.as_deref(), folded));
+        if !folded {
+            member = member.children(member_tree(s, scope, kid, depth + 1));
+        }
+        members.push(crate::motion::apply_accordion(member));
+    }
+    for (offset, task) in natives.iter().copied().enumerate() {
+        let i = managed + offset;
+        let fold_id = native_fold_id(&parent.id, &task.id);
+        let folded = !family_open(s, &fold_id);
+        let mut member = col()
+            .key(format!("m-member-native-{}-{}", parent.id, task.id))
+            .w_full()
+            .pl(if indent { 4.0 } else { 0.0 });
+        if indent {
+            let vertical = if i == last {
+                el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(STUB_Y + 1.0)
+            } else {
+                el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+            };
+            member = member
+                .child(
+                    vertical
+                        .key(format!("m-tree-line-native-{}-{}", parent.id, task.id))
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key(format!("m-tree-stub-native-{}-{}", parent.id, task.id))
+                        .pin(Some(1.0), Some(STUB_Y), None, None)
+                        .w(9.0)
+                        .h(1.0)
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                );
+        }
+        member = member.child(native_member_row(
+            s,
+            parent,
+            task,
+            parent.host.as_deref(),
+            folded,
+        ));
+        if !folded {
+            member = member.children(native_member_tree(s, parent, task, depth + 1));
+        }
+        members.push(crate::motion::apply_accordion(member));
+    }
     Some(
         col()
             .key(format!("m-tree-{}", parent.id))
@@ -941,10 +1050,38 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
             .growth(rune::GrowthSpec::default())
             .w_full()
             .pl(if indent { 16.0 } else { 0.0 })
+            .children(members),
+    )
+}
+
+/// Native children below one native child, using the same tree line and indent as sessions.
+fn native_member_tree(
+    s: &AppState,
+    sess: &SessionEntry,
+    parent: &Task,
+    depth: usize,
+) -> Option<El> {
+    const MAX_INDENT_DEPTH: usize = 5;
+    const STUB_Y: f32 = PHONE_MEMBER_H / 2.0;
+    let c = theme::c();
+    let kids = sess.native_children_of(&parent.id);
+    if kids.is_empty() {
+        return None;
+    }
+    let indent = depth <= MAX_INDENT_DEPTH;
+    let last = kids.len() - 1;
+    Some(
+        col()
+            .key(format!("m-tree-native-{}-{}", sess.id, parent.id))
+            .animated_changes()
+            .growth(rune::GrowthSpec::default())
+            .w_full()
+            .pl(if indent { 16.0 } else { 0.0 })
             .children(kids.into_iter().enumerate().map(|(i, kid)| {
-                let folded = !family_open(s, &kid.id);
+                let fold_id = native_fold_id(&sess.id, &kid.id);
+                let folded = !family_open(s, &fold_id);
                 let mut member = col()
-                    .key(format!("m-member-{}", kid.id))
+                    .key(format!("m-member-native-{}-{}", sess.id, kid.id))
                     .w_full()
                     .pl(if indent { 4.0 } else { 0.0 });
                 if indent {
@@ -954,9 +1091,14 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
                         el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
                     };
                     member = member
-                        .child(vertical.key(format!("m-tree-line-{}", kid.id)).fill(c.tree_line).a11y_hidden())
                         .child(
-                            el().key(format!("m-tree-stub-{}", kid.id))
+                            vertical
+                                .key(format!("m-tree-line-native-{}-{}", sess.id, kid.id))
+                                .fill(c.tree_line)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            el().key(format!("m-tree-stub-native-{}-{}", sess.id, kid.id))
                                 .pin(Some(1.0), Some(STUB_Y), None, None)
                                 .w(9.0)
                                 .h(1.0)
@@ -964,9 +1106,15 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
                                 .a11y_hidden(),
                         );
                 }
-                member = member.child(member_row(s, scope, kid, parent.host.as_deref(), folded));
+                member = member.child(native_member_row(
+                    s,
+                    sess,
+                    kid,
+                    sess.host.as_deref(),
+                    folded,
+                ));
                 if !folded {
-                    member = member.children(member_tree(s, scope, kid, depth + 1));
+                    member = member.children(native_member_tree(s, sess, kid, depth + 1));
                 }
                 crate::motion::apply_accordion(member)
             })),
@@ -986,10 +1134,13 @@ fn member_row(
 ) -> El {
     let c = theme::c();
     let below = descendants(scope, &sess.id);
-    let members = below.len();
+    let native_below = family_native_tasks(scope, sess);
+    let members = below.len() + native_below.len();
     let own = row_activity(sess);
-    let pulse = subagent_pulse(&below);
-    let working = is_working(own) || below.iter().any(|x| is_working(row_activity(x)));
+    let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
+    let working = is_working(own)
+        || below.iter().any(|x| is_working(row_activity(x)))
+        || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let id = sess.id.clone();
     let menu_id = sess.id.clone();
@@ -1048,7 +1199,97 @@ fn member_row(
         .children((members > 0).then(|| {
             member_toggle(&sess.id, members, folded, in_ring, subagent_count_color(pulse))
         }))
-        .child(unread_slot(&sess.id, row_urgency(s, sess, &below, folded)))
+        .child(unread_slot(
+            &sess.id,
+            row_urgency(s, sess, &below, &native_below, folded),
+        ))
+}
+
+/// A phone native child row: one read-only line, selecting it opens the child's own output.
+/// It carries no managed actions (no hold drawer, close request or timer).
+fn native_member_row(
+    s: &AppState,
+    sess: &SessionEntry,
+    task: &Task,
+    parent_host: Option<&str>,
+    folded: bool,
+) -> El {
+    let c = theme::c();
+    let below = sess.native_descendants_of(&task.id);
+    let members = below.len();
+    let own = native_task_activity(task);
+    let pulse = below
+        .iter()
+        .any(|x| native_task_attention(x))
+        .then_some("error");
+    let working =
+        native_task_working(task) || below.iter().any(|x| native_task_working(x));
+    let in_ring = count_in_ring(own);
+    let selected = s.tab == Tab::Conversation
+        && s.selected_session_id.as_deref() == Some(sess.id.as_str())
+        && s.selected_native_agent() == Some(task.id.as_str());
+    let fold_id = native_fold_id(&sess.id, &task.id);
+    let row_id = format!("native-{}-{}", sess.id, task.id);
+    let session_id = sess.id.clone();
+    let task_id = task.id.clone();
+    row()
+        .key(format!("m-thread-{row_id}"))
+        .role("button")
+        .label(task.label.clone())
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .min_w(0.0)
+        .h(PHONE_MEMBER_H)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(10.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
+        .press_fill(c.row_active)
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
+            st.open_native_agent(&session_id, &task_id);
+        })
+        .children(
+            components::status::tab_wash(own, WashSide::Start)
+                .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
+        )
+        .child(row_status(
+            if in_ring && working { "working" } else { own },
+            members,
+            in_ring,
+            subagent_count_color(pulse),
+            format!("m-thread-status-{row_id}"),
+        ))
+        .child(
+            text(task.label.clone())
+                .key(format!("m-thread-title-{row_id}"))
+                .font(TextStyle::new(15.0, 400.0).lh(20.0))
+                .color(c.text_soft)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(
+            sess.host
+                .as_deref()
+                .filter(|h| Some(*h) != parent_host)
+                .map(components::host_badge),
+        )
+        .child(spacer())
+        .children((members > 0).then(|| {
+            member_toggle(
+                &fold_id,
+                members,
+                folded,
+                in_ring,
+                subagent_count_color(pulse),
+            )
+        }))
+        .child(unread_slot(&row_id, None))
 }
 
 /// `PHONE_NEEDS`: the one-tap "Needs you" filter (`h-11 px-2.5 gap-1.5 rounded-lg
@@ -1376,10 +1617,11 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
 fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> {
     let mut working = false;
     for sess in sessions {
-        if session_attention(sess) {
+        if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= is_working(&sess.activity);
+        working |= is_working(&sess.activity)
+            || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1401,10 +1643,17 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
     for root in &roots {
         let mut members = vec![*root];
         members.extend(descendants(&sessions, &root.id));
-        let family_waiting = members.iter().any(|x| session_attention(x));
+        let family_waiting = members.iter().any(|x| session_attention(x))
+            || members
+                .iter()
+                .any(|x| x.native_tasks().any(native_task_attention));
         if family_waiting {
             waiting += 1;
-        } else if members.iter().any(|x| is_working(&x.activity)) {
+        } else if members.iter().any(|x| is_working(&x.activity))
+            || members
+                .iter()
+                .any(|x| x.native_tasks().any(native_task_working))
+        {
             working += 1;
         }
     }
@@ -2711,5 +2960,88 @@ mod tests {
                 assert!(frames.windows(2).all(|w| w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01), "one way: {frames:?}");
             }
         }
+    }
+
+    #[test]
+    fn mobile_native_children_nest_open_and_keep_the_managed_parent() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+        use rune::{Key, KeyEvent, Mods};
+
+        let mut rt = threads();
+        rt.update(|s, _| {
+            s.sessions
+                .iter_mut()
+                .find(|x| x.id == "sess_rune_spike")
+                .unwrap()
+                .native_agents = vec![
+                Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["mob_spawn_a".into()],
+                        readable: true,
+                    }),
+                    id: "mob_child_a".into(),
+                    label: "Mobile delegate".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: false,
+                    stops_all: false,
+                },
+                Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: Some("mob_child_a".into()),
+                        tool_ids: vec!["mob_spawn_b".into()],
+                        readable: true,
+                    }),
+                    id: "mob_child_b".into(),
+                    label: "Nested mobile check".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Failed,
+                    detail: None,
+                    stoppable: false,
+                    stops_all: false,
+                },
+            ];
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "m-thread-native-sess_rune_spike-mob_child_a").is_none(), "phone families start folded");
+        rt.click("m-fam-sess_rune_spike");
+        settle(&mut rt);
+        let root = find(&rt, "m-thread-sess_rune_spike").expect("root row").target;
+        let child_a = find(&rt, "m-thread-native-sess_rune_spike-mob_child_a")
+            .expect("native child row")
+            .target;
+        assert!(child_a[0] > root[0] + 15.0, "native child indents under the session");
+        assert!(child_a[1] > root[1], "native child sits below its parent");
+        assert!(find(&rt, "m-thread-native-sess_rune_spike-mob_child_b").is_none(), "nested native row stays folded");
+
+        rt.click("m-fam-native:sess_rune_spike:mob_child_a");
+        for _ in 0..18 {
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        let child_b = find(&rt, "m-thread-native-sess_rune_spike-mob_child_b")
+            .expect("nested native child row")
+            .target;
+        assert!(child_b[0] > child_a[0] + 15.0, "native grandchild indents under its native parent");
+        assert_eq!(child_b[3], super::PHONE_MEMBER_H);
+
+        tap(&mut rt, "m-thread-native-sess_rune_spike-mob_child_b");
+        assert_eq!(rt.state.selected_native_agent(), Some("mob_child_b"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"), "active session stays the managed parent");
+        rt.state.open_mobile_home();
+        rt.set_touch_controls(true);
+        settle(&mut rt);
+        touch_hold(&mut rt, "m-thread-native-sess_rune_spike-mob_child_b");
+        assert!(rt.state.shell.sidebar_menu.is_none(), "native rows have no managed hold drawer");
+        rt.state.open_mobile_home();
+        settle(&mut rt);
+
+        rt.on_key = Some(crate::app_on_key);
+        rt.focus_by_role("button", "Nested mobile check");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("mob_child_b"));
     }
 }
