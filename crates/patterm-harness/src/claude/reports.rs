@@ -208,15 +208,63 @@ impl State {
                 }
             }
         }
-        // Drop the oldest finished tasks beyond the limit; running ones stay.
-        while self.tasks.len() > TASK_LIMIT {
-            let Some(oldest) = self.tasks.iter().position(|task| !task.stoppable) else {
-                break;
-            };
-            self.tasks.remove(oldest);
-        }
+        self.prune_tasks();
         self.update_status();
         self.emit(ClaudeEvent::Tasks);
+    }
+
+    // Bound ordinary and native tasks separately, dropping the oldest
+    // finished task in the over-limit kind. Active children always stay.
+    pub(super) fn prune_tasks(&mut self) -> bool {
+        let mut removed = Vec::new();
+        let mut ordinary = self
+            .tasks
+            .iter()
+            .filter(|task| task.native_agent.is_none())
+            .count();
+        while ordinary > TASK_LIMIT {
+            let Some(index) = self
+                .tasks
+                .iter()
+                .position(|task| task.native_agent.is_none() && !task_active(task))
+            else {
+                break;
+            };
+            let task = self.tasks.remove(index);
+            removed.push(task);
+            ordinary -= 1;
+        }
+        let mut native = self.tasks.len() - ordinary;
+        while native > NATIVE_TASK_LIMIT {
+            let Some(index) = self
+                .tasks
+                .iter()
+                .position(|task| task.native_agent.is_some() && !task_active(task))
+            else {
+                break;
+            };
+            let task = self.tasks.remove(index);
+            removed.push(task);
+            native -= 1;
+        }
+        for task in &removed {
+            self.drop_ownership_for(task);
+        }
+        !removed.is_empty()
+    }
+
+    fn drop_ownership_for(&mut self, task: &ClaudeTask) {
+        let tool_ids = task
+            .native_agent
+            .as_ref()
+            .map(|native| native.tool_ids.as_slice())
+            .unwrap_or_default();
+        let id = task.id.as_str();
+        self.spawn_tool_agent
+            .retain(|key, value| value != id && !tool_ids.iter().any(|tool| tool == key));
+        // A tool owned by a retained parent stays resolvable for a late
+        // child event; entries owned by the evicted task go with it.
+        self.tool_owner.retain(|_, value| value != id);
     }
 
     fn enrich_native_task(&mut self, frame: &BackgroundTask) {
@@ -304,6 +352,7 @@ impl State {
                 foreground: false,
                 ambient: false,
             });
+            self.prune_tasks();
             return true;
         };
         let mut changed = false;
@@ -350,12 +399,13 @@ impl State {
             Some(owner) if owner != id => return false,
             Some(_) => {}
             None => {
-                self.spawn_tool_agent.insert(tool.to_owned(), id.to_owned());
+                self.spawn_tool_agent.insert(tool, id);
             }
         }
         let mut changed = false;
         if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id)
             && let Some(native) = &mut task.native_agent
+            && native.tool_ids.len() < MAX_TOOL_IDS
             && !native.tool_ids.iter().any(|existing| existing == tool)
         {
             native.tool_ids.push(tool.to_owned());
@@ -368,10 +418,10 @@ impl State {
         if !valid_id(tool) || !valid_id(owner) {
             return false;
         }
-        if self.tool_owner.contains_key(tool) {
+        if self.tool_owner.get(tool).is_some() {
             return false;
         }
-        self.tool_owner.insert(tool.to_owned(), owner.to_owned());
+        self.tool_owner.insert(tool, owner);
         let waiting: Vec<String> = self
             .tasks
             .iter()
@@ -744,6 +794,12 @@ fn valid_id(value: &str) -> bool {
             .any(|character| character.is_control() || character.is_whitespace())
 }
 
+const MAX_TOOL_IDS: usize = 64;
+
+fn task_active(task: &ClaudeTask) -> bool {
+    matches!(task.status.as_str(), "running" | "pending" | "paused")
+}
+
 fn is_native_agent_type(task_type: Option<&str>, subagent_type: Option<&str>) -> bool {
     let subagent_type = subagent_type.map(str::trim).filter(|kind| !kind.is_empty());
     if subagent_type == Some("main-session") {
@@ -779,4 +835,221 @@ fn native_label(description: Option<&str>, subagent_type: Option<&str>) -> Optio
     description
         .and_then(clean)
         .or_else(|| subagent_type.and_then(clean))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> State {
+        let (events, _receiver) = mpsc::unbounded_channel();
+        State {
+            launch: ClaudeLaunch {
+                executable: PathBuf::new(),
+                cwd: PathBuf::new(),
+                env: Vec::new(),
+                session_id: Uuid::new_v4(),
+                resume: false,
+                mcp_config: PathBuf::new(),
+                context: String::new(),
+                context_file: PathBuf::new(),
+                settings: None,
+                memory_hook: None,
+                model: None,
+                effort: None,
+                capture: None,
+            },
+            weak: Weak::new(),
+            events,
+            revision: 0,
+            deferred: None,
+            child: None,
+            generation: 0,
+            stopping: false,
+            pending: Vec::new(),
+            unacknowledged: HashSet::new(),
+            acknowledged: BoundedSet::default(),
+            prompts: HashMap::new(),
+            lifecycle_reported: false,
+            status: ClaudeStatus::Idle,
+            status_detail: None,
+            interrupted: false,
+            failed: false,
+            turn_active: false,
+            session_state: None,
+            background_agent_level: None,
+            last_turn_boundary_at: None,
+            controls: ClaudeControls {
+                model: "default".into(),
+                mode: "auto".into(),
+                effort: None,
+                applied_effort: None,
+                models: Vec::new(),
+                commands: Vec::new(),
+                title: None,
+            },
+            title_requests: HashMap::new(),
+            tasks: Vec::new(),
+            tool_owner: ToolOwners::default(),
+            spawn_tool_agent: ToolOwners::default(),
+            usage: ClaudeUsage::default(),
+            unhandled: BTreeMap::new(),
+            memory_snapshot: String::new(),
+            memory_refresh: false,
+        }
+    }
+
+    fn native(tool_ids: &[&str]) -> Option<ClaudeNativeAgent> {
+        Some(ClaudeNativeAgent {
+            parent_id: None,
+            tool_ids: tool_ids.iter().map(|id| (*id).to_owned()).collect(),
+            readable: true,
+            spawn_depth: None,
+            task_type: Some("local_agent".into()),
+            synthetic: false,
+        })
+    }
+
+    fn task(id: &str, native_agent: Option<ClaudeNativeAgent>, status: &str) -> ClaudeTask {
+        ClaudeTask {
+            id: id.into(),
+            label: id.into(),
+            kind: None,
+            status: status.into(),
+            detail: None,
+            stoppable: matches!(status, "running" | "pending" | "paused"),
+            native_agent,
+            foreground: false,
+            ambient: false,
+        }
+    }
+
+    #[test]
+    fn native_and_ordinary_tasks_keep_separate_bounds_and_active_children() {
+        let mut state = test_state();
+        for index in 0..(TASK_LIMIT + 5) {
+            state
+                .tasks
+                .push(task(&format!("shell-{index}"), None, "completed"));
+            state
+                .tasks
+                .push(task(&format!("agent-{index}"), native(&[]), "completed"));
+        }
+        state
+            .tasks
+            .push(task("agent-active", native(&[]), "running"));
+        assert!(state.prune_tasks());
+        let ordinary = state
+            .tasks
+            .iter()
+            .filter(|task| task.native_agent.is_none())
+            .count();
+        let natives = state
+            .tasks
+            .iter()
+            .filter(|task| task.native_agent.is_some())
+            .count();
+        assert_eq!(ordinary, TASK_LIMIT);
+        assert_eq!(natives, TASK_LIMIT + 6);
+        assert!(
+            state
+                .tasks
+                .iter()
+                .any(|task| task.id == "agent-active" && task.status == "running")
+        );
+        // A finished native child beyond the native cap is dropped, while an
+        // active native child stays and keeps its ownership entries.
+        for index in 0..NATIVE_TASK_LIMIT {
+            state.tasks.push(task(
+                &format!("old-agent-{index}"),
+                native(&[]),
+                "completed",
+            ));
+        }
+        state
+            .tasks
+            .push(task("active-first", native(&[]), "running"));
+        state
+            .spawn_tool_agent
+            .insert("spawn-active", "active-first");
+        assert!(state.prune_tasks());
+        assert!(
+            state
+                .tasks
+                .iter()
+                .any(|task| task.id == "active-first" && task.status == "running")
+        );
+        assert_eq!(
+            state
+                .tasks
+                .iter()
+                .filter(|task| task.native_agent.is_some())
+                .count(),
+            NATIVE_TASK_LIMIT
+        );
+    }
+
+    #[test]
+    fn pruning_tasks_prunes_their_ownership_entries() {
+        let mut state = test_state();
+        state.tasks.push(task("parent", native(&[]), "running"));
+        state
+            .tasks
+            .push(task("child", native(&["tool-child"]), "completed"));
+        state.spawn_tool_agent.insert("tool-child", "child");
+        state.tool_owner.insert("tool-child", "parent");
+        state.tool_owner.insert("tool-parent", "parent");
+        state.tool_owner.insert("tool-orphan", "child");
+        for index in 1..NATIVE_TASK_LIMIT {
+            state
+                .tasks
+                .push(task(&format!("filler-{index}"), native(&[]), "completed"));
+        }
+        assert!(state.prune_tasks());
+        assert!(state.tasks.iter().all(|task| task.id != "child"));
+        assert!(state.tasks.iter().any(|task| task.id == "parent"));
+        assert!(state.spawn_tool_agent.get("tool-child").is_none());
+        assert!(state.tool_owner.get("tool-orphan").is_none());
+        assert_eq!(
+            state.tool_owner.get("tool-child").map(String::as_str),
+            Some("parent")
+        );
+        assert_eq!(
+            state.tool_owner.get("tool-parent").map(String::as_str),
+            Some("parent")
+        );
+    }
+
+    #[test]
+    fn ensuring_a_native_task_prunes_finished_ones() {
+        let mut state = test_state();
+        for index in 0..NATIVE_TASK_LIMIT {
+            state
+                .tasks
+                .push(task(&format!("done-{index}"), native(&[]), "completed"));
+        }
+        assert!(state.ensure_native_task("new-agent", Some("Worker"), None, None));
+        assert_eq!(
+            state
+                .tasks
+                .iter()
+                .filter(|task| task.native_agent.is_some())
+                .count(),
+            NATIVE_TASK_LIMIT
+        );
+        assert!(state.tasks.iter().any(|task| task.id == "new-agent"));
+        assert!(state.tasks.iter().all(|task| task.id != "done-0"));
+    }
+
+    #[test]
+    fn ownership_maps_are_bounded() {
+        let mut owners = ToolOwners::default();
+        for index in 0..(ToolOwners::CAP + 100) {
+            owners.insert(&format!("tool-{index}"), "owner");
+        }
+        assert_eq!(owners.entries.len(), ToolOwners::CAP);
+        assert!(owners.get("tool-0").is_none());
+        let newest = format!("tool-{}", ToolOwners::CAP + 99);
+        assert_eq!(owners.get(&newest).map(String::as_str), Some("owner"));
+    }
 }

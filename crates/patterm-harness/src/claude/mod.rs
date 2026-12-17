@@ -7,7 +7,7 @@ mod protocol;
 mod reports;
 mod turn;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
@@ -32,6 +32,9 @@ const INITIALIZE_REQUEST_ID: &str = "patterm_initialize";
 const SETTINGS_REQUEST_ID: &str = "patterm_settings";
 const TITLE_TIMEOUT: Duration = Duration::from_secs(8);
 const TASK_LIMIT: usize = 20;
+// Native agents have their own, much larger cap: ordinary task churn never
+// evicts them, and synthetic frame-only agents cannot grow without bound.
+const NATIVE_TASK_LIMIT: usize = 4096;
 // Claude never sends a line this long; one would be a runaway tool result.
 const MAX_LINE: usize = 64 * 1024 * 1024;
 
@@ -269,6 +272,42 @@ enum PromptFate {
     Started,
 }
 
+/// A bounded ownership map (tool ID -> task ID) with FIFO eviction. Task
+/// pruning removes its entries promptly; the cap is a backstop for a single
+/// long-lived task that keeps claiming tools.
+#[derive(Default)]
+pub(super) struct ToolOwners {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ToolOwners {
+    const CAP: usize = NATIVE_TASK_LIMIT * 2;
+
+    pub(super) fn get(&self, key: &str) -> Option<&String> {
+        self.entries.get(key)
+    }
+
+    pub(super) fn insert(&mut self, key: &str, value: &str) -> bool {
+        if self.entries.contains_key(key) {
+            return false;
+        }
+        self.entries.insert(key.to_owned(), value.to_owned());
+        self.order.push_back(key.to_owned());
+        if self.order.len() > Self::CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        true
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&str, &str) -> bool) {
+        self.entries.retain(|key, value| keep(key, value));
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+}
+
 pub struct ClaudeDriver {
     state: Arc<Mutex<State>>,
 }
@@ -313,8 +352,8 @@ struct State {
     tasks: Vec<ClaudeTask>,
     // Native subagent lineage learned from delegation tool calls: the agent
     // that called a tool use, and the child a delegation tool use started.
-    tool_owner: HashMap<String, String>,
-    spawn_tool_agent: HashMap<String, String>,
+    tool_owner: ToolOwners,
+    spawn_tool_agent: ToolOwners,
     usage: ClaudeUsage,
     unhandled: BTreeMap<String, u64>,
     // The whole memory as of the last update, left for the hook again after
@@ -368,8 +407,8 @@ impl ClaudeDriver {
                 last_turn_boundary_at: None,
                 title_requests: HashMap::new(),
                 tasks: Vec::new(),
-                tool_owner: HashMap::new(),
-                spawn_tool_agent: HashMap::new(),
+                tool_owner: ToolOwners::default(),
+                spawn_tool_agent: ToolOwners::default(),
                 usage: ClaudeUsage::default(),
                 unhandled: BTreeMap::new(),
                 memory_snapshot: String::new(),

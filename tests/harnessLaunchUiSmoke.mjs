@@ -219,7 +219,7 @@ test('a launch view that cannot load still opens the agent, unless the user move
 
 test('slow launches do not inherit the generic API request timeout', async () => {
   const output = path.resolve('dist/tests/harness-launch-timeout-fixture.cjs');
-  await build({ stdin: { contents: `export { harnessApi, projectsApi } from './resources/js/api/client';`, resolveDir: process.cwd() },
+  await build({ stdin: { contents: `export { harnessApi, historyApi, projectsApi } from './resources/js/api/client';`, resolveDir: process.cwd() },
     outfile: output, bundle: true, platform: 'node', format: 'cjs' });
   globalThis.window = { patterm: { typedApi: true } };
   const realTimeout = AbortSignal.timeout;
@@ -240,6 +240,7 @@ test('slow launches do not inherit the generic API request timeout', async () =>
   try {
     const fixture = createRequire(import.meta.url)(output);
     const launch = fixture.harnessApi.launch({ harness: 'opencode', project_id: 'p1' });
+    const resume = fixture.historyApi.resume({ conversation_id: 'c1' });
     const ordinary = fixture.projectsApi.list().catch((error) => error);
     await new Promise((resolve) => setTimeout(resolve, 60));
     const ordinaryResult = await ordinary;
@@ -247,6 +248,7 @@ test('slow launches do not inherit the generic API request timeout', async () =>
     assert.ok(launchSignal instanceof AbortSignal && !launchSignal.aborted, 'a launch keeps its own longer timeout');
     release();
     const result = await launch;
+    assert.equal((await resume).session_id, 'session_slow');
     assert.equal(result.session_id, 'session_slow', 'a launch still succeeds after the ordinary request would have timed out');
   } finally { delete globalThis.window; AbortSignal.timeout = realTimeout; globalThis.fetch = realFetch; fs.unlinkSync(output); }
 });

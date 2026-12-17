@@ -218,25 +218,26 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             .await
             .map_err(AppError::from)?;
         }
-        harnesses
-            .start_checked(supervisor, start)
-            .await
-            .map_err(|failure| match failure {
-                crate::harness::StartFailure::Failed(error) => AttemptFailure::failed(launch_failure(error)),
-                crate::harness::StartFailure::Uncertain(error) => {
-                    AttemptFailure::uncertain(launch_failure(error))
-                }
-            })
+        match harnesses.start_checked(supervisor, start).await {
+            Ok(info) => Ok(info),
+            Err(crate::harness::StartFailure::Failed(error)) => {
+                Err(AttemptFailure::failed(launch_failure(error)))
+            }
+            Err(crate::harness::StartFailure::Uncertain { error, generation }) => {
+                Err(AttemptFailure::uncertain(launch_failure(error), generation))
+            }
+        }
     }
     .await;
     match started {
         Ok(info) => {
-            let booked: AppResult<()> = async {
-                if let Some(predecessor) = &registered.predecessor {
-                    inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
-                }
-                record_started(app, &plan, &launched, &info).await
-            }
+            let booked = book_launch(
+                app,
+                &plan,
+                &launched,
+                &info,
+                registered.predecessor.as_deref(),
+            )
             .await;
             match booked {
                 Ok(()) => Ok((launched, info)),
@@ -248,50 +249,46 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
         }
         Err(AttemptFailure {
             error,
-            uncertain: true,
+            uncertain: Some(generation),
+            ..
         }) => {
-            // The host may have started the CLI after losing its reply.
-            // Keep the rows, files and resume reservation so a retry cannot
-            // start the conversation a second time; boot or host
-            // reconciliation can still adopt it.
-            tracing::warn!(%error, session = %launched.session_id, "a launch acknowledgement was lost and could not be reconciled");
+            // Keep the resume reservation until the host confirms the outcome.
+            tracing::warn!(%error, session = %launched.session_id, "a launch acknowledgement was lost; watching for its host session");
+            let app = app.clone();
+            let predecessor = registered.predecessor;
+            let message = error.to_string();
+            tokio::spawn(async move {
+                settle_uncertain_launch(app, plan, launched, predecessor, generation, message)
+                    .await;
+            });
             Err(error)
         }
-        Err(AttemptFailure {
-            error,
-            uncertain: false,
-        }) => {
-            ended(app, &launched, "failed", Some(&error.to_string())).await?;
-            // It never held the conversation, so a later resume takes
-            // context from the session that did.
-            sqlx::query("update sessions set resume_id = null where id = ?")
-                .bind(&launched.session_id)
-                .execute(app.db.write())
-                .await?;
-            SessionFiles::existing(config, &launched.session_id).remove();
+        Err(AttemptFailure { error, .. }) => {
+            retire_unstarted(app, &launched, &error.to_string()).await?;
             Err(error)
         }
     }
 }
 
-/// A launch error and whether the host might still hold the started CLI.
+/// A launch error and, when the host might still hold the started CLI, the
+/// generation to watch.
 struct AttemptFailure {
     error: AppError,
-    uncertain: bool,
+    uncertain: Option<String>,
 }
 
 impl AttemptFailure {
     fn failed(error: AppError) -> Self {
         Self {
             error,
-            uncertain: false,
+            uncertain: None,
         }
     }
 
-    fn uncertain(error: AppError) -> Self {
+    fn uncertain(error: AppError, generation: String) -> Self {
         Self {
             error,
-            uncertain: true,
+            uncertain: Some(generation),
         }
     }
 }
@@ -299,6 +296,137 @@ impl AttemptFailure {
 impl From<AppError> for AttemptFailure {
     fn from(error: AppError) -> Self {
         Self::failed(error)
+    }
+}
+
+/// A launch the host never took: end its rows, release the conversation's
+/// reservation and remove its private files.
+async fn retire_unstarted(app: &App, launched: &Launched, message: &str) -> AppResult<()> {
+    ended(app, launched, "failed", Some(message)).await?;
+    // It never held the conversation, so a later resume takes context from
+    // the session that did.
+    sqlx::query("update sessions set resume_id = null where id = ?")
+        .bind(&launched.session_id)
+        .execute(app.db.write())
+        .await?;
+    SessionFiles::existing(&app.config, &launched.session_id).remove();
+    Ok(())
+}
+
+async fn book_launch(
+    app: &App,
+    plan: &Plan,
+    launched: &Launched,
+    info: &SessionInfo,
+    predecessor: Option<&str>,
+) -> AppResult<()> {
+    if let Some(predecessor) = predecessor {
+        inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+    }
+    record_started(app, plan, launched, info).await
+}
+
+/// Follows a launch whose acknowledgement was lost until either the host
+/// lists its session or the generation that held the start is gone.
+async fn settle_uncertain_launch(
+    app: App,
+    plan: Plan,
+    launched: Launched,
+    predecessor: Option<String>,
+    generation: String,
+    message: String,
+) {
+    let Some(harness) = patterm_protocol::harnesses::HarnessId::parse(&plan.harness) else {
+        retire_logged(
+            &app,
+            &launched,
+            &message,
+            "unknown harness while settling a lost start",
+        )
+        .await;
+        return;
+    };
+    match app
+        .harnesses
+        .watch_start(&app.supervisor, &generation, &launched.session_id, harness)
+        .await
+    {
+        crate::harness::StartResolution::Stopped => {
+            tracing::debug!(
+                session = %launched.session_id,
+                "Patterm is stopping; leaving a lost launch for boot reconciliation"
+            );
+        }
+        crate::harness::StartResolution::Missing => {
+            tracing::warn!(
+                session = %launched.session_id,
+                "the host no longer holds a pending lost launch; retiring the launch"
+            );
+            retire_logged(
+                &app,
+                &launched,
+                &message,
+                "a lost launch could not be retired",
+            )
+            .await;
+        }
+        crate::harness::StartResolution::Found(info) if info.ended || info.failure.is_some() => {
+            if let Err(error) = app.harnesses.stop(&launched.session_id).await {
+                tracing::warn!(
+                    %error,
+                    session = %launched.session_id,
+                    "a failed late launch's session would not stop"
+                );
+            }
+            let reason = info.failure.as_deref().unwrap_or(&message);
+            retire_logged(
+                &app,
+                &launched,
+                reason,
+                "a failed late launch could not be retired",
+            )
+            .await;
+        }
+        crate::harness::StartResolution::Found(info) => {
+            match ended_meanwhile(&app.db, &launched.session_id).await {
+                Ok(true) => {
+                    // The agent was closed while its launch was uncertain.
+                    // Stop any CLI the host started after all.
+                    if let Err(error) = app.harnesses.stop(&launched.session_id).await {
+                        tracing::warn!(
+                            %error,
+                            session = %launched.session_id,
+                            "a late launch for a closed agent would not stop"
+                        );
+                    }
+                    return;
+                }
+                Err(error) => {
+                    let error = AppError::from(error);
+                    abandon_started(&app, &launched, &error).await;
+                    return;
+                }
+                Ok(false) => {}
+            }
+            let adopted: AppResult<()> = async {
+                book_launch(&app, &plan, &launched, &info, predecessor.as_deref()).await?;
+                app.agents.track(&app, &launched.session_id).await
+            }
+            .await;
+            if let Err(error) = adopted {
+                tracing::warn!(%error, session = %launched.session_id, "could not adopt late start");
+                abandon_started(&app, &launched, &error).await;
+                return;
+            }
+            crate::events::data_changed(&app, &[ChangeTopic::Workbench, ChangeTopic::Context])
+                .await;
+        }
+    }
+}
+
+async fn retire_logged(app: &App, launched: &Launched, message: &str, warning: &str) {
+    if let Err(error) = retire_unstarted(app, launched, message).await {
+        tracing::warn!(%error, session = %launched.session_id, "{warning}");
     }
 }
 

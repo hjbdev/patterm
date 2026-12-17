@@ -278,6 +278,10 @@ pub struct SessionDto {
     /// The bot whose session started this one.
     pub owner_bot_id: Option<String>,
     pub resume_status: String,
+    /// Native conversation held by a running session, scoped to this host and harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_id: Option<String>,
     pub activity: String,
     #[ts(type = "number")]
     pub background_tasks: i64,

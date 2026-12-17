@@ -20,6 +20,10 @@ use rune_kit::SelectState;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::history_source::{
+    HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_local_matches,
+    history_provider_matches, merge_history_recents, merge_history_search,
+};
 use super::types::{ChatRow, ConnState};
 use super::{AppState, url_encode_component};
 use crate::net::NetCommand;
@@ -79,150 +83,9 @@ pub enum ScratchTab {
     Archived,
 }
 
-/// One imported conversation, shaped as `GET /api/projects/{id}/history` returns it.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryEntry {
-    pub id: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub native_title: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-    #[serde(default)]
-    pub message_count: i64,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// The project it belongs to, qualified on another host.
-    #[serde(default)]
-    pub project_id: Option<String>,
-    /// The native conversation ID a resume starts from.
-    #[serde(default)]
-    pub provider_conversation_id: Option<String>,
-    #[serde(default)]
-    pub process_id: Option<String>,
-    /// Search hit metadata from `GET /api/projects/{id}/history/search`.
-    #[serde(default, rename = "match")]
-    pub matched: Option<HistoryMatch>,
-    #[serde(default)]
-    pub root: Option<HistoryRoot>,
-    #[serde(default)]
-    pub thread_role: Option<String>,
-    /// The paired host this row was read from; absent for this host's records.
-    #[serde(skip)]
-    pub host: Option<String>,
-}
+pub use super::history_source::{HISTORY_PROVIDERS, HistoryEntry, HistoryMatch, HistoryRoot};
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryMatch {
-    #[serde(default)]
-    pub message_id: Option<String>,
-    #[serde(default)]
-    pub preview: Option<String>,
-    /// Found by semantic search alone.
-    #[serde(default)]
-    pub semantic: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct HistoryRoot {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-impl HistoryEntry {
-    /// The matched passage excerpt, when this is a search hit.
-    pub fn preview(&self) -> Option<&str> {
-        self.matched
-            .as_ref()
-            .and_then(|matched| matched.preview.as_deref())
-            .filter(|preview| !preview.trim().is_empty())
-    }
-
-    pub fn is_semantic(&self) -> bool {
-        self.matched
-            .as_ref()
-            .is_some_and(|matched| matched.semantic)
-    }
-
-    /// A live Resume needs a native conversation ID and a provider that can resume it,
-    /// and the row must belong to the selected project. The server checks again.
-    pub fn is_resumable(&self, selected_project: Option<&str>) -> bool {
-        matches!(
-            self.provider.as_str(),
-            "claude" | "codex" | "opencode" | "agy" | "antigravity"
-        ) && self
-            .provider_conversation_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-            && match (self.project_id.as_deref(), selected_project) {
-                (Some(row), Some(selected)) => row == selected,
-                _ => true,
-            }
-    }
-
-    /// The host name shown beside a paired host's result.
-    pub fn host_label(&self) -> Option<&str> {
-        self.host.as_deref().filter(|host| !host.is_empty())
-    }
-
-    pub fn display_title(&self) -> String {
-        self.title
-            .clone()
-            .or_else(|| self.native_title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| super::video_notes::title(&t).unwrap_or(t))
-            .unwrap_or_else(|| "Untitled conversation".into())
-    }
-
-    pub fn when(&self) -> String {
-        short_time(self.time())
-    }
-
-    /// When it was last active (`threadTime`).
-    pub fn time(&self) -> &str {
-        self.updated_at
-            .as_deref()
-            .or(self.started_at.as_deref())
-            .unwrap_or("")
-    }
-
-    /// The row's corner time against `today` (`shortTime` in `historyFamilies.ts`): the clock
-    /// today, the weekday this week, then the date.
-    pub fn corner_time(&self, today: i64) -> String {
-        let iso = self.time();
-        let Some(day) = iso_days(iso) else {
-            return String::new();
-        };
-        if day >= today {
-            return super::routines::parse_iso(iso)
-                .map(|t| {
-                    super::routines::format_iso(t + super::routines::local_offset_at(t))[11..16]
-                        .to_owned()
-                })
-                .unwrap_or_default();
-        }
-        if day >= today - 6 {
-            return weekday(day)[..3].to_owned();
-        }
-        let (_, m, d) = civil_from_days(day);
-        format!("{d} {}", MONTHS[(m - 1).clamp(0, 11) as usize])
-    }
-}
-
-const MONTHS: [&str; 12] = [
+pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const MONTHS_LONG: [&str; 12] = [
@@ -237,7 +100,7 @@ pub fn today_days() -> i64 {
 }
 
 /// Days since the Unix epoch of an ISO-8601 timestamp's date.
-fn iso_days(iso: &str) -> Option<i64> {
+pub(super) fn iso_days(iso: &str) -> Option<i64> {
     if iso.contains('T') {
         return super::routines::parse_iso(iso).map(super::routines::local_day);
     }
@@ -259,7 +122,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -271,7 +134,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn weekday(day: i64) -> &'static str {
+pub(super) fn weekday(day: i64) -> &'static str {
     // 1970-01-01 was a Thursday.
     ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
         [day.rem_euclid(7) as usize]
@@ -303,11 +166,6 @@ pub fn day_label(iso: &str, today: i64) -> String {
     } else {
         format!("{month} {y}")
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct ConversationListResponse {
-    conversations: Vec<HistoryEntry>,
 }
 
 /// One imported message, as `GET /api/history/conversations/{id}` returns it.
@@ -384,10 +242,7 @@ struct HistoryConversationPage {
 /// One History source: this host's project or a linked project on a paired host.
 #[derive(Clone, Debug, Default)]
 struct HistorySourceState {
-    project: String,
-    host: Option<String>,
-    /// The paired host's permanent ID when the read was sent.
-    peer: Option<String>,
+    source: HistorySource,
     entries: Vec<HistoryEntry>,
     has_more: bool,
     list_pending: bool,
@@ -400,17 +255,9 @@ struct HistorySourceState {
 
 impl HistorySourceState {
     fn error_label(&self) -> String {
-        self.host.clone().unwrap_or_else(|| "History".into())
+        self.source.host.clone().unwrap_or_else(|| "History".into())
     }
 }
-
-/// The history providers the filter offers, in the server's order.
-pub const HISTORY_PROVIDERS: [(&str, &str); 4] = [
-    ("claude", "Claude Code"),
-    ("codex", "Codex"),
-    ("opencode", "OpenCode"),
-    ("agy", "Antigravity"),
-];
 
 /// A day heading over imported conversations (`groupByDay` in `historyFamilies.ts`).
 pub struct HistoryGroup<'a> {
@@ -890,28 +737,20 @@ impl ContextState {
     }
 
     pub fn visible_history(&self) -> Vec<&HistoryEntry> {
-        let query = self.history_query.text.trim().to_ascii_lowercase();
-        if self.showing_search() {
-            return self.search_hits.iter().collect();
-        }
-        self.history
-            .iter()
-            .filter(|h| {
-                self.history_provider
-                    .as_deref()
-                    .is_none_or(|provider| h.provider == provider)
-            })
-            .filter(|h| {
-                query.is_empty()
-                    || h.display_title().to_ascii_lowercase().contains(&query)
-                    || h.provider.to_ascii_lowercase().contains(&query)
-                    || h.host
-                        .as_deref()
-                        .is_some_and(|host| host.to_ascii_lowercase().contains(&query))
-                    || h.cwd
-                        .as_deref()
-                        .is_some_and(|c| c.to_ascii_lowercase().contains(&query))
-            })
+        let query = self.history_query.text.trim();
+        let provider = self.history_provider.as_deref();
+        let rows: Vec<&HistoryEntry> = if self.showing_search() {
+            self.search_hits.iter().collect()
+        } else if query.is_empty() {
+            self.history.iter().collect()
+        } else {
+            self.history
+                .iter()
+                .filter(|entry| history_local_matches(entry.host.as_deref(), entry, query))
+                .collect()
+        };
+        rows.into_iter()
+            .filter(|entry| history_provider_matches(entry, provider))
             .collect()
     }
 
@@ -1033,21 +872,6 @@ impl AppState {
         }
     }
 
-    fn history_source_signature(&self) -> String {
-        self.history_source_projects()
-            .into_iter()
-            .map(|project| {
-                let host = Self::history_host(&project);
-                let peer = host
-                    .as_deref()
-                    .and_then(|name| self.peers.get(name).cloned())
-                    .unwrap_or_default();
-                format!("{project}@{peer}")
-            })
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-
     /// Read history only while the History page is visible. Re-entry, a link change or a
     /// replaced peer identity reloads every source; other pages never fan out to peers.
     fn ensure_history_loaded(&mut self) {
@@ -1107,39 +931,13 @@ impl AppState {
         self.read_list(op, offset);
     }
 
-    fn history_source_projects(&self) -> Vec<String> {
-        let mut projects = self.history_projects();
-        if projects.is_empty()
-            && let Some(id) = &self.selected_project_id
-        {
-            projects.push(id.clone());
-        }
-        projects
-    }
-
-    fn history_host(project: &str) -> Option<String> {
-        project
-            .split_once(':')
-            .map(|(host, _)| host)
-            .filter(|host| !host.is_empty())
-            .map(str::to_owned)
-    }
-
     fn init_history_sources(&mut self) {
-        let projects = self.history_source_projects();
-        self.context.history_sources = projects
+        self.context.history_sources = self
+            .current_history_sources()
             .into_iter()
-            .map(|project| {
-                let host = Self::history_host(&project);
-                let peer = host
-                    .as_deref()
-                    .and_then(|name| self.peers.get(name).cloned());
-                HistorySourceState {
-                    project,
-                    host,
-                    peer,
-                    ..HistorySourceState::default()
-                }
+            .map(|source| HistorySourceState {
+                source,
+                ..HistorySourceState::default()
             })
             .collect();
     }
@@ -1155,59 +953,44 @@ impl AppState {
         }
     }
 
-    fn history_source_still_current(&self, source: &HistorySourceState) -> bool {
-        let projects = self.history_source_projects();
-        if !projects.iter().any(|project| project == &source.project) {
-            return false;
-        }
-        match &source.host {
-            Some(host) => self.peers.get(host) == source.peer.as_ref(),
-            None => true,
-        }
-    }
-
-    fn attach_history_source(entry: &mut HistoryEntry, host: Option<&str>) {
-        if let Some(host) = host {
-            if !entry.id.contains(':') {
-                entry.id = format!("{host}:{}", entry.id);
-            }
-            if let Some(root) = &mut entry.root
-                && !root.id.is_empty()
-                && !root.id.contains(':')
-            {
-                root.id = format!("{host}:{}", root.id);
-            }
-        }
-        entry.host = host.map(str::to_owned);
+    fn history_source_still_current(&self, state: &HistorySourceState) -> bool {
+        self.history_source_current(&state.source)
     }
 
     fn rebuild_history_list(&mut self) {
-        let mut merged = Vec::new();
-        for source in &self.context.history_sources {
-            merged.extend(source.entries.iter().cloned());
-        }
-        // Newest first across hosts; equal times keep source order, so the selected
-        // project wins ties. A host's rows are never reordered by another host's clock.
-        merged.sort_by(|a, b| b.time().cmp(a.time()));
-        let mut seen = HashSet::new();
-        merged.retain(|row| seen.insert(row.id.clone()));
-        self.context.history = merged;
+        let lists: Vec<(usize, &[HistoryEntry])> = self
+            .context
+            .history_sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (index, source.entries.as_slice()))
+            .collect();
+        // Newest activity first across hosts; ties keep source order, so the
+        // selected project wins and no host's clock reorders another host's rows.
+        self.context.history = merge_history_recents(&lists)
+            .into_iter()
+            .map(|row| row.entry)
+            .collect();
     }
 
     fn rebuild_history_search(&mut self) {
-        let mut merged = Vec::new();
-        for source in &self.context.history_sources {
-            merged.extend(source.search_entries.iter().cloned());
-        }
-        // Each host's relevance order stays intact; scores from different machines
-        // are not compared. The selected project's hits come first.
-        let mut seen = HashSet::new();
-        merged.retain(|row| seen.insert(row.id.clone()));
-        self.context.search_hits = merged;
+        let lists: Vec<(usize, &[HistoryEntry])> = self
+            .context
+            .history_sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (index, source.search_entries.as_slice()))
+            .collect();
+        // Each host returns its own relevance order; interleave rank by rank
+        // instead of comparing scores from different machines.
+        self.context.search_hits = merge_history_search(&lists)
+            .into_iter()
+            .map(|row| row.entry)
+            .collect();
     }
 
     fn history_source_error(source: &HistorySourceState, message: &str) -> String {
-        if source.host.is_none() {
+        if source.source.host.is_none() {
             message.to_owned()
         } else {
             format!("{}: {message}", source.error_label())
@@ -1370,12 +1153,7 @@ impl AppState {
         }
         let token = self.context.history_list_token;
         let seq = self.context.seq;
-        let provider = self
-            .context
-            .history_provider
-            .as_deref()
-            .map(|provider| format!("&provider={}", url_encode_component(provider)))
-            .unwrap_or_default();
+        let provider = self.context.history_provider.clone();
         let mut sent = false;
         for (index, source) in self.context.history_sources.iter_mut().enumerate() {
             if append && !source.has_more {
@@ -1389,17 +1167,11 @@ impl AppState {
             source.list_appending = append;
             source.list_error = None;
             let offset = if append { source.entries.len() } else { 0 };
-            let suffix = if offset == 0 {
-                String::new()
-            } else {
-                format!("&offset={offset}")
-            };
             net.send(NetCommand::HttpGet {
                 id: format!("ctx:{seq}:history:{token}:{index}"),
-                path: format!(
-                    "/api/projects/{}/history?limit=40{suffix}{provider}",
-                    url_encode_component(&source.project)
-                ),
+                path: HistoryRead::list(40, offset)
+                    .provider(provider.as_deref())
+                    .list_path(&source.source.project),
             });
             sent = true;
         }
@@ -1471,17 +1243,8 @@ impl AppState {
         self.context.search_hits.clear();
         self.context.history_search_inflight = Some(query.clone());
         let seq = self.context.seq;
-        let provider = self
-            .context
-            .history_provider
-            .as_deref()
-            .map(|provider| format!("&provider={}", url_encode_component(provider)))
-            .unwrap_or_default();
-        let reviews = if self.context.history_search_reviews {
-            "true"
-        } else {
-            "false"
-        };
+        let provider = self.context.history_provider.clone();
+        let reviews = self.context.history_search_reviews;
         let mut sent = false;
         for (index, source) in self.context.history_sources.iter_mut().enumerate() {
             source.search_entries.clear();
@@ -1489,11 +1252,10 @@ impl AppState {
             source.search_pending = true;
             net.send(NetCommand::HttpGet {
                 id: format!("ctx:{seq}:search:{token}:{index}"),
-                path: format!(
-                    "/api/projects/{}/history/search?query={}&include_duplicates=false&include_approval_reviews={reviews}&limit=40{provider}",
-                    url_encode_component(&source.project),
-                    url_encode_component(&query)
-                ),
+                path: HistoryRead::search(40)
+                    .provider(provider.as_deref())
+                    .search_options(false, reviews)
+                    .search_path(&source.source.project, &query),
             });
             sent = true;
         }
@@ -1534,9 +1296,11 @@ impl AppState {
         let at = match self.context.history_search_due_at {
             Some(at) => at,
             None => {
-                let at = now + 0.18;
+                let at = now + HISTORY_SEARCH_DEBOUNCE_SECS;
                 self.context.history_search_due_at = Some(at);
-                tx.wake_after(std::time::Duration::from_millis(180));
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    HISTORY_SEARCH_DEBOUNCE_SECS,
+                ));
                 return false;
             }
         };
@@ -2687,11 +2451,10 @@ impl AppState {
             return;
         }
         let value = result.unwrap_or(Value::Null);
-        match serde_json::from_value::<ConversationListResponse>(value) {
-            Ok(list) => {
-                let mut rows = list.conversations;
+        match HistoryList::parse(value) {
+            Some(mut rows) => {
                 for row in &mut rows {
-                    Self::attach_history_source(row, source.host.as_deref());
+                    Self::attach_history_source(row, source.source.host.as_deref());
                 }
                 let full = rows.len() == 40;
                 if let Some(source) = self.context.history_sources.get_mut(index) {
@@ -2714,7 +2477,7 @@ impl AppState {
                 self.rebuild_history_list();
                 self.sync_history_status();
             }
-            Err(_) => {
+            None => {
                 if let Some(source) = self.context.history_sources.get_mut(index) {
                     source.list_pending = false;
                     source.list_error = Some("Invalid response for history".into());
@@ -2827,11 +2590,10 @@ impl AppState {
             return;
         }
         let value = result.unwrap_or(Value::Null);
-        match serde_json::from_value::<ConversationListResponse>(value) {
-            Ok(list) => {
-                let mut rows = list.conversations;
+        match HistoryList::parse(value) {
+            Some(mut rows) => {
                 for row in &mut rows {
-                    Self::attach_history_source(row, source.host.as_deref());
+                    Self::attach_history_source(row, source.source.host.as_deref());
                 }
                 if let Some(source) = self.context.history_sources.get_mut(index) {
                     source.search_pending = false;
@@ -2840,7 +2602,7 @@ impl AppState {
                 }
                 self.finish_history_search_source();
             }
-            Err(_) => {
+            None => {
                 if let Some(source) = self.context.history_sources.get_mut(index) {
                     source.search_pending = false;
                     source.search_error = Some("Invalid response for search".into());
@@ -3518,16 +3280,18 @@ fn demo_history_entry(
     HistoryEntry {
         id: id.into(),
         provider: provider.into(),
+        provider_conversation_id: Some(format!("native_{id}")),
         title: Some(title.into()),
         native_title: None,
         cwd: Some(cwd.into()),
         started_at: Some("2026-12-06T08:00:00Z".into()),
         updated_at: Some(updated.into()),
+        imported_at: None,
+        session_closed_at: None,
         message_count: messages,
         status: status.into(),
         session_id: Some("sess_rune_spike".into()),
         project_id: None,
-        provider_conversation_id: Some(format!("native_{id}")),
         process_id: None,
         matched: None,
         root: None,
@@ -3742,7 +3506,7 @@ mod tests {
         assert!(
             app.context
                 .history_entry("conv_ctx")
-                .is_some_and(|entry| entry.is_resumable(app.selected_project_id.as_deref())),
+                .is_some_and(|entry| app.history_entry_resumable(entry)),
             "demo rows carry a native resume ID"
         );
 
@@ -3859,9 +3623,12 @@ mod tests {
             ["project_local", "desk:project_remote"]
         );
         assert_eq!(app.context.history_sources.len(), 2);
-        assert_eq!(app.context.history_sources[1].host.as_deref(), Some("desk"));
         assert_eq!(
-            app.context.history_sources[1].peer.as_deref(),
+            app.context.history_sources[1].source.host.as_deref(),
+            Some("desk")
+        );
+        assert_eq!(
+            app.context.history_sources[1].source.host_id.as_deref(),
             Some("peer-old")
         );
         let seq = app.context.seq;
@@ -3883,6 +3650,8 @@ mod tests {
             true,
             Some(json!({"conversations":[
                 {"id": "desk:conv_remote", "provider": "claude",
+                 "providerConversationId": "native_remote",
+                 "projectId": "desk:project_remote",
                  "updatedAt": "2026-12-08T11:00:00Z"},
                 {"id": "conv_bare", "provider": "claude",
                  "updatedAt": "2026-12-08T10:00:00Z"}
@@ -3895,6 +3664,10 @@ mod tests {
         assert_eq!(app.context.history[0].host_label(), None);
         assert_eq!(app.context.history[1].host_label(), Some("desk"));
         assert_eq!(app.context.history[2].host_label(), Some("desk"));
+        assert!(
+            app.history_entry_resumable(&app.context.history[1]),
+            "linked host rows target their own qualified source project"
+        );
 
         // A replaced peer refused the old reply, then a changed identity in flight refuses too.
         app.peers.insert("desk".into(), "peer-new".into());
@@ -3902,7 +3675,7 @@ mod tests {
         let new_token = app.context.history_list_token;
         assert!(new_token != token);
         assert_eq!(
-            app.context.history_sources[1].peer.as_deref(),
+            app.context.history_sources[1].source.host_id.as_deref(),
             Some("peer-new")
         );
         app.on_context_reply(
@@ -3960,7 +3733,10 @@ mod tests {
         app.ensure_context_loaded();
         assert_eq!(app.history_projects(), ["desk:project_remote"]);
         assert_eq!(app.context.history_sources.len(), 1);
-        assert_eq!(app.context.history_sources[0].host.as_deref(), Some("desk"));
+        assert_eq!(
+            app.context.history_sources[0].source.host.as_deref(),
+            Some("desk")
+        );
         let seq = app.context.seq;
         let token = app.context.history_list_token;
         app.on_context_reply(
@@ -3977,15 +3753,17 @@ mod tests {
         );
         assert_eq!(app.context.history.len(), 1);
         assert_eq!(app.context.history[0].host_label(), Some("desk"));
-        assert!(app.context.history[0].is_resumable(Some("desk:project_remote")));
-        assert!(!app.context.history[0].is_resumable(Some("other")));
+        assert!(app.history_entry_resumable(&app.context.history[0]));
+        app.selected_project_id = Some("other".into());
+        assert!(!app.history_entry_resumable(&app.context.history[0]));
+        app.selected_project_id = Some("desk:project_remote".into());
 
         // A search hit opens around its anchor message, then older pages prepend.
         let mut hit = app.context.history[0].clone();
         hit.matched = Some(HistoryMatch {
             message_id: Some("msg_9".into()),
             preview: Some("match".into()),
-            semantic: false,
+            semantic: Some(false),
         });
         app.context.history_query = TextEdit::new("find");
         app.context.search_query = "find".into();
@@ -4067,7 +3845,7 @@ mod tests {
         app.on_context_reply(
             &format!("ctx:{seq}:search:{token}:0"),
             true,
-            Some(json!({"conversations":[{"id":"local_hit","updatedAt":"2026-12-08T12:00:00Z"}]})),
+            Some(json!({"conversations":[{"id":"local_hit","provider":"codex","updatedAt":"2026-12-08T12:00:00Z"}]})),
             None,
         );
         app.on_context_reply(
@@ -4103,6 +3881,122 @@ mod tests {
                 .all(|hit| hit.id != "local_stale"),
             "stale search rows are dropped"
         );
+    }
+
+    #[test]
+    fn history_browsing_retains_rows_while_shared_resumability_tracks_live_state() {
+        use crate::state::Tab;
+        use crate::state::types::{ProjectEntry, SessionEntry};
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.selected_project_id = Some("project_local".into());
+        app.projects = vec![ProjectEntry {
+            id: "project_local".into(),
+            name: "local".into(),
+            path: "/local".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            host_id: None,
+            remotes: Vec::new(),
+            logo: None,
+        }];
+        let mut session = SessionEntry {
+            id: "sess_live".into(),
+            project_id: "project_local".into(),
+            title: "Running".into(),
+            process_id: "process_live".into(),
+            status: "running".into(),
+            activity: "idle".into(),
+            harness: "codex".into(),
+            model: None,
+            host: None,
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: None,
+            native_agents: Vec::new(),
+            activity_at: None,
+            goal: None,
+        };
+        let mut ended = session.clone();
+        ended.id = "sess_ended".into();
+        ended.process_id = "process_ended".into();
+        ended.status = "exited".into();
+        session.status = "running".into();
+        app.sessions = vec![session, ended];
+        app.tab = Tab::ProjectPages;
+        app.context.page = ProjectPageKind::History;
+        app.ensure_context_loaded();
+        let seq = app.context.seq;
+        let token = app.context.history_list_token;
+        app.on_context_reply(
+            &format!("ctx:{seq}:history:{token}:0"),
+            true,
+            Some(json!({"conversations": [
+                {"id": "live_row", "provider": "codex", "sessionId": "sess_live",
+                 "providerConversationId": "native_live", "updatedAt": "2026-12-17T12:00:00Z"},
+                {"id": "ended_row", "provider": "codex", "sessionId": "sess_ended",
+                 "providerConversationId": "native_ended", "updatedAt": "2026-12-17T11:00:00Z"},
+                {"id": "mystery_row", "provider": "mystery",
+                 "providerConversationId": "native_mystery", "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "legacy_alias", "provider": "antigravity",
+                 "providerConversationId": "native_alias", "updatedAt": "2026-12-17T09:00:00Z"},
+                {"id": "missing_native", "provider": "codex",
+                 "updatedAt": "2026-12-17T08:00:00Z"}
+            ]})),
+            None,
+        );
+        assert_eq!(app.context.history.len(), 5, "browsing keeps every row");
+        assert_eq!(app.context.visible_history().len(), 5);
+        let resumable = |app: &AppState, id: &str| {
+            app.history_entry_resumable(app.context.history_entry(id).unwrap())
+        };
+        assert!(
+            !resumable(&app, "live_row"),
+            "a running session owns its conversation"
+        );
+        assert!(
+            resumable(&app, "ended_row"),
+            "an ended session can be resumed"
+        );
+        assert!(
+            !resumable(&app, "mystery_row"),
+            "unknown providers are not resumable"
+        );
+        assert!(
+            !resumable(&app, "legacy_alias"),
+            "provider parsing matches HarnessId::parse everywhere"
+        );
+        assert!(!resumable(&app, "missing_native"));
+
+        // The helper reads live state each time; no cached flags go stale.
+        app.sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_live")
+            .unwrap()
+            .status = "exited".into();
+        app.sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_ended")
+            .unwrap()
+            .status = "running".into();
+        assert!(resumable(&app, "live_row"));
+        assert!(!resumable(&app, "ended_row"));
+
+        // Provider filtering applies to both the list and search views.
+        app.context.history_provider = Some("codex".into());
+        let ids: Vec<&str> = app
+            .context
+            .visible_history()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["live_row", "ended_row", "missing_native"]);
     }
 
     #[test]

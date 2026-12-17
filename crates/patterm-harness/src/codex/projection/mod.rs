@@ -38,6 +38,8 @@ const CHILD_ITEMS: u32 = 40;
 const TASK_ITEMS: u32 = 100;
 const BACKGROUND: usize = 500;
 const PENDING_CHILD_EVENTS: usize = 256;
+const EVIDENCE_LIMIT: usize = 4096;
+const CHILD_TOOL_IDS: usize = 64;
 
 #[derive(Default)]
 struct ChildEvidence {
@@ -71,13 +73,10 @@ pub struct CodexProjection {
     transcript: Transcript,
     images: Option<Arc<Mutex<ImageStore>>>,
     thread_id: String,
-    // Immediate child -> parent thread edges, including waiting chains.
-    parents: HashMap<String, String>,
-    // Verification order and visible children under the session root.
-    order: Vec<String>,
-    visible: Vec<String>,
-    visible_set: HashSet<String>,
+    // Spawn anchors and short labels per child. Verified ancestry comes from
+    // the driver snapshot; the projection keeps no second ancestry graph.
     evidence: HashMap<String, ChildEvidence>,
+    evidence_order: VecDeque<String>,
     // Child events held by thread until ancestry and a spawn anchor are
     // both known. Never guessed onto the newest spawn row.
     pending: HashMap<String, VecDeque<BufferedChild>>,
@@ -116,11 +115,8 @@ impl CodexProjection {
             transcript: Transcript::new(LIMITS),
             images: images.map(|directory| Arc::new(Mutex::new(ImageStore::new(directory)))),
             thread_id: thread_id.into(),
-            parents: HashMap::new(),
-            order: Vec::new(),
-            visible: Vec::new(),
-            visible_set: HashSet::new(),
             evidence: HashMap::new(),
+            evidence_order: VecDeque::new(),
             pending: HashMap::new(),
             child_rows: BoundedSet::default(),
             placeholders: HashSet::new(),
@@ -214,8 +210,13 @@ impl CodexProjection {
         for discovered in driver.discover_subagents().await {
             self.note_evidence(&discovered.parent, &discovered.id, None, discovered.label);
         }
-        let skip = self.visible.len().saturating_sub(CHILD_THREADS);
-        let children: Vec<String> = self.visible[skip..].to_vec();
+        let snapshot = driver.snapshot();
+        self.trim_evidence(&snapshot.subagents);
+        let skip = snapshot.subagents.len().saturating_sub(CHILD_THREADS);
+        let children: Vec<String> = snapshot.subagents[skip..]
+            .iter()
+            .map(|thread| thread.thread_id.clone())
+            .collect();
         for thread in children {
             let Ok(child) = driver.items(&thread, CHILD_ITEMS, None).await else {
                 continue;
@@ -231,7 +232,7 @@ impl CodexProjection {
             }
             // Without a known spawn anchor, keep child rows out of the
             // parent transcript rather than placing them at its top level.
-            let Some(anchor) = self.anchor_for(&thread) else {
+            let Some(anchor) = self.anchor_for(&snapshot.subagents, &thread) else {
                 continue;
             };
             for mut row in rows {
@@ -243,7 +244,9 @@ impl CodexProjection {
         self.cursor = page.cursor;
         self.cursor_stale = false;
         self.history_unavailable = page.unavailable;
-        self.seeded_through = driver.snapshot().revision;
+        let snapshot = driver.snapshot();
+        self.trim_evidence(&snapshot.subagents);
+        self.seeded_through = snapshot.revision;
         Ok(())
     }
 
@@ -257,7 +260,9 @@ impl CodexProjection {
         let pending = match &event.event {
             CodexEvent::Notification { method, params } => {
                 let pending = self.notification(method, params, driver, merging);
-                pending | self.flush_pending(driver)
+                let pending = pending | self.flush_pending(driver);
+                self.trim_evidence(&driver.subagents);
+                pending
             }
             CodexEvent::Status { status, detail } => {
                 self.transcript.publish(Change::Status {
@@ -353,6 +358,7 @@ impl CodexProjection {
         let snapshot = driver.snapshot();
         self.track_background(terminals, snapshot.active_turn.is_some());
         let _ = self.flush_pending(&snapshot);
+        self.trim_evidence(&snapshot.subagents);
         if self.config_tier.is_none() {
             self.config_tier = Some(driver.config_tier().await);
         }
@@ -456,7 +462,8 @@ impl CodexProjection {
     ) -> Result<TaskOutput, CodexError> {
         // Only a direct, unambiguous child's own transcript is readable;
         // grandchildren keep interrupt scope but not parent output reads.
-        if let Some(parent) = self.verified_parent_thread(task_id)
+        let snapshot = driver.snapshot();
+        if let Some(parent) = self.verified_parent(&snapshot.subagents, task_id)
             && parent != self.thread_id
         {
             return Err(CodexError::NotSubagent);
@@ -615,76 +622,19 @@ impl CodexProjection {
         Some(message)
     }
 
-    /// Adds an immediate parent edge unless it conflicts or would make a
-    /// cycle. A child announced before its own parent is kept waiting.
-    fn add_parent_edge(&mut self, parent: &str, child: &str) -> bool {
-        if parent.is_empty() || child.is_empty() || parent == child || child == self.thread_id {
-            return false;
-        }
-        if self.parents.contains_key(child) {
-            return false;
-        }
-        let mut current = parent.to_owned();
-        for _ in 0..256 {
-            if current == child {
-                return false;
-            }
-            if current == self.thread_id {
-                break;
-            }
-            match self.parents.get(&current) {
-                Some(next) => current = next.clone(),
-                None => break,
-            }
-        }
-        self.parents.insert(child.to_owned(), parent.to_owned());
-        true
-    }
-
-    /// The immediate native parent thread when the whole chain from the
-    /// managed root is verified; other threads stay hidden.
-    fn verified_parent_thread(&self, thread: &str) -> Option<String> {
+    /// The immediate native parent thread when the driver has verified the
+    /// whole chain from the managed root; other threads stay hidden.
+    fn verified_parent(&self, subagents: &[SubagentThread], thread: &str) -> Option<String> {
         if thread.is_empty() || thread == self.thread_id {
             return None;
         }
-        let mut current = thread.to_owned();
-        let mut immediate = None;
-        for _ in 0..256 {
-            let parent = self.parents.get(&current)?.clone();
-            if immediate.is_none() {
-                immediate = Some(parent.clone());
-            }
-            if parent == self.thread_id {
-                return immediate;
-            }
-            if parent == current || parent.is_empty() {
-                return None;
-            }
-            current = parent;
-        }
-        None
-    }
-
-    fn promote_visible(&mut self) -> bool {
-        let mut changed = false;
-        loop {
-            let mut progress = false;
-            for thread in &self.order {
-                if self.visible_set.contains(thread) {
-                    continue;
-                }
-                if self.verified_parent_thread(thread).is_some() {
-                    self.visible_set.insert(thread.clone());
-                    self.visible.push(thread.clone());
-                    progress = true;
-                    changed = true;
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-        changed
+        let subagent = subagents.iter().find(|known| known.thread_id == thread)?;
+        Some(
+            subagent
+                .parent_native_id
+                .clone()
+                .unwrap_or_else(|| self.thread_id.clone()),
+        )
     }
 
     fn scoped_id(&self, thread: &str, id: &str) -> String {
@@ -695,8 +645,8 @@ impl CodexProjection {
         }
     }
 
-    fn anchor_for(&self, thread: &str) -> Option<String> {
-        let parent = self.verified_parent_thread(thread)?;
+    fn anchor_for(&self, subagents: &[SubagentThread], thread: &str) -> Option<String> {
+        let parent = self.verified_parent(subagents, thread)?;
         let raw = self.evidence.get(thread)?.tool_ids.first()?;
         Some(if parent == self.thread_id {
             raw.clone()
@@ -708,21 +658,6 @@ impl CodexProjection {
     fn child_views(&self, subagents: &[SubagentThread]) -> Vec<ChildView> {
         let mut children = Vec::new();
         let mut seen = HashSet::new();
-        for thread in &self.visible {
-            let Some(parent) = self.verified_parent_thread(thread) else {
-                continue;
-            };
-            let evidence = self.evidence.get(thread);
-            children.push(ChildView {
-                thread_id: thread.clone(),
-                parent_native_id: (parent != self.thread_id).then_some(parent),
-                tool_ids: evidence
-                    .map(|evidence| evidence.tool_ids.clone())
-                    .unwrap_or_default(),
-                label: evidence.and_then(|evidence| evidence.label.clone()),
-            });
-            seen.insert(thread.clone());
-        }
         for subagent in subagents {
             if subagent.thread_id == self.thread_id || !seen.insert(subagent.thread_id.clone()) {
                 continue;
@@ -740,8 +675,10 @@ impl CodexProjection {
         children
     }
 
-    /// Records a spawned child, its parent and the spawning row without
-    /// guessing which concurrent spawn row belongs to which thread.
+    /// Records a spawned child's spawning-row IDs and short label without
+    /// guessing which concurrent spawn row belongs to which thread. The
+    /// driver owns verified parent ancestry; this only remembers evidence
+    /// needed to place rows and label tasks.
     fn note_evidence(
         &mut self,
         parent: &str,
@@ -752,12 +689,14 @@ impl CodexProjection {
         if child.is_empty() || child == self.thread_id || parent.is_empty() || parent == child {
             return false;
         }
-        if !self.order.iter().any(|known| known == child) {
-            self.order.push(child.to_owned());
+        let mut changed = false;
+        if !self.evidence.contains_key(child) {
+            self.evidence_order.push_back(child.to_owned());
+            changed = true;
         }
-        let mut changed = self.add_parent_edge(parent, child);
         let evidence = self.evidence.entry(child.to_owned()).or_default();
         if let Some(tool_id) = tool_id.filter(|id| !id.is_empty())
+            && evidence.tool_ids.len() < CHILD_TOOL_IDS
             && !evidence.tool_ids.iter().any(|known| known == tool_id)
         {
             evidence.tool_ids.push(tool_id.to_owned());
@@ -771,10 +710,36 @@ impl CodexProjection {
             evidence.label = Some(label);
             changed = true;
         }
-        if self.promote_visible() {
-            changed = true;
-        }
         changed
+    }
+
+    // Bound spawn evidence, evicting old unverified children before any child
+    // the driver currently reports as a verified descendant.
+    fn trim_evidence(&mut self, subagents: &[SubagentThread]) {
+        if self.evidence.len() <= EVIDENCE_LIMIT {
+            return;
+        }
+        let protected: HashSet<&str> = subagents
+            .iter()
+            .map(|subagent| subagent.thread_id.as_str())
+            .collect();
+        let mut deferred = Vec::new();
+        while self.evidence.len() > EVIDENCE_LIMIT {
+            let Some(oldest) = self.evidence_order.pop_front() else {
+                break;
+            };
+            if !self.evidence.contains_key(&oldest) {
+                continue;
+            }
+            if protected.contains(oldest.as_str()) {
+                deferred.push(oldest);
+            } else {
+                self.evidence.remove(&oldest);
+            }
+        }
+        for oldest in deferred.into_iter().rev() {
+            self.evidence_order.push_front(oldest);
+        }
     }
 
     /// Reads spawn/activity evidence from a row emitted by `source`.
@@ -816,5 +781,174 @@ impl CodexProjection {
             children.push(thread.to_owned());
         }
         children
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codex::{CodexSettings, CodexStatus, CodexUsage};
+    use serde_json::json;
+
+    fn snapshot(subagents: Vec<SubagentThread>) -> CodexSnapshot {
+        CodexSnapshot {
+            revision: 1,
+            thread_id: "root".into(),
+            status: CodexStatus::Idle,
+            status_detail: None,
+            active_turn: None,
+            pending: Vec::new(),
+            subagents,
+            settings: CodexSettings::default(),
+            usage: CodexUsage::default(),
+            goal: None,
+            mcp_failures: Vec::new(),
+            memory_stale: false,
+        }
+    }
+
+    fn subagent(thread: &str, parent: Option<&str>) -> SubagentThread {
+        SubagentThread {
+            thread_id: thread.into(),
+            parent_native_id: parent.map(str::to_owned),
+            status: Some(CodexStatus::Working),
+            active_turn: None,
+            last_turn: None,
+        }
+    }
+
+    fn notification(revision: u64, method: &str, params: Value) -> Event<CodexEvent> {
+        Event {
+            revision,
+            event: CodexEvent::Notification {
+                method: method.into(),
+                params,
+            },
+        }
+    }
+
+    #[test]
+    fn spawn_evidence_is_bounded_and_scopes_late_child_events() {
+        let mut projection = CodexProjection::new("root", None);
+        projection.note_evidence("root", "child_a", Some("spawn_a"), Some("alpha".into()));
+        projection.note_evidence("root", "child_b", Some("spawn_b"), Some("beta".into()));
+        let unverified = snapshot(Vec::new());
+        let delta = |thread: &str, id: &str, text: &str| {
+            notification(
+                1,
+                "item/agentMessage/delta",
+                json!({ "threadId": thread, "itemId": id, "delta": text }),
+            )
+        };
+        projection.apply(&delta("child_a", "shared", "one"), &unverified);
+        projection.apply(&delta("child_b", "shared", "two"), &unverified);
+        assert!(projection.transcript().get("child_a:shared").is_none());
+        assert!(projection.transcript().get("child_b:shared").is_none());
+
+        let verified = snapshot(vec![subagent("child_a", None), subagent("child_b", None)]);
+        projection.apply(
+            &notification(
+                2,
+                "thread/status/changed",
+                json!({ "threadId": "root", "status": { "type": "idle" } }),
+            ),
+            &verified,
+        );
+        let a = projection.transcript().get("child_a:shared").cloned();
+        let b = projection.transcript().get("child_b:shared").cloned();
+        assert_eq!(
+            a.as_ref().and_then(|row| row.parent_id.as_deref()),
+            Some("spawn_a")
+        );
+        assert_eq!(a.as_ref().map(|row| row.text.as_str()), Some("one"));
+        assert_eq!(
+            b.as_ref().and_then(|row| row.parent_id.as_deref()),
+            Some("spawn_b")
+        );
+        assert_eq!(b.as_ref().map(|row| row.text.as_str()), Some("two"));
+        assert!(
+            projection
+                .transcript()
+                .messages()
+                .iter()
+                .all(|row| row.id != "shared")
+        );
+
+        let views = projection.child_views(&verified.subagents);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].tool_ids, ["spawn_a"]);
+        assert_eq!(views[1].label.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn spawn_evidence_and_tool_ids_are_bounded() {
+        let mut projection = CodexProjection::new("root", None);
+        for index in 0..(EVIDENCE_LIMIT + 50) {
+            projection.note_evidence(
+                "root",
+                &format!("child-{index}"),
+                Some(&format!("tool-{index}")),
+                None,
+            );
+        }
+        projection.trim_evidence(&[]);
+        assert_eq!(projection.evidence.len(), EVIDENCE_LIMIT);
+        assert!(!projection.evidence.contains_key("child-0"));
+        let last = format!("child-{}", EVIDENCE_LIMIT + 49);
+        assert!(projection.evidence.contains_key(&last));
+        assert!(projection.evidence_order.len() <= EVIDENCE_LIMIT + 1);
+
+        // A verified active child keeps its evidence while unverified spam
+        // is trimmed.
+        let verified = vec![subagent(&last, None)];
+        for index in 0..(EVIDENCE_LIMIT * 2) {
+            projection.note_evidence(
+                "root",
+                &format!("spam-{index}"),
+                Some(&format!("spam-tool-{index}")),
+                None,
+            );
+        }
+        projection.trim_evidence(&verified);
+        assert_eq!(projection.evidence.len(), EVIDENCE_LIMIT);
+        assert!(projection.evidence.contains_key(&last));
+        assert!(!projection.evidence.contains_key("spam-0"));
+
+        for index in 0..(CHILD_TOOL_IDS + 10) {
+            projection.note_evidence("root", "tool-child", Some(&format!("tool-{index}")), None);
+        }
+        assert_eq!(
+            projection
+                .evidence
+                .get("tool-child")
+                .map(|evidence| evidence.tool_ids.len()),
+            Some(CHILD_TOOL_IDS)
+        );
+    }
+
+    #[test]
+    fn verified_ancestry_and_anchors_come_from_the_driver_snapshot() {
+        let mut projection = CodexProjection::new("root", None);
+        projection.note_evidence("root", "child", Some("spawn"), Some("child".into()));
+        projection.note_evidence("child", "grand", Some("spawn-g"), None);
+        let subagents = vec![subagent("child", None), subagent("grand", Some("child"))];
+        assert_eq!(
+            projection.verified_parent(&subagents, "child").as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            projection.verified_parent(&subagents, "grand").as_deref(),
+            Some("child")
+        );
+        assert_eq!(
+            projection.anchor_for(&subagents, "child").as_deref(),
+            Some("spawn")
+        );
+        assert_eq!(
+            projection.anchor_for(&subagents, "grand").as_deref(),
+            Some("child:spawn-g")
+        );
+        assert_eq!(projection.verified_parent(&[], "child"), None);
+        assert_eq!(projection.anchor_for(&[], "child"), None);
     }
 }

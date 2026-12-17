@@ -1703,7 +1703,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         entry.provider.as_str()
     };
     let title = entry.display_title();
-    let can_resume = entry.is_resumable(s.selected_project_id.as_deref());
+    let can_resume = s.history_entry_resumable(entry);
     let resume_busy = s.history_resume_busy(&entry.id);
     let mut preview_text = String::new();
     let mut preview_spans = Vec::new();
@@ -1858,7 +1858,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         entry.provider.as_str()
     };
     let resume_id = entry.id.clone();
-    let can_resume = entry.is_resumable(s.selected_project_id.as_deref());
+    let can_resume = s.history_entry_resumable(entry);
     let resume_busy = s.history_resume_busy(&entry.id);
     let resume_error = s.history_resume_error().map(str::to_owned);
 

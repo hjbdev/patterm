@@ -506,6 +506,9 @@ impl Bots {
         let Some(running) = current(&app.db, bot_id).await? else {
             return Ok(None);
         };
+        if app.agents.session_of(&running.process_id).as_deref() != Some(&running.session_id) {
+            return Ok(None);
+        }
         let wanted = digest(&base_context(&app.db, &bot).await?);
         let launched_with = match running.instructions {
             Some(instructions) => instructions,
@@ -552,6 +555,32 @@ impl Bots {
         Ok(())
     }
 
+    /// If discovery already ran while this host start was pending, finish
+    /// just this bot's startup now. Otherwise ready() will pick it up.
+    pub(crate) async fn start_settled(&self, app: &App, bot_id: &str) {
+        {
+            let state = lock(&self.state);
+            if !state.ready || state.quitting || state.shutting_down {
+                return;
+            }
+        }
+        let result = self
+            .serial(bot_id, async {
+                if settings::bot(&app.db, bot_id)
+                    .await?
+                    .is_some_and(|bot| bot.enabled)
+                {
+                    self.restart_if_changed(app, bot_id).await?;
+                    self.ensure_now(app, bot_id, false).await?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, bot = bot_id, "could not finish bot startup");
+        }
+    }
+
     /// Runs `task` in `bot_id`'s queue.
     pub(crate) async fn serial<T>(
         &self,
@@ -578,6 +607,11 @@ impl Bots {
         // can still retry once discovery is ready.
         let running = current(&app.db, bot_id).await?;
         if let Some(running) = running {
+            // During boot a reserved row can precede the host route. Keep
+            // the startup holds intact until the agent can receive callbacks.
+            if app.agents.session_of(&running.process_id).as_deref() != Some(&running.session_id) {
+                return Err(refused("This bot is still starting"));
+            }
             // A reattached session may have started before its predecessor
             // was adopted. Its own timers belong to a live session, so only
             // its predecessors' are held.

@@ -107,39 +107,19 @@ impl Shared {
             };
             self.in_directory(&at.cwd, async {
                 let install = (self.config.mcp)();
-                // Give healthy servers time to advertise tools on the first
-                // turn. A stuck optional server can finish on a later turn.
-                // Never skip the bridge check or race a config replacement.
+                // Only the authenticated bridge gates delivery. An optional
+                // server may still be disabled or absent after a failed PUT.
+                // Retry those on launch, explicit reconnect or directory restore.
+                if !self.bridge_ready(&at, &install).await? {
+                    lock(&self.state)
+                        .installed_mcp
+                        .retain(|(directory, _), _| *directory != at.cwd);
+                    self.start_mcp(&at, install, false).await?;
+                }
                 if let Some(mut warmup) = self.warmup(&at) {
-                    if warmup.digest == install.digest()
-                        && tokio::time::timeout_at(warmup.deadline, warmup.done.changed())
-                            .await
-                            .is_err()
-                        && self.bridge_ready(&at, &install).await?
-                    {
-                        return Ok(());
-                    }
-                    // changed() resolves on sender drop. If we timed out
-                    // with a missing bridge, drain before restoring it.
-                    let _ = warmup.done.changed().await;
+                    let _ = tokio::time::timeout_at(warmup.deadline, warmup.done.changed()).await;
                 }
-                if self.mcp_ready(&at, &install).await? {
-                    return Ok(());
-                }
-                // What was installed before is gone, whatever the cache says.
-                lock(&self.state)
-                    .installed_mcp
-                    .retain(|(directory, _), _| *directory != at.cwd);
-                let listed = self.install_bridge(&at, &install).await?;
-                let failed = self.install_servers(&at, &install, false, &listed).await?;
-                if failed.is_empty() {
-                    return Ok(());
-                }
-                Err(OpenCodeError::refused(format!(
-                    "{} did not reconnect; fix or turn {} off in Patterm's MCP settings",
-                    failed.join(", "),
-                    if failed.len() == 1 { "it" } else { "them" }
-                )))
+                Ok(())
             })
             .await
         };
@@ -149,20 +129,6 @@ impl Shared {
             } => error,
             error => OpenCodeError::definitive(format!("{MCP_UNAVAILABLE} ({error})")),
         })
-    }
-
-    // The bridge is connected and every server Patterm installs is there
-    // and was connected. A server OpenCode itself reports as failed is left
-    // as at launch; a disabled one is Patterm's staged config that never
-    // connected.
-    async fn mcp_ready(&self, at: &Cli, install: &McpInstall) -> Result<bool, OpenCodeError> {
-        let listed = self.mcp_statuses(at).await?;
-        let status = |name: &str| status(&listed, name);
-        Ok(status(&bridge_name(&install.socket)) == Some("connected")
-            && install
-                .servers
-                .iter()
-                .all(|(name, _)| status(name).is_some_and(|status| status != "disabled")))
     }
 
     async fn mcp_statuses(&self, at: &Cli) -> Result<Value, OpenCodeError> {

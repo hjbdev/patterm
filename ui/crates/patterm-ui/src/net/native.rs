@@ -894,8 +894,10 @@ fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + 
 
 /// A launch waits for the harness host to boot the CLI, which can take minutes
 /// on a project's first OpenCode start. Every other mutation keeps the default.
-fn mutation_timeout(id: &str) -> Option<Duration> {
-    (id == "launch_agent").then_some(LAUNCH_TIMEOUT)
+fn mutation_timeout(method: &reqwest::Method, path: &str) -> Option<Duration> {
+    let route = path.split('?').next().unwrap_or_default();
+    (method == reqwest::Method::POST && matches!(route, "/api/agents" | "/api/history/resume"))
+        .then_some(LAUNCH_TIMEOUT)
 }
 
 async fn http_send(
@@ -905,7 +907,7 @@ async fn http_send(
     path: String,
     body: Option<Value>,
 ) {
-    let timeout = mutation_timeout(&id);
+    let timeout = mutation_timeout(&method, &path);
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
     let mut req = shared
@@ -1634,8 +1636,12 @@ mod tests {
 
     #[test]
     fn only_launch_mutations_get_the_longer_timeout() {
-        assert_eq!(mutation_timeout("launch_agent"), Some(LAUNCH_TIMEOUT));
-        assert_eq!(mutation_timeout("settings_save"), None);
+        use reqwest::Method;
+        for path in ["/api/agents?figures=rune&host=peer", "/api/history/resume"] {
+            assert_eq!(mutation_timeout(&Method::POST, path), Some(LAUNCH_TIMEOUT));
+            assert_eq!(mutation_timeout(&Method::GET, path), None);
+        }
+        assert_eq!(mutation_timeout(&Method::POST, "/api/settings"), None);
         assert!(LAUNCH_TIMEOUT > REQUEST_TIMEOUT);
     }
 

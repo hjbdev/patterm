@@ -1,7 +1,7 @@
 //! The sessions a harness host holds, and the boundary that keeps one
 //! session's failure from reaching the others.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -208,6 +208,9 @@ type Ordered = (Command, Reply);
 
 pub(super) struct Registry {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    /// Starts accepted but not yet finished. Registered synchronously before
+    /// the start task runs so the controller can tell pending from missing.
+    pending: Mutex<HashSet<String>>,
     /// The session directories' parent, in the generation's directory.
     root: PathBuf,
     incarnation: String,
@@ -227,6 +230,7 @@ impl Registry {
     pub fn new(root: PathBuf, incarnation: String) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashSet::new()),
             root,
             incarnation,
             epochs: AtomicU64::new(0),
@@ -266,9 +270,33 @@ impl Registry {
     /// Lets the host exit if it's draining and holds nothing. Called once
     /// the reply that emptied it is queued, so the controller gets it.
     pub fn retire_if_empty(&self) {
-        if self.draining.load(Ordering::SeqCst) && lock(&self.sessions).is_empty() {
+        if self.draining.load(Ordering::SeqCst)
+            && lock(&self.sessions).is_empty()
+            && lock(&self.pending).is_empty()
+        {
             self.emptied.notify_one();
         }
+    }
+
+    /// Registers a start synchronously, before its task runs.
+    pub(super) fn reserve_start(&self, session_id: &str) -> Result<(), StartRefusal> {
+        if !lock(&self.pending).insert(session_id.to_owned()) {
+            return Err(StartRefusal::message(format!(
+                "session {session_id} is already starting"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Clears a start once it has succeeded or failed.
+    pub(super) fn finish_start(&self, session_id: &str) {
+        lock(&self.pending).remove(session_id);
+    }
+
+    pub fn pending_starts(&self) -> Vec<String> {
+        let mut pending: Vec<_> = lock(&self.pending).iter().cloned().collect();
+        pending.sort();
+        pending
     }
 
     /// Waits, briefly, until the controller has been sent everything queued

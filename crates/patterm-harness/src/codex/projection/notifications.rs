@@ -23,7 +23,9 @@ impl CodexProjection {
         if let Some(thread) = params["threadId"].as_str()
             && thread != self.thread_id
         {
-            if self.verified_parent_thread(thread).is_some() && self.anchor_for(thread).is_some() {
+            if self.verified_parent(&driver.subagents, thread).is_some()
+                && self.anchor_for(&driver.subagents, thread).is_some()
+            {
                 return self.child_event(thread, method, params, driver, merging);
             }
             self.buffer_child(thread, method, params, merging);
@@ -155,8 +157,8 @@ impl CodexProjection {
                 .pending
                 .keys()
                 .filter(|thread| {
-                    self.verified_parent_thread(thread).is_some()
-                        && self.anchor_for(thread).is_some()
+                    self.verified_parent(&driver.subagents, thread).is_some()
+                        && self.anchor_for(&driver.subagents, thread).is_some()
                 })
                 .cloned()
                 .collect();
@@ -189,10 +191,10 @@ impl CodexProjection {
         driver: &CodexSnapshot,
         merging: bool,
     ) -> bool {
-        if self.verified_parent_thread(thread).is_none() {
+        if self.verified_parent(&driver.subagents, thread).is_none() {
             return false;
         }
-        let Some(anchor) = self.anchor_for(thread) else {
+        let Some(anchor) = self.anchor_for(&driver.subagents, thread) else {
             return false;
         };
         if matches!(

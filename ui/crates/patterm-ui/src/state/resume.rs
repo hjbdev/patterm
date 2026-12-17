@@ -9,13 +9,16 @@
 
 use std::collections::HashMap;
 
-use patterm_protocol::harnesses::HarnessId;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::context::{HistoryEntry, ProjectPageKind};
+use super::context::ProjectPageKind;
+use super::history_source::{
+    HISTORY_SEARCH_DEBOUNCE_SECS, HistoryEntry, HistoryList, HistoryRead, HistoryResumed,
+    HistorySource, SourcedHistoryEntry, history_activity_when, history_clean_preview,
+    history_host_of, history_local_matches, merge_history_recents, merge_history_search,
+};
 use super::palette::{PaletteAction, PaletteGlyph, PaletteRow, PaletteSection, harness_label};
-use super::{AppState, ConnState, Tab, url_encode_component};
+use super::{AppState, ConnState, Tab};
 use crate::net::NetCommand;
 
 /// Request IDs this module owns on the shared `RpcReply` channel.
@@ -23,77 +26,19 @@ pub const RESUME_REQUEST_PREFIX: &str = "resume_shared:";
 
 const PAGE: usize = 30;
 const SEARCH_LIMIT: usize = 30;
-const SEARCH_DEBOUNCE_SECS: f64 = 0.18;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct HistoryConversation {
-    id: String,
-    provider: String,
-    provider_conversation_id: Option<String>,
-    title: Option<String>,
-    native_title: Option<String>,
-    cwd: Option<String>,
-    session_id: Option<String>,
-    started_at: Option<String>,
-    updated_at: Option<String>,
-    imported_at: Option<String>,
-    session_closed_at: Option<String>,
-    message_count: i64,
-    #[serde(rename = "match")]
-    matched: Option<HistoryMatch>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct HistoryMatch {
-    preview: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-struct HistoryConversationList {
-    #[serde(default)]
-    conversations: Vec<HistoryConversation>,
-}
-
-#[derive(Deserialize)]
-struct HistoryResumed {
-    session_id: String,
-}
-
-/// One host-aware source: the selected project, or a linked project on a paired host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ResumeSource {
-    /// The project whose page/palette opened the picker or History page.
-    visible_project: String,
-    /// The project read from (and posted to): qualified for a paired host.
-    project: String,
-    /// The paired host's display name, absent for this host.
-    host: Option<String>,
-    /// The paired host's permanent id, pinned when the source was captured.
-    host_id: Option<String>,
-}
-
-impl ResumeSource {
-    fn label(&self) -> String {
-        self.host.clone().unwrap_or_else(|| "This computer".into())
-    }
-
-    fn is_local(&self) -> bool {
-        self.host.is_none()
-    }
-}
+type ResumeSource = HistorySource;
 
 #[derive(Clone, Debug, Default)]
 struct SourcePaletteState {
-    recents: Vec<HistoryConversation>,
+    recents: Vec<HistoryEntry>,
     recents_loaded: bool,
     recents_has_more: bool,
     recents_offset: usize,
     recents_request: Option<String>,
     recents_more_request: Option<String>,
     recents_error: Option<String>,
-    search: Vec<HistoryConversation>,
+    search: Vec<HistoryEntry>,
     search_query: Option<String>,
     search_loaded: bool,
     search_request: Option<String>,
@@ -141,7 +86,7 @@ pub(super) struct FocusAnchor {
 }
 
 #[derive(Clone, Debug)]
-struct ResumeTarget {
+pub(super) struct ResumeTarget {
     visible_project: String,
     source: Option<ResumeSource>,
     conversation_id: String,
@@ -149,24 +94,24 @@ struct ResumeTarget {
 }
 
 #[derive(Clone, Debug)]
-enum ResumeOrigin {
+pub(super) enum ResumeOrigin {
     Palette,
     History { conversation_id: String },
-    Session,
+    Picker { token: u64 },
 }
 
 #[derive(Clone, Debug)]
-struct InFlightResume {
-    request_id: String,
-    target: ResumeTarget,
-    origin: ResumeOrigin,
+pub(super) struct InFlightResume {
+    pub(super) request_id: String,
+    pub(super) target: ResumeTarget,
+    pub(super) origin: ResumeOrigin,
 }
 
 #[derive(Clone, Debug)]
-struct PendingActivation {
-    session_id: String,
-    target: ResumeTarget,
-    origin: ResumeOrigin,
+pub(super) struct PendingActivation {
+    pub(super) session_id: String,
+    pub(super) target: ResumeTarget,
+    pub(super) origin: ResumeOrigin,
 }
 
 impl PendingActivation {
@@ -189,120 +134,15 @@ impl InFlightResume {
 #[derive(Default)]
 pub struct ResumeState {
     palette: PaletteResume,
-    in_flight: Vec<InFlightResume>,
-    activations: Vec<PendingActivation>,
+    pub(super) in_flight: Vec<InFlightResume>,
+    pub(super) activations: Vec<PendingActivation>,
     history_error: Option<String>,
     history_error_id: Option<String>,
 }
 
-/// One conversation row ready for the palette, with the source it came from.
-#[derive(Clone, Debug)]
-struct DisplayConversation {
-    source_index: usize,
-    conversation: HistoryConversation,
-}
-
-fn resume_host_of(id: &str) -> Option<&str> {
-    id.split_once(':')
-        .map(|(host, _)| host)
-        .filter(|host| !host.is_empty())
-}
-
-fn resume_valid(c: &HistoryConversation) -> bool {
-    !c.id.trim().is_empty()
-        && HarnessId::parse(c.provider.trim()).is_some()
-        && c.provider_conversation_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-}
-
-fn resume_activity_at(c: &HistoryConversation) -> Option<i64> {
-    // Mirrors the server's resumable order: max(coalesce(updated_at, imported_at),
-    // session_closed_at). A reimport must not outrank a newer conversation.
-    let active = c
-        .updated_at
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            c.imported_at
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .and_then(super::routines::parse_iso);
-    let closed = c
-        .session_closed_at
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .and_then(super::routines::parse_iso);
-    match (active, closed) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn resume_when(c: &HistoryConversation) -> Option<String> {
-    let active = c
-        .updated_at
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            c.imported_at
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        });
-    let closed = c
-        .session_closed_at
-        .as_deref()
-        .filter(|value| !value.trim().is_empty());
-    let at = |value: Option<&str>| {
-        value
-            .and_then(super::routines::parse_iso)
-            .unwrap_or(i64::MIN)
-    };
-    match (active, closed) {
-        (Some(a), Some(b)) if at(Some(b)) > at(Some(a)) => Some(b.to_owned()),
-        (Some(a), _) => Some(a.to_owned()),
-        (None, Some(b)) => Some(b.to_owned()),
-        (None, None) => c
-            .started_at
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned),
-    }
-}
-
-fn resume_title(c: &HistoryConversation) -> String {
-    let raw = c
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .or_else(|| {
-            c.native_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-        })
-        .unwrap_or("Untitled conversation");
-    super::video_notes::title(raw).unwrap_or_else(|| raw.to_owned())
-}
-
-fn resume_preview(c: &HistoryConversation) -> Option<String> {
-    let preview = c.matched.as_ref()?.preview.as_deref()?;
-    let cleaned = preview
-        .replace('\u{2}', "")
-        .replace('\u{3}', "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn resume_hint(source: &ResumeSource, c: &HistoryConversation, search: bool) -> String {
+fn resume_hint(source: &ResumeSource, c: &HistoryEntry, search: bool) -> String {
     let mut parts = vec![source.label(), harness_label(&c.provider).to_owned()];
-    if let Some(when) = resume_when(c) {
+    if let Some(when) = history_activity_when(c) {
         let short = super::context::short_time(&when);
         if !short.is_empty() {
             parts.push(short);
@@ -319,47 +159,10 @@ fn resume_hint(source: &ResumeSource, c: &HistoryConversation, search: bool) -> 
             }
         ));
     }
-    if search && let Some(preview) = resume_preview(c) {
+    if search && let Some(preview) = history_clean_preview(c) {
         parts.push(preview);
     }
     parts.join(" · ")
-}
-
-fn resume_local_matches(source: &ResumeSource, c: &HistoryConversation, query: &str) -> bool {
-    let q = query.to_lowercase();
-    let contains = |value: &str| value.to_lowercase().contains(&q);
-    contains(&resume_title(c))
-        || contains(&c.provider)
-        || contains(harness_label(&c.provider))
-        || contains(&source.label())
-        || c.cwd.as_deref().is_some_and(contains)
-        || c.matched
-            .as_ref()
-            .and_then(|matched| matched.preview.as_deref())
-            .is_some_and(contains)
-}
-
-fn history_entry_to_conversation(entry: &HistoryEntry) -> HistoryConversation {
-    HistoryConversation {
-        id: entry.id.clone(),
-        provider: entry.provider.clone(),
-        provider_conversation_id: entry
-            .provider_conversation_id
-            .clone()
-            .or_else(|| Some(entry.id.clone())),
-        title: entry.title.clone(),
-        native_title: entry.native_title.clone(),
-        cwd: entry.cwd.clone(),
-        session_id: entry.session_id.clone(),
-        started_at: entry.started_at.clone(),
-        updated_at: entry.updated_at.clone(),
-        imported_at: None,
-        session_closed_at: None,
-        message_count: entry.message_count,
-        matched: entry.matched.as_ref().map(|matched| HistoryMatch {
-            preview: matched.preview.clone(),
-        }),
-    }
 }
 
 fn resume_row(
@@ -388,20 +191,13 @@ fn resume_row(
 }
 
 impl AppState {
-    fn resume_conversation_valid(&self, c: &HistoryConversation) -> bool {
-        if !resume_valid(c) {
-            return false;
-        }
-        if self.conn == ConnState::Demo {
-            return true;
-        }
-        // resumable=true hides children and routines but not a conversation still
-        // owned by a live session; resuming that would be refused by the owner.
-        !c.session_id.as_deref().is_some_and(|session_id| {
-            self.sessions.iter().any(|session| {
-                session.id == session_id && !super::conversation::session_ended(&session.status)
-            })
-        })
+    fn resume_conversation_valid(&self, source: &ResumeSource, c: &HistoryEntry) -> bool {
+        self.resume_entry_ready(
+            c,
+            self.selected_project_id.as_deref(),
+            Some(&source.project),
+            None,
+        )
     }
 
     fn resume_next_palette_id(&self) -> String {
@@ -411,44 +207,11 @@ impl AppState {
     /// One source per linked project, or just the owning peer on a standalone
     /// project, with the peer identity pinned from the workbench.
     fn resume_current_sources(&self) -> Vec<ResumeSource> {
-        let Some(visible) = self.selected_project_id.clone() else {
-            return Vec::new();
-        };
-        let mut sources = Vec::new();
-        for project in self.history_projects() {
-            if sources
-                .iter()
-                .any(|source: &ResumeSource| source.project == project)
-            {
-                continue;
-            }
-            let host = resume_host_of(&project).map(str::to_owned);
-            let host_id = host
-                .as_deref()
-                .and_then(|name| self.peers.get(name).cloned());
-            sources.push(ResumeSource {
-                visible_project: visible.clone(),
-                project,
-                host,
-                host_id,
-            });
-        }
-        sources
+        self.current_history_sources()
     }
 
     fn resume_source_current(&self, source: &ResumeSource) -> bool {
-        if self.selected_project_id.as_deref() != Some(source.visible_project.as_str()) {
-            return false;
-        }
-        let peer_matches = match source.host.as_deref() {
-            Some(host) => self.peers.get(host).map(String::as_str) == source.host_id.as_deref(),
-            None => source.host_id.is_none(),
-        };
-        peer_matches
-            && self
-                .history_projects()
-                .iter()
-                .any(|project| project == &source.project)
+        self.history_source_current(source)
     }
 
     pub(super) fn resume_anchor(&self) -> FocusAnchor {
@@ -492,19 +255,20 @@ impl AppState {
 
     fn resume_palette_populate_demo(&mut self) {
         self.ensure_context_loaded();
-        let demo: Vec<HistoryConversation> = self
-            .context
-            .history
-            .iter()
-            .map(history_entry_to_conversation)
-            .filter(|conversation| self.resume_conversation_valid(conversation))
-            .collect();
-        for (index, source) in self.resume.palette.sources.clone().iter().enumerate() {
+        let sources = self.resume.palette.sources.clone();
+        for (index, source) in sources.iter().enumerate() {
             if !source.is_local() {
                 continue;
             }
+            let demo: Vec<HistoryEntry> = self
+                .context
+                .history
+                .iter()
+                .filter(|conversation| self.resume_conversation_valid(source, conversation))
+                .cloned()
+                .collect();
             if let Some(state) = self.resume.palette.source_states.get_mut(index) {
-                state.recents = demo.clone();
+                state.recents = demo;
                 state.recents_loaded = true;
                 state.recents_has_more = false;
                 state.recents_offset = state.recents.len();
@@ -626,10 +390,9 @@ impl AppState {
         );
         net.send(NetCommand::HttpGet {
             id,
-            path: format!(
-                "/api/projects/{}/history?resumable=true&limit={PAGE}&offset={offset}",
-                url_encode_component(&source.project)
-            ),
+            path: HistoryRead::list(PAGE, offset)
+                .resumable()
+                .list_path(&source.project),
         });
     }
 
@@ -673,11 +436,9 @@ impl AppState {
         );
         net.send(NetCommand::HttpGet {
             id,
-            path: format!(
-                "/api/projects/{}/history/search?query={}&resumable=true&limit={SEARCH_LIMIT}",
-                url_encode_component(&source.project),
-                url_encode_component(query)
-            ),
+            path: HistoryRead::search(SEARCH_LIMIT)
+                .resumable()
+                .search_path(&source.project, query),
         });
     }
 
@@ -693,42 +454,21 @@ impl AppState {
             .collect()
     }
 
-    fn resume_merged_recents(&self, indices: &[usize]) -> Vec<DisplayConversation> {
+    fn resume_merged_recents(&self, indices: &[usize]) -> Vec<SourcedHistoryEntry> {
         let p = &self.resume.palette;
-        let mut items: Vec<(i64, usize, usize, HistoryConversation)> = Vec::new();
-        for &index in indices {
-            let Some(state) = p.source_states.get(index) else {
-                continue;
-            };
-            for (order, conversation) in state.recents.iter().enumerate() {
-                items.push((
-                    resume_activity_at(conversation).unwrap_or(i64::MIN),
-                    index,
-                    order,
-                    conversation.clone(),
-                ));
-            }
-        }
-        // Newest activity first; a tie prefers the active host/source order, never
-        // the state insertion order of whichever reply arrived first.
-        items.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-                .then(a.3.id.cmp(&b.3.id))
-        });
-        items
-            .into_iter()
-            .map(|(_, source_index, _, conversation)| DisplayConversation {
-                source_index,
-                conversation,
+        let lists: Vec<(usize, &[HistoryEntry])> = indices
+            .iter()
+            .filter_map(|&index| {
+                let state = p.source_states.get(index)?;
+                Some((index, state.recents.as_slice()))
             })
-            .collect()
+            .collect();
+        merge_history_recents(&lists)
     }
 
-    fn resume_merged_search(&self, indices: &[usize], query: &str) -> Vec<DisplayConversation> {
+    fn resume_merged_search(&self, indices: &[usize], query: &str) -> Vec<SourcedHistoryEntry> {
         let p = &self.resume.palette;
-        let lists: Vec<(usize, &[HistoryConversation])> = indices
+        let lists: Vec<(usize, &[HistoryEntry])> = indices
             .iter()
             .filter_map(|&index| {
                 let state = p.source_states.get(index)?;
@@ -736,21 +476,7 @@ impl AppState {
                     .then_some((index, state.search.as_slice()))
             })
             .collect();
-        let max = lists.iter().map(|(_, list)| list.len()).max().unwrap_or(0);
-        let mut rows = Vec::new();
-        // Each host returns its own relevance order; do not compare numeric scores
-        // from different machines. Interleave in source order (active host first).
-        for rank in 0..max {
-            for (index, list) in &lists {
-                if let Some(conversation) = list.get(rank) {
-                    rows.push(DisplayConversation {
-                        source_index: *index,
-                        conversation: conversation.clone(),
-                    });
-                }
-            }
-        }
-        rows
+        merge_history_search(&lists)
     }
 
     fn resume_palette_error_text(&self) -> Option<String> {
@@ -861,7 +587,7 @@ impl AppState {
             ));
         }
 
-        let entries: Vec<DisplayConversation> = if searching {
+        let entries: Vec<SourcedHistoryEntry> = if searching {
             self.resume_merged_search(&visible, &desired)
         } else if desired.is_empty() || demo || !live {
             if demo || (live && desired.is_empty()) {
@@ -869,7 +595,8 @@ impl AppState {
                 if !desired.is_empty() {
                     merged.retain(|item| {
                         p.sources.get(item.source_index).is_some_and(|source| {
-                            resume_local_matches(source, &item.conversation, &desired)
+                            let label = source.label();
+                            history_local_matches(Some(&label), &item.entry, &desired)
                         })
                     });
                 }
@@ -885,7 +612,8 @@ impl AppState {
             let mut merged = self.resume_merged_recents(&visible);
             merged.retain(|item| {
                 p.sources.get(item.source_index).is_some_and(|source| {
-                    resume_local_matches(source, &item.conversation, &desired)
+                    let label = source.label();
+                    history_local_matches(Some(&label), &item.entry, &desired)
                 })
             });
             merged
@@ -895,11 +623,11 @@ impl AppState {
             let Some(source) = p.sources.get(item.source_index) else {
                 continue;
             };
-            let conversation = &item.conversation;
+            let conversation = &item.entry;
             let row_id = format!("history:resume:{}:{}", source.project, conversation.id);
             rows.push(resume_row(
                 row_id,
-                resume_title(conversation),
+                conversation.display_title(),
                 Some(resume_hint(source, conversation, searching)),
                 PaletteGlyph::History,
                 false,
@@ -1155,8 +883,10 @@ impl AppState {
         }
         match self.resume.palette.debounce_due_at {
             None => {
-                self.resume.palette.debounce_due_at = Some(now + SEARCH_DEBOUNCE_SECS);
-                tx.wake_after(std::time::Duration::from_secs_f64(SEARCH_DEBOUNCE_SECS));
+                self.resume.palette.debounce_due_at = Some(now + HISTORY_SEARCH_DEBOUNCE_SECS);
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    HISTORY_SEARCH_DEBOUNCE_SECS,
+                ));
                 changed = true;
             }
             Some(at) if now < at => {
@@ -1200,7 +930,25 @@ impl AppState {
                         Some((super::shell::Feedback::ActionFailed(message), None));
                 }
             }
-            ResumeOrigin::Session => {}
+            ResumeOrigin::Picker { token } => {
+                let matched = if let Some(picker) = self
+                    .conversation
+                    .resume
+                    .as_mut()
+                    .filter(|picker| picker.activation == Some(*token))
+                {
+                    picker.busy = false;
+                    picker.activation = None;
+                    picker.error = Some(message.clone());
+                    true
+                } else {
+                    false
+                };
+                if !matched {
+                    self.shell.feedback =
+                        Some((super::shell::Feedback::ActionFailed(message), None));
+                }
+            }
         }
     }
 
@@ -1223,7 +971,7 @@ impl AppState {
             );
             return false;
         }
-        if resume_host_of(&conversation_id) != source.host.as_deref() {
+        if history_host_of(&conversation_id) != source.host.as_deref() {
             self.resume_record_error(
                 &origin,
                 "That conversation belongs to another host. Reopen the list and try again.".into(),
@@ -1271,7 +1019,16 @@ impl AppState {
                     self.resume_update_palette_error();
                 }
             }
-            ResumeOrigin::Session => {}
+            ResumeOrigin::Picker { token } => {
+                if let Some(picker) = self
+                    .conversation
+                    .resume
+                    .as_mut()
+                    .filter(|picker| picker.activation == Some(*token))
+                {
+                    picker.error = None;
+                }
+            }
         }
         self.resume.in_flight.push(InFlightResume {
             request_id: request_id.clone(),
@@ -1289,6 +1046,23 @@ impl AppState {
             body: Some(body),
         });
         true
+    }
+
+    /// `/resume` picker submission: the picker owns its busy/error state while
+    /// the shared helper pins the source, sends once, and tracks the activation.
+    pub(super) fn resume_submit_picker(
+        &mut self,
+        source: ResumeSource,
+        conversation_id: String,
+        token: u64,
+        replace_process_id: Option<String>,
+    ) -> bool {
+        self.resume_submit(
+            source,
+            conversation_id,
+            ResumeOrigin::Picker { token },
+            replace_process_id,
+        )
     }
 
     /// Resume a conversation row chosen in the palette. The row's source and
@@ -1358,7 +1132,7 @@ impl AppState {
             self.resume.history_error_id = Some(id.to_owned());
             return;
         };
-        let host = resume_host_of(id);
+        let host = history_host_of(id);
         let Some(source) = self
             .resume_current_sources()
             .into_iter()
@@ -1380,45 +1154,6 @@ impl AppState {
             return;
         }
         let _ = self.resume_submit(source, id.to_owned(), origin, None);
-    }
-
-    /// A `/resume` launch was accepted by the owner: navigate to its returned
-    /// session after the workbench carries it, unless the user has moved on.
-    pub(super) fn resume_session_ready(&mut self, session_id: String, anchor: FocusAnchor) {
-        if session_id.trim().is_empty() {
-            return;
-        }
-        if self
-            .resume
-            .activations
-            .iter()
-            .any(|pending| pending.session_id == session_id)
-        {
-            self.resume_after_sync();
-            return;
-        }
-        let Some(selected) = self.selected_project_id.clone() else {
-            return;
-        };
-        let host = resume_host_of(&session_id).map(str::to_owned);
-        let source = self
-            .resume_current_sources()
-            .into_iter()
-            .find(|source| source.host == host);
-        self.resume.activations.push(PendingActivation {
-            session_id: session_id.clone(),
-            target: ResumeTarget {
-                visible_project: selected,
-                source,
-                conversation_id: session_id,
-                anchor,
-            },
-            origin: ResumeOrigin::Session,
-        });
-        if self.conn == ConnState::Live && self.net.is_some() {
-            self.request_workbench_sync(false);
-        }
-        self.resume_activate_ready_changed();
     }
 
     /// Whether a History row's resume request is still in flight or awaiting the
@@ -1467,6 +1202,12 @@ impl AppState {
         self.resume.activations.clear();
         self.resume.palette.source_states.clear();
         self.resume.palette.sources.clear();
+        if let Some(picker) = self.conversation.resume.as_mut()
+            && picker.activation.is_some()
+        {
+            picker.busy = false;
+            picker.activation = None;
+        }
     }
 
     fn resume_activate_ready_changed(&mut self) -> bool {
@@ -1518,7 +1259,16 @@ impl AppState {
                     self.resume_update_palette_error();
                 }
             }
-            ResumeOrigin::Session => {}
+            ResumeOrigin::Picker { token } => {
+                if let Some(picker) = self
+                    .conversation
+                    .resume
+                    .as_mut()
+                    .filter(|picker| picker.activation == Some(*token))
+                {
+                    picker.error = None;
+                }
+            }
         }
     }
 
@@ -1546,6 +1296,7 @@ impl AppState {
         let Some(index) = p.sources.iter().position(|source| source == &meta.source) else {
             return true;
         };
+        let source = meta.source.clone();
         match meta.kind {
             PaletteRequestKind::Recents { offset, append } => {
                 let current = self
@@ -1579,9 +1330,7 @@ impl AppState {
                     self.resume_update_palette_error();
                     return true;
                 }
-                let Some(list) = result.and_then(|value| {
-                    serde_json::from_value::<HistoryConversationList>(value).ok()
-                }) else {
+                let Some(list) = result.and_then(HistoryList::parse) else {
                     if let Some(state) = self.resume.palette.source_states.get_mut(index) {
                         if append {
                             state.recents_more_request = None;
@@ -1595,11 +1344,10 @@ impl AppState {
                     self.resume_update_palette_error();
                     return true;
                 };
-                let raw = list.conversations.len();
-                let filtered: Vec<HistoryConversation> = list
-                    .conversations
+                let raw = list.len();
+                let filtered: Vec<HistoryEntry> = list
                     .into_iter()
-                    .filter(|conversation| self.resume_conversation_valid(conversation))
+                    .filter(|conversation| self.resume_conversation_valid(&source, conversation))
                     .collect();
                 if let Some(state) = self.resume.palette.source_states.get_mut(index) {
                     if append {
@@ -1637,10 +1385,10 @@ impl AppState {
                 }
                 let desired = self.nav.palette.query.text.trim().to_owned();
                 if query != desired || self.resume.palette.applied_query != desired {
-                    if let Some(state) = self.resume.palette.source_states.get_mut(index) {
-                        if state.search_request.as_deref() == Some(id) {
-                            state.search_request = None;
-                        }
+                    if let Some(state) = self.resume.palette.source_states.get_mut(index)
+                        && state.search_request.as_deref() == Some(id)
+                    {
+                        state.search_request = None;
                     }
                     return true;
                 }
@@ -1658,9 +1406,7 @@ impl AppState {
                     self.resume_update_palette_error();
                     return true;
                 }
-                let Some(list) = result.and_then(|value| {
-                    serde_json::from_value::<HistoryConversationList>(value).ok()
-                }) else {
+                let Some(list) = result.and_then(HistoryList::parse) else {
                     if let Some(state) = self.resume.palette.source_states.get_mut(index) {
                         state.search_request = None;
                         state.search_query = Some(query);
@@ -1672,10 +1418,9 @@ impl AppState {
                     self.resume_update_palette_error();
                     return true;
                 };
-                let filtered: Vec<HistoryConversation> = list
-                    .conversations
+                let filtered: Vec<HistoryEntry> = list
                     .into_iter()
-                    .filter(|conversation| self.resume_conversation_valid(conversation))
+                    .filter(|conversation| self.resume_conversation_valid(&source, conversation))
                     .collect();
                 if let Some(state) = self.resume.palette.source_states.get_mut(index) {
                     state.search_request = None;
@@ -1711,6 +1456,16 @@ impl AppState {
         if !self.resume_anchor_current(&target.anchor) {
             // The user moved on while the launch was being accepted. Refresh the
             // workbench so the new agent is available, but never steal focus.
+            if let ResumeOrigin::Picker { token } = &origin
+                && let Some(picker) = self
+                    .conversation
+                    .resume
+                    .as_mut()
+                    .filter(|picker| picker.activation == Some(*token))
+            {
+                picker.busy = false;
+                picker.activation = None;
+            }
             if self.conn == ConnState::Live && self.net.is_some() {
                 self.request_workbench_sync(false);
             }
@@ -1726,9 +1481,7 @@ impl AppState {
             }
             return true;
         }
-        let Some(resumed) =
-            result.and_then(|value| serde_json::from_value::<HistoryResumed>(value).ok())
-        else {
+        let Some(resumed) = result.and_then(HistoryResumed::parse) else {
             self.resume_record_error(
                 &origin,
                 "The server returned an invalid resume reply.".into(),
@@ -1755,7 +1508,7 @@ impl AppState {
                 }
                 return true;
             }
-            if resume_host_of(&resumed.session_id) != source.host.as_deref() {
+            if history_host_of(&resumed.session_id) != source.host.as_deref() {
                 self.resume_record_error(
                     &origin,
                     "The server resumed the conversation on a different host.".into(),
@@ -1766,7 +1519,29 @@ impl AppState {
                 return true;
             }
         }
+        if let ResumeOrigin::Picker { token } = &origin
+            && self
+                .conversation
+                .resume
+                .as_ref()
+                .is_some_and(|picker| picker.activation != Some(*token))
+        {
+            // A new picker supersedes navigation, even before its first selection.
+            if self.conn == ConnState::Live && self.net.is_some() {
+                self.request_workbench_sync(false);
+            }
+            return true;
+        }
         self.resume_clear_origin_error(&origin);
+        if let ResumeOrigin::Picker { token } = &origin
+            && self
+                .conversation
+                .resume
+                .as_ref()
+                .is_some_and(|picker| picker.activation == Some(*token))
+        {
+            self.conversation.resume = None;
+        }
         let session_id = resumed.session_id;
         self.resume.activations.push(PendingActivation {
             session_id,

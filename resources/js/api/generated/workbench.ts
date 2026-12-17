@@ -98,7 +98,11 @@ parentProcessId: string | null, processId: string | null, processStatus: string 
 /**
  * The bot whose session started this one.
  */
-ownerBotId: string | null, resumeStatus: string, activity: string, backgroundTasks: number,
+ownerBotId: string | null, resumeStatus: string,
+/**
+ * Native conversation held by a running session, scoped to this host and harness.
+ */
+resumeId?: string, activity: string, backgroundTasks: number,
 /**
  * Native children for family navigation. Excludes transcript and task output.
  */

@@ -197,10 +197,8 @@ bots receive the guidance immediately.
 
 ## Native subagents
 
-The [native subagent audit](native-subagents/README.md) compares Codex,
-OpenCode, Claude Code and Antigravity with Patterm’s adapters. It documents
-how paired hosts can break transcript nesting and proposes a shared sidebar
-for native and Patterm-managed children.
+The [native subagent guide](native-subagents/README.md) covers sidebar ownership,
+paired transcript references and the controls each harness supports.
 
 ## OpenCode
 
