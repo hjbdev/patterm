@@ -75,6 +75,12 @@ impl Inner {
         Some(rx)
     }
 
+    fn has_active_watcher(&self, server_id: &str) -> bool {
+        lock(&self.watchers)
+            .get(server_id)
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
     fn cancel_watcher(&self, server_id: &str) {
         if let Some(previous) = lock(&self.watchers).remove(server_id) {
             let _ = previous.send(true);
@@ -247,7 +253,7 @@ impl External {
         };
         if changed {
             self.sync_server(app, server_id.to_owned());
-        } else {
+        } else if !inner.has_active_watcher(server_id) {
             self.schedule_reconnect(app, server_id.to_owned());
         }
     }
@@ -276,15 +282,24 @@ impl External {
                 if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
                     break;
                 }
-                if !server_ready_for_events(&app, &inner, &server_id).await {
+                let Some(signs_in) = server_ready_for_events(&app, &inner, &server_id).await else {
                     break;
-                }
+                };
                 if *stop.borrow() || inner.stopping.load(Ordering::SeqCst) {
                     break;
                 }
                 match inner.hub.connect_server(&server_id).await {
                     Ok(_) => break,
                     Err(error) => {
+                        let detail = error.to_string();
+                        if !signs_in && is_auth_refusal(&detail) {
+                            tracing::debug!(
+                                server_id,
+                                %error,
+                                "stopping background MCP connect after static auth refusal"
+                            );
+                            break;
+                        }
                         let next = if delay.is_zero() {
                             RECONNECT_MIN
                         } else {
@@ -319,22 +334,30 @@ impl External {
     }
 }
 
-async fn server_ready_for_events(app: &App, inner: &Inner, server_id: &str) -> bool {
+/// Returns `Some(signs_in)` when `server_id` is an enabled HTTP server ready to
+/// authenticate in the background, or `None` if background connection should stop.
+async fn server_ready_for_events(app: &App, inner: &Inner, server_id: &str) -> Option<bool> {
     let Ok(Some(row)) = servers::find(app, server_id).await else {
-        return false;
+        return None;
     };
     let config = row.config();
     if !config.enabled || !matches!(config.transport, Transport::Http { .. }) {
-        return false;
+        return None;
     }
     if row.signs_in() {
         match inner.oauth.status(&row.id).await {
-            Ok(status) => status.signed_in && status.pending.is_none(),
-            Err(_) => false,
+            Ok(status) if status.signed_in && status.pending.is_none() => Some(true),
+            _ => None,
         }
     } else {
-        true
+        Some(false)
     }
+}
+
+fn is_auth_refusal(message: &str) -> bool {
+    message.contains("needs a sign-in")
+        || message.contains("HTTP 401")
+        || message.contains("HTTP 403")
 }
 
 fn announce(app: Weak<AppState>) {
