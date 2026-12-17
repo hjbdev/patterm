@@ -37,9 +37,23 @@ use crate::hosts::{
 };
 
 /// Starting an agent can mean starting its CLI, a daemon, and MCP servers.
+#[cfg(not(test))]
 const START_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const START_TIMEOUT: Duration = Duration::from_millis(500);
 /// A prompt returns once the agent took it, which can wait on the CLI.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+const START_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_millis(500)
+};
+const MAX_START_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
 
 /// What the hosts sent, for the session service.
 #[derive(Debug)]
@@ -76,15 +90,39 @@ pub enum StartFailure {
     Failed(HostError),
     /// The start response was lost and the host could not be read to tell
     /// whether it started: keep the session's rows and reservation.
-    Uncertain(HostError),
+    Uncertain {
+        error: HostError,
+        generation: String,
+    },
 }
 
 impl StartFailure {
     pub fn into_host_error(self) -> HostError {
         match self {
-            Self::Failed(error) | Self::Uncertain(error) => error,
+            Self::Failed(error) | Self::Uncertain { error, .. } => error,
         }
     }
+}
+
+/// How a start whose acknowledgement was lost was settled later.
+pub(crate) enum StartResolution {
+    /// The host listed the session, whether still live or already ended.
+    Found(SessionInfo),
+    /// The host can no longer materialise the session.
+    Missing,
+    /// Patterm is shutting down; leave the rows for boot reconciliation.
+    Stopped,
+}
+
+/// What a host's session list says about one pending start.
+enum ListedSession {
+    Found(SessionInfo),
+    /// The host tracks pending starts and still holds this one.
+    Pending,
+    /// A host that tracks pending starts has neither it nor a pending start.
+    Missing,
+    /// An older host that cannot distinguish pending from missing.
+    Unknown,
 }
 
 impl From<Frame> for Incoming {
@@ -126,6 +164,8 @@ pub struct Harnesses {
     /// One reconnect at a time per generation, so recovery and a launch
     /// reconciling a lost start reply cannot fight over the controller slot.
     reattaching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Wakes watches of uncertain starts when a host retires or Patterm stops.
+    start_events: tokio::sync::Notify,
     stopping: AtomicBool,
 }
 
@@ -140,6 +180,7 @@ impl Default for Harnesses {
             frames,
             received: Mutex::new(Some(received)),
             reattaching: Mutex::default(),
+            start_events: tokio::sync::Notify::new(),
             stopping: AtomicBool::new(false),
         }
     }
@@ -290,42 +331,64 @@ impl Harnesses {
         if !ambiguous_start(&error) {
             return Err(StartFailure::Failed(error));
         }
-        self.reconcile_start(supervisor, &generation, &session_id, harness, error)
-            .await
+        // A detached start can outlive the caller. Repeat only the read,
+        // never the launch. The same check continues after the deadline.
+        let watch = self.watch_start(supervisor, &generation, &session_id, harness);
+        match tokio::time::timeout(START_TIMEOUT, watch).await {
+            Ok(StartResolution::Found(info)) => Ok(info),
+            Ok(StartResolution::Missing) => Err(StartFailure::Failed(error)),
+            Ok(StartResolution::Stopped) | Err(_) => {
+                Err(StartFailure::Uncertain { error, generation })
+            }
+        }
     }
 
-    /// Reconcile a lost `harness.start` reply against the host's session
-    /// list before deciding whether the launch failed or holds a live CLI.
-    async fn reconcile_start(
+    /// Watches a start whose acknowledgement was lost until the host lists
+    /// the session or confirms that generation can no longer materialise it.
+    pub(crate) async fn watch_start(
         &self,
         supervisor: &Supervisor,
         generation: &str,
         session_id: &str,
         harness: Harness,
-        original: HostError,
-    ) -> Result<SessionInfo, StartFailure> {
-        // A start runs on a detached task. A list can overtake it even after
-        // reconnecting. Repeat only the read, never the launch.
-        let listed = tokio::time::timeout(START_TIMEOUT, async {
-            let mut delay = Duration::from_millis(500);
-            while !self.stopping() {
-                match self.listed_session(supervisor, generation, session_id, harness).await {
-                    Ok(Some(info)) => return Some(info),
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, session_id, "could not check a pending harness start");
+    ) -> StartResolution {
+        let mut delay = START_POLL;
+        loop {
+            let notified = self.start_events.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopping() {
+                return StartResolution::Stopped;
+            }
+            match self
+                .listed_session(supervisor, generation, session_id, harness)
+                .await
+            {
+                Ok(ListedSession::Found(info)) => {
+                    lock(&self.routes).insert(info.session_id.clone(), generation.to_owned());
+                    return StartResolution::Found(info);
+                }
+                Ok(ListedSession::Missing) => return StartResolution::Missing,
+                Ok(ListedSession::Pending | ListedSession::Unknown) => {}
+                Err(error) => {
+                    tracing::warn!(%error, session_id, "could not check a pending harness start");
+                    if let Some(stopped) = self.host_generation(generation).await
+                        && matches!(supervisor.is_active(&stopped).await, Ok(false))
+                    {
+                        self.retire_stopped(&stopped).await;
+                        return StartResolution::Missing;
                     }
                 }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(10));
             }
-            None
-        }).await;
-        let Ok(Some(info)) = listed else {
-            return Err(StartFailure::Uncertain(original));
-        };
-        lock(&self.routes).insert(info.session_id.clone(), generation.to_owned());
-        Ok(info)
+            tokio::select! {
+                _ = notified => {
+                    delay = START_POLL;
+                }
+                _ = tokio::time::sleep(delay) => {
+                    delay = (delay * 2).min(MAX_START_POLL);
+                }
+            }
+        }
     }
 
     async fn listed_session(
@@ -334,24 +397,35 @@ impl Harnesses {
         generation: &str,
         session_id: &str,
         harness: Harness,
-    ) -> Result<Option<SessionInfo>, HostError> {
+    ) -> Result<ListedSession, HostError> {
+        // The generation was registered before start. Only retiring a
+        // generation removes it from hosts. A failed reconnect returns Err.
         let Some(connection) = self.connection_for(supervisor, generation).await? else {
-            return Ok(None);
+            return Ok(ListedSession::Missing);
         };
         let listed = match connection.request("harness.list", json!({})).await {
             Ok(listed) => listed,
             Err(error) if matches!(error, HostError::ConnectionLost | HostError::Io(_)) => {
                 let Some(connection) = self.connection_for(supervisor, generation).await? else {
-                    return Ok(None);
+                    return Ok(ListedSession::Missing);
                 };
                 connection.request("harness.list", json!({})).await?
             }
             Err(error) => return Err(error),
         };
         let listed: Sessions = decode(listed)?;
-        Ok(listed.sessions.into_iter().find(|info| {
-            info.session_id == session_id && info.harness == harness
-        }))
+        if let Some(info) = listed
+            .sessions
+            .into_iter()
+            .find(|info| info.session_id == session_id && info.harness == harness)
+        {
+            return Ok(ListedSession::Found(info));
+        }
+        Ok(match listed.pending {
+            Some(pending) if pending.iter().any(|id| id == session_id) => ListedSession::Pending,
+            Some(_) => ListedSession::Missing,
+            None => ListedSession::Unknown,
+        })
     }
 
     /// The generation's live connection, reattaching once if it was lost.
@@ -582,6 +656,7 @@ impl Harnesses {
                     .any(|route| *route == generation);
             if retired {
                 state.hosts.remove(&generation);
+                self.start_events.notify_waiters();
             }
         }
         Ok(())
@@ -647,6 +722,7 @@ impl Harnesses {
     /// Quit: refuses new sessions and prompts from now on.
     pub fn begin_stopping(&self) {
         self.stopping.store(true, Ordering::Relaxed);
+        self.start_events.notify_waiters();
     }
 
     /// A failed Quit allows recovery, sessions and prompts again.
@@ -730,6 +806,7 @@ impl Harnesses {
             self.reconcile_routes(generation, HashMap::new(), None)
         };
         lock(&self.reattaching).remove(&generation.id);
+        self.start_events.notify_waiters();
         tracing::warn!(generation = %generation.id, sessions = missing.len(), "harness host stopped");
         for update in missing {
             if self.frames.send(update).await.is_err() {

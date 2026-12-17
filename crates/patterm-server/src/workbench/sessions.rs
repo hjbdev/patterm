@@ -217,11 +217,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>, app: &App) -> Vec<
                 resume_status: row.resume_status,
                 activity: row.activity.unwrap_or_else(|| "idle".to_owned()),
                 background_tasks: row.background_tasks.unwrap_or(0),
-                native_agents: row
-                    .process_id
-                    .as_deref()
-                    .map(|process_id| app.agents.native_agents(process_id))
-                    .unwrap_or_default(),
+                native_agents: app.agents.native_agents_for_session(&row.id),
                 goal_status: row.goal_status,
                 activity_at: row.activity_at,
                 asking: row.asking,

@@ -394,13 +394,32 @@ async fn prompt_restores_dropped_tools_before_sending() {
     assert_eq!(fake.sent("PUT /api/experimental/mcp/docs").len(), 1);
     assert_eq!(fake.sent(route).len(), 3);
 
-    // When they cannot be, the prompt fails before it is sent.
+    // A failed optional PUT during restore must not block this or later
+    // turns, even after warmup finished and the server is still missing.
+    fake.daemon.lock().unwrap().mcp.clear();
+    fake.reply(
+        "PUT /api/experimental/mcp/docs",
+        Reply::Json(500, json!({})),
+    );
+    session.prompt(text("restore", "m5")).await.unwrap();
+    session.prompt(text("later", "m6")).await.unwrap();
+    assert_eq!(fake.sent("PUT /api/experimental/mcp/docs").len(), 2);
+    assert_eq!(fake.sent(route).len(), 5);
+    fake.daemon
+        .lock()
+        .unwrap()
+        .mcp
+        .push(("docs".into(), "disabled".into()));
+    session.prompt(text("still available", "m7")).await.unwrap();
+    assert_eq!(fake.sent("PUT /api/experimental/mcp/docs").len(), 2);
+
+    // The authenticated bridge remains mandatory.
     {
         let mut daemon = fake.daemon.lock().unwrap();
         daemon.mcp.clear();
-        daemon.failing.insert("docs".into());
+        daemon.failing.insert(bridge_name(SOCKET));
     }
-    let error = session.prompt(text("lost", "m5")).await.unwrap_err();
+    let error = session.prompt(text("lost", "m8")).await.unwrap_err();
     assert!(
         matches!(
             error,
@@ -411,13 +430,7 @@ async fn prompt_restores_dropped_tools_before_sending() {
         ),
         "{error:?}"
     );
-    let message = error.to_string();
-    assert!(
-        message.starts_with("OpenCode dropped Patterm's MCP tools"),
-        "{message}"
-    );
-    assert!(message.contains("docs did not reconnect"), "{message}");
-    assert_eq!(fake.sent(route).len(), 3);
+    assert_eq!(fake.sent(route).len(), 6);
 }
 
 async fn relayed_focus_prompts_are_never_tracked() {

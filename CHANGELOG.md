@@ -11,7 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
 - Choose a connected host when creating a project in Rune.
-
 - Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.
 
 ### Changed
@@ -23,13 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If a host loses its launch reply, Patterm can now pick up the agent when it appears or release the conversation when the host confirms it never started.
+- Rune checks which conversations are already running before offering Resume in History, the palette and the conversation picker.
+- Long Codex and Claude sessions keep less tracking data from finished subagents.
+- Resuming a conversation in Rune or on the web now allows the same startup time as creating one, including on paired hosts.
+- A slow or unavailable optional MCP server no longer blocks later OpenCode prompts after the Rust server restores an idle directory.
+- OpenCode keeps native children visible in busy conversations and shows successful continuations correctly. Restarting an agent keeps its new children separate from the previous session.
 - On the Rust server, OpenCode opens a conversation while slower MCP servers connect. Rune shows progress in the send button and keeps the conversation corners rounded on phones.
-
 - Rune keeps the owning host when opening worktree diffs, loading media, updating project logos, checking bot restarts and running palette actions.
 - Resuming an Antigravity conversation restores its saved controls and permission policy.
-
 - A paired host no longer breaks the links between native subagents and the tools that started them. Rune keeps child output out of the parent’s replies even when the tool has scrolled out of history.
-
 - Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
 - Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.
 - Giving a finished one-off automation a new time in Rune schedules it again.

@@ -9,6 +9,7 @@ pub mod diff;
 pub mod browser;
 pub mod figures;
 pub mod gallery;
+pub mod history_source;
 pub mod host_edit;
 pub mod hosts;
 pub mod images;
@@ -1874,7 +1875,6 @@ impl AppState {
                     || id.starts_with("agent_restart")
                     || id == "opencode_restart"
                     || id.starts_with("resume_pick:")
-                    || id.starts_with("resume_go:")
                 {
                     self.on_agent_workflow_reply(&id, ok, result, error);
                     return;

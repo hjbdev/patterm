@@ -33,6 +33,9 @@ struct Script {
     replies: Mutex<VecDeque<PromptReply>>,
     malformed_start: Mutex<bool>,
     empty_list: Mutex<bool>,
+    started: Mutex<Option<SessionInfo>>,
+    hide_started: Mutex<bool>,
+    fail_start: Mutex<bool>,
     memory_seen: Mutex<Option<oneshot::Sender<()>>>,
     memory_release: Mutex<Option<oneshot::Receiver<()>>>,
     prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
@@ -137,10 +140,25 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                 {
                     Ok(json!({"sessions":[]}))
                 }
-                "harness.list" => Ok(json!({"sessions":[{
-                    "session_id":"session_assistant","harness":"codex","native_id":"thread",
-                    "epoch":"epoch","status":"idle","ended":false
-                }]})),
+                "harness.list" => {
+                    let started = script.started.lock().expect("started").clone();
+                    if *script.hide_started.lock().expect("hide started") {
+                        let pending = started.map(|info| info.session_id);
+                        Ok(json!({
+                            "sessions":[],
+                            "pending": pending.into_iter().collect::<Vec<_>>(),
+                        }))
+                    } else {
+                        let sessions = match started {
+                            Some(info) => json!([info]),
+                            None => json!([{
+                                "session_id":"session_assistant","harness":"codex","native_id":"thread",
+                                "epoch":"epoch","status":"idle","ended":false
+                            }]),
+                        };
+                        Ok(json!({"sessions": sessions, "pending": []}))
+                    }
+                }
                 "harness.start" => {
                     held = true;
                     script.log.lock().expect("log").push("start".to_owned());
@@ -150,12 +168,20 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     {
                         script.log.lock().expect("log").push("native figures".into());
                     }
-                    if *script.malformed_start.lock().expect("malformed start") {
+                    if *script.fail_start.lock().expect("fail start") {
                         Ok(json!({}))
                     } else {
-                        Ok(serde_json::to_value(SessionInfo {
-                            session_id: "session_assistant".to_owned(),
-                            harness: Harness::Codex,
+                        let session_id = request["params"]["session_id"]
+                            .as_str()
+                            .unwrap_or("session_assistant")
+                            .to_owned();
+                        let harness = request["params"]["launch"]["harness"]
+                            .as_str()
+                            .and_then(patterm_protocol::harnesses::HarnessId::parse)
+                            .unwrap_or(Harness::Codex);
+                        let info = SessionInfo {
+                            session_id,
+                            harness,
                             native_id: "thread".to_owned(),
                             epoch: "epoch".to_owned(),
                             status: DeliveryStatus::Idle,
@@ -163,8 +189,13 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                             failure: None,
                             saved: None,
                             codex_instructions: None,
-                        })
-                        .expect("session info"))
+                        };
+                        *script.started.lock().expect("started") = Some(info.clone());
+                        if *script.malformed_start.lock().expect("malformed start") {
+                            Ok(json!({}))
+                        } else {
+                            Ok(serde_json::to_value(info).expect("session info"))
+                        }
                     }
                 }
                 "harness.snapshot" => {
@@ -1442,6 +1473,192 @@ async fn a_lost_start_acknowledgement_reconciles_against_the_host_list() {
         .expect("reconciled start");
     assert_eq!(info.session_id, "session_assistant");
     assert_eq!(info.native_id, "thread");
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+fn lost_launch_plan(resume_id: &str) -> crate::agents::launch::Plan {
+    crate::agents::launch::Plan {
+        harness: "codex".to_owned(),
+        executable: std::path::PathBuf::from("/bin/true"),
+        model: None,
+        reasoning: None,
+        service_tier: None,
+        project_id: "project_a".to_owned(),
+        worktree_id: None,
+        cwd: "/tmp".to_owned(),
+        actor_id: Some("user".to_owned()),
+        parent_process_id: None,
+        session_role: "orchestrator".to_owned(),
+        rune_figures: false,
+        bot_id: None,
+        name: Some("Lost launch".to_owned()),
+        resume: Some(crate::agents::launch::Resume {
+            resume_id: resume_id.to_owned(),
+            ..Default::default()
+        }),
+        replacing: None,
+    }
+}
+
+async fn wait_for_launch_rows<F, Fut>(mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("launch rows settled");
+}
+
+#[tokio::test]
+async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.hide_started.lock().expect("hide started") = true;
+    let plan = lost_launch_plan("conversation_missing");
+    crate::agents::launch::launch(&app, plan.clone())
+        .await
+        .expect_err("unacknowledged launch");
+    let (session_id, process_id): (String, String) = sqlx::query_as(
+        "select sessions.id, sessions.process_id from sessions
+         where sessions.resume_id = 'conversation_missing'",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("reserved session");
+    let started = count_op(&script, "start");
+    let duplicate = crate::agents::launch::launch(&app, plan)
+        .await
+        .expect_err("a pending launch keeps its resume reservation");
+    assert!(
+        duplicate.to_string().contains("already attached"),
+        "{duplicate}"
+    );
+    assert_eq!(count_op(&script, "start"), started);
+
+    let generation = crate::hosts::Generation {
+        role: crate::hosts::Role::Harness,
+        id: "fake".into(),
+        dir: data.path().to_owned(),
+    };
+    app.harnesses.retire_stopped(&generation).await;
+    wait_for_launch_rows(|| {
+        let db = app.db.clone();
+        let session_id = session_id.clone();
+        let process_id = process_id.clone();
+        async move {
+            let session: (Option<String>, Option<String>) =
+                sqlx::query_as("select exited_at, resume_id from sessions where id = ?")
+                    .bind(session_id)
+                    .fetch_one(db.read())
+                    .await
+                    .expect("session row");
+            let status: String = sqlx::query_scalar("select status from processes where id = ?")
+                .bind(process_id)
+                .fetch_one(db.read())
+                .await
+                .expect("process row");
+            session.0.is_some() && session.1.is_none() && status == "failed"
+        }
+    })
+    .await;
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
+    assert!(!files.dir.exists());
+    assert_eq!(count_op(&script, "start"), started);
+}
+
+#[tokio::test]
+async fn a_lost_refusal_on_a_live_host_is_retired_without_waiting_for_host_death() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.fail_start.lock().expect("fail start") = true;
+    crate::agents::launch::launch(&app, lost_launch_plan("conversation_refused"))
+        .await
+        .expect_err("unacknowledged failed launch");
+    let session_id: String = sqlx::query_scalar(
+        "select session_id from timeline_events
+         where event_type = 'session.launch_failed' order by rowid desc limit 1",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("failed launch event");
+    let (exited_at, resume_id): (Option<String>, Option<String>) =
+        sqlx::query_as("select exited_at, resume_id from sessions where id = ?")
+            .bind(&session_id)
+            .fetch_one(app.db.read())
+            .await
+            .expect("session row");
+    let process_id: String = sqlx::query_scalar("select process_id from sessions where id = ?")
+        .bind(&session_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("session process");
+    let status: String = sqlx::query_scalar("select status from processes where id = ?")
+        .bind(&process_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("process row");
+    assert!(exited_at.is_some());
+    assert!(resume_id.is_none());
+    assert_eq!(status, "failed");
+    assert_eq!(count_op(&script, "start"), 1);
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
+    assert!(!files.dir.exists());
+    app.harnesses
+        .stop("session_assistant")
+        .await
+        .expect("the host still serves other sessions");
+}
+
+#[tokio::test]
+async fn a_late_host_start_is_adopted_without_a_second_launch() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.hide_started.lock().expect("hide started") = true;
+    crate::agents::launch::launch(&app, lost_launch_plan("conversation_late"))
+        .await
+        .expect_err("unacknowledged launch");
+    let (session_id, process_id): (String, String) = sqlx::query_as(
+        "select sessions.id, sessions.process_id from sessions
+         where sessions.resume_id = 'conversation_late'",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("reserved session");
+    *script.hide_started.lock().expect("hide started") = false;
+    wait_for_launch_rows(|| {
+        let db = app.db.clone();
+        let session_id = session_id.clone();
+        async move {
+            let (resume_id, exited_at): (Option<String>, Option<String>) =
+                sqlx::query_as("select resume_id, exited_at from sessions where id = ?")
+                    .bind(session_id)
+                    .fetch_one(db.read())
+                    .await
+                    .expect("session row");
+            resume_id.as_deref() == Some("thread") && exited_at.is_none()
+        }
+    })
+    .await;
+    wait_for_launch_rows(|| {
+        let agents = &app.agents;
+        let process_id = process_id.clone();
+        async move { agents.session_of(&process_id).is_some() }
+    })
+    .await;
+    let status: String = sqlx::query_scalar("select status from processes where id = ?")
+        .bind(&process_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("process row");
+    assert_eq!(status, "running");
     assert_eq!(count_op(&script, "start"), 1);
 }
 

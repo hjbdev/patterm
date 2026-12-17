@@ -348,6 +348,10 @@ pub struct OpenCodeDaemon {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sessions {
     pub sessions: Vec<SessionInfo>,
+    /// Session IDs whose start is still running on the host. `None` from
+    /// older hosts, which did not track pending starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

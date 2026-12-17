@@ -158,6 +158,16 @@ fn reject_unknown_history_owners(
     Ok(())
 }
 
+fn client_timeout(method: &str, path: &str) -> std::time::Duration {
+    // Match the clients' launch budget. The peer caps admission at 120s,
+    // but once admitted it can spend 120s starting and another 120s
+    // reconciling a lost reply.
+    match (method, path) {
+        ("POST", "/api/agents" | "/api/history/resume") => std::time::Duration::from_secs(300),
+        _ => RELAY_TIMEOUT,
+    }
+}
+
 fn client_reply(view: &View, path: &str, reply: Value) -> Value {
     // Native pages and their examples contain arbitrary, schema-validated
     // JSON. Even fields named project_id or sha256 belong to the figure.
@@ -303,13 +313,7 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
     if let Some(body) = body {
         params["body"] = view.unqualify(body);
     }
-    // Match the clients' launch budget. The peer caps admission at 120s,
-    // but once admitted it can spend 120s starting and another 120s
-    // reconciling a lost reply.
-    let timeout = match (route.method, route.path) {
-        ("POST", "/api/agents") => std::time::Duration::from_secs(300),
-        _ => RELAY_TIMEOUT,
-    };
+    let timeout = client_timeout(route.method, route.path);
     let reply = app
         .peers
         .request(host_id, "client.api", Some(params), timeout)
@@ -1271,6 +1275,15 @@ impl Drop for RemoteUploadGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_launch_and_resume_wait_for_harness_recovery() {
+        for path in ["/api/agents", "/api/history/resume"] {
+            assert_eq!(client_timeout("POST", path).as_secs(), 300);
+            assert_eq!(client_timeout("GET", path), RELAY_TIMEOUT);
+        }
+        assert_eq!(client_timeout("POST", "/api/commands/run"), RELAY_TIMEOUT);
+    }
 
     #[test]
     fn integrated_routes_preserve_native_parent_ids_and_other_routes_keep_workbench_ancestry() {

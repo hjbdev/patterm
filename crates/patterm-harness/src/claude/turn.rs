@@ -308,6 +308,9 @@ impl State {
                 tasks_changed = true;
             }
         }
+        if self.prune_tasks() {
+            tasks_changed = true;
+        }
         if tasks_changed {
             self.emit(ClaudeEvent::Tasks);
         }

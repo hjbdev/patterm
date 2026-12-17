@@ -10,8 +10,9 @@ use super::transport::{component, location};
 use super::{OpenCodeError, OpenCodeEvent, OpenCodeSession, rows, subagent_session, text};
 use crate::lock;
 
-// How many a snapshot lists.
-const TASKS: usize = 20;
+// Retain only the newest completed background shells. Native children
+// carry transcript anchors and have their own bounded discovery window.
+const FINISHED_SHELLS: usize = 20;
 // Task drawer page size, and how much of a shell's output it shows.
 const TASK_PAGE: usize = 100;
 const SHELL_BYTES: u64 = 256 * 1024;
@@ -249,16 +250,6 @@ fn listed_status(listed: &ListedAgent, active: &Value) -> TaskStatus {
     }
 }
 
-fn merge_status(held: TaskStatus, next: TaskStatus) -> TaskStatus {
-    if next == TaskStatus::Running || held == TaskStatus::Running {
-        TaskStatus::Running
-    } else if next == TaskStatus::Failed || held == TaskStatus::Failed {
-        TaskStatus::Failed
-    } else {
-        TaskStatus::Completed
-    }
-}
-
 fn push_task(tasks: &mut Vec<OpenCodeTask>, next: OpenCodeTask) {
     let Some(held) = tasks.iter_mut().find(|task| task.id == next.id) else {
         tasks.push(next);
@@ -277,7 +268,12 @@ fn push_task(tasks: &mut Vec<OpenCodeTask>, next: OpenCodeTask) {
     {
         held.kind = next.kind;
     }
-    held.status = merge_status(held.status, next.status);
+    // Delegations arrive oldest first. A successful continuation clears
+    // an earlier failure. The later directory listing is a fallback and
+    // may lack an outcome, but live activity always takes precedence.
+    if !next.tool_ids.is_empty() || next.status == TaskStatus::Running {
+        held.status = next.status;
+    }
     held.native |= next.native;
     held.readable |= next.readable;
     // Direct evidence from the attached transcript beats a deeper listing.
@@ -429,9 +425,89 @@ pub(super) fn tasks(
             && task.status == TaskStatus::Running
             && task.parent_native_id.is_none();
     }
-    if tasks.len() > TASKS {
-        let excess = tasks.len() - TASKS;
-        tasks.drain(..excess);
-    }
+    let finished_shell = |task: &OpenCodeTask| !task.native && task.status != TaskStatus::Running;
+    let mut excess = tasks
+        .iter()
+        .filter(|task| finished_shell(task))
+        .count()
+        .saturating_sub(FINISHED_SHELLS);
+    tasks.retain(|task| {
+        if excess > 0 && finished_shell(task) {
+            excess -= 1;
+            return false;
+        }
+        true
+    });
     tasks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn continuation_supersedes_failure_and_listing_preserves_anchors() {
+        let row = |id: &str, status: &str| {
+            json!({
+                "type":"assistant", "id":id, "content":[{"type":"tool", "name":"task",
+                "state":{"status":status,"metadata":{"sessionID":"ses_child"}}}]
+            })
+        };
+        let listed = (0..60)
+            .map(|i| ListedAgent {
+                id: format!("ses_{i}"),
+                parent_id: None,
+                agent: None,
+                title: None,
+                outcome: None,
+            })
+            .collect::<Vec<_>>();
+        let rows = [row("new", "completed"), row("old", "error")];
+        let result = tasks(
+            &rows,
+            "ses_parent",
+            &Value::Null,
+            &HashSet::new(),
+            &listed,
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(result.len(), 61);
+        assert_eq!(result[0].tool_ids, ["old-0", "new-0"]);
+        assert_eq!(result[0].status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn shell_limit_preserves_running_shells_and_busy_children() {
+        let rows = (0..=FINISHED_SHELLS + 1)
+            .rev()
+            .map(|i| {
+                json!({
+                    "type":"assistant", "content":[{"type":"tool", "name":"shell",
+                    "state":{"input":{"background":true},"metadata":{"shellID":format!("sh_{i}")}}}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let child = ListedAgent {
+            id: "ses_live".into(),
+            parent_id: None,
+            agent: None,
+            title: None,
+            outcome: None,
+        };
+        let result = tasks(
+            &rows,
+            "ses_parent",
+            &json!({"data":{"ses_live":{"type":"running"}}}),
+            &HashSet::from(["sh_0".into()]),
+            &[child],
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(result.len(), FINISHED_SHELLS + 2);
+        assert_eq!(result[0].id, "sh_0");
+        assert_eq!(result[1].id, "sh_2");
+        assert!(result.last().unwrap().stoppable);
+    }
 }

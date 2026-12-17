@@ -482,7 +482,7 @@ export const historyApi = {
     : legacy<ConversationPage>('history_get', { conversation_id: conversationId, ...input }),
   // Continues a conversation as a live agent, replacing an empty tab.
   resume: (input: HistoryResume) => typedApi()
-    ? apiRequest<HistoryResumed>('POST', '/api/history/resume', input)
+    ? apiRequest<HistoryResumed>('POST', '/api/history/resume', input, undefined, LAUNCH_TIMEOUT_MS)
     : legacy<HistoryResumed>('history_resume', input),
   media: (projectId: string, input: MediaQuery = {}) => typedApi()
     ? apiRequest<MediaList>('GET', `${project(projectId)}/media${query(input)}`)

@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result, bail};
 use patterm_protocol::harness_host::{
     self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_REALTIME,
     FRAME_SESSION, Handshake, OlderRequest, RealtimeEvent, SessionInfo, SessionRef, Sessions,
+    Start,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -143,12 +144,21 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
     let reply = |outbox: &Outbox, result: Result<Value, String>| outbox.respond(Some(id), result);
     match request.method.as_str() {
         "host.handshake" => reply(outbox, to_value(handshake)),
-        "harness.list" => reply(
-            outbox,
-            to_value(&Sessions {
-                sessions: registry.list(),
-            }),
-        ),
+        "harness.list" => {
+            // Snapshot pending first: a start that finishes before the live
+            // list is then in both, and the reader prefers the live session.
+            // A start that was pending before this list but finishes after it
+            // is in neither only if it fails, which is genuinely missing.
+            let pending = registry.pending_starts();
+            let sessions = registry.list();
+            reply(
+                outbox,
+                to_value(&Sessions {
+                    sessions,
+                    pending: Some(pending),
+                }),
+            )
+        }
         "harness.unsubscribe" => reply(
             outbox,
             params::<SessionRef>(request.params)
@@ -161,10 +171,34 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
             registry.retire_if_empty();
         }
         "harness.start" => {
+            let start_request = match serde_json::from_value::<Start>(request.params) {
+                Ok(start) => start,
+                Err(error) => {
+                    outbox.start(
+                        Some(id),
+                        Err(StartRefusal::message(format!("invalid params: {error}"))),
+                    );
+                    return;
+                }
+            };
+            if let Err(refusal) = registry.reserve_start(&start_request.session_id) {
+                outbox.start(Some(id), Err(refusal));
+                return;
+            }
             let (registry, outbox) = (registry.clone(), outbox.clone());
+            let session_id = start_request.session_id.clone();
+            // The guard is captured by the task, so even an aborted or
+            // panicking task drops it and releases the pending start.
+            let pending = PendingStart {
+                registry: registry.clone(),
+                session_id,
+            };
             tokio::spawn(async move {
-                let result = start(&registry, request.params).await;
+                let pending = pending;
+                let result = start(&registry, start_request).await;
+                drop(pending);
                 outbox.start(Some(id), result);
+                registry.retire_if_empty();
             });
         }
         "harness.command" => {
@@ -206,9 +240,18 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
     }
 }
 
-async fn start(registry: &Arc<Registry>, params_value: Value) -> Result<Value, StartRefusal> {
-    let start = serde_json::from_value(params_value)
-        .map_err(|error| StartRefusal::message(format!("invalid params: {error}")))?;
+struct PendingStart {
+    registry: Arc<Registry>,
+    session_id: String,
+}
+
+impl Drop for PendingStart {
+    fn drop(&mut self) {
+        self.registry.finish_start(&self.session_id);
+    }
+}
+
+async fn start(registry: &Arc<Registry>, start: Start) -> Result<Value, StartRefusal> {
     to_value(&registry.start(start).await?).map_err(StartRefusal::message)
 }
 
@@ -518,6 +561,31 @@ mod tests {
         out.push(FRAME_CONTROL, &snapshot);
         assert!(out.0.closed.load(Ordering::SeqCst));
         assert_eq!(frames.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_starts_are_visible_until_their_task_finishes() {
+        let registry = Registry::new(PathBuf::from("/tmp/unused"), "inc".to_owned());
+        registry.reserve_start("session_pending").expect("reserve");
+        assert!(
+            registry.reserve_start("session_pending").is_err(),
+            "a second start cannot share a pending session"
+        );
+        let guard = PendingStart {
+            registry: registry.clone(),
+            session_id: "session_pending".to_owned(),
+        };
+        let listed = Sessions {
+            sessions: registry.list(),
+            pending: Some(registry.pending_starts()),
+        };
+        let value = serde_json::to_value(&listed).expect("list JSON");
+        assert_eq!(value["pending"], json!(["session_pending"]));
+        assert_eq!(value["sessions"], json!([]));
+        drop(guard);
+        assert!(registry.pending_starts().is_empty());
+        let old: Sessions = serde_json::from_value(json!({"sessions":[]})).expect("old host");
+        assert!(old.pending.is_none());
     }
 
     #[test]

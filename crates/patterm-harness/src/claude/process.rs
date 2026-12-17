@@ -157,6 +157,9 @@ impl State {
                 task.stoppable = false;
             }
         }
+        if self.prune_tasks() {
+            changed = true;
+        }
         if changed {
             self.emit(ClaudeEvent::Tasks);
         }

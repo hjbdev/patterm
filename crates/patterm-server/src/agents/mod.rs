@@ -743,13 +743,10 @@ impl Agents {
             .map(|followed| followed.epoch.clone())
     }
 
-    /// The sanitised native children last seen for a process.
-    pub fn native_agents(&self, process_id: &str) -> Vec<Task> {
-        let Some(session_id) = self.session_of(process_id) else {
-            return Vec::new();
-        };
+    /// A replacement can reuse the process, but its children belong to its own session.
+    pub fn native_agents_for_session(&self, session_id: &str) -> Vec<Task> {
         lock(&self.sessions)
-            .get(&session_id)
+            .get(session_id)
             .map(|followed| followed.native_agents.clone())
             .unwrap_or_default()
     }
@@ -1233,5 +1230,21 @@ mod tests {
         );
         assert_eq!(sanitized_native_label(&"y".repeat(200)).chars().count(), 80);
         assert_eq!(sanitized_native_label(" \n "), NATIVE_LABEL_FALLBACK);
+
+        let agents = Agents::default();
+        lock(&agents.processes).insert("reused".into(), "current".into());
+        lock(&agents.sessions).insert(
+            "current".into(),
+            Followed {
+                process_id: "reused".into(),
+                harness: "opencode".into(),
+                epoch: String::new(),
+                status_revision: 0,
+                task_revision: 0,
+                native_agents: summaries.clone(),
+            },
+        );
+        assert_eq!(agents.native_agents_for_session("current"), summaries);
+        assert!(agents.native_agents_for_session("previous").is_empty());
     }
 }
