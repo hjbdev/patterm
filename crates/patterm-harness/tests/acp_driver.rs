@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{ContentBlock, TextContent};
-use patterm_harness::acp::{AcpDriver, AcpEvent, AcpLaunch, AcpStatus};
+use patterm_harness::acp::{
+    AcpDriver, AcpEvent, AcpLaunch, AcpNotice, AcpSetting, AcpStatus, McpPolicy,
+};
 use patterm_harness::{Event, PermissionReply};
 use serde_json::{Value, json};
 use support::Scratch;
@@ -39,6 +41,15 @@ fn main() -> ExitCode {
             }),
             ("resume_reapplies_saved_controls", || {
                 Box::pin(resume_reapplies_saved_controls())
+            }),
+            ("resume_restores_ask_and_missing_policy", || {
+                Box::pin(resume_restores_ask_and_missing_policy())
+            }),
+            ("resume_fails_closed_for_unreadable_settings", || {
+                Box::pin(resume_fails_closed_for_unreadable_settings())
+            }),
+            ("resume_migrates_legacy_per_session_settings", || {
+                Box::pin(resume_migrates_legacy_per_session_settings())
             }),
         ],
     )
@@ -245,6 +256,130 @@ async fn resume_reapplies_saved_controls() {
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["reasoning"], "xhigh");
     }
+}
+
+async fn resume_restores_ask_and_missing_policy() {
+    let scratch = Scratch::new("acp-policy-ask");
+    let settings = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = settings.clone();
+    let (driver, _events) = start(fresh).await;
+    driver
+        .configure(AcpSetting::McpPolicy(McpPolicy::Ask))
+        .await
+        .unwrap();
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = settings;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+
+    // A conversation with no saved file keeps the default allow policy.
+    let missing = Scratch::new("acp-policy-missing");
+    let mut resumed = launch(&missing, Some(SESSION));
+    resumed.settings_directory = missing.0.join("harness/acp/settings");
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, mut events) = AcpDriver::start(resumed).unwrap();
+    let mut unreadable = false;
+    loop {
+        let event = next(&mut events, |_| true).await;
+        if matches!(&event, AcpEvent::Notice(AcpNotice::SettingsUnreadable(_))) {
+            unreadable = true;
+        }
+        if matches!(event, AcpEvent::Status(AcpStatus::Idle)) {
+            break;
+        }
+    }
+    assert!(!unreadable);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
+}
+
+async fn resume_fails_closed_for_unreadable_settings() {
+    let scratch = Scratch::new("acp-policy-unreadable");
+    let settings = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = settings.clone();
+    let (driver, _events) = start(fresh).await;
+    driver.stop().await;
+    let path = std::fs::read_dir(&settings)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&path, b"not json").unwrap();
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = settings;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, mut events) = AcpDriver::start(resumed).unwrap();
+    let mut unreadable = false;
+    loop {
+        let event = next(&mut events, |_| true).await;
+        if matches!(&event, AcpEvent::Notice(AcpNotice::SettingsUnreadable(_))) {
+            unreadable = true;
+        }
+        if matches!(event, AcpEvent::Status(AcpStatus::Idle)) {
+            break;
+        }
+    }
+    assert!(unreadable);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+}
+
+async fn resume_migrates_legacy_per_session_settings() {
+    let scratch = Scratch::new("acp-policy-legacy");
+    let legacy = scratch.0.join("agents/session_old/settings");
+    let stable = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = legacy.clone();
+    let (driver, _events) = start(fresh).await;
+    driver
+        .configure(AcpSetting::McpPolicy(McpPolicy::Ask))
+        .await
+        .unwrap();
+    driver.stop().await;
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = stable.clone();
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+    assert_eq!(std::fs::read_dir(&stable).unwrap().count(), 1);
+
+    // A stale legacy Ask must not override the stable saved policy.
+    let stable_path = std::fs::read_dir(&stable)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&stable_path, br#"{"mcpPolicy":"allow"}"#).unwrap();
+    let legacy_path = std::fs::read_dir(&legacy)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&legacy_path, br#"{"mcpPolicy":"ask"}"#).unwrap();
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = stable;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
 }
 
 /// The fake agent: ACP JSON-RPC on stdio, scripted by prompt text. It

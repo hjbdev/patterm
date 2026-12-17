@@ -73,6 +73,10 @@ impl HostConnection {
         Ok((connection, received))
     }
 
+    pub fn is_open(&self) -> bool {
+        lock(&self.pending).is_some()
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> Reply {
         self.request_within(method, params, REQUEST_TIMEOUT).await
     }
@@ -94,6 +98,7 @@ impl HostConnection {
         let written = self.writer.lock().await.write_all(&line).await;
         if let Err(error) = written {
             forget(&self.pending, id);
+            lock(&self.pending).take();
             return Err(error.into());
         }
         match tokio::time::timeout(timeout, reply).await {

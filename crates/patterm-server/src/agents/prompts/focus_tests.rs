@@ -31,6 +31,8 @@ enum PromptReply {
 struct Script {
     log: Mutex<Vec<String>>,
     replies: Mutex<VecDeque<PromptReply>>,
+    malformed_start: Mutex<bool>,
+    empty_list: Mutex<bool>,
     memory_seen: Mutex<Option<oneshot::Sender<()>>>,
     memory_release: Mutex<Option<oneshot::Receiver<()>>>,
     prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
@@ -130,6 +132,11 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     }))
                 }
                 "harness.list" if !held => Ok(json!({"sessions":[]})),
+                "harness.list"
+                    if *script.empty_list.lock().expect("empty list") =>
+                {
+                    Ok(json!({"sessions":[]}))
+                }
                 "harness.list" => Ok(json!({"sessions":[{
                     "session_id":"session_assistant","harness":"codex","native_id":"thread",
                     "epoch":"epoch","status":"idle","ended":false
@@ -143,18 +150,22 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     {
                         script.log.lock().expect("log").push("native figures".into());
                     }
-                    Ok(serde_json::to_value(SessionInfo {
-                        session_id: "session_assistant".to_owned(),
-                        harness: Harness::Codex,
-                        native_id: "thread".to_owned(),
-                        epoch: "epoch".to_owned(),
-                        status: DeliveryStatus::Idle,
-                        ended: false,
-                        failure: None,
-                        saved: None,
-                        codex_instructions: None,
-                    })
-                    .expect("session info"))
+                    if *script.malformed_start.lock().expect("malformed start") {
+                        Ok(json!({}))
+                    } else {
+                        Ok(serde_json::to_value(SessionInfo {
+                            session_id: "session_assistant".to_owned(),
+                            harness: Harness::Codex,
+                            native_id: "thread".to_owned(),
+                            epoch: "epoch".to_owned(),
+                            status: DeliveryStatus::Idle,
+                            ended: false,
+                            failure: None,
+                            saved: None,
+                            codex_instructions: None,
+                        })
+                        .expect("session info"))
+                    }
                 }
                 "harness.snapshot" => {
                     let known = request["params"]["known"].as_str().expect("receipt");
@@ -1394,4 +1405,79 @@ async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint(
     crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
     assert_eq!(count_op(&script, "start"), 1);
     assert_eq!(count_op(&script, "native figures"), 1);
+}
+
+#[tokio::test]
+async fn a_lost_start_acknowledgement_reconciles_against_the_host_list() {
+    use patterm_protocol::harness_host::{CodexLaunch, Launch, Start};
+    let (app, _data, script) = test_app().await;
+    *script.malformed_start.lock().expect("malformed start") = true;
+    let info = app
+        .harnesses
+        .start_checked(
+            &app.supervisor,
+            Start {
+                session_id: "session_assistant".to_owned(),
+                images: None,
+                launch: Launch::Codex(CodexLaunch {
+                    executable: std::path::PathBuf::from("/bin/true"),
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    env: Vec::new(),
+                    config: Vec::new(),
+                    headers_helpers: Vec::new(),
+                    identity: None,
+                    resume_id: None,
+                    context: "context".to_owned(),
+                    instructions: None,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    service_tier_explicit: false,
+                    plan_mode: false,
+                    answered_plan: None,
+                }),
+            },
+        )
+        .await
+        .expect("reconciled start");
+    assert_eq!(info.session_id, "session_assistant");
+    assert_eq!(info.native_id, "thread");
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+#[tokio::test]
+async fn a_lost_start_not_yet_listed_stays_uncertain() {
+    use patterm_protocol::harness_host::{CodexLaunch, Launch, Start};
+    let (app, _data, script) = test_app().await;
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.empty_list.lock().expect("empty list") = true;
+    let error = app
+        .harnesses
+        .start_checked(
+            &app.supervisor,
+            Start {
+                session_id: "session_pending".to_owned(),
+                images: None,
+                launch: Launch::Codex(CodexLaunch {
+                    executable: std::path::PathBuf::from("/bin/true"),
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    env: Vec::new(),
+                    config: Vec::new(),
+                    headers_helpers: Vec::new(),
+                    identity: None,
+                    resume_id: None,
+                    context: "context".to_owned(),
+                    instructions: None,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    service_tier_explicit: false,
+                    plan_mode: false,
+                    answered_plan: None,
+                }),
+            },
+        )
+        .await
+        .expect_err("an absent list entry does not disprove a pending start");
+    assert!(matches!(error, crate::harness::StartFailure::Uncertain(_)));
 }

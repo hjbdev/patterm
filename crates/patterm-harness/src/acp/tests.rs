@@ -481,3 +481,67 @@ fn saved_controls_keep_null_apart_from_absent() {
         json!({ "model": "m", "reasoning": null, "mcpPolicy": "ask" })
     );
 }
+
+#[test]
+fn legacy_session_controls_prefer_the_stable_file_and_regular_paths() {
+    use super::settings::{McpPolicy, SavedControls, read_resume, write};
+    let root = std::env::temp_dir().join(format!(
+        "patterm-acp-settings-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let stable = root.join("harness/acp/settings");
+    let legacy = root.join("agents/session_old/settings");
+    write(
+        &legacy,
+        "native",
+        &SavedControls {
+            mcp_policy: Some(McpPolicy::Ask),
+            ..SavedControls::default()
+        },
+    )
+    .unwrap();
+    let (saved, migrated) = read_resume(&stable, "native").unwrap();
+    assert!(migrated);
+    assert_eq!(saved.mcp_policy, Some(McpPolicy::Ask));
+
+    write(
+        &stable,
+        "native",
+        &SavedControls {
+            mcp_policy: Some(McpPolicy::Allow),
+            ..SavedControls::default()
+        },
+    )
+    .unwrap();
+    let (saved, migrated) = read_resume(&stable, "native").unwrap();
+    assert!(!migrated);
+    assert_eq!(saved.mcp_policy, Some(McpPolicy::Allow));
+
+    std::fs::remove_file(
+        std::fs::read_dir(&stable)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let path = std::fs::read_dir(&legacy)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let target = root.join("outside.json");
+        std::fs::write(&target, br#"{"mcpPolicy":"ask"}"#).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let (saved, migrated) = read_resume(&stable, "native").unwrap();
+        assert!(!migrated);
+        assert_eq!(saved.mcp_policy, None);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

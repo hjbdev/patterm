@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use patterm_protocol::conversation::{Event, OlderPage};
 use patterm_protocol::harness_host::{
-    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_REALTIME, FRAME_SESSION, OlderRequest,
-    OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory, OpenCodeSessionLocated,
+    Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_REALTIME, FRAME_SESSION, Harness,
+    OlderRequest, OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory, OpenCodeSessionLocated,
     RealtimeEvent, SessionInfo, SessionRef, Sessions, Start, Subscribed,
 };
 use serde::de::DeserializeOwned;
@@ -69,6 +69,24 @@ pub enum Incoming {
     Missing(String),
 }
 
+/// Why `harness.start` did or did not start a session.
+#[derive(Debug)]
+pub enum StartFailure {
+    /// The host refused, or the start was never sent.
+    Failed(HostError),
+    /// The start response was lost and the host could not be read to tell
+    /// whether it started: keep the session's rows and reservation.
+    Uncertain(HostError),
+}
+
+impl StartFailure {
+    pub fn into_host_error(self) -> HostError {
+        match self {
+            Self::Failed(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 impl From<Frame> for Incoming {
     fn from(frame: Frame) -> Self {
         Self::Frame(frame)
@@ -79,6 +97,8 @@ type Routes = Arc<Mutex<HashMap<String, String>>>;
 
 struct Host {
     connection: Arc<HostConnection>,
+    /// Missing only for a test-attached socket that cannot be reconnected.
+    generation: Option<Generation>,
 }
 
 #[derive(Default)]
@@ -103,6 +123,9 @@ pub struct Harnesses {
     snapshots: Mutex<VecDeque<Arc<SnapshotBase>>>,
     frames: mpsc::Sender<Incoming>,
     received: Mutex<Option<mpsc::Receiver<Incoming>>>,
+    /// One reconnect at a time per generation, so recovery and a launch
+    /// reconciling a lost start reply cannot fight over the controller slot.
+    reattaching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     stopping: AtomicBool,
 }
 
@@ -116,6 +139,7 @@ impl Default for Harnesses {
             snapshots: Mutex::default(),
             frames,
             received: Mutex::new(Some(received)),
+            reattaching: Mutex::default(),
             stopping: AtomicBool::new(false),
         }
     }
@@ -164,9 +188,13 @@ impl Harnesses {
             if generation == current {
                 state.current = Some(generation.id.clone());
             }
-            state
-                .hosts
-                .insert(generation.id.clone(), Host { connection });
+            state.hosts.insert(
+                generation.id.clone(),
+                Host {
+                    connection,
+                    generation: Some(generation),
+                },
+            );
         }
         tracing::info!(sessions = sessions.len(), "connected to the harness hosts");
         Ok(sessions)
@@ -185,7 +213,11 @@ impl Harnesses {
         supervisor: &Supervisor,
         start: Start,
     ) -> Result<SessionInfo, HostError> {
-        let (generation, connection) = self.current(supervisor).await?;
+        let (generation, _) = self.current(supervisor).await?;
+        let connection = self
+            .connection_for(supervisor, &generation)
+            .await?
+            .ok_or(HostError::ConnectionLost)?;
         let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
         if let Some(info) = listed.sessions.into_iter().find(|info| {
             info.session_id == start.session_id
@@ -196,7 +228,9 @@ impl Harnesses {
             lock(&self.routes).insert(info.session_id.clone(), generation);
             return Ok(info);
         }
-        self.start(supervisor, start).await
+        self.start_checked(supervisor, start)
+            .await
+            .map_err(StartFailure::into_host_error)
     }
 
     pub(crate) async fn still_serves(
@@ -218,22 +252,131 @@ impl Harnesses {
         supervisor: &Supervisor,
         start: Start,
     ) -> Result<SessionInfo, HostError> {
+        self.start_checked(supervisor, start)
+            .await
+            .map_err(StartFailure::into_host_error)
+    }
+
+    /// Starts a session and tells a lost start reply apart from a refusal.
+    pub async fn start_checked(
+        &self,
+        supervisor: &Supervisor,
+        start: Start,
+    ) -> Result<SessionInfo, StartFailure> {
         if self.stopping() {
-            return Err(HostError::Refused("Patterm is shutting down".to_owned()));
+            return Err(StartFailure::Failed(HostError::Refused(
+                "Patterm is shutting down".to_owned(),
+            )));
         }
-        let (generation, connection) = self.current(supervisor).await?;
+        let (generation, connection) = self.current(supervisor).await.map_err(StartFailure::Failed)?;
         let session_id = start.session_id.clone();
-        let info: SessionInfo = decode(
-            connection
-                .request_within(
-                    "harness.start",
-                    serde_json::to_value(&start)?,
-                    START_TIMEOUT,
-                )
-                .await?,
-        )?;
-        lock(&self.routes).insert(session_id, generation);
-        Ok(info)
+        let harness = start.launch.harness();
+        let params = serde_json::to_value(&start).map_err(|error| {
+            StartFailure::Failed(HostError::Encode(error))
+        })?;
+        let response = connection
+            .request_within("harness.start", params, START_TIMEOUT)
+            .await;
+        let error = match response {
+            Ok(value) => match decode::<SessionInfo>(value) {
+                Ok(info) => {
+                    lock(&self.routes).insert(session_id, generation);
+                    return Ok(info);
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        if !ambiguous_start(&error) {
+            return Err(StartFailure::Failed(error));
+        }
+        self.reconcile_start(supervisor, &generation, &session_id, harness, error)
+            .await
+    }
+
+    /// Reconcile a lost `harness.start` reply against the host's session
+    /// list before deciding whether the launch failed or holds a live CLI.
+    async fn reconcile_start(
+        &self,
+        supervisor: &Supervisor,
+        generation: &str,
+        session_id: &str,
+        harness: Harness,
+        original: HostError,
+    ) -> Result<SessionInfo, StartFailure> {
+        match self.listed_session(supervisor, generation, session_id, harness).await {
+            Ok(Some(info)) => {
+                lock(&self.routes).insert(info.session_id.clone(), generation.to_owned());
+                Ok(info)
+            }
+            // The host starts a session on its own task, so a synchronous
+            // `harness.list` can run before that start inserts it. Absence is
+            // not proof of failure: keep the reservation rather than retry.
+            Ok(None) => Err(StartFailure::Uncertain(original)),
+            Err(error) => {
+                tracing::warn!(%error, session_id, "an ambiguous harness start could not be reconciled");
+                Err(StartFailure::Uncertain(original))
+            }
+        }
+    }
+
+    async fn listed_session(
+        &self,
+        supervisor: &Supervisor,
+        generation: &str,
+        session_id: &str,
+        harness: Harness,
+    ) -> Result<Option<SessionInfo>, HostError> {
+        let Some(connection) = self.connection_for(supervisor, generation).await? else {
+            return Ok(None);
+        };
+        let listed = match connection.request("harness.list", json!({})).await {
+            Ok(listed) => listed,
+            Err(error) if matches!(error, HostError::ConnectionLost | HostError::Io(_)) => {
+                let Some(connection) = self.connection_for(supervisor, generation).await? else {
+                    return Ok(None);
+                };
+                connection.request("harness.list", json!({})).await?
+            }
+            Err(error) => return Err(error),
+        };
+        let listed: Sessions = decode(listed)?;
+        Ok(listed.sessions.into_iter().find(|info| {
+            info.session_id == session_id && info.harness == harness
+        }))
+    }
+
+    /// The generation's live connection, reattaching once if it was lost.
+    async fn connection_for(
+        &self,
+        supervisor: &Supervisor,
+        generation: &str,
+    ) -> Result<Option<Arc<HostConnection>>, HostError> {
+        let current = {
+            let state = self.state.lock().await;
+            state.hosts.get(generation).map(|host| host.connection.clone())
+        };
+        let Some(connection) = current else {
+            return Ok(None);
+        };
+        if connection.is_open() {
+            return Ok(Some(connection));
+        }
+        let Some(generation) = self.host_generation(generation).await else {
+            return Err(HostError::ConnectionLost);
+        };
+        self.reattach(supervisor, &generation).await?;
+        Ok(self.host_connection(&generation.id).await)
+    }
+
+    async fn host_connection(&self, generation: &str) -> Option<Arc<HostConnection>> {
+        let state = self.state.lock().await;
+        state.hosts.get(generation).map(|host| host.connection.clone())
+    }
+
+    async fn host_generation(&self, generation: &str) -> Option<Generation> {
+        let state = self.state.lock().await;
+        state.hosts.get(generation).and_then(|host| host.generation.clone())
     }
 
     /// Restarts the machine's shared OpenCode server on the current
@@ -521,6 +664,7 @@ impl Harnesses {
             generation.id.clone(),
             Host {
                 connection: connection.clone(),
+                generation: Some(generation.clone()),
             },
         );
         Ok((generation.id, connection))
@@ -577,6 +721,7 @@ impl Harnesses {
             }
             self.reconcile_routes(generation, HashMap::new(), None)
         };
+        lock(&self.reattaching).remove(&generation.id);
         tracing::warn!(generation = %generation.id, sessions = missing.len(), "harness host stopped");
         for update in missing {
             if self.frames.send(update).await.is_err() {
@@ -619,6 +764,21 @@ impl Harnesses {
         supervisor: &Supervisor,
         generation: &Generation,
     ) -> Result<(), HostError> {
+        let reattaching = lock(&self.reattaching)
+            .entry(generation.id.clone())
+            .or_default()
+            .clone();
+        let _reattaching = reattaching.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state
+                .hosts
+                .get(&generation.id)
+                .is_some_and(|host| host.connection.is_open() && host.generation.is_some())
+            {
+                return Ok(());
+            }
+        }
         let (connection, frames) = supervisor.connect(generation).await?;
         let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
         let held: HashMap<_, _> = listed
@@ -633,6 +793,9 @@ impl Harnesses {
                 return Ok(());
             };
             host.connection = Arc::new(connection);
+            if host.generation.is_none() {
+                host.generation = Some(generation.clone());
+            }
             let updates = self.reconcile_routes(generation, held, Some(host.connection.clone()));
             (draining, updates)
         };
@@ -711,6 +874,15 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
     serde_json::from_value(value).map_err(|error| HostError::Protocol(error.to_string()))
 }
 
+/// A failure after `harness.start` was sent that does not prove the host
+/// rejected it.
+fn ambiguous_start(error: &HostError) -> bool {
+    matches!(
+        error,
+        HostError::ConnectionLost | HostError::Timeout(_) | HostError::Io(_) | HostError::Protocol(_)
+    )
+}
+
 /// A test-only in-process route, never registered in production: it makes
 /// an already-connected fake host the current generation for one session,
 /// so a unit test can exercise the real `Harnesses::start`,
@@ -729,6 +901,7 @@ impl Harnesses {
             generation.to_owned(),
             Host {
                 connection: Arc::new(connection),
+                generation: None,
             },
         );
         lock(&self.routes).insert(session_id.to_owned(), generation.to_owned());
