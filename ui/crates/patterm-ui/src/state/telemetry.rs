@@ -11,7 +11,6 @@ use rune::{Key, KeyEvent, Pick, PointerButton, PointerEvent, Tx};
 use serde_json::Value;
 
 use super::context::ProjectPageKind;
-use super::routines::RoutinesPage;
 use super::shell::MobileSection;
 use super::{AppState, ConnState, MobileScreen, Tab};
 use crate::net::NetCommand;
@@ -314,10 +313,7 @@ pub(super) fn page_name(s: &AppState) -> &'static str {
     match s.tab {
         Tab::Settings => "settings",
         Tab::Usage => "usage",
-        Tab::Routines => match s.routines.page {
-            RoutinesPage::List => "routines",
-            RoutinesPage::Log => "routineLog",
-        },
+        Tab::Routines => "routines",
         Tab::NewConversation => "newConversation",
         Tab::ProjectPages => match s.context.page {
             ProjectPageKind::Todos => "todos",
@@ -590,7 +586,6 @@ fn page_owner(page: &'static str) -> &'static str {
         "settings" => "SettingsPage",
         "usage" => "UsagePage",
         "routines" => "RoutinesPage",
-        "routineLog" => "RoutinesPage",
         _ => "App",
     }
 }

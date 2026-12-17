@@ -883,6 +883,7 @@ impl AppState {
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
+        changed |= self.routines_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
             self.pending_reconnect_at = Some(deadline);
@@ -1022,6 +1023,15 @@ impl AppState {
     }
 
     pub fn handle_browser_popstate(&mut self) {
+        // Back on a phone closes the automation form, then the open automation, before it
+        // leaves the page. The entry it used up is put back for the next one.
+        if self.startup.phone.get() == Some(true)
+            && self.mobile_screen == MobileScreen::Detail
+            && self.routines_step_back()
+        {
+            crate::history::push_detail();
+            return;
+        }
         if let Some(location) = crate::history::read_location() {
             self.restore_location(location);
             return;
@@ -1972,7 +1982,6 @@ impl AppState {
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
             || self.settings.has_modal_open()
-            || self.routines.dialog_open
             || self.routines.confirm_delete.is_some()
     }
 

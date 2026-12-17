@@ -1,4 +1,5 @@
-//! Automations (`RoutinesPage.vue`) and their run reports (`RoutineLogPage.vue`).
+//! Automations and their runs, on one page: a list beside the open automation, whose newest
+//! run shows first. Creating or editing one takes the open automation's place.
 //!
 //! An automation is either a zero-token Psychoscript check (`code`) or a scheduled
 //! prompt, fired by an interval, a cron line or a one-shot time, and it wakes a bot,
@@ -8,7 +9,7 @@
 //!
 //! The wire types are `patterm_protocol::automations`, shared with the server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::HarnessId;
@@ -17,7 +18,7 @@ use patterm_protocol::routines::{
     RoutineRunStatus,
 };
 use rune::TextEdit;
-use rune_kit::ComboboxState;
+use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Value, json};
 
 use super::hosts::{HostList, HostPin, HostScope};
@@ -31,8 +32,11 @@ pub const ROUTINE_HOSTS: HostList = HostList::SharingAgents;
 /// Fixed demo clock (`2026-12-10T15:05:00Z`) so offline snapshots stay deterministic.
 pub const DEMO_NOW: i64 = 1_796_915_100;
 
-/// Runs a list or log request asks for at once.
+/// Runs a request for the newest runs, or for one automation's, asks for at once.
 const PAGE: usize = 30;
+
+/// Runs the strip beside each automation draws.
+pub const STRIP_RUNS: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Wire types (`/api/automations`, `/api/automation-runs`)
@@ -46,15 +50,6 @@ pub use patterm_protocol::automations::{
 /// Whether an automation runs a zero-token Psychoscript check rather than a prompt.
 pub fn is_code(action: &AutomationAction) -> bool {
     matches!(action, AutomationAction::Code { .. })
-}
-
-/// Title-case status label for badges.
-pub fn status_label(status: AutomationStatus) -> &'static str {
-    match status {
-        AutomationStatus::Active => "Active",
-        AutomationStatus::Paused => "Paused",
-        AutomationStatus::Done => "Done",
-    }
 }
 
 /// A listed automation: the server's record plus display fields derived from it.
@@ -91,17 +86,27 @@ impl std::ops::DerefMut for Routine {
 // UI state
 // ---------------------------------------------------------------------------
 
+/// The list's sections, in the order they show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RoutineScope {
-    Project,
-    All,
+pub enum RoutineGroup {
+    /// Failing, blocked, or waiting for an answer.
+    NeedsYou,
+    ComingUp,
+    Paused,
+    Finished,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RoutinesPage {
-    List,
-    /// Run reports, for every automation or the selected one.
-    Log,
+impl RoutineGroup {
+    pub const ALL: [Self; 4] = [Self::NeedsYou, Self::ComingUp, Self::Paused, Self::Finished];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "Needs you",
+            Self::ComingUp => "Coming up",
+            Self::Paused => "Paused",
+            Self::Finished => "Finished",
+        }
+    }
 }
 
 /// What an automation does when it fires.
@@ -122,53 +127,178 @@ pub enum TriggerKind {
     Once,
 }
 
+/// Whom the draft's automation starts, as one choice: a new agent, a bot or a running agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftTarget {
+    Spawn(RoutineHarness),
+    Bot(String),
+    Session(String),
+}
+
+impl DraftTarget {
+    /// The picker's option id.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Spawn(h) => format!("spawn:{}", h.as_str()),
+            Self::Bot(id) => format!("bot:{id}"),
+            Self::Session(pid) => format!("session:{pid}"),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        let (kind, id) = key.split_once(':')?;
+        match kind {
+            "spawn" => RoutineHarness::parse(id).map(Self::Spawn),
+            "bot" => Some(Self::Bot(id.to_owned())),
+            "session" => Some(Self::Session(id.to_owned())),
+            _ => None,
+        }
+    }
+}
+
+/// What a new agent starts with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DraftLaunch {
+    #[default]
+    Default,
+    Preset(String),
+    Model(String),
+}
+
+impl DraftLaunch {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Default => "default".into(),
+            Self::Preset(name) => format!("preset:{name}"),
+            Self::Model(id) => format!("model:{id}"),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.split_once(':') {
+            Some(("preset", name)) => Self::Preset(name.to_owned()),
+            Some(("model", id)) => Self::Model(id.to_owned()),
+            _ => Self::Default,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetKind {
-    Bot,
-    Session,
-    Spawn,
+pub enum IntervalUnit {
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl IntervalUnit {
+    pub const ALL: [Self; 4] = [Self::Seconds, Self::Minutes, Self::Hours, Self::Days];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Seconds => "seconds",
+            Self::Minutes => "minutes",
+            Self::Hours => "hours",
+            Self::Days => "days",
+        }
+    }
+
+    fn secs(self) -> i64 {
+        match self {
+            Self::Seconds => 1,
+            Self::Minutes => 60,
+            Self::Hours => 3_600,
+            Self::Days => 86_400,
+        }
+    }
+
+    /// The largest unit that holds `secs` whole, with how many of it there are.
+    fn split(secs: i64) -> (i64, Self) {
+        Self::ALL
+            .into_iter()
+            .rev()
+            .find(|u| secs % u.secs() == 0)
+            .map_or((secs, Self::Seconds), |u| (secs / u.secs(), u))
+    }
+}
+
+/// The weekly editor's day choices; `Chosen` shows a toggle for each day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaySet {
+    Every,
+    Weekdays,
+    Weekends,
+    Chosen,
+}
+
+impl DaySet {
+    pub const ALL: [Self; 4] = [Self::Every, Self::Weekdays, Self::Weekends, Self::Chosen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Every => "every day",
+            Self::Weekdays => "weekdays",
+            Self::Weekends => "weekends",
+            Self::Chosen => "chosen days",
+        }
+    }
+
+    fn days(self) -> Option<&'static [i64]> {
+        match self {
+            Self::Every => Some(&[0, 1, 2, 3, 4, 5, 6]),
+            Self::Weekdays => Some(&[1, 2, 3, 4, 5]),
+            Self::Weekends => Some(&[0, 6]),
+            Self::Chosen => None,
+        }
+    }
+
+    fn of(days: &[i64]) -> Self {
+        Self::ALL.into_iter().find(|s| s.days() == Some(days)).unwrap_or(Self::Chosen)
+    }
 }
 
 /// Status colour roles: colour only where the user should look (`automationOutcomeTone`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunTone {
-    Neutral,
-    Active,
-    Attention,
-    Danger,
+    /// Ran with nothing to say, or was skipped.
     Quiet,
-    Fired,
-    Success,
+    /// Reported, or woke its target.
+    Reported,
+    /// Running now, or waiting for an answer.
+    Active,
+    Danger,
 }
 
-/// The Create / Edit Automation form. There is deliberately no permission or approval
+/// The create and edit form. There is deliberately no permission or approval
 /// field: runs keep the harness's native prompts (`AGENTS.md`).
 pub struct RoutineDraft {
     pub editing: Option<String>,
-    /// The host the dialog opened for; its save goes there or nowhere.
+    /// The host the form opened for; its save goes there or nowhere.
     pub pin: HostPin,
     pub name: TextEdit,
     pub action: ActionKind,
     pub code: TextEdit,
     pub prompt: TextEdit,
     pub trigger: TriggerKind,
+    pub day_set: DaySet,
     pub days: Vec<i64>,
     pub time: TextEdit,
     pub date: TextEdit,
     pub every: TextEdit,
+    pub every_unit: IntervalUnit,
     pub cron: TextEdit,
     pub timezone: TextEdit,
     pub expires: TextEdit,
-    /// Timezone and expiry sit behind a disclosure so the form fits a laptop screen.
+    /// Model, report delivery, time zone and expiry sit behind a disclosure.
     pub advanced: bool,
-    pub target: TargetKind,
-    pub bot_id: String,
-    pub process_id: TextEdit,
-    pub harness: RoutineHarness,
-    pub model: Option<String>,
+    pub target: DraftTarget,
+    pub launch: DraftLaunch,
     pub delivery: RoutineDelivery,
+    /// The bot a new agent's report goes to when `delivery` is a bot.
+    pub delivery_bot: Option<String>,
+    /// The saved target, whose reasoning, service tier and worktree an edit keeps.
+    saved_target: Option<AutomationTarget>,
     pub project_id: Option<String>,
-    pub active: bool,
     pub error: Option<String>,
     pub pending: bool,
 }
@@ -184,22 +314,22 @@ impl RoutineDraft {
             code: TextEdit::new(""),
             prompt: TextEdit::new(""),
             trigger: TriggerKind::Weekly,
+            day_set: DaySet::Weekdays,
             days: vec![1, 2, 3, 4, 5],
             time: TextEdit::new("09:00"),
             date: TextEdit::new(&tomorrow[..10]),
-            every: TextEdit::new("5m"),
+            every: TextEdit::new("15"),
+            every_unit: IntervalUnit::Minutes,
             cron: TextEdit::new("*/15 * * * *"),
             timezone: TextEdit::new(local_iana_timezone().unwrap_or_else(|| "UTC".into())),
             expires: TextEdit::new(""),
             advanced: false,
-            target: TargetKind::Bot,
-            bot_id: "assistant".into(),
-            process_id: TextEdit::new(""),
-            harness: RoutineHarness::Claude,
-            model: None,
+            target: DraftTarget::Bot("assistant".into()),
+            launch: DraftLaunch::Default,
             delivery: RoutineDelivery::Notification,
+            delivery_bot: None,
+            saved_target: None,
             project_id,
-            active: true,
             error: None,
             pending: false,
         }
@@ -209,12 +339,10 @@ impl RoutineDraft {
         let mut d = Self::blank(r.project_id.clone(), now);
         d.editing = Some(r.id.clone());
         d.name = TextEdit::new(&r.name);
-        d.active = r.status == AutomationStatus::Active;
         if !r.timezone.is_empty() {
             d.timezone = TextEdit::new(&r.timezone);
         }
         d.expires = TextEdit::new(r.expires_at.as_deref().unwrap_or(""));
-        d.advanced = r.expires_at.is_some();
         match &r.action {
             AutomationAction::Code { code, .. } => {
                 d.action = ActionKind::Code;
@@ -228,20 +356,24 @@ impl RoutineDraft {
         match &r.trigger {
             AutomationTrigger::Every { every, .. } => {
                 d.trigger = TriggerKind::Every;
-                d.every = TextEdit::new(every);
+                if let Some(secs) = parse_interval(every) {
+                    let (n, unit) = IntervalUnit::split(secs);
+                    d.every = TextEdit::new(n.to_string());
+                    d.every_unit = unit;
+                }
             }
-            AutomationTrigger::Cron { cron, .. } => match parse_weekly_cron(cron) {
-                Some((days, hh, mm)) => {
-                    d.trigger = TriggerKind::Weekly;
-                    d.days = days;
-                    d.time = TextEdit::new(format!("{hh:02}:{mm:02}"));
-                    d.cron = TextEdit::new(cron);
+            AutomationTrigger::Cron { cron, .. } => {
+                d.cron = TextEdit::new(cron);
+                match parse_weekly_cron(cron) {
+                    Some((days, hh, mm)) => {
+                        d.trigger = TriggerKind::Weekly;
+                        d.day_set = DaySet::of(&days);
+                        d.days = days;
+                        d.time = TextEdit::new(format!("{hh:02}:{mm:02}"));
+                    }
+                    None => d.trigger = TriggerKind::Cron,
                 }
-                None => {
-                    d.trigger = TriggerKind::Cron;
-                    d.cron = TextEdit::new(cron);
-                }
-            },
+            }
             AutomationTrigger::At { at, .. } => {
                 d.trigger = TriggerKind::Once;
                 if let Some(t) = parse_iso(at) {
@@ -251,56 +383,105 @@ impl RoutineDraft {
                 }
             }
         }
+        d.saved_target = Some(r.target.clone());
         match &r.target {
-            AutomationTarget::WakeBot { bot_id } => {
-                d.target = TargetKind::Bot;
-                d.bot_id = bot_id.clone();
-            }
+            AutomationTarget::WakeBot { bot_id } => d.target = DraftTarget::Bot(bot_id.clone()),
             AutomationTarget::WakeSession { process_id } => {
-                d.target = TargetKind::Session;
-                d.process_id = TextEdit::new(process_id);
+                d.target = DraftTarget::Session(process_id.clone());
             }
             AutomationTarget::SpawnAgent {
                 harness,
+                preset,
                 model,
                 delivery,
+                delivery_bot_id,
                 ..
             } => {
-                d.target = TargetKind::Spawn;
-                d.harness = *harness;
-                d.model = model.clone();
+                d.target = DraftTarget::Spawn(*harness);
+                d.launch = match (model, preset) {
+                    (Some(model), _) => DraftLaunch::Model(model.clone()),
+                    (None, Some(preset)) => DraftLaunch::Preset(preset.clone()),
+                    (None, None) => DraftLaunch::Default,
+                };
                 d.delivery = *delivery;
+                d.delivery_bot = delivery_bot_id.clone();
             }
         }
         d
+    }
+
+    /// Whether leaving the form would lose something the user wrote.
+    fn written(&self) -> bool {
+        !(self.name.text.trim().is_empty()
+            && self.prompt.text.trim().is_empty()
+            && self.code.text.trim().is_empty())
+    }
+}
+
+/// Where a run's conversation opens.
+enum RunConversation {
+    Session(String),
+    Bot(String),
+}
+
+/// The editor's open lists.
+#[derive(Default)]
+pub struct RoutinePickers {
+    pub project: ComboboxState,
+    pub target: ComboboxState,
+    pub launch: ComboboxState,
+    pub days: SelectState,
+    pub unit: SelectState,
+    pub delivery: SelectState,
+}
+
+impl RoutinePickers {
+    fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    fn any_open(&self) -> bool {
+        self.project.is_open()
+            || self.target.is_open()
+            || self.launch.is_open()
+            || self.days.is_open()
+            || self.unit.is_open()
+            || self.delivery.is_open()
     }
 }
 
 pub struct RoutinesUiState {
     pub routines: Vec<Routine>,
-    /// Run history per automation, newest first.
+    /// The runs held for each automation, newest first.
     pub runs: HashMap<String, Vec<AutomationRunRecord>>,
-    /// Newest runs across every automation (`GET /api/automation-runs`).
-    pub log: Vec<AutomationRunRecord>,
+    /// Automations whose older runs were asked for since the page opened, to fill strips that
+    /// busier automations crowded out of the newest runs.
+    filled: HashSet<String>,
     pub loaded: bool,
     pub loading: bool,
     pub error: Option<String>,
-    pub scope: RoutineScope,
-    pub query: TextEdit,
-    pub page: RoutinesPage,
-    /// The Reports filter: one automation's runs, or every automation's when `None`.
+    /// The open automation. A phone shows the list while it is `None`; a desktop shows the
+    /// first one listed (`shown_routine`).
     pub selected_routine: Option<String>,
+    /// The run picked by hand or by a link; `None` follows the newest.
     pub selected_run: Option<String>,
-    /// A report fetched by id, such as from a notification for a run older than the cached
-    /// page (`openRequestedReport` in `RoutinesPage.vue`). Until it arrives nothing else is
-    /// selected, so a refreshed list never stands in for it.
+    /// A report fetched by id, such as from a notification for a run not held here
+    /// (`openRequestedReport` in `RoutinesPage.vue`). Until it arrives nothing else shows,
+    /// so no other report stands in for it.
     pub awaiting_run: Option<String>,
-    pub dialog_open: bool,
+    /// That report could not be read. It stays until the user opens something else.
+    pub report_missing: bool,
+    /// The form is open in the automation's place.
+    pub editor_open: bool,
+    /// The draft was left by opening something else, so the form opens on it again.
+    draft_kept: bool,
     pub draft: RoutineDraft,
-    pub project_combo: ComboboxState,
+    pub pickers: RoutinePickers,
     /// The automation awaiting delete confirmation, with the host it was asked on.
     pub confirm_delete: Option<String>,
     confirm_pin: Option<HostPin>,
+    /// When relative times were last redrawn, in the frame clock.
+    ticked_at: f64,
     /// This host or a connected paired host (`?host=` in `RoutinesPage.vue`). Every request
     /// is fenced to the choice, and every write is pinned to the host it was made on.
     pub host: HostScope,
@@ -320,21 +501,21 @@ impl RoutinesUiState {
         Self {
             routines: Vec::new(),
             runs: HashMap::new(),
-            log: Vec::new(),
+            filled: HashSet::new(),
             loaded: false,
             loading: false,
             error: None,
-            scope: RoutineScope::All,
-            query: TextEdit::new(""),
-            page: RoutinesPage::List,
             selected_routine: None,
             selected_run: None,
             awaiting_run: None,
-            dialog_open: false,
+            report_missing: false,
+            editor_open: false,
+            draft_kept: false,
             draft: RoutineDraft::blank(None, now_secs()),
-            project_combo: ComboboxState::default(),
+            pickers: RoutinePickers::default(),
             confirm_delete: None,
             confirm_pin: None,
+            ticked_at: 0.0,
             host: HostScope::default(),
             host_models: None,
             running_now: None,
@@ -345,20 +526,9 @@ impl RoutinesUiState {
 
     pub fn demo() -> Self {
         let (routines, runs) = demo_fixtures();
-        let log = {
-            let mut all: Vec<AutomationRunRecord> = runs
-                .values()
-                .flatten()
-                .filter(|r| r.status != RoutineRunStatus::Skipped)
-                .cloned()
-                .collect();
-            all.sort_by_key(|r| std::cmp::Reverse(run_time(r)));
-            all
-        };
         Self {
             routines,
             runs,
-            log,
             loaded: true,
             clock: Some(DEMO_NOW),
             draft: RoutineDraft::blank(Some("proj_patterm".into()), DEMO_NOW),
@@ -378,17 +548,24 @@ impl RoutinesUiState {
         self.routines.iter().find(|r| r.id == id)
     }
 
-    /// Runs shown on the Reports page: the selected automation's, or every automation's.
-    pub fn visible_runs(&self) -> &[AutomationRunRecord] {
-        match &self.selected_routine {
-            Some(id) => self.runs.get(id).map(Vec::as_slice).unwrap_or(&[]),
-            None => &self.log,
+    /// The runs held for an automation, newest first.
+    pub fn runs_of(&self, id: &str) -> &[AutomationRunRecord] {
+        self.runs.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The run the open automation shows: the picked one, or else the one waiting for an
+    /// answer, or the newest. A picked run that is not held shows nothing rather than another.
+    pub fn shown_run<'a>(&'a self, a: &'a AutomationRecord) -> Option<&'a AutomationRunRecord> {
+        match self.selected_run.as_deref() {
+            Some(id) => self.runs_of(&a.id).iter().find(|r| r.id == id),
+            None => self.followed_run(a),
         }
     }
 
-    pub fn selected_run_record(&self) -> Option<&AutomationRunRecord> {
-        let id = self.selected_run.as_deref()?;
-        self.visible_runs().iter().find(|r| r.id == id)
+    /// The run an automation opens on when none is picked.
+    fn followed_run<'a>(&'a self, a: &'a AutomationRecord) -> Option<&'a AutomationRunRecord> {
+        let newest = self.runs_of(&a.id).first().or(a.last_run.as_ref());
+        a.waiting_run.as_ref().or(newest)
     }
 
     fn replace(&mut self, record: AutomationRecord) {
@@ -400,50 +577,92 @@ impl RoutinesUiState {
         }
     }
 
-    /// The open report when a refreshed page of runs no longer holds it: an older run opened
-    /// by id stays open rather than giving way to the newest.
-    fn selected_outside(&self, fresh: &[AutomationRunRecord]) -> Option<AutomationRunRecord> {
-        self.selected_run_record()
-            .filter(|run| fresh.iter().all(|r| r.id != run.id))
-            .cloned()
+    /// Adds runs to their automations' lists, replacing older copies of the same run.
+    fn merge_runs(&mut self, fresh: Vec<AutomationRunRecord>) {
+        let mut touched = HashSet::new();
+        for run in fresh {
+            let list = self.runs.entry(run.automation_id.clone()).or_default();
+            touched.insert(run.automation_id.clone());
+            match list.iter_mut().find(|r| r.id == run.id) {
+                Some(slot) => *slot = run,
+                None => list.push(run),
+            }
+        }
+        for id in touched {
+            let picked = self.selected_run.clone();
+            let Some(list) = self.runs.get_mut(&id) else { continue };
+            list.sort_by_key(|r| std::cmp::Reverse(parse_iso(&r.scheduled_for).unwrap_or(0)));
+            let mut kept = 0;
+            list.retain(|r| {
+                kept += 1;
+                kept <= PAGE || picked.as_deref() == Some(r.id.as_str())
+            });
+        }
     }
 
+    /// Replaces an automation's runs with the server's newest page. The picked run stays even
+    /// when that page no longer reaches back to it.
+    fn replace_runs(&mut self, automation: &str, fresh: Vec<AutomationRunRecord>) {
+        let picked = self
+            .selected_run
+            .as_deref()
+            .and_then(|id| self.runs_of(automation).iter().find(|r| r.id == id))
+            .cloned();
+        self.runs.insert(automation.to_owned(), picked.into_iter().collect());
+        self.merge_runs(fresh);
+    }
+
+    /// Adds a run the user just started, ahead of the server's next read of the list.
     fn push_run(&mut self, run: AutomationRunRecord) {
-        let list = self.runs.entry(run.automation_id.clone()).or_default();
-        list.retain(|r| r.id != run.id);
-        list.insert(0, run.clone());
-        self.log.retain(|r| r.id != run.id);
-        self.log.insert(0, run.clone());
         if let Some(a) = self.routines.iter_mut().find(|r| r.id == run.automation_id) {
             a.run_count += 1;
             a.last_outcome = run.outcome;
             a.last_run_at = Some(run.scheduled_for.clone());
-            a.last_run = Some(run);
+            a.last_run = Some(run.clone());
+        }
+        self.merge_runs(vec![run]);
+    }
+
+    /// Which section an automation shows in. A run waiting for an answer needs the user
+    /// whatever its schedule; repeated failures do until the automation is paused; any other
+    /// failed or blocked run does for a day.
+    pub fn group(&self, a: &AutomationRecord) -> RoutineGroup {
+        let last = a.last_run.as_ref();
+        if a.waiting_run.is_some() || last.is_some_and(|r| r.needs_you) {
+            return RoutineGroup::NeedsYou;
+        }
+        match a.status {
+            AutomationStatus::Paused => RoutineGroup::Paused,
+            status => {
+                let recent = |r: &AutomationRunRecord| self.now() - run_time(r) < 86_400;
+                let failing = status == AutomationStatus::Active && a.consecutive_failures > 0;
+                if failing
+                    || last.is_some_and(|r| run_needs_attention(r) && recent(r))
+                {
+                    RoutineGroup::NeedsYou
+                } else if status == AutomationStatus::Done {
+                    RoutineGroup::Finished
+                } else {
+                    RoutineGroup::ComingUp
+                }
+            }
         }
     }
 
-    /// `attention` in `RoutinesPage.vue`: waiting runs, failures, and runs from the last
-    /// day that need a look.
-    pub fn attention(&self) -> Vec<(&Routine, Option<&AutomationRunRecord>)> {
-        let now = self.now();
-        self.routines
-            .iter()
-            .filter_map(|a| {
-                if let Some(run) = &a.waiting_run {
-                    return Some((a, Some(run)));
-                }
-                let run = a.last_run.as_ref();
-                let needs = run.is_some_and(run_needs_attention);
-                if !needs && a.consecutive_failures <= 0 {
-                    return None;
-                }
-                let at = run
-                    .map(run_time)
-                    .unwrap_or_else(|| parse_iso(&a.updated_at).unwrap_or(0));
-                (run.is_some_and(|r| r.needs_you)
-                    || a.consecutive_failures > 0
-                    || now - at < 86_400)
-                    .then_some((a, run))
+    /// The list: each section that holds something, soonest run first, and the most recently
+    /// finished first.
+    pub fn groups(&self) -> Vec<(RoutineGroup, Vec<&Routine>)> {
+        RoutineGroup::ALL
+            .into_iter()
+            .filter_map(|group| {
+                let mut list: Vec<&Routine> =
+                    self.routines.iter().filter(|a| self.group(a) == group).collect();
+                list.sort_by_key(|a| match group {
+                    RoutineGroup::Finished => -a.last_run.as_ref().map_or(0, run_time),
+                    _ if a.last_run.as_ref().is_some_and(running) => i64::MIN,
+                    _ => a.next_run_at.as_deref().and_then(parse_iso).unwrap_or(i64::MAX),
+                });
+                (!list.is_empty()).then_some((group, list))
             })
             .collect()
     }
@@ -456,25 +675,15 @@ impl Default for RoutinesUiState {
 }
 
 impl AppState {
-    /// Automations in the current scope and search.
-    pub fn visible_routines(&self) -> Vec<&Routine> {
-        let q = self.routines.query.text.trim().to_lowercase();
-        let project = self.selected_project_id.as_deref();
-        self.routines
-            .routines
-            .iter()
-            .filter(|r| match self.routines.scope {
-                RoutineScope::All => true,
-                RoutineScope::Project => r.project_id.as_deref() == project,
-            })
-            .filter(|r| {
-                q.is_empty()
-                    || r.name.to_lowercase().contains(&q)
-                    || r.project_name
-                        .as_deref()
-                        .is_some_and(|p| p.to_lowercase().contains(&q))
-            })
-            .collect()
+    /// The automation the page has open. With none chosen a desktop shows the first one listed,
+    /// so the pane beside the list is never empty; a phone stays on its list.
+    pub fn shown_routine(&self, phone: bool) -> Option<&Routine> {
+        let r = &self.routines;
+        match &r.selected_routine {
+            Some(id) => r.routine(id),
+            None if phone || r.awaiting_run.is_some() || r.report_missing => None,
+            None => r.groups().first().and_then(|(_, list)| list.first().copied()),
+        }
     }
 
     /// The paired host an automation belongs to: the host the page lists, or for this
@@ -490,25 +699,41 @@ impl AppState {
             .and_then(|p| p.host.clone())
     }
 
-    /// Bots on the page's host as `(id the host knows, name)`. A paired host's bots are
-    /// listed here as `host:id`; its automations name them by their own id (`hostBots`).
+    /// Bots on the page's host as `(id, name)`. A paired host's bots keep the `host:id` this
+    /// host knows them by: the relay qualifies the ids in replies and strips them from writes
+    /// (`relay/ids.rs`), so a bare id would name this host's bot instead.
     pub fn routine_bots(&self) -> Vec<(String, String)> {
         let host = self.routines.host.selected();
         self.bots
             .bots
             .iter()
             .filter(|b| b.host.as_deref() == host)
-            .map(|b| {
-                let id = match host {
-                    Some(h) => b
-                        .id
-                        .strip_prefix(h)
-                        .and_then(|rest| rest.strip_prefix(':'))
-                        .unwrap_or(&b.id),
-                    None => &b.id,
-                };
-                (id.to_owned(), b.name.clone())
-            })
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect()
+    }
+
+    /// Agents running on the page's host, which an automation may wake.
+    pub fn routine_sessions(&self) -> Vec<&super::SessionEntry> {
+        let host = self.routines.host.selected();
+        self.sessions
+            .iter()
+            .filter(|x| x.status == "running" && x.host.as_deref() == host)
+            .collect()
+    }
+
+    /// The saved presets a new agent on the page's host may start with. A paired host's are
+    /// not read here; an automation that already names one keeps it.
+    pub fn routine_presets(&self, harness: RoutineHarness) -> Vec<String> {
+        if self.routines.host.selected().is_some() {
+            return Vec::new();
+        }
+        let harness = harness_id(harness);
+        self.settings
+            .local_presets()
+            .presets
+            .iter()
+            .filter(|p| p.harness == harness)
+            .map(|p| p.name.clone())
             .collect()
     }
 
@@ -551,45 +776,103 @@ impl AppState {
             .unwrap_or(&[])
     }
 
-    /// `describeTarget`, with bot names from the page's host's bots.
-    pub fn describe_target(&self, target: &AutomationTarget) -> String {
+    /// A bot's name, for an id on the page's host.
+    pub fn routine_bot_name(&self, id: &str) -> String {
+        self.routine_bots()
+            .into_iter()
+            .find(|(bot, _)| bot == id)
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| match id.rsplit(':').next() {
+                Some("assistant") => "Assistant".into(),
+                _ => id.to_owned(),
+            })
+    }
+
+    /// Whom an automation starts, as it reads in a sentence: "a new Claude agent".
+    pub fn target_name(&self, target: &AutomationTarget) -> String {
         match target {
-            AutomationTarget::WakeBot { bot_id } => {
-                let name = self
-                    .routine_bots()
-                    .into_iter()
-                    .find(|(id, _)| id == bot_id)
-                    .map(|(_, name)| name)
-                    .unwrap_or_else(|| {
-                        if bot_id == "assistant" {
-                            "Assistant".into()
-                        } else {
-                            bot_id.clone()
-                        }
-                    });
-                format!("Wake {name}")
+            AutomationTarget::WakeBot { bot_id } => self.routine_bot_name(bot_id),
+            AutomationTarget::WakeSession { process_id } => self
+                .sessions
+                .iter()
+                .find(|s| s.process_id == *process_id)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| format!("an agent that has closed ({process_id})")),
+            AutomationTarget::SpawnAgent { harness, .. } => new_agent(*harness),
+        }
+    }
+
+    /// What an automation does, as a sentence.
+    pub fn describe_routine(&self, a: &AutomationRecord) -> String {
+        let when = describe_trigger(&a.trigger, &a.timezone);
+        let target = self.target_name(&a.target);
+        match (&a.action, &a.target) {
+            (AutomationAction::Code { .. }, AutomationTarget::SpawnAgent { .. }) => {
+                format!("{when}, run a script. If it returns something, start {target} with it.")
             }
-            AutomationTarget::WakeSession { process_id } => {
-                let name = self
-                    .sessions
+            (AutomationAction::Code { .. }, _) => {
+                format!("{when}, run a script. If it returns something, send it to {target}.")
+            }
+            (AutomationAction::Prompt { .. }, AutomationTarget::SpawnAgent { .. }) => {
+                format!("{when}, start {target} with this prompt.")
+            }
+            (AutomationAction::Prompt { .. }, _) => format!("{when}, send {target} this prompt."),
+        }
+    }
+
+    /// The model or preset a new agent starts with, where the automation names one.
+    pub fn routine_launch(&self, target: &AutomationTarget) -> Option<String> {
+        let AutomationTarget::SpawnAgent { harness, preset, model, .. } = target else {
+            return None;
+        };
+        match (model, preset) {
+            (Some(model), _) => Some(
+                self.routine_models(harness_id(*harness))
                     .iter()
-                    .find(|s| s.process_id == *process_id)
-                    .map(|s| s.title.clone())
-                    .unwrap_or_else(|| process_id.clone());
-                format!("Wake {name}")
+                    .find(|m| m.id == *model)
+                    .map_or_else(|| model.clone(), |m| m.label.clone()),
+            ),
+            (None, Some(preset)) => Some(format!("{preset} preset")),
+            (None, None) => None,
+        }
+    }
+
+    /// Whom a run's conversation is with, while this window can still open it.
+    fn run_conversation(&self, run: &AutomationRunRecord) -> Option<RunConversation> {
+        let process = run.process_id.as_deref()?;
+        if let Some(session) = self.sessions.iter().find(|s| s.process_id == process) {
+            return Some(RunConversation::Session(session.id.clone()));
+        }
+        let session = run.session_id.as_deref()?;
+        self.bots
+            .bots
+            .iter()
+            .find(|b| b.session_id.as_deref() == Some(session))
+            .map(|b| RunConversation::Bot(b.id.clone()))
+    }
+
+    pub fn can_open_run_conversation(&self, run: &AutomationRunRecord) -> bool {
+        self.run_conversation(run).is_some()
+    }
+
+    /// Leaves the page for the conversation a run started or woke.
+    pub fn open_run_conversation(&mut self, run_id: &str) {
+        let r = &self.routines;
+        let latest = r.routines.iter().flat_map(|a| [&a.record.last_run, &a.record.waiting_run]);
+        let conversation = r
+            .runs
+            .values()
+            .flatten()
+            .chain(latest.flatten())
+            .find(|run| run.id == run_id)
+            .and_then(|run| self.run_conversation(run));
+        match conversation {
+            Some(RunConversation::Session(id)) => {
+                self.shell.mobile_section = super::shell::MobileSection::Threads;
+                self.select_session(&id);
             }
-            AutomationTarget::SpawnAgent {
-                harness,
-                preset,
-                model,
-                ..
-            } => {
-                let launch = model
-                    .clone()
-                    .or_else(|| preset.as_ref().map(|p| format!("preset {p}")))
-                    .unwrap_or_else(|| "default".into());
-                format!("{} ({launch})", harness_label(harness.as_str()))
-            }
+            Some(RunConversation::Bot(id)) => self.open_bot(&id),
+            None => {}
         }
     }
 
@@ -598,7 +881,28 @@ impl AppState {
         if self.conn != ConnState::Live || self.routines.loaded || self.routines.loading {
             return;
         }
+        // Runs may have passed unseen while the page was closed, so strips fill again.
+        self.routines.filled.clear();
         self.refresh_routines();
+    }
+
+    /// Keeps relative times ("in 5m", "Running for 35m") current while the page is open.
+    pub(crate) fn routines_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        const EVERY: f64 = 30.0;
+        if self.tab != super::Tab::Routines
+            || self.routines.clock.is_some()
+            || !tx.window_visible()
+        {
+            return false;
+        }
+        let due = self.routines.ticked_at + EVERY;
+        let ticked = now >= due;
+        if ticked {
+            self.routines.ticked_at = now;
+        }
+        let next = if ticked { EVERY } else { due - now };
+        tx.wake_after(std::time::Duration::from_secs_f64(next));
+        ticked
     }
 
     /// A read on the page's host, fenced to the current host choice.
@@ -629,18 +933,56 @@ impl AppState {
         }
     }
 
-    fn fetch_routine_runs(&self, automation_id: &str) {
+    fn fetch_routine_runs(&mut self, automation_id: &str) {
+        self.routines.filled.insert(automation_id.to_owned());
+        self.fetch_runs_page("runs", automation_id, PAGE);
+    }
+
+    fn fetch_runs_page(&self, reply: &str, automation_id: &str, limit: usize) {
         self.routines_get(
-            &format!("routines:runs:{automation_id}"),
+            &format!("routines:{reply}:{automation_id}"),
             &format!(
-                "/api/automation-runs?automation_id={}&limit={PAGE}",
+                "/api/automation-runs?automation_id={}&limit={limit}",
                 url_encode_component(automation_id)
             ),
         );
     }
 
+    /// The newest runs come from every automation at once, so a frequent one can leave the
+    /// others with none. Each automation short of a full strip asks for its own runs, once.
+    fn fill_run_strips(&mut self) {
+        let r = &mut self.routines;
+        let short: Vec<String> = r
+            .routines
+            .iter()
+            .filter(|a| a.status != AutomationStatus::Done)
+            .filter(|a| {
+                let held = r.runs.get(&a.id).map_or(0, Vec::len);
+                held < STRIP_RUNS && (held as i64) < a.run_count
+            })
+            .map(|a| a.id.clone())
+            .filter(|id| !r.filled.contains(id))
+            .collect();
+        for id in short {
+            self.fetch_runs_page("strip", &id, STRIP_RUNS);
+            self.routines.filled.insert(id);
+        }
+    }
+
+    /// On a desktop, holds on to the automation shown by default, so the list reordering never
+    /// swaps it for another while it is being read.
+    fn settle_routine_selection(&mut self) {
+        if self.startup.phone.get() != Some(false) || self.routines.selected_routine.is_some() {
+            return;
+        }
+        if let Some(id) = self.shown_routine(false).map(|a| a.id.clone()) {
+            self.fetch_routine_runs(&id);
+            self.routines.selected_routine = Some(id);
+        }
+    }
+
     /// Show another host's automations (`selectHost`): nothing from the previous host stays
-    /// on screen, its open dialog and confirmation close, and replies to its requests,
+    /// on screen, its open form and confirmation close, and replies to its requests,
     /// writes included, are dropped. Returns whether the host changed.
     pub fn select_routines_host(&mut self, host: Option<String>) -> bool {
         if !self.routines.host.select(host) {
@@ -649,18 +991,19 @@ impl AppState {
         let r = &mut self.routines;
         r.routines.clear();
         r.runs.clear();
-        r.log.clear();
+        r.filled.clear();
         r.loaded = false;
         r.loading = false;
         r.error = None;
         r.selected_routine = None;
         r.selected_run = None;
         r.awaiting_run = None;
+        r.report_missing = false;
         r.confirm_delete = None;
         r.confirm_pin = None;
         r.host_models = None;
         r.running_now = None;
-        self.close_routine_dialog();
+        self.close_routine_editor();
         self.ensure_hosts_loaded();
         self.refresh_routines();
         true
@@ -690,7 +1033,7 @@ impl AppState {
                 Some(h) if self.routines.host.holds(pin) => format!("{h} is offline. Nothing was changed."),
                 _ => "The page moved to another host. Nothing was changed.".into(),
             };
-            if self.routines.dialog_open {
+            if self.routines.editor_open {
                 self.routines.draft.error = Some(message);
             } else {
                 self.routines.error = Some(message);
@@ -699,62 +1042,91 @@ impl AppState {
         target
     }
 
+    /// Shows the list with nothing opened by hand.
     pub fn open_routines_list(&mut self) {
-        self.routines.page = RoutinesPage::List;
-        self.routines.selected_run = None;
+        self.leave_routine_editor();
+        let r = &mut self.routines;
+        r.selected_routine = None;
+        r.selected_run = None;
+        r.awaiting_run = None;
+        r.report_missing = false;
+    }
+
+    /// Opens an automation on its newest run.
+    pub fn open_routine(&mut self, id: &str) {
+        self.open_routines_list();
+        self.routines.selected_routine = Some(id.to_owned());
+        self.fetch_routine_runs(id);
+    }
+
+    /// Opens a run already in hand, such as one a notification names. It joins its
+    /// automation's runs, so a run known only as `last_run` never gives way to the newest.
+    pub fn open_routine_report(&mut self, run: AutomationRunRecord) {
+        self.open_routine(&run.automation_id);
+        self.routines.selected_run = Some(run.id.clone());
+        self.routines.merge_runs(vec![run]);
+    }
+
+    /// Waits for a report fetched by id. Nothing else shows in its place meanwhile.
+    pub fn await_routine_report(&mut self, report: &str) {
+        self.open_routines_list();
+        self.routines.awaiting_run = Some(report.to_owned());
+    }
+
+    /// The awaited report could not be read: say so rather than show another.
+    pub fn routine_report_failed(&mut self) {
         self.routines.awaiting_run = None;
+        self.routines.report_missing = true;
     }
 
-    /// The toolbar's Reports toggle.
-    pub fn toggle_routine_reports(&mut self) {
-        match self.routines.page {
-            RoutinesPage::List => self.open_routine_log(None),
-            RoutinesPage::Log => self.open_routines_list(),
+    /// Picks one of an automation's runs. The one it opens on is followed rather than held, so
+    /// the next run takes its place.
+    pub fn select_routine_run(&mut self, automation: &str, run_id: &str) {
+        let r = &self.routines;
+        let followed = r.routine(automation).and_then(|a| r.followed_run(a));
+        let follow = followed.is_some_and(|r| r.id == run_id);
+        self.routines.selected_routine = Some(automation.to_owned());
+        self.routines.selected_run = (!follow).then(|| run_id.to_owned());
+    }
+
+    /// One step back within the page: the form closes, then a phone returns to the list.
+    /// `false` leaves the page to the caller.
+    pub fn routines_step_back(&mut self) -> bool {
+        if self.tab != super::Tab::Routines {
+            return false;
         }
-    }
-
-    /// Opens an automation's run reports, or every automation's when `routine_id` is `None`.
-    pub fn open_routine_log(&mut self, routine_id: Option<&str>) {
-        self.routines.page = RoutinesPage::Log;
-        self.routines.awaiting_run = None;
-        self.routines.selected_routine = routine_id.map(str::to_owned);
-        self.routines.selected_run = self.routines.visible_runs().first().map(|r| r.id.clone());
-        if let Some(id) = routine_id {
-            self.fetch_routine_runs(id);
+        if self.routines.editor_open {
+            self.close_routine_editor();
+            return true;
         }
-    }
-
-    /// Opens Reports on one run, such as from the Needs attention list.
-    pub fn open_routine_run(&mut self, automation_id: &str, run_id: &str) {
-        self.open_routine_log(Some(automation_id));
-        if self.routines.visible_runs().iter().all(|r| r.id != run_id) {
-            self.open_routine_log(None);
+        let r = &self.routines;
+        let opened = r.selected_routine.is_some() || r.awaiting_run.is_some() || r.report_missing;
+        if opened && self.startup.phone.get() == Some(true) {
+            self.open_routines_list();
+            return true;
         }
-        self.routines.selected_run = Some(run_id.to_owned());
+        false
     }
 
-    pub fn select_routine_run(&mut self, run_id: &str) {
-        self.routines.awaiting_run = None;
-        if self.routines.selected_run.as_deref() == Some(run_id) {
-            self.routines.selected_run = None;
-        } else {
-            self.routines.selected_run = Some(run_id.to_owned());
-        }
+    /// Whether a list or menu on the page handles Escape itself.
+    pub fn routines_picker_open(&self) -> bool {
+        self.routines.pickers.any_open()
     }
 
+    /// Opens the form on a new automation, or on the one left unfinished.
     pub fn open_new_routine(&mut self) {
-        let project = match self.routines.scope {
-            RoutineScope::Project => self.selected_project_id.clone(),
-            RoutineScope::All => None,
-        };
-        let project = project.filter(|id| self.routine_projects().iter().any(|p| p.id == *id));
-        self.routines.draft = RoutineDraft::blank(project, self.routines.now());
-        self.routines.draft.pin = self.routines.host.pin();
-        if let Some((id, _)) = self.routine_bots().into_iter().next() {
-            self.routines.draft.bot_id = id;
+        if !self.reopen_draft(None) {
+            let project = self
+                .selected_project_id
+                .clone()
+                .filter(|id| self.routine_projects().iter().any(|p| p.id == *id));
+            self.routines.draft = RoutineDraft::blank(project, self.routines.now());
+            self.routines.draft.pin = self.routines.host.pin();
+            if let Some((id, _)) = self.routine_bots().into_iter().next() {
+                self.routines.draft.target = DraftTarget::Bot(id);
+            }
         }
-        self.routines.project_combo.close();
-        self.routines.dialog_open = true;
+        self.show_routine_editor();
     }
 
     pub fn open_edit_routine(&mut self, routine_id: &str) {
@@ -762,17 +1134,55 @@ impl AppState {
         let Some(record) = self.routines.routine(routine_id) else {
             return;
         };
-        self.routines.draft = RoutineDraft::from_record(record, now);
-        self.routines.draft.pin = self.routines.host.pin();
-        self.routines.project_combo.close();
-        self.routines.dialog_open = true;
-        self.fetch_routine_runs(routine_id);
+        let draft = RoutineDraft::from_record(record, now);
+        if !self.reopen_draft(Some(routine_id)) {
+            self.routines.draft = draft;
+            self.routines.draft.pin = self.routines.host.pin();
+        }
+        self.routines.selected_routine = Some(routine_id.to_owned());
+        self.show_routine_editor();
     }
 
-    pub fn close_routine_dialog(&mut self) {
-        self.routines.dialog_open = false;
-        self.routines.project_combo.close();
+    fn show_routine_editor(&mut self) {
+        let r = &mut self.routines;
+        r.pickers.close();
+        r.awaiting_run = None;
+        r.report_missing = false;
+        r.draft_kept = false;
+        r.editor_open = true;
+    }
+
+    /// Whether the draft in hand is this automation's, left unfinished on this host.
+    fn reopen_draft(&self, editing: Option<&str>) -> bool {
+        let r = &self.routines;
+        (r.draft_kept || r.editor_open)
+            && r.draft.editing.as_deref() == editing
+            && r.host.holds(&r.draft.pin)
+    }
+
+    /// Closes the form and drops its draft.
+    pub fn close_routine_editor(&mut self) {
+        self.routines.editor_open = false;
+        self.routines.draft_kept = false;
         self.routines.draft.pending = false;
+        self.routines.pickers.close();
+    }
+
+    /// Opening something else closes the form but keeps what was written in it.
+    fn leave_routine_editor(&mut self) {
+        let r = &mut self.routines;
+        if std::mem::take(&mut r.editor_open) {
+            r.draft_kept = r.draft.written();
+            r.pickers.close();
+        }
+    }
+
+    pub fn set_draft_days(&mut self, set: DaySet) {
+        let d = &mut self.routines.draft;
+        d.day_set = set;
+        if let Some(days) = set.days() {
+            d.days = days.to_vec();
+        }
     }
 
     pub fn toggle_draft_day(&mut self, day: i64) {
@@ -785,11 +1195,31 @@ impl AppState {
         }
     }
 
-    pub fn set_draft_harness(&mut self, harness: RoutineHarness) {
-        if self.routines.draft.harness != harness {
-            self.routines.draft.harness = harness;
-            self.routines.draft.model = None;
+    /// Chooses whom the automation starts. Another CLI's model or preset does not carry over,
+    /// and a running agent can only be woken by an automation of its own project.
+    pub fn set_draft_target(&mut self, target: DraftTarget) {
+        if self.routines.draft.target == target {
+            return;
         }
+        if let DraftTarget::Session(pid) = &target
+            && !self.draft_scope_fixed()
+            && let Some(project) = self
+                .sessions
+                .iter()
+                .find(|s| s.process_id == *pid)
+                .map(|s| s.project_id.clone())
+            && self.routines.draft.project_id.is_some()
+        {
+            self.routines.draft.project_id = Some(project);
+        }
+        self.routines.draft.launch = DraftLaunch::Default;
+        self.routines.draft.target = target;
+    }
+
+    /// A saved script's project cannot change: its approvals were given for that project.
+    pub fn draft_scope_fixed(&self) -> bool {
+        let d = &self.routines.draft;
+        d.editing.is_some() && d.action == ActionKind::Code
     }
 
     /// Switches the trigger editor, carrying a weekly schedule into the cron field.
@@ -805,8 +1235,8 @@ impl AppState {
         d.trigger = kind;
     }
 
-    /// Validates the draft and builds its trigger.
-    fn draft_trigger(&self) -> Result<AutomationTrigger, String> {
+    /// Validates the draft's schedule and builds its trigger.
+    pub fn draft_schedule(&self) -> Result<AutomationTrigger, String> {
         let d = &self.routines.draft;
         let tz = Some(d.timezone.text.trim())
             .filter(|t| !t.is_empty())
@@ -844,55 +1274,91 @@ impl AppState {
                 })
             }
             TriggerKind::Every => {
-                let every = d.every.text.trim();
-                if parse_interval(every).is_none() {
-                    return Err("Use an interval such as 30s, 5m, 1h or 1d.".into());
+                let text = d.every.text.trim();
+                let secs = match text.parse::<i64>() {
+                    Ok(n) => n.checked_mul(d.every_unit.secs()),
+                    Err(_) => parse_interval(text),
                 }
+                .ok_or("Use a whole number, such as 15.")?;
+                // The server's own bounds (`automations/schedule.rs`).
+                if !(10..=30 * 86_400).contains(&secs) {
+                    return Err("Choose an interval between 10 seconds and 30 days.".into());
+                }
+                let (n, unit) = IntervalUnit::split(secs);
                 Ok(AutomationTrigger::Every {
-                    every: every.to_owned(),
+                    every: format!("{n}{}", &unit.label()[..1]),
                     tz,
                 })
             }
             TriggerKind::Cron => {
                 let cron = d.cron.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if cron.split(' ').count() != 5 {
-                    return Err("A cron line has five fields, such as */15 * * * *.".into());
+                if Cron::parse(&cron).is_none() {
+                    return Err("Use five cron fields, such as */15 * * * *.".into());
                 }
                 Ok(AutomationTrigger::Cron { cron, tz })
             }
         }
     }
 
-    fn draft_target(&self) -> Result<AutomationTarget, String> {
+    /// When the draft ends: a saved instant, or the start of a typed date in its time zone.
+    pub fn draft_ends(&self) -> Option<i64> {
         let d = &self.routines.draft;
-        Ok(match d.target {
-            TargetKind::Bot => AutomationTarget::WakeBot {
-                bot_id: if d.bot_id.is_empty() {
-                    "assistant".into()
-                } else {
-                    d.bot_id.clone()
-                },
-            },
-            TargetKind::Session => {
-                let pid = d.process_id.text.trim();
-                if pid.is_empty() {
-                    return Err("Name the agent session to wake, such as process_12.".into());
-                }
-                AutomationTarget::WakeSession {
-                    process_id: pid.to_owned(),
-                }
-            }
-            TargetKind::Spawn => AutomationTarget::SpawnAgent {
-                harness: d.harness,
-                preset: None,
-                model: d.model.clone(),
-                reasoning: None,
-                service_tier: None,
-                worktree_id: None,
-                delivery: d.delivery,
-                delivery_bot_id: None,
-            },
+        let text = d.expires.text.trim();
+        parse_iso(text).or_else(|| {
+            let local = parse_iso(&format!("{text}T00:00"))?;
+            Some(local - offset_at(local, &d.timezone.text))
         })
+    }
+
+    pub fn draft_target(&self) -> AutomationTarget {
+        let d = &self.routines.draft;
+        let harness = match &d.target {
+            DraftTarget::Bot(id) => return AutomationTarget::WakeBot { bot_id: id.clone() },
+            DraftTarget::Session(pid) => {
+                return AutomationTarget::WakeSession { process_id: pid.clone() };
+            }
+            DraftTarget::Spawn(harness) => *harness,
+        };
+        let (preset, model) = match &d.launch {
+            DraftLaunch::Default => (None, None),
+            DraftLaunch::Preset(name) => (Some(name.clone()), None),
+            DraftLaunch::Model(id) => (None, Some(id.clone())),
+        };
+        // Settings the form does not show stay as saved while what they belong to does:
+        // reasoning and service tier with the model, the worktree with the project.
+        let (mut reasoning, mut service_tier, mut worktree_id) = (None, None, None);
+        if let Some(AutomationTarget::SpawnAgent {
+            harness: was,
+            preset: was_preset,
+            model: was_model,
+            reasoning: was_reasoning,
+            service_tier: was_tier,
+            worktree_id: was_worktree,
+            ..
+        }) = &d.saved_target
+        {
+            if *was == harness && *was_preset == preset && *was_model == model {
+                reasoning = was_reasoning.clone();
+                service_tier = was_tier.clone();
+            }
+            let saved = d.editing.as_deref().and_then(|id| self.routines.routine(id));
+            if saved.is_some_and(|a| a.project_id == d.project_id) {
+                worktree_id = was_worktree.clone();
+            }
+        }
+        AutomationTarget::SpawnAgent {
+            harness,
+            preset,
+            model,
+            reasoning,
+            service_tier,
+            worktree_id,
+            delivery: d.delivery,
+            delivery_bot_id: d
+                .delivery_bot
+                .clone()
+                .filter(|_| d.delivery == RoutineDelivery::Bot),
+        }
     }
 
     /// The draft's action. Scripts are immutable once created, so an edit keeps the
@@ -925,9 +1391,26 @@ impl AppState {
         if name.is_empty() {
             return Err("Give the automation a name.".into());
         }
-        let trigger = self.draft_trigger()?;
-        let target = self.draft_target()?;
+        let trigger = self.draft_schedule()?;
+        let target = self.draft_target();
         let action = self.draft_action();
+        match &action {
+            AutomationAction::Prompt { prompt } if prompt.is_empty() => {
+                return Err("Write the prompt to send.".into());
+            }
+            AutomationAction::Code { code, .. } if code.trim().is_empty() => {
+                return Err("Write the script to run.".into());
+            }
+            _ => {}
+        }
+        let now = self.routines.now();
+        let saved = d.editing.as_deref().and_then(|id| self.routines.routine(id));
+        let passed = matches!(trigger, AutomationTrigger::At { .. })
+            && next_runs(&trigger, &d.timezone.text, now, 1).is_empty();
+        // One already finished or paused may keep a time gone by, such as for a rename.
+        if passed && saved.is_none_or(|a| a.status == AutomationStatus::Active) {
+            return Err("That time has passed. Choose a later one.".into());
+        }
         let timezone = Some(d.timezone.text.trim().to_owned())
             .filter(|t| !t.is_empty())
             .or_else(local_iana_timezone)
@@ -939,14 +1422,10 @@ impl AppState {
             "timezone": timezone,
             "target": target,
         });
-        match d
-            .editing
-            .as_deref()
-            .and_then(|id| self.routines.routine(id))
-        {
+        match saved {
             None => {
                 body["action"] = json!(action);
-                body["enabled"] = json!(d.active);
+                body["enabled"] = json!(true);
                 if let Some(pid) = &d.project_id {
                     body["project_id"] = json!(pid);
                 }
@@ -964,12 +1443,10 @@ impl AppState {
                 if !is_code(&action) {
                     body["action"] = json!(action);
                 }
-                if existing.status != AutomationStatus::Done {
-                    body["status"] = json!(if d.active {
-                        AutomationStatus::Active
-                    } else {
-                        AutomationStatus::Paused
-                    });
+                // Pause and Resume are their own writes. Only a finished automation given a
+                // time still to come starts again with the edit.
+                if existing.status == AutomationStatus::Done && !passed {
+                    body["status"] = json!(AutomationStatus::Active);
                 }
             }
         }
@@ -1022,18 +1499,17 @@ impl AppState {
         // Offline demo: apply the edit locally.
         let now = self.routines.now();
         let record = self.demo_record_from_draft(now);
+        self.routines.selected_routine = Some(record.id.clone());
         self.routines.replace(record);
-        self.close_routine_dialog();
+        self.close_routine_editor();
     }
 
     fn demo_record_from_draft(&mut self, now: i64) -> AutomationRecord {
-        let trigger = self.draft_trigger().unwrap_or(AutomationTrigger::Every {
+        let trigger = self.draft_schedule().unwrap_or(AutomationTrigger::Every {
             every: "1h".into(),
             tz: None,
         });
-        let target = self.draft_target().unwrap_or(AutomationTarget::WakeBot {
-            bot_id: "assistant".into(),
-        });
+        let target = self.draft_target();
         let action = self.draft_action();
         let d = &self.routines.draft;
         let existing = d
@@ -1046,9 +1522,8 @@ impl AppState {
             .map(|r| r.id.clone())
             .unwrap_or_else(|| format!("automation_local_{}", self.routines.next_local_id));
         let status = match existing.as_ref().map(|r| r.status) {
-            Some(AutomationStatus::Done) => AutomationStatus::Done,
-            _ if d.active => AutomationStatus::Active,
-            _ => AutomationStatus::Paused,
+            Some(AutomationStatus::Paused) => AutomationStatus::Paused,
+            _ => AutomationStatus::Active,
         };
         let project_name = d
             .project_id
@@ -1063,7 +1538,7 @@ impl AppState {
             name: d.name.text.trim().to_owned(),
             status,
             next_run_at: if status == AutomationStatus::Active {
-                next_fire(&trigger, now).map(format_iso)
+                next_runs(&trigger, &d.timezone.text, now, 1).first().copied().map(format_iso)
             } else {
                 None
             },
@@ -1139,9 +1614,6 @@ impl AppState {
             AutomationStatus::Paused
         };
         a.status = status;
-        if self.routines.draft.editing.as_deref() == Some(routine_id) {
-            self.routines.draft.active = enabled;
-        }
         if let Some(path) = path {
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpPut {
@@ -1153,7 +1625,7 @@ impl AppState {
             return;
         }
         a.next_run_at = if enabled {
-            next_fire(&a.trigger, now).map(format_iso)
+            next_runs(&a.trigger, &a.timezone, now, 1).first().copied().map(format_iso)
         } else {
             None
         };
@@ -1215,7 +1687,7 @@ impl AppState {
                 RoutineRunStatus::Running
             },
             outcome: is_code.then_some(AutomationOutcome::Quiet),
-            output: is_code.then(|| "null (quiet, 0 tokens)".to_owned()),
+            output: is_code.then(|| "null".to_owned()),
             state_changed: false,
             report_status: None,
             needs_you: false,
@@ -1226,10 +1698,14 @@ impl AppState {
             process_id: None,
             project_id,
         };
-        let run_id = run.id.clone();
         self.routines.push_run(run);
-        if self.routines.page == RoutinesPage::Log {
-            self.routines.selected_run = Some(run_id);
+        self.follow_newest_run(routine_id);
+    }
+
+    /// Shows the run just started, unless another automation is open.
+    fn follow_newest_run(&mut self, routine_id: &str) {
+        if self.routines.selected_routine.as_deref() == Some(routine_id) {
+            self.routines.selected_run = None;
         }
     }
 
@@ -1271,13 +1747,12 @@ impl AppState {
     fn remove_routine_locally(&mut self, id: &str) {
         self.routines.routines.retain(|r| r.id != id);
         self.routines.runs.remove(id);
-        self.routines.log.retain(|r| r.automation_id != id);
         if self.routines.selected_routine.as_deref() == Some(id) {
             self.routines.selected_routine = None;
             self.routines.selected_run = None;
         }
         if self.routines.draft.editing.as_deref() == Some(id) {
-            self.close_routine_dialog();
+            self.close_routine_editor();
         }
     }
 
@@ -1327,6 +1802,17 @@ impl AppState {
                         self.routines.routines =
                             list.automations.into_iter().map(Routine::from).collect();
                         self.routines.error = None;
+                        let r = &self.routines;
+                        // A deleted automation closes, unless a report of it is being read.
+                        if r.selected_run.is_none()
+                            && r.selected_routine.as_deref().is_some_and(|id| r.routine(id).is_none())
+                        {
+                            self.routines.selected_routine = None;
+                        }
+                        self.settle_routine_selection();
+                        if !self.routines.runs.is_empty() {
+                            self.fill_run_strips();
+                        }
                     }
                     Some(Err(e)) => {
                         self.routines.error = Some(format!("Bad automations reply: {e}"))
@@ -1339,22 +1825,8 @@ impl AppState {
                     .filter(|_| ok)
                     .map(serde_json::from_value::<AutomationRuns>)
                 {
-                    let kept = self
-                        .routines
-                        .selected_routine
-                        .is_none()
-                        .then(|| self.routines.selected_outside(&runs.runs))
-                        .flatten();
-                    self.routines.log = runs.runs;
-                    self.routines.log.extend(kept);
-                    if self.routines.page == RoutinesPage::Log
-                        && self.routines.awaiting_run.is_none()
-                        && self.routines.selected_routine.is_none()
-                        && self.routines.selected_run_record().is_none()
-                    {
-                        self.routines.selected_run =
-                            self.routines.log.first().map(|r| r.id.clone());
-                    }
+                    self.routines.merge_runs(runs.runs);
+                    self.fill_run_strips();
                 }
             }
             _ => {
@@ -1363,43 +1835,43 @@ impl AppState {
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRuns>)
                     {
-                        let mut list = runs.runs;
-                        if self.routines.selected_routine.as_deref() == Some(rid) {
-                            let kept = self.routines.selected_outside(&list);
-                            list.extend(kept);
-                        }
-                        self.routines.runs.insert(rid.to_owned(), list);
-                        if self.routines.page == RoutinesPage::Log
-                            && self.routines.awaiting_run.is_none()
-                            && self.routines.selected_routine.as_deref() == Some(rid)
-                            && self.routines.selected_run_record().is_none()
-                        {
-                            self.routines.selected_run =
-                                self.routines.visible_runs().first().map(|r| r.id.clone());
-                        }
+                        self.routines.replace_runs(rid, runs.runs);
+                    }
+                } else if id.starts_with("routines:strip:") {
+                    if let Some(Ok(runs)) = result
+                        .filter(|_| ok)
+                        .map(serde_json::from_value::<AutomationRuns>)
+                    {
+                        self.routines.merge_runs(runs.runs);
                     }
                 } else if id.starts_with("routines:save:") {
-                    self.routines.draft.pending = false;
+                    let pending = std::mem::take(&mut self.routines.draft.pending);
                     match result
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRecord>)
                     {
                         Some(Ok(record)) => {
-                            let matches_draft = if id == "routines:save:new" {
+                            let matches_draft = pending && if id == "routines:save:new" {
                                 self.routines.draft.editing.is_none()
                             } else {
                                 self.routines.draft.editing.as_deref() == Some(record.id.as_str())
                             };
+                            let saved = record.id.clone();
                             self.routines.replace(record);
-                            if self.routines.dialog_open && matches_draft {
-                                self.close_routine_dialog();
+                            if matches_draft {
+                                if self.routines.editor_open {
+                                    self.routines.selected_routine = Some(saved);
+                                    self.routines.selected_run = None;
+                                }
+                                self.close_routine_editor();
                             }
                         }
                         _ => {
                             let message = err();
-                            if self.routines.dialog_open {
-                                self.routines.draft.error = Some(message);
-                            } else {
+                            if pending {
+                                self.routines.draft.error = Some(message.clone());
+                            }
+                            if !self.routines.editor_open {
                                 self.routines.error = Some(message);
                                 self.routines.loaded = false;
                                 self.refresh_routines();
@@ -1407,7 +1879,7 @@ impl AppState {
                         }
                     }
                 } else if id.starts_with("routines:toggle:") {
-                    // A row switch never closes or rewrites an open dialog.
+                    // Pause and Resume never close or rewrite an open form.
                     match result
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRecord>)
@@ -1435,15 +1907,13 @@ impl AppState {
                         .map(serde_json::from_value::<AutomationRunRecord>)
                     {
                         Some(Ok(run)) => {
-                            let run_id = run.id.clone();
+                            let automation = run.automation_id.clone();
                             self.routines.push_run(run);
-                            if self.routines.page == RoutinesPage::Log {
-                                self.routines.selected_run = Some(run_id);
-                            }
+                            self.follow_newest_run(&automation);
                         }
                         _ => {
                             let message = err();
-                            if self.routines.dialog_open {
+                            if self.routines.editor_open {
                                 self.routines.draft.error = Some(message);
                             } else {
                                 self.routines.error = Some(message);
@@ -1479,62 +1949,179 @@ pub fn harness_label(harness: &str) -> &'static str {
     }
 }
 
-/// `automationOutcomeLabel` from `lib/automations.ts`.
-pub fn outcome_label(
-    outcome: Option<AutomationOutcome>,
-    run: Option<&AutomationRunRecord>,
-) -> &'static str {
-    if run.is_some_and(|r| r.needs_you) {
-        return "Needs you";
+/// "a new Claude agent".
+pub fn new_agent(harness: RoutineHarness) -> String {
+    format!("a new {} agent", harness_label(harness.as_str()))
+}
+
+pub fn running(run: &AutomationRunRecord) -> bool {
+    run.status == RoutineRunStatus::Running
+}
+
+/// How a run went, in a word, and how it is coloured.
+pub fn run_result(run: &AutomationRunRecord) -> (&'static str, RunTone) {
+    if run.needs_you {
+        return ("Needs you", RunTone::Active);
     }
-    if run.is_some_and(|r| r.status == RoutineRunStatus::Running) {
-        return "Running";
+    if running(run) {
+        return ("Running", RunTone::Active);
     }
-    match outcome {
-        Some(AutomationOutcome::Quiet) => return "Quiet",
-        Some(AutomationOutcome::Fired) => return "Fired",
-        Some(AutomationOutcome::Skipped) => return "Skipped",
-        Some(AutomationOutcome::Failed) => return "Failed",
+    if run.outcome == Some(AutomationOutcome::Failed) || run.status == RoutineRunStatus::Failed {
+        return ("Failed", RunTone::Danger);
+    }
+    match run.report_status {
+        Some(RoutineReportStatus::Blocked) => return ("Blocked", RunTone::Danger),
+        Some(RoutineReportStatus::Failed) => return ("Failed", RunTone::Danger),
+        Some(RoutineReportStatus::NoFindings) => return ("Quiet", RunTone::Quiet),
+        Some(RoutineReportStatus::Completed) => return ("Reported", RunTone::Reported),
         None => {}
     }
-    let Some(run) = run else { return "Never run" };
-    match run.status {
-        RoutineRunStatus::Skipped => "Skipped",
-        RoutineRunStatus::Failed => "Failed",
-        _ => match run.report_status {
-            Some(RoutineReportStatus::Blocked) => "Blocked",
-            Some(RoutineReportStatus::NoFindings) => "Quiet",
-            Some(RoutineReportStatus::Failed) => "Failed",
-            _ => "Done",
+    if run.outcome == Some(AutomationOutcome::Skipped) || run.status == RoutineRunStatus::Skipped {
+        return ("Skipped", RunTone::Quiet);
+    }
+    match run.outcome {
+        Some(AutomationOutcome::Quiet) => ("Quiet", RunTone::Quiet),
+        _ if run.report.is_some() => ("Reported", RunTone::Reported),
+        _ => ("Sent", RunTone::Reported),
+    }
+}
+
+/// The open run's heading: how it went, when, and how long it took.
+pub fn run_heading(run: &AutomationRunRecord, now: i64) -> String {
+    let (result, _) = run_result(run);
+    let started = run.started_at.as_deref().and_then(parse_iso);
+    if running(run) && !run.needs_you {
+        return match started {
+            Some(t) => format!("Running for {}", short_span(now - t)),
+            None => "Running".into(),
+        };
+    }
+    if run.needs_you {
+        return format!("Waiting for you, started {}", ago(started.unwrap_or_else(|| run_time(run)), now));
+    }
+    let mut heading = format!("{result} {}", ago(run_time(run), now));
+    if let Some(took) = run_duration(run, now).filter(|_| started.is_some()) {
+        heading.push_str(&format!(", took {took}"));
+    }
+    heading
+}
+
+/// The line under an automation's name in the list.
+pub fn routine_line(a: &AutomationRecord, group: RoutineGroup, now: i64) -> String {
+    let next = (a.status == AutomationStatus::Active)
+        .then(|| a.next_run_at.as_deref().and_then(parse_iso))
+        .flatten();
+    if let Some(run) = a.last_run.as_ref().filter(|r| running(r) && !r.needs_you) {
+        let started = run.started_at.as_deref().and_then(parse_iso);
+        return match started {
+            Some(t) => format!("Running now, {}", short_span(now - t)),
+            None => "Running now".into(),
+        };
+    }
+    match group {
+        RoutineGroup::NeedsYou => {
+            if a.waiting_run.is_some() || a.last_run.as_ref().is_some_and(|r| r.needs_you) {
+                return "Waiting for you".into();
+            }
+            let what = match a.consecutive_failures {
+                ..=0 => a.last_run.as_ref().map_or("Failed", |r| run_result(r).0).to_owned(),
+                1 => "Failed".into(),
+                2 => "Failed twice".into(),
+                n => format!("Failed {n} times"),
+            };
+            match next {
+                Some(t) => format!("{what} · runs again {}", until(t, now)),
+                None => what,
+            }
+        }
+        RoutineGroup::ComingUp => next.map_or_else(|| "Not scheduled".into(), |t| capital(&until(t, now))),
+        RoutineGroup::Paused => describe_trigger(&a.trigger, &a.timezone),
+        RoutineGroup::Finished => match &a.last_run {
+            Some(run) => {
+                let how = match run_result(run) {
+                    (result, RunTone::Danger) => result,
+                    _ => "Finished",
+                };
+                format!("{how} {}", ago(run_time(run), now))
+            }
+            None => "Finished".into(),
         },
     }
 }
 
-/// `automationOutcomeTone` from `lib/automations.ts`.
-pub fn outcome_tone(
-    outcome: Option<AutomationOutcome>,
-    run: Option<&AutomationRunRecord>,
-) -> RunTone {
-    if outcome == Some(AutomationOutcome::Failed) || run.is_some_and(run_needs_attention) {
-        RunTone::Danger
-    } else if run.is_some_and(|r| r.status == RoutineRunStatus::Running) {
-        RunTone::Active
-    } else if outcome == Some(AutomationOutcome::Fired) {
-        RunTone::Fired
-    } else if outcome == Some(AutomationOutcome::Skipped)
-        || run.is_some_and(|r| r.status == RoutineRunStatus::Skipped)
-    {
-        RunTone::Attention
-    } else {
-        RunTone::Neutral
+fn capital(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// "today 16:30", "Mon 08:00" within a week, else "14 Jan 08:00", in the viewer's time.
+pub fn day_and_time(epoch: i64, now: i64) -> String {
+    let local = epoch + local_offset_at(epoch);
+    let (day, today) = (local.div_euclid(86_400), local_day(now));
+    let clock = &format_iso(local)[11..16];
+    let name = match day - today {
+        0 => "today".to_owned(),
+        1 => "tomorrow".to_owned(),
+        -1 => "yesterday".to_owned(),
+        -6..=6 => day_short(day + 4).to_owned(),
+        _ => {
+            let (y, m, d) = civil_from_days(day);
+            let month = MONTH_SHORT[(m - 1) as usize];
+            if y == civil_from_days(today).0 { format!("{d} {month}") } else { format!("{d} {month} {y}") }
+        }
+    };
+    format!("{name} {clock}")
+}
+
+/// When something happened: "5 min ago" within the hour, then the day and time.
+pub fn ago(epoch: i64, now: i64) -> String {
+    match now - epoch {
+        ..60 => "just now".into(),
+        s @ 60..3_600 => format!("{} min ago", s / 60),
+        _ => day_and_time(epoch, now),
     }
 }
 
-pub fn status_tone(status: AutomationStatus) -> RunTone {
-    match status {
-        AutomationStatus::Active => RunTone::Success,
-        AutomationStatus::Paused => RunTone::Neutral,
-        AutomationStatus::Done => RunTone::Quiet,
+/// When something will happen: "in 5m" within the hour, then the day and time.
+pub fn until(epoch: i64, now: i64) -> String {
+    match epoch - now {
+        ..=0 => "now".into(),
+        s @ 1..3_600 => format!("in {}", short_span(s)),
+        _ => day_and_time(epoch, now),
+    }
+}
+
+/// "Next: today 16:30, tomorrow 16:30, Mon 16:30", in the viewer's time, naming a day once.
+/// `None` when nothing is left to run before `ends`.
+pub fn next_line(
+    trigger: &AutomationTrigger,
+    zone: &str,
+    now: i64,
+    ends: Option<i64>,
+) -> Option<String> {
+    let mut runs = next_runs(trigger, zone, now, 3);
+    runs.retain(|at| ends.is_none_or(|ends| *at <= ends));
+    let times: Vec<String> = runs.iter().map(|at| day_and_time(*at, now)).collect();
+    let (first, rest) = times.split_first()?;
+    let mut line = format!("Next: {first}");
+    let mut day = first.rsplit_once(' ')?.0;
+    for time in rest {
+        let (next, clock) = time.rsplit_once(' ')?;
+        line.push_str(&format!(", {}", if next == day { clock } else { time }));
+        day = next;
+    }
+    Some(line)
+}
+
+/// "35m", "2h 10m", "3d".
+fn short_span(secs: i64) -> String {
+    let mins = secs.max(0) / 60;
+    match mins {
+        0 => "under a minute".into(),
+        1..60 => format!("{mins}m"),
+        60..1_440 if mins % 60 == 0 => format!("{}h", mins / 60),
+        60..1_440 => format!("{}h {}m", mins / 60, mins % 60),
+        _ => format!("{}d", mins / 1_440),
     }
 }
 
@@ -1549,46 +2136,38 @@ pub fn run_needs_attention(run: &AutomationRunRecord) -> bool {
         )
 }
 
-/// `describeTrigger`, with weekly cron lines read out as a sentence.
-pub fn describe_trigger(trigger: &AutomationTrigger) -> String {
+/// When a trigger fires, as the start of a sentence, in the automation's own time zone.
+pub fn describe_trigger(trigger: &AutomationTrigger, zone: &str) -> String {
     match trigger {
         AutomationTrigger::At { at, .. } => match parse_iso(at) {
-            Some(t) => format!("Once · {}", format_when(t)),
-            None => format!("Once · {at}"),
+            Some(t) => format!("Once, on {}", format_calendar(t + offset_at(t, zone))),
+            None => format!("Once, at {at}"),
         },
-        AutomationTrigger::Every { every, .. } => format!("Every {every}"),
+        AutomationTrigger::Every { every, .. } => match parse_interval(every).map(IntervalUnit::split) {
+            Some((1, unit)) => format!("Every {}", unit.label().trim_end_matches('s')),
+            Some((n, unit)) => format!("Every {n} {}", unit.label()),
+            None => format!("Every {every}"),
+        },
         AutomationTrigger::Cron { cron, .. } => match parse_weekly_cron(cron) {
             Some((days, hh, mm)) => format!("{} at {hh:02}:{mm:02}", describe_days(&days)),
-            None => format!("Cron · {cron}"),
+            None => format!("On the cron schedule {cron}"),
         },
     }
 }
 
-/// The trigger in its raw form, shown in mono beside the sentence.
-pub fn trigger_code(trigger: &AutomationTrigger) -> String {
-    match trigger {
-        AutomationTrigger::At { at, .. } => at.clone(),
-        AutomationTrigger::Every { every, .. } => format!("every {every}"),
-        AutomationTrigger::Cron { cron, .. } => cron.clone(),
+/// Says both clocks when a set time is in a zone the viewer is not in.
+pub fn zone_note(trigger: &AutomationTrigger, zone: &str, now: i64) -> Option<String> {
+    if matches!(trigger, AutomationTrigger::Every { .. }) {
+        return None;
     }
-}
-
-/// `nextAutomationLabel` from `lib/automations.ts`, with absolute times.
-pub fn next_run_label(a: &AutomationRecord) -> String {
-    match a.status {
-        AutomationStatus::Done => match &a.last_run {
-            Some(run) => format!("Finished {}", format_when(run_time(run))),
-            None => "Done".into(),
-        },
-        AutomationStatus::Paused => "Paused".into(),
-        AutomationStatus::Active => match a.next_run_at.as_deref() {
-            None => "Not scheduled".into(),
-            Some(at) => match parse_iso(at) {
-                Some(t) => format!("Next · {}", format_when(t)),
-                None => "Scheduled".into(),
-            },
-        },
+    let next = next_runs(trigger, zone, now, 1).first().copied().unwrap_or(now);
+    let (there, here) = (next + offset_at(next, zone), next + local_offset_at(next));
+    if there == here {
+        return None;
     }
+    let place = zone.rsplit('/').next().unwrap_or(zone).replace('_', " ");
+    let clock = |t: i64| format_iso(t)[11..16].to_owned();
+    Some(format!("{} in {place} is {} for you", clock(there), clock(here)))
 }
 
 pub fn run_time(run: &AutomationRunRecord) -> i64 {
@@ -1626,27 +2205,31 @@ pub fn format_duration_ms(ms: i64) -> String {
     }
 }
 
-/// What a run printed or reported: script output first, then the agent's report.
-pub fn run_text(run: &AutomationRunRecord) -> Option<&str> {
-    run.output
-        .as_deref()
-        .or(run.report.as_deref())
-        .or(run.excerpt.as_deref())
-}
-
-/// `"5m"`, `"1h"`, `"30s"`, `"1d"` into seconds.
+/// `"5m"`, `"1h30m"`, `"1d"` or plain seconds into seconds, as the server reads them
+/// (`parse_interval_secs` in `automations/schedule.rs`).
 pub fn parse_interval(s: &str) -> Option<i64> {
-    let s = s.trim();
-    let unit = s.chars().last()?;
-    let n = s[..s.len() - unit.len_utf8()].trim().parse::<i64>().ok()?;
-    let mult = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 3600,
-        'd' => 86_400,
-        _ => return None,
-    };
-    (n > 0).then_some(n * mult)
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(secs) = s.parse::<i64>() {
+        return (secs > 0).then_some(secs);
+    }
+    let (mut total, mut count) = (0_i64, String::new());
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            count.push(c);
+            continue;
+        }
+        let unit = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 7 * 86_400,
+            _ => return None,
+        };
+        total = total.checked_add(count.parse::<i64>().ok()?.checked_mul(unit)?)?;
+        count.clear();
+    }
+    (count.is_empty() && total > 0).then_some(total)
 }
 
 /// Reads `"M H * * DOW"` as a weekly schedule: days (0 = Sunday), hour, minute.
@@ -1711,25 +2294,128 @@ fn trigger_time(trigger: &AutomationTrigger) -> String {
     }
 }
 
-/// The next time a trigger fires strictly after `now`, where the client can tell.
-fn next_fire(trigger: &AutomationTrigger, now: i64) -> Option<i64> {
+/// The next `count` times a trigger fires after `now`. An interval counts from now, as the
+/// server does when one is saved.
+pub fn next_runs(trigger: &AutomationTrigger, zone: &str, now: i64, count: usize) -> Vec<i64> {
     match trigger {
-        AutomationTrigger::At { at, .. } => parse_iso(at).filter(|t| *t > now),
-        AutomationTrigger::Every { every, .. } => parse_interval(every).map(|s| now + s),
-        AutomationTrigger::Cron { cron, tz } => {
-            let (days, hh, mm) = parse_weekly_cron(cron)?;
-            let zone = schedule_zone(tz.as_deref().unwrap_or("UTC")).ok()?;
-            let local = zone.to_datetime(jiff::Timestamp::from_second(now).ok()?);
-            let seconds = jiff::tz::TimeZone::UTC
-                .to_timestamp(local)
-                .ok()?
-                .as_second();
-            let next = next_weekly(seconds, &days, hh, mm)?;
-            let target =
-                jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::from_second(next).ok()?);
-            Some(zone.to_timestamp(target).ok()?.as_second())
+        AutomationTrigger::At { at, .. } => {
+            parse_iso(at).filter(|t| *t > now).into_iter().take(count).collect()
         }
+        AutomationTrigger::Every { every, .. } => parse_interval(every)
+            .map(|secs| (1..=count as i64).map(|n| now + n * secs).collect())
+            .unwrap_or_default(),
+        AutomationTrigger::Cron { cron, .. } => match (Cron::parse(cron), schedule_zone(zone)) {
+            (Some(cron), Ok(zone)) => cron.next(&zone, now, count),
+            _ => Vec::new(),
+        },
     }
+}
+
+/// A five-field cron line, read as the server reads it (`CronExpr` in
+/// `automations/schedule.rs`), to show its next runs before it is saved.
+struct Cron {
+    minute: Vec<i8>,
+    hour: Vec<i8>,
+    day: Vec<i8>,
+    month: Vec<i8>,
+    weekday: Vec<i8>,
+    /// Both day fields are set: either one matching is enough.
+    either_day: bool,
+}
+
+impl Cron {
+    fn parse(line: &str) -> Option<Self> {
+        let line = match line.trim() {
+            "@hourly" => "0 * * * *",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@weekly" => "0 0 * * 0",
+            "@monthly" => "0 0 1 * *",
+            other => other,
+        };
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [minute, hour, day, month, weekday] = fields.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            minute: cron_field(minute, 0, 59, &[])?,
+            hour: cron_field(hour, 0, 23, &[])?,
+            day: cron_field(day, 1, 31, &[])?,
+            month: cron_field(month, 1, 12, &MONTH_SHORT)?,
+            weekday: cron_field(weekday, 0, 6, &DAY_SHORT)?,
+            either_day: *day != "*" && *weekday != "*",
+        })
+    }
+
+    fn next(&self, zone: &jiff::tz::TimeZone, now: i64, count: usize) -> Vec<i64> {
+        let mut runs = Vec::new();
+        let Ok(from) = jiff::Timestamp::from_second(now) else {
+            return runs;
+        };
+        let mut date = zone.to_datetime(from).date();
+        // Four years reaches the next 29 February.
+        for _ in 0..4 * 366 {
+            let (day, weekday) = (
+                self.day.contains(&date.day()),
+                self.weekday.contains(&date.weekday().to_sunday_zero_offset()),
+            );
+            let day_matches = if self.either_day { day || weekday } else { day && weekday };
+            if day_matches && self.month.contains(&date.month()) {
+                for hour in &self.hour {
+                    for minute in &self.minute {
+                        // A time the clocks skip does not run; a repeated one is shown once.
+                        let local = date.at(*hour, *minute, 0, 0);
+                        let at = zone
+                            .to_ambiguous_timestamp(local)
+                            .earlier()
+                            .ok()
+                            .filter(|t| zone.to_datetime(*t) == local);
+                        if let Some(at) = at.map(|t| t.as_second()).filter(|t| *t > now) {
+                            runs.push(at);
+                            if runs.len() == count {
+                                return runs;
+                            }
+                        }
+                    }
+                }
+            }
+            let Ok(next) = date.tomorrow() else { break };
+            date = next;
+        }
+        runs
+    }
+}
+
+/// The values a cron field allows: `*`, lists, ranges, steps and English names.
+fn cron_field(field: &str, min: i8, max: i8, names: &[&str]) -> Option<Vec<i8>> {
+    let atom = |raw: &str| {
+        let named = names.iter().position(|n| n.eq_ignore_ascii_case(raw));
+        let value = match named {
+            Some(i) => i as i8 + min,
+            None => raw.parse::<i8>().ok()?,
+        };
+        // Sunday is 0 or 7.
+        Some(if max == 6 && value == 7 { 0 } else { value })
+    };
+    let mut allowed = Vec::new();
+    for part in field.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, step.parse::<usize>().ok().filter(|n| *n > 0)?),
+            None => (part, 1),
+        };
+        let (from, to) = match range.split_once('-') {
+            _ if range == "*" => (min, max),
+            Some((a, b)) => (atom(a)?, atom(b)?),
+            None if step > 1 => (atom(range)?, max),
+            None => (atom(range)?, atom(range)?),
+        };
+        if from < min || to > max || from > to {
+            return None;
+        }
+        allowed.extend((from..=to).step_by(step));
+    }
+    allowed.sort_unstable();
+    allowed.dedup();
+    Some(allowed)
 }
 
 const DAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -1803,11 +2489,7 @@ pub fn format_duration(secs: i64) -> String {
     }
 }
 
-/// `"Thu 11 Dec 16:30"` in the viewer's offset.
-pub fn format_when(epoch: i64) -> String {
-    format_calendar(epoch + local_offset_at(epoch))
-}
-
+/// `"Thu 11 Dec 16:30"`, of seconds already in the wanted offset.
 pub fn format_calendar(local: i64) -> String {
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -2023,19 +2705,6 @@ pub fn format_iso_offset(epoch: i64, offset: i64) -> String {
     }
 }
 
-/// The next weekly occurrence strictly after `now` (both represented as wall clock seconds).
-fn next_weekly(now: i64, days: &[i64], hh: u8, mm: u8) -> Option<i64> {
-    if days.is_empty() {
-        return None;
-    }
-    let today = now.div_euclid(86_400);
-    (0..8)
-        .map(|offset| today + offset)
-        .filter(|day| days.contains(&(day + 4).rem_euclid(7)))
-        .map(|day| day * 86_400 + i64::from(hh) * 3600 + i64::from(mm) * 60)
-        .find(|at| *at > now)
-}
-
 // ---------------------------------------------------------------------------
 // Demo fixtures (only reachable from `RoutinesUiState::demo`)
 // ---------------------------------------------------------------------------
@@ -2167,7 +2836,24 @@ fn demo_fixtures() -> (Vec<Routine>, HashMap<String, Vec<AutomationRunRecord>>) 
             ),
         ),
     ];
-    let audit_runs = vec![
+    // Checks that found nothing, as far apart as the automation runs.
+    let quiet = |automation: &str, from: i64, every: i64, count: i64| {
+        (0..count)
+            .map(|n| {
+                run(
+                    automation,
+                    &format!("run_{automation}_quiet_{n}"),
+                    from + n * every,
+                    1,
+                    RoutineRunStatus::Reported,
+                    Some(AutomationOutcome::Quiet),
+                    None,
+                    Some("null"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut audit_runs = vec![
         run(
             "routine_audit",
             "run_audit_2",
@@ -2189,16 +2875,21 @@ fn demo_fixtures() -> (Vec<Routine>, HashMap<String, Vec<AutomationRunRecord>>) 
             Some("\"CI failed on main: wasm32 check (run 8812)\""),
         ),
     ];
-    let ci_runs = vec![run(
-        "routine_ci",
-        "run_ci_1",
-        40 * 60,
-        1,
-        RoutineRunStatus::Failed,
-        Some(AutomationOutcome::Failed),
-        None,
-        Some("TypeError: fetch failed (api.github.com unreachable)"),
-    )];
+    audit_runs.extend(quiet("routine_audit", 3 * h + 5 * 60, 5 * 60, 8));
+    let failed = |id: &str, ago: i64| {
+        run(
+            "routine_ci",
+            id,
+            ago,
+            1,
+            RoutineRunStatus::Failed,
+            Some(AutomationOutcome::Failed),
+            None,
+            Some("TypeError: fetch failed (api.github.com unreachable)"),
+        )
+    };
+    let mut ci_runs = vec![failed("run_ci_2", 60), failed("run_ci_1", 16 * 60)];
+    ci_runs.extend(quiet("routine_ci", 31 * 60, 15 * 60, 8));
 
     let user = RoutineCreator {
         kind: RoutineCreatorType::User,
@@ -2379,7 +3070,7 @@ mod tests {
         ] {
             app.routines.draft.date = TextEdit::new(day);
             app.routines.draft.time = TextEdit::new(time);
-            let actual = app.draft_trigger().ok().map(|trigger| {
+            let actual = app.draft_schedule().ok().map(|trigger| {
                 assert_eq!(trigger_time(&trigger), time);
                 let AutomationTrigger::At { at, .. } = trigger else {
                     panic!()
@@ -2389,7 +3080,7 @@ mod tests {
             assert_eq!(actual.as_deref(), expected, "{day}");
         }
         app.routines.draft.timezone = TextEdit::new("+02:00");
-        let AutomationTrigger::At { at, .. } = app.draft_trigger().unwrap() else {
+        let AutomationTrigger::At { at, .. } = app.draft_schedule().unwrap() else {
             panic!()
         };
         assert_eq!(at, "2027-10-31T00:30:00Z");
@@ -2412,31 +3103,86 @@ mod tests {
     fn triggers_describe_as_sentences_and_round_trip_weekly_cron() {
         let s = RoutinesUiState::demo();
         let roundup = s.routine("routine_roundup").unwrap();
-        assert_eq!(describe_trigger(&roundup.trigger), "Weekdays at 16:30");
+        let describe = |trigger: &AutomationTrigger| describe_trigger(trigger, "Europe/London");
+        assert_eq!(describe(&roundup.trigger), "Weekdays at 16:30");
         assert_eq!(roundup.time, "16:30");
         let audit = s.routine("routine_audit").unwrap();
-        assert_eq!(describe_trigger(&audit.trigger), "Every 5m");
+        assert_eq!(describe(&audit.trigger), "Every 5 minutes");
         assert_eq!(audit.time, "");
         assert_eq!(parse_weekly_cron("0 10 * * 2,4"), Some((vec![2, 4], 10, 0)));
         assert_eq!(parse_weekly_cron("*/15 * * * *"), None);
         assert_eq!(weekly_cron(&[1, 2, 3, 4, 5], 16, 30), "30 16 * * 1-5");
         assert_eq!(weekly_cron(&[0, 6], 11, 0), "0 11 * * 0,6");
         assert_eq!(
-            describe_trigger(&AutomationTrigger::Cron {
+            describe(&AutomationTrigger::Cron {
                 cron: "*/15 * * * *".into(),
                 tz: None
             }),
-            "Cron · */15 * * * *"
+            "On the cron schedule */15 * * * *"
         );
         assert_eq!(parse_interval("5m"), Some(300));
         assert_eq!(parse_interval("1d"), Some(86_400));
+        assert_eq!(parse_interval("1h30m"), Some(5_400));
+        assert_eq!(parse_interval("90"), Some(90));
         assert_eq!(parse_interval("soon"), None);
-        assert_eq!(next_weekly(DEMO_NOW, &[4], 16, 30), Some(DEMO_NOW + 5_100));
+        assert_eq!(parse_interval("5"), Some(5));
+        assert_eq!(parse_interval("1h30"), None);
+    }
+
+    #[test]
+    fn next_runs_follow_the_server_rules_and_the_schedule_zone() {
+        let next = |cron: &str, zone: &str, now: &str, count| {
+            let trigger = AutomationTrigger::Cron { cron: cron.into(), tz: None };
+            next_runs(&trigger, zone, parse_iso(now).unwrap(), count)
+                .into_iter()
+                .map(format_iso)
+                .collect::<Vec<_>>()
+        };
+        // DEMO_NOW is a Thursday, 15:05 UTC.
+        let now = "2026-12-10T15:05:00Z";
+        assert_eq!(
+            next("30 16 * * 1-5", "Europe/London", now, 3),
+            ["2026-12-10T16:30:00Z", "2026-12-11T16:30:00Z", "2026-12-14T16:30:00Z"]
+        );
+        assert_eq!(next("*/15 9-17 * * *", "UTC", now, 2), ["2026-12-10T15:15:00Z", "2026-12-10T15:30:00Z"]);
+        assert_eq!(next("0 9 * * mon", "America/New_York", now, 1), ["2026-12-14T14:00:00Z"]);
+        // Either day field is enough when both are set; Sunday is 0 or 7.
+        assert_eq!(
+            next("0 0 15 * 7", "UTC", now, 2),
+            ["2026-12-13T00:00:00Z", "2026-12-15T00:00:00Z"]
+        );
+        assert_eq!(next("0 0 29 2 *", "UTC", now, 1), ["2028-02-29T00:00:00Z"]);
+        // 02:30 does not exist on the night Berlin's clocks go forward.
+        assert_eq!(
+            next("30 2 * * *", "Europe/Berlin", "2027-03-27T12:00:00Z", 1),
+            ["2027-03-29T00:30:00Z"]
+        );
+        for bad in ["* * * *", "60 * * * *", "5-1 * * * *", "*/0 * * * *", "x * * * *"] {
+            assert!(Cron::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relative_times_read_plainly() {
+        assert_eq!(ago(DEMO_NOW - 30, DEMO_NOW), "just now");
+        assert_eq!(ago(DEMO_NOW - 300, DEMO_NOW), "5 min ago");
+        assert_eq!(until(DEMO_NOW + 840, DEMO_NOW), "in 14m");
+        assert!(until(DEMO_NOW + 86_400, DEMO_NOW).starts_with("tomorrow "));
+        assert!(ago(DEMO_NOW - 40 * 86_400, DEMO_NOW).contains("Oct"), "{}", ago(DEMO_NOW - 40 * 86_400, DEMO_NOW));
+        assert_eq!(short_span(2 * 3_600 + 600), "2h 10m");
+        let daily = AutomationTrigger::Cron { cron: "0 12 * * *".into(), tz: None };
+        let next = |ends| next_line(&daily, "UTC", DEMO_NOW, ends);
+        assert_eq!(next(None).unwrap().matches(',').count(), 2);
+        assert_eq!(next(Some(DEMO_NOW + 86_400)).unwrap().matches(',').count(), 0, "one before it ends");
+        assert_eq!(next(Some(DEMO_NOW)), None);
+        let often = AutomationTrigger::Every { every: "5m".into(), tz: None };
+        let line = next_line(&often, "UTC", DEMO_NOW, None).unwrap();
+        assert_eq!(line.matches("today").count(), 1, "{line}");
     }
 
     /// A paired host's automations (`?host=` in `RoutinesPage.vue`): choosing it clears
-    /// this host's records and dialog; replies from before the choice, or from before a
-    /// disconnect, are dropped, writes included; a write goes only to the host its dialog
+    /// this host's records and form; replies from before the choice, or from before a
+    /// disconnect, are dropped, writes included; a write goes only to the host its form
     /// or confirmation opened on and is refused, leaving local data alone, once that host
     /// is offline or the page moved; the editor offers that host's bots and projects; and
     /// this host's change pushes do not refresh it.
@@ -2484,11 +3230,11 @@ mod tests {
         let stale_list = s.routines.host.fence("routines:list");
         let stale_save = s.routines.host.fence("routines:save:new");
         s.open_new_routine();
-        assert!(s.routines.dialog_open);
+        assert!(s.routines.editor_open);
         assert!(s.select_routines_host(Some("work".into())));
         assert!(!s.select_routines_host(Some("work".into())), "the same host changes nothing");
-        assert!(s.routines.routines.is_empty() && s.routines.log.is_empty());
-        assert!(!s.routines.dialog_open, "the local dialog closes");
+        assert!(s.routines.routines.is_empty() && s.routines.runs.is_empty());
+        assert!(!s.routines.editor_open, "the local form closes");
         assert_eq!(s.routines.host.path("/api/automations"), "/api/automations?host=work");
         s.on_routines_reply(&stale_list, true, Some(list(&["local_a"])), None);
         s.on_routines_reply(&stale_save, true, Some(serde_json::to_value(record("local_b")).unwrap()), None);
@@ -2522,24 +3268,27 @@ mod tests {
         assert!(offered.contains(&linked.as_str()) && offered.contains(&"work:proj_w"), "{offered:?}");
         assert_eq!(offered.len(), 2, "unlinked local projects stay off work's page: {offered:?}");
         s.selected_project_id = Some(linked.clone());
-        s.routines.scope = RoutineScope::Project;
         s.open_new_routine();
         assert_eq!(s.routines.draft.project_id.as_deref(), Some(linked.as_str()), "a linked project stays selected");
-        s.close_routine_dialog();
-        s.routines.scope = RoutineScope::All;
+        s.close_routine_editor();
         s.bots.bots.retain(|b| b.host.is_none());
         let mut remote = s.bots.bots[0].clone();
         remote.id = "work:assistant".into();
         remote.name = "Work assistant".into();
         remote.host = Some("work".into());
         s.bots.bots.push(remote);
-        assert_eq!(s.routine_bots(), [("assistant".to_owned(), "Work assistant".to_owned())]);
-        assert_eq!(
-            s.describe_target(&AutomationTarget::WakeBot { bot_id: "assistant".into() }),
-            "Wake Work assistant"
-        );
+        // Work's bots keep their qualified ids: the relay strips `work:` from a write and would
+        // take a bare id for one of this host's bots.
+        assert_eq!(s.routine_bots(), [("work:assistant".to_owned(), "Work assistant".to_owned())]);
+        let wake = AutomationTarget::WakeBot { bot_id: "work:assistant".into() };
+        assert_eq!(s.target_name(&wake), "Work assistant");
+        s.open_new_routine();
+        s.routines.draft.name = TextEdit::new("Ask work");
+        s.routines.draft.prompt = TextEdit::new("Hello");
+        assert_eq!(s.draft_changes().unwrap()["target"], json!(wake));
+        s.close_routine_editor();
 
-        // A dialog opened on work: the page moving away drops its save and its reply.
+        // A form opened on work: the page moving away drops its save and its reply.
         s.open_edit_routine("work_a");
         let pin = s.routines.draft.pin.clone();
         assert_eq!(pin.host.as_deref(), Some("work"));
@@ -2565,8 +3314,8 @@ mod tests {
         // while work is offline; nothing is queued to send later.
         let work_a = s.routines.routines[0].record.clone();
         assert!(s.can_run_routine_now(&work_a), "work's page offers Run now");
-        // The edit dialog is still open, so messages show there.
-        assert!(s.routines.dialog_open);
+        // The form is still open, so messages show there.
+        assert!(s.routines.editor_open);
         s.routines.draft.error = None;
         s.run_routine_now("work_a");
         assert!(s.routines.running_now.is_none());
@@ -2635,7 +3384,7 @@ mod tests {
         assert_eq!(got, records.iter().collect::<Vec<_>>());
         let roundup = s.routines.routine("routine_roundup").unwrap();
         assert_eq!(roundup.time, "16:30");
-        assert_eq!(status_label(roundup.status), "Active");
+        assert_eq!(roundup.status, AutomationStatus::Active);
     }
 
     #[test]
@@ -2706,24 +3455,95 @@ mod tests {
         }))
         .expect("automation runs parse");
         let run = &runs.runs[0];
-        assert_eq!(outcome_label(run.outcome, Some(run)), "Fired");
-        assert_eq!(outcome_tone(run.outcome, Some(run)), RunTone::Fired);
+        assert_eq!(run_result(run), ("Sent", RunTone::Reported));
+        assert_eq!(run_heading(run, DEMO_NOW), "Sent 4 min ago, took 42ms");
         assert_eq!(run_duration(run, DEMO_NOW).as_deref(), Some("42ms"));
-        assert_eq!(run_text(run), Some("CI failed"));
+        assert_eq!(run.output.as_deref(), Some("CI failed"));
     }
 
     #[test]
-    fn attention_lists_failures_and_blocked_runs() {
-        let s = RoutinesUiState::demo();
-        let ids: Vec<&str> = s.attention().iter().map(|(a, _)| a.id.as_str()).collect();
-        assert!(
-            ids.contains(&"routine_ci"),
-            "consecutive failures need attention"
+    fn the_list_groups_by_what_needs_the_user_then_by_what_runs_next() {
+        let mut s = RoutinesUiState::demo();
+        let listed = |s: &RoutinesUiState| {
+            s.groups()
+                .into_iter()
+                .map(|(g, list)| (g, list.iter().map(|a| a.id.clone()).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            listed(&s),
+            [
+                (RoutineGroup::NeedsYou, ids(&["routine_ci"])),
+                (
+                    RoutineGroup::ComingUp,
+                    ids(&["routine_deps", "routine_audit", "routine_roundup", "routine_followup"])
+                ),
+                (RoutineGroup::Paused, ids(&["routine_tidy"])),
+            ],
+            "running first, then the soonest"
         );
-        assert!(
-            !ids.contains(&"routine_audit"),
-            "quiet checks stay out of the way"
-        );
+        let line = |s: &RoutinesUiState, id: &str| {
+            let a = s.routine(id).unwrap();
+            routine_line(a, s.group(a), DEMO_NOW)
+        };
+        assert_eq!(line(&s, "routine_ci"), "Failed twice · runs again in 14m");
+        assert_eq!(line(&s, "routine_deps"), "Running now, 35m");
+        assert_eq!(line(&s, "routine_audit"), "In 5m");
+        assert_eq!(line(&s, "routine_tidy"), "Weekends at 11:00");
+
+        // Pausing a failing one settles it; a run waiting for an answer still needs the user.
+        let ci = s.routines.iter_mut().find(|a| a.id == "routine_ci").unwrap();
+        ci.status = AutomationStatus::Paused;
+        assert_eq!(s.group(s.routine("routine_ci").unwrap()), RoutineGroup::Paused);
+        let deps = s.routines.iter_mut().find(|a| a.id == "routine_deps").unwrap();
+        deps.last_run.as_mut().unwrap().needs_you = true;
+        assert_eq!(s.group(s.routine("routine_deps").unwrap()), RoutineGroup::NeedsYou);
+        assert_eq!(line(&s, "routine_deps"), "Waiting for you");
+        let once = s.routines.iter_mut().find(|a| a.id == "routine_followup").unwrap();
+        once.status = AutomationStatus::Done;
+        once.consecutive_failures = 1;
+        assert_eq!(s.groups().last().unwrap().0, RoutineGroup::Finished, "it will not run again");
+    }
+
+    /// The newest runs cover every automation at once: they join each one's own list, and a
+    /// run picked by hand stays open while the newest is otherwise followed.
+    #[test]
+    fn runs_merge_by_automation_and_a_picked_run_stays_open() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        let mut run = s.routines.runs_of("routine_audit")[0].clone();
+        run.id = "run_next".into();
+        run.scheduled_for = format_iso(DEMO_NOW);
+        let older = s.routines.runs_of("routine_audit")[1].clone();
+        s.open_routine("routine_audit");
+        let reply = |s: &mut AppState, id: &str, runs: Vec<AutomationRunRecord>| {
+            let payload = serde_json::to_value(AutomationRuns { runs }).unwrap();
+            s.on_routines_reply(&s.routines.host.fence(id), true, Some(payload), None);
+        };
+        let shown = |s: &AppState| {
+            let a = s.routines.routine("routine_audit").unwrap();
+            s.routines.shown_run(a).map(|r| r.id.clone())
+        };
+        let before = s.routines.runs_of("routine_audit").len();
+        reply(&mut s, "routines:log", vec![run.clone()]);
+        assert_eq!(shown(&s).as_deref(), Some("run_next"), "the newest is followed");
+        assert_eq!(s.routines.runs_of("routine_audit").len(), before + 1);
+        reply(&mut s, "routines:log", vec![run.clone()]);
+        assert_eq!(s.routines.runs_of("routine_audit").len(), before + 1, "one copy of each run");
+
+        s.select_routine_run("routine_audit", &older.id);
+        reply(&mut s, "routines:runs:routine_audit", vec![run.clone()]);
+        assert_eq!(shown(&s).as_deref(), Some(older.id.as_str()), "a picked run outlives its page");
+        s.select_routine_run("routine_audit", &run.id);
+        assert!(s.routines.selected_run.is_none(), "picking the newest follows it again");
+
+        // A run waiting for an answer opens first, though a newer one has come.
+        let a = s.routines.routines.iter_mut().find(|a| a.id == "routine_audit").unwrap();
+        a.waiting_run = Some(older.clone());
+        assert_eq!(shown(&s).as_deref(), Some(older.id.as_str()));
+        s.select_routine_run("routine_audit", &run.id);
+        assert_eq!(shown(&s).as_deref(), Some("run_next"), "the newest can still be picked");
     }
 
     #[test]
@@ -2738,10 +3558,9 @@ mod tests {
         s.routines.draft.prompt = TextEdit::new("Summarise the week.");
         s.routines.draft.days = vec![5];
         s.routines.draft.time = TextEdit::new("17:00");
-        s.routines.draft.target = TargetKind::Spawn;
-        s.set_draft_harness(RoutineHarness::Codex);
+        s.set_draft_target(DraftTarget::Spawn(RoutineHarness::Codex));
         s.save_routine();
-        assert!(!s.routines.dialog_open, "{:?}", s.routines.draft.error);
+        assert!(!s.routines.editor_open, "{:?}", s.routines.draft.error);
         let wrap = s
             .routines
             .routines
@@ -2773,13 +3592,21 @@ mod tests {
         s.routines.draft.action = ActionKind::Code;
         s.routines.draft.code = TextEdit::new("return null;");
         s.set_draft_trigger(TriggerKind::Every);
-        s.routines.draft.every = TextEdit::new("often");
+        for bad in ["often", "0", "60"] {
+            s.routines.draft.every = TextEdit::new(bad);
+            s.routines.draft.every_unit = IntervalUnit::Days;
+            s.save_routine();
+            assert!(s.routines.editor_open && s.routines.draft.error.is_some(), "{bad}");
+        }
+        s.routines.draft.every = TextEdit::new("10");
+        s.routines.draft.every_unit = IntervalUnit::Minutes;
         s.save_routine();
-        assert!(s.routines.dialog_open);
-        assert!(s.routines.draft.error.is_some());
-        s.routines.draft.every = TextEdit::new("10m");
-        s.save_routine();
-        assert!(!s.routines.dialog_open);
+        assert!(!s.routines.editor_open);
+        assert_eq!(
+            s.shown_routine(false).map(|a| a.name.as_str()),
+            Some("Disk watch"),
+            "saving opens the automation"
+        );
         assert_eq!(s.routines.routines.len(), before + 2);
         let id = s
             .routines
@@ -2796,7 +3623,7 @@ mod tests {
         s.set_routine_enabled(&id, false);
         let watch = s.routines.routine(&id).unwrap();
         assert_eq!(watch.status, AutomationStatus::Paused);
-        assert_eq!(next_run_label(watch), "Paused");
+        assert!(watch.next_run_at.is_none());
         s.set_routine_enabled(&id, true);
         assert_eq!(
             s.routines.routine(&id).unwrap().status,
@@ -2827,22 +3654,82 @@ mod tests {
         s.open_edit_routine("routine_audit");
         let body = s.draft_changes().expect("valid edit");
         assert!(body.get("action").is_none(), "script code is never resent");
-        assert_eq!(body["status"], json!("active"));
+        assert!(body.get("status").is_none(), "Pause and Resume are their own writes");
         assert_eq!(
             body["trigger"],
             json!({ "type": "every", "every": "5m", "tz": s.routines.draft.timezone.text })
         );
         assert!(body.get("enabled").is_none());
+        s.close_routine_editor();
 
         s.open_new_routine();
         s.routines.draft.name = TextEdit::new("New one");
+        assert!(s.draft_changes().is_err(), "a prompt is needed");
+        s.routines.draft.prompt = TextEdit::new("Look around.");
         let body = s.draft_changes().expect("valid create");
         assert_eq!(body["enabled"], json!(true));
         assert_eq!(body["action"]["type"], json!("prompt"));
-        assert_eq!(
-            body["target"],
-            json!({ "type": "wake_bot", "bot_id": s.routines.draft.bot_id })
-        );
+        assert_eq!(body["target"], json!({ "type": "wake_bot", "bot_id": s.routine_bots()[0].0 }));
         assert!(body["timezone"].as_str().is_some_and(|tz| !tz.is_empty()));
+    }
+
+    /// An edit keeps the settings the form does not show, and a finished automation given a
+    /// later time starts again.
+    #[test]
+    fn edits_keep_hidden_settings_and_restart_a_finished_automation() {
+        let mut s = AppState::demo();
+        let saved = AutomationTarget::SpawnAgent {
+            harness: RoutineHarness::Claude,
+            preset: Some("Workhorse".into()),
+            model: None,
+            reasoning: Some("high".into()),
+            service_tier: None,
+            worktree_id: Some("worktree_1".into()),
+            delivery: RoutineDelivery::Bot,
+            delivery_bot_id: Some("bot_1".into()),
+        };
+        let a = s.routines.routines.iter_mut().find(|a| a.id == "routine_roundup").unwrap();
+        a.record.target = saved.clone();
+        s.open_edit_routine("routine_roundup");
+        s.routines.draft.name = TextEdit::new("Renamed");
+        assert_eq!(s.draft_changes().unwrap()["target"], json!(saved), "a rename changes nothing else");
+        s.routines.draft.launch = DraftLaunch::Model("claude-opus-4-6".into());
+        s.routines.draft.delivery = RoutineDelivery::None;
+        let body = s.draft_changes().unwrap();
+        for gone in ["preset", "reasoning", "delivery_bot_id"] {
+            assert!(body["target"].get(gone).is_none(), "{gone} went with the preset or bot");
+        }
+        assert_eq!(body["target"]["worktree_id"], json!("worktree_1"));
+        s.close_routine_editor();
+
+        let once = s.routines.routines.iter_mut().find(|a| a.id == "routine_followup").unwrap();
+        once.record.status = AutomationStatus::Done;
+        once.record.trigger = AutomationTrigger::At { at: format_iso(DEMO_NOW - 3_600), tz: None };
+        s.open_edit_routine("routine_followup");
+        assert!(s.draft_changes().expect("a rename").get("status").is_none());
+        s.routines.draft.date = TextEdit::new("2027-01-14");
+        assert_eq!(s.draft_changes().unwrap()["status"], json!("active"));
+        s.close_routine_editor();
+        s.open_new_routine();
+        s.routines.draft.name = TextEdit::new("Too late");
+        s.routines.draft.prompt = TextEdit::new("Hello");
+        s.set_draft_trigger(TriggerKind::Once);
+        s.routines.draft.date = TextEdit::new("2026-12-01");
+        assert!(s.draft_changes().is_err(), "a new one needs a time still to come");
+    }
+
+    #[test]
+    fn opening_another_automation_keeps_an_unfinished_draft() {
+        let mut s = AppState::demo();
+        s.open_tab(super::super::Tab::Routines);
+        s.open_new_routine();
+        s.routines.draft.prompt = TextEdit::new("Half a thought");
+        s.open_routine("routine_roundup");
+        assert!(!s.routines.editor_open);
+        s.open_new_routine();
+        assert_eq!(s.routines.draft.prompt.text, "Half a thought");
+        assert!(s.routines_step_back(), "Escape closes the form");
+        s.open_new_routine();
+        assert_eq!(s.routines.draft.prompt.text, "", "and drops what was in it");
     }
 }
