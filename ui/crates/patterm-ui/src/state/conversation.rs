@@ -1883,6 +1883,9 @@ impl AppState {
     }
 
     pub(super) fn interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        if !ok {
+            self.action_failed(error, "Could not send reply");
+        }
         let Some(key) = self.conversation.pending_interactions.remove(token) else {
             for draft in self.drafts.values_mut() {
                 if draft.ui.pending_interactions.remove(token).is_some() {
@@ -1892,7 +1895,6 @@ impl AppState {
             return;
         };
         if !ok {
-            self.conversation_error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
             self.refresh_conversation();
             return;
         }

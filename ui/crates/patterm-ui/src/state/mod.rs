@@ -1359,6 +1359,13 @@ impl AppState {
         self.conn == ConnState::Live && self.workbench_failures > 0
     }
 
+    /// Tell the user that something they did was refused, with the server's reason if it
+    /// gave one.
+    fn action_failed(&mut self, error: Option<String>, fallback: &str) {
+        let message = error.unwrap_or_else(|| fallback.to_owned());
+        self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
+    }
+
     fn request_workbench_sync(&mut self, force_full: bool) {
         if self.workbench_fetch_in_flight {
             self.workbench_fetch_dirty = true;
@@ -1695,7 +1702,7 @@ impl AppState {
                     // owner change can already have superseded the acknowledgement.
                     if !ok && key == self.conversation.subscription && self.conn == ConnState::Live
                     {
-                        self.conversation_error = error;
+                        self.action_failed(error, "Could not take control");
                     }
                     return;
                 }
@@ -1886,9 +1893,23 @@ impl AppState {
                         );
                         return;
                     }
-                    if id == "agent_interrupt" {
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Failed to stop agent response".into()));
+                    let refused = match id.split(':').next() {
+                        Some("agent_interrupt") => Some("Could not stop the agent"),
+                        Some("agent_queue") => Some("Could not change the queued message"),
+                        Some("agent_task_stop") => Some("Could not stop the task"),
+                        Some("agent_configure") => Some("Could not change the setting"),
+                        Some("agent_goal") => Some("Could not change the goal"),
+                        Some("term_paste") => Some("Could not paste into the terminal"),
+                        _ => None,
+                    };
+                    if let Some(fallback) = refused {
+                        self.action_failed(error, fallback);
+                        // These show their result before the server answers, so put back
+                        // what it last sent.
+                        if id.starts_with("agent_") {
+                            self.sync_from_held_workbench();
+                            self.refresh_conversation();
+                        }
                         return;
                     }
                     if let Some(err) = error {
@@ -1970,7 +1991,8 @@ impl AppState {
                 }
                 "terminal-lifecycle" => {
                     if let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) {
-                        self.conn_detail = format!("Terminal stream stopped: {}", failed.message);
+                        let message = format!("Terminal stream stopped: {}", failed.message);
+                        self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
                     }
                 }
                 "notifications-changed" => {
@@ -3467,6 +3489,54 @@ mod tests {
         assert!(app.bots.composer.text.is_empty());
         app.select_bot("assistant");
         assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn a_refused_agent_action_says_so_and_reads_the_thread_again() {
+        let mut s = AppState::demo();
+        s.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        let claim = format!("agent_claim:{}", s.conversation.subscription);
+        for (id, error, shown, reads) in [
+            (
+                "agent_configure:model",
+                Some("Model unavailable"),
+                "Model unavailable",
+                true,
+            ),
+            (
+                "agent_queue:message",
+                None,
+                "Could not change the queued message",
+                true,
+            ),
+            ("agent_task_stop:task", None, "Could not stop the task", true),
+            ("agent_goal:set", None, "Could not change the goal", true),
+            ("agent_interrupt", None, "Could not stop the agent", true),
+            (claim.as_str(), None, "Could not take control", false),
+            ("term_paste:pty", None, "Could not paste into the terminal", false),
+        ] {
+            s.shell.feedback = None;
+            s.conversation.reading = false;
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: id.into(),
+                    ok: false,
+                    result: None,
+                    error: error.map(str::to_owned),
+                },
+                &mut rune::Tx::default(),
+            );
+            assert_eq!(
+                s.shell.feedback,
+                Some((shell::Feedback::ActionFailed(shown.into()), None)),
+                "{id}"
+            );
+            assert_eq!(s.conversation.reading, reads, "{id}");
+        }
     }
 
     #[test]
