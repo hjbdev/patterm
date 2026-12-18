@@ -781,17 +781,30 @@ impl Relay<'_> {
         let (_, raw_id) = process_id.split_once(':').ok_or("process_id is required")?;
         let gate = terminals::subscription_gate(self.peers, self.host_id, raw_id);
         let _turn = gate.lock().await;
-        let generation = self
-            .peers
-            .generation(self.host_id)
-            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
         let added = sockets
-            .subscribe_remote(caller.client, &process_id, || self.current(generation))
+            .subscribe_remote(caller.client, &process_id, || {
+                super::name_of(self.peers, self.host_id).is_none_or(|name| name == self.name)
+            })
             .map_err(|error| error.to_string())?;
+        // While the link is down, the subscription waits for
+        // `terminals::reconnected` to take it up.
+        let waiting =
+            json!({ "ok": true, "process_id": process_id, "controlling": false, "resized": false });
+        let Some(generation) = self.peers.generation(self.host_id).filter(|generation| {
+            terminals::watch(
+                self.peers,
+                self.host_id,
+                *generation,
+                self.name,
+                &process_id,
+            )
+        }) else {
+            return Ok(waiting);
+        };
         // The other host sizes the terminal as it subscribes, as a local
         // subscribe does, only for the browser that will control it.
         let wants_control = !sockets.controlled(&process_id);
-        let mut subscribe = json!({ "process_id": process_id, "subscribed": true });
+        let mut subscribe = json!({ "process_id": raw_id, "subscribed": true });
         if wants_control {
             for key in ["cols", "rows", "cell_width", "cell_height", "resize_seq"] {
                 if !args[key].is_null() {
@@ -799,15 +812,19 @@ impl Relay<'_> {
                 }
             }
         }
-        if !terminals::watch(self.peers, self.host_id, generation, self.name, &process_id) {
-            if added {
-                sockets.unsubscribe(caller.client, &process_id);
-            }
-            return Err(PeerError::Closed.message(self.name));
-        }
-        let subscribed = self.send_on("patterm:terminal:subscribe", subscribe).await;
-        let (reply, generation) = match subscribed {
+        let subscribed = self
+            .peers
+            .request_via(
+                self.host_id,
+                generation,
+                "client.socket",
+                Some(json!({ "op": "patterm:terminal:subscribe", "args": subscribe })),
+                RELAY_TIMEOUT,
+            )
+            .await;
+        let reply = match subscribed {
             Ok(reply) => reply,
+            Err(PeerError::NotConnected | PeerError::Closed) => return Ok(waiting),
             Err(error) => {
                 if added {
                     sockets.unsubscribe(caller.client, &process_id);
@@ -815,7 +832,7 @@ impl Relay<'_> {
                         terminals::released(self.peers, vec![process_id]);
                     }
                 }
-                return Err(error);
+                return Err(socket_message(error, self.name));
             }
         };
         // A reply from a link that has since closed grants nothing; the
