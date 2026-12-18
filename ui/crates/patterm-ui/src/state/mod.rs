@@ -3730,19 +3730,26 @@ mod tests {
             reminder: Some("Look again".into()),
         });
         s.conversation_status = "working".into();
+        s.demo_failed_send();
+        s.select_bot("assistant");
+        s.ask_close_session(&session);
         let todo = s.context.todos[0].id.clone();
         let shown = |s: &AppState| {
             format!(
-                "{:?} {:?} {} {:?} {:?}",
+                "{:?} {:?} {} {:?} {:?} {:?} {} {} {}",
                 s.sessions[index],
                 s.conversation.snapshot,
                 s.conversation_status,
                 s.context.todos,
-                s.bots.focus
+                s.bots.focus,
+                s.bots.messages(),
+                s.messages.len(),
+                s.conversation.send_failure("m_demo_failed").is_some(),
+                s.shell.confirm.is_some()
             )
         };
         let before = shown(&s);
-        let actions: [(&str, &dyn Fn(&mut AppState)); 11] = [
+        let actions: [(&str, &dyn Fn(&mut AppState)); 17] = [
             ("wake", &|s| s.wake_agent()),
             ("dismiss", &|s| s.dismiss_snooze_reminder()),
             ("restart", &|s| s.restart_agent()),
@@ -3758,6 +3765,14 @@ mod tests {
             ("bot message", &|s| s.send_bot_message()),
             ("bot stop", &|s| s.interrupt_bot()),
             ("project", &|s| s.wake_project("proj_patterm")),
+            ("message", &|s| s.send_chat_message()),
+            ("retry", &|s| s.retry_send("m_demo_failed")),
+            ("send again", &|s| s.send_uncertain_again()),
+            ("bot retry", &|s| s.retry_bot_message("demo-failed-1")),
+            ("close", &|s| s.accept_confirm()),
+            ("close request", &|s| {
+                s.answer_close_request(patterm_protocol::notifications::CloseRequestDecision::Close)
+            }),
         ];
         for (name, action) in actions {
             s.shell.feedback = None;

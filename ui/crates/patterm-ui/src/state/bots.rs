@@ -2036,7 +2036,7 @@ impl AppState {
 
     /// Retry a failed send under the same client ID, so the server stores it once.
     pub fn retry_bot_message(&mut self, client_id: &str) {
-        if self.bot_observing() {
+        if !self.can_change() || self.bot_observing() {
             return;
         }
         let Some((bot_id, text)) = self
@@ -2459,7 +2459,7 @@ impl AppState {
             self.bots.control.controlling = true;
             return;
         }
-        if self.conn != ConnState::Live {
+        if !self.can_change() {
             return;
         }
         let (Some(net), Some(process_id)) =
@@ -2536,7 +2536,7 @@ impl AppState {
 
     /// Send one answer for the request `key`. Only the controller answers, once at a time.
     fn send_bot_interaction(&mut self, key: &str, tool: &str, mut arguments: Value) -> bool {
-        if !self.bot_controlling() || self.bots.control.is_responding(key) {
+        if !self.can_change() || !self.bot_controlling() || self.bots.control.is_responding(key) {
             return false;
         }
         if self.conn == ConnState::Demo {

@@ -3124,6 +3124,9 @@ impl AppState {
     }
 
     fn palette_send_run_input(&mut self, id: &str, input: Map<String, Value>) {
+        if !self.can_change() {
+            return;
+        }
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
             return;
         };
@@ -3210,6 +3213,9 @@ impl AppState {
         if !message.is_empty() {
             body["label"] = Value::String(message.to_owned());
             body["body"] = Value::String(message.to_owned());
+        }
+        if !self.can_change() {
+            return;
         }
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
             return;

@@ -3011,6 +3011,9 @@ impl AppState {
     }
 
     pub fn accept_confirm(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         let Some(dialog) = self.shell.confirm.take() else {
             return;
         };

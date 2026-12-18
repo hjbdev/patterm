@@ -1649,7 +1649,7 @@ impl AppState {
     }
 
     pub fn send_chat_message(&mut self) {
-        if !self.prompt_target_ready() {
+        if !self.can_change() || !self.prompt_target_ready() {
             return;
         }
         if self.goal_mode() {
@@ -1728,7 +1728,9 @@ impl AppState {
     /// Resend a prompt whose send failed, reusing its message id: the host answers a repeated
     /// id instead of delivering the prompt twice.
     pub fn retry_send(&mut self, message_id: &str) {
-        if !self.conversation_controlling() || self.conversation.send_failure(message_id).is_none()
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.send_failure(message_id).is_none()
         {
             return;
         }
@@ -1874,7 +1876,10 @@ impl AppState {
     }
 
     fn send_interaction(&mut self, key: &str, tool: &str, args: Value) -> bool {
-        if !self.conversation_controlling() || self.conversation.is_responding(key) {
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.is_responding(key)
+        {
             return false;
         }
         if self.conn == ConnState::Demo {
@@ -2107,6 +2112,9 @@ impl AppState {
 
     /// Take control of the agent from another client.
     pub fn take_control(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if self.conn == ConnState::Demo {
             self.conversation.observing = false;
         } else if self.conn == ConnState::Live
@@ -2397,7 +2405,7 @@ impl AppState {
 
     /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
     pub fn send_uncertain_again(&mut self) {
-        if !self.conversation_controlling() {
+        if !self.can_change() || !self.conversation_controlling() {
             return;
         }
         let Some(uncertain) = self.conversation.uncertain.take() else {
@@ -4266,7 +4274,7 @@ impl AppState {
             || !self.conversation.restart_needs_server
             || !self.can_restart_agent()
             || !self.agent_is_local()
-            || self.conn != ConnState::Live
+            || !self.can_change()
         {
             return;
         }
