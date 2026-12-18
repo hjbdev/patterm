@@ -299,9 +299,6 @@ pub(super) struct PendingClose {
     pub(super) process_id: String,
     /// The close HTTP reply reported success; keep hiding until workbench catches up.
     pub(super) acked: bool,
-    /// Hide the row optimistically. An unknown outcome clears this while the attempt
-    /// remains as a duplicate-dispatch guard until the workbench confirms it left.
-    pub(super) hiding: bool,
     restore_selection: Option<CloseSelection>,
 }
 
@@ -3043,8 +3040,7 @@ impl AppState {
                 if !valid {
                     return;
                 }
-                // One dispatch per close: a target already closing or awaiting
-                // reconciliation after an unknown delivery is not sent again.
+                // A target already closing is not sent again.
                 if self
                     .shell
                     .pending_closes
@@ -3105,7 +3101,6 @@ impl AppState {
                         session_id,
                         process_id,
                         acked: false,
-                        hiding: true,
                         restore_selection: None,
                     });
                     let index = self.shell.pending_closes.len() - 1;
@@ -3138,7 +3133,7 @@ impl AppState {
             return HashSet::new();
         }
         let mut hidden = HashSet::new();
-        for pending in self.shell.pending_closes.iter().filter(|p| p.hiding) {
+        for pending in &self.shell.pending_closes {
             for s in &self.sessions {
                 if s.id == pending.session_id
                     && (pending.process_id.is_empty() || s.process_id == pending.process_id)
@@ -3209,11 +3204,17 @@ impl AppState {
     }
 
     /// A success reply keeps the optimistic row hidden until the workbench lists its
-    /// removal (the patch may arrive before or after the HTTP reply). A refusal puts
-    /// the row, and the selection only if no newer one exists, back cleanly. An
-    /// unknown outcome clears the guesses and asks for the authoritative read rather
-    /// than retrying the write.
+    /// removal (the patch may arrive before or after the HTTP reply). Every failure is
+    /// shown. A refusal puts the row, and the selection only if no newer one exists,
+    /// back cleanly. An unknown outcome puts the row back and asks for the authoritative
+    /// read. The write is never retried here, but the user can close it again.
     pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        if !ok {
+            self.action_failed(error, "Could not close it");
+        }
+        // Closing a terminal hides nothing, so it has no entry here.
         let Some(index) = self.shell.pending_closes.iter().position(|p| p.token == token) else {
             return;
         };
@@ -3230,20 +3231,12 @@ impl AppState {
             }
             return;
         }
-        let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let removed = self.shell.pending_closes.remove(index);
         if unknown {
-            // Clear only this attempt's optimistic hide, keep unrelated closes, and keep
-            // this target guarded against duplicate dispatch until reconciliation.
-            let pending = &mut self.shell.pending_closes[index];
-            pending.hiding = false;
-            pending.acked = false;
-            pending.restore_selection = None;
             if self.conn == ConnState::Live {
                 self.request_workbench_sync(false);
             }
         } else {
-            let removed = self.shell.pending_closes.remove(index);
             self.restore_close_selection(removed.restore_selection);
         }
     }
@@ -6219,7 +6212,7 @@ mod close_tests {
     }
 
     #[test]
-    fn unknown_delivery_clears_only_its_hide_keeps_other_closes_and_blocks_duplicate_dispatch() {
+    fn a_close_with_no_answer_says_so_and_can_be_tried_again() {
         let live_demo = || {
             let mut state = AppState::demo();
             state.attach_net(crate::net::NetClient::connect(
@@ -6244,23 +6237,15 @@ mod close_tests {
             ["sess_tokens"]
         );
         state.workbench_fetch_in_flight = false;
-        state.apply_shell_rpc(
-            &a,
-            false,
-            None,
-            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
-        );
+        let lost = "Connection lost. workstation dropped before it answered.";
+        state.apply_shell_rpc(&a, false, None, Some(lost.into()));
         assert!(
             state.workbench_fetch_in_flight,
             "unknown outcome reconciles via a read"
         );
-        assert_eq!(
-            state.shell.pending_closes.len(),
-            2,
-            "unrelated close is still tracked"
+        assert!(
+            matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
         );
-        assert!(!state.shell.pending_closes[0].hiding);
-        assert!(state.shell.pending_closes[1].hiding);
         let hidden = state.closing_sessions();
         assert!(!hidden.contains("sess_rune_spike") && hidden.contains("sess_protocol"));
         assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
@@ -6268,28 +6253,12 @@ mod close_tests {
         let token = state.shell.next_close_token;
         state.ask_close_session("sess_rune_spike");
         state.accept_confirm();
-        assert_eq!(
-            state.shell.next_close_token, token,
-            "unknown target cannot dispatch a duplicate"
-        );
-        assert_eq!(state.shell.pending_closes.len(), 2);
+        assert_eq!(state.shell.next_close_token, token + 1, "sent again");
+        assert!(state.closing_sessions().contains("sess_rune_spike"));
 
         state.apply_shell_rpc(&b, false, None, Some("refused".into()));
-        assert_eq!(state.shell.pending_closes.len(), 1);
-        assert!(!state.shell.pending_closes[0].hiding);
-        assert_eq!(
-            state.sidebar_scope().len(),
-            5,
-            "refused b and unknown a are both visible"
-        );
-        state
-            .sessions
-            .retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
-        state.reconcile_pending_closes();
-        assert!(
-            state.shell.pending_closes.is_empty(),
-            "authoritative removal clears the guard"
-        );
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_rune_spike") && !hidden.contains("sess_protocol"));
     }
 
     #[test]
