@@ -345,6 +345,9 @@ pub struct ConversationUiState {
     pub(crate) reading: bool,
     epoch: Option<String>,
     restart_wake: RestartWake,
+    /// Failed reads of this thread in a row, and when to try again.
+    pub(crate) read_failures: u8,
+    read_retry_at: Option<f64>,
     buffered: Vec<ConversationEvents>,
     refresh_again: bool,
     /// Chosen labels per `request:question` key (radio choice or checked boxes).
@@ -1883,6 +1886,9 @@ impl AppState {
     }
 
     pub(super) fn interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        if !ok {
+            self.action_failed(error, "Could not send reply");
+        }
         let Some(key) = self.conversation.pending_interactions.remove(token) else {
             for draft in self.drafts.values_mut() {
                 if draft.ui.pending_interactions.remove(token).is_some() {
@@ -1892,7 +1898,6 @@ impl AppState {
             return;
         };
         if !ok {
-            self.conversation_error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
             self.refresh_conversation();
             return;
         }
@@ -2281,6 +2286,52 @@ impl AppState {
         }
     }
 
+    /// Reading a thread again is harmless, so a failed read is retried and only shown once
+    /// three have failed. Waking a sleeping agent starts its CLI, so that waits for the user.
+    pub(super) fn conversation_read_failed(&mut self, error: String) {
+        let ui = &mut self.conversation;
+        if ui.restart_wake == RestartWake::Requested {
+            ui.read_failures = 0;
+        } else {
+            ui.read_failures = ui.read_failures.saturating_add(1);
+            if ui.read_failures < 3 {
+                return;
+            }
+        }
+        self.conversation_loading = false;
+        self.conversation_error = Some(error);
+    }
+
+    pub(super) fn conversation_read_poll(&mut self, now: f64, tx: &mut Tx) {
+        let ui = &mut self.conversation;
+        if ui.read_failures == 0
+            || ui.reading
+            || ui.missing_peer.is_some()
+            || self.conn != ConnState::Live
+            || self.tab != super::Tab::Conversation
+            || self.workbench_retrying()
+            || self.passive_library()
+        {
+            return;
+        }
+        let ui = &mut self.conversation;
+        let delay = f64::from(1_u32 << (ui.read_failures - 1).min(5));
+        let at = *ui.read_retry_at.get_or_insert(now + delay);
+        if now < at {
+            tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            return;
+        }
+        ui.read_retry_at = None;
+        let Some(process) = self.active_agent_process_id().map(str::to_owned) else {
+            return;
+        };
+        if self.subscribed_agent_process.as_ref() == Some(&process) {
+            self.refresh_conversation();
+        } else if let Some(net) = self.net.clone() {
+            self.fetch_and_subscribe_agent(net, &process);
+        }
+    }
+
     /// Check the delivery record as well as the transcript.
     pub fn reconcile_delivery(&mut self) {
         if let Some(proc_id) = self.active_agent_process_id() {
@@ -2503,7 +2554,9 @@ impl AppState {
         // Keep the existing subscription, control and buffered events during a wake.
         // A fresh serial fences off late replies from the passive read.
         self.conversation_loading = true;
-        self.conversation_error = None;
+        if self.conversation.read_failures == 0 {
+            self.conversation_error = None;
+        }
         let sync = self.wire.token(proc_id);
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
@@ -2604,6 +2657,8 @@ impl AppState {
         self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;
         self.conversation_error = None;
+        self.conversation.read_failures = 0;
+        self.conversation.read_retry_at = None;
         self.conversation.responding.clear();
         self.conversation.restarting = false;
         self.conversation_status = status_key(conv.snapshot.status);

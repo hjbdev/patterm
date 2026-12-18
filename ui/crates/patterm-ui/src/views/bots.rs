@@ -953,8 +953,8 @@ fn stopped_bar(s: &AppState, bot: &BotItem) -> El {
         .child(button)
 }
 
-/// A bot with no session yet: its 72px avatar, `Starting {name}…`, and `Start again` once a
-/// start has failed.
+/// A bot with no session and no chat: its 72px avatar and a Start button, or `Starting {name}…`
+/// while it starts. Nothing here says whether it ever ran, so it never starts by itself.
 fn start_state(s: &AppState, bot: &BotItem) -> El {
     let c = ds::c();
     let busy = s.bots.busy;
@@ -968,20 +968,20 @@ fn start_state(s: &AppState, bot: &BotItem) -> El {
         .center()
         .child(bot_avatar(s, bot, EMPTY_AVATAR, false))
         .child(
-            text(if busy || s.bots.error.is_none() {
+            text(if busy {
                 format!("Starting {}…", bot.name)
             } else {
-                format!("{} has stopped.", bot.name)
+                format!("{} isn’t running.", bot.name)
             })
             .font(ty::ui_row())
             .color(c.text_muted)
             .wrap(),
         )
-        .children((s.bots.error.is_some() && !busy).then(|| {
+        .children((!busy).then(|| {
             row()
                 .key("bot-start-button")
                 .role("button")
-                .label("Start again")
+                .label("Start")
                 .focusable(true)
                 .h(sz::BTN_SM)
                 .px(12.0)
@@ -994,7 +994,7 @@ fn start_state(s: &AppState, bot: &BotItem) -> El {
                     tx.instant();
                     st.restart_bot(false);
                 })
-                .child(text("Start again").font(ty::compact()).color(c.primary_fg).single_line())
+                .child(text("Start").font(ty::compact()).color(c.primary_fg).single_line())
         }))
 }
 
@@ -2673,6 +2673,25 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn a_bot_that_is_not_running_offers_start_until_it_is_starting() {
+        let mut rt = bots_rt();
+        rt.update(|s, _| {
+            let bot = s.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
+            bot.process_id = None;
+            bot.session_id = None;
+            s.bots.conversations.clear();
+            s.conn = ConnState::Live;
+        });
+        settle(&mut rt);
+        assert!(live_key(&rt, "bot-start-button"));
+
+        rt.update(|s, _| s.bots.busy = true);
+        settle(&mut rt);
+        assert!(live_key(&rt, "bot-start-state"));
+        assert!(!live_key(&rt, "bot-start-button"));
     }
 
     #[test]

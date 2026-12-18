@@ -128,20 +128,15 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     };
 
     // `ConversationTranscript.vue` shows no placeholder while loading or empty, only a failed
-    // read.
-    let error_notice =
-        s.messages
-            .is_empty()
-            .then_some(())
-            .and(s.conversation_error.as_ref())
-            .map(|err| {
-                col()
-                    .key("conv-error")
-                    .w_full()
-                    .py(36.0)
-                    .center()
-                    .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
-            });
+    // read. In a thread with messages it follows the last one, where the reader is.
+    let error_notice = s.conversation_error.as_ref().map(|err| {
+        col()
+            .key("conv-error")
+            .w_full()
+            .py(if s.messages.is_empty() { 36.0 } else { 12.0 })
+            .center()
+            .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
+    });
 
     // Inside a breakout column, everything but wide tables and media keeps to the reading
     // column.
@@ -192,22 +187,25 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                     prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
                 }))
                 .children(
-                    (s.reconnecting()
+                    ((s.reconnecting() || s.conversation.read_failures > 0)
                         && !preview
                         && s.messages.is_empty()
                         && s.conversation_error.is_none()
                         && s.active_session().is_some())
                     .then(|| {
                         prose(
-                            text("This conversation will load when you reconnect.")
-                                .key("conv-offline-empty")
-                                .font(ty::body())
-                                .color(c.text_muted)
-                                .wrap(),
+                            text(if s.reconnecting() {
+                                "This conversation will load when you reconnect."
+                            } else {
+                                "Still loading this conversation…"
+                            })
+                            .key("conv-offline-empty")
+                            .font(ty::body())
+                            .color(c.text_muted)
+                            .wrap(),
                         )
                     }),
                 )
-                .children(error_notice.map(prose))
                 .children(
                     s.conversation
                         .older
@@ -248,7 +246,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 } else {
                     grouped_rows
                 })
-                .children(figure_notice(s).map(prose)),
+                .children(figure_notice(s).map(prose))
+                .children(error_notice.map(prose)),
         );
     let reading = col()
         .key(format!(

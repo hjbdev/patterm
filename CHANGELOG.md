@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
+- Rune says when an action fails: stopping an agent or task, taking control, answering a request, changing the model, goal or queue, pasting into a terminal or running a palette command. It then shows the agent’s real state again.
+- Rune keeps trying to load a conversation after a failed read, so a thread opened while its host was restarting fills in by itself. It shows the error, under the last message, only after three tries.
 - A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
 - Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
 - Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
@@ -49,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
 - Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.
 - Giving a finished one-off automation a new time in Rune schedules it again.
+- A bot that has never run, such as the assistant on a new installation, has a Start button in Rune. Its page used to say it was starting and never did.
+- Creating a worktree in Rune uses the path you enter.
+- Rune’s diff header names the branch the changes are compared with, instead of always saying “since main”.
 - A prompt sent to Claude Code in Rune no longer appears twice while the harness confirms it.
 - Losing a local harness connection no longer restarts Patterm or disconnects paired hosts. The server refreshes the affected conversations without resending commands.
 - A large conversation snapshot can arrive alongside status updates without disconnecting the harness.
