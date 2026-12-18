@@ -187,6 +187,7 @@ async fn create_command(app: &App, input: CreateProcess) -> AppResult<CreatedPro
         .filter(|cwd| !cwd.trim().is_empty())
         .or_else(|| worktree.map(|worktree| worktree.worktree_path))
         .unwrap_or(project_path);
+    let _starting = app.terminals.starting.read().await;
     let pty = spawn(&app.terminals, &name, &argv, Some(&cwd)).await?;
     let now = now_iso();
     let inserted: AppResult<String> = async {
@@ -285,6 +286,7 @@ async fn update_command(
     } else {
         None
     };
+    let mut _starting = None;
     if restart {
         if let Some(old) = &row.pty_process_id {
             app.terminals
@@ -292,6 +294,7 @@ async fn update_command(
                 .await
                 .map_err(HostError::into_http)?;
         }
+        _starting = Some(app.terminals.starting.read().await);
         pty = Some(spawn(&app.terminals, name, &argv, cwd.as_deref()).await?);
     }
     let updated: AppResult<()> = async {
@@ -393,6 +396,7 @@ async fn relaunch(app: &App, row: Row, while_running: bool) -> AppResult<Created
         ));
     }
     let _entry = enter(app, &row.project_id)?;
+    let _starting = app.terminals.starting.read().await;
     let pty = spawn(&app.terminals, &row.name, &argv, row.cwd.as_deref()).await?;
     let updated: AppResult<()> = async {
         let mut tx = app.db.begin().await?;
@@ -836,6 +840,7 @@ pub struct ExitHandler {
 
 impl ExitHandler {
     pub async fn exited(&self, app: &App, pty: &str, code: Option<i64>) -> AppResult<()> {
+        drop(app.terminals.starting.write().await);
         let row = sqlx::query_as::<_, Row>(select_rows!(
             "where pty_process_id = ? and kind != 'agent' and status = 'running'"
         ))
@@ -877,20 +882,24 @@ impl ExitHandler {
                 tx.commit().await?;
             }
         }
-        lock(&self.relaunches).remove(&row.id);
         let now = now_iso();
-        sqlx::query(
+        let ended = sqlx::query(
             "update processes set status = ?, activity = 'idle', exited_at = ?, exit_code = ?,
-               updated_at = ? where id = ? and status = 'running'",
+               updated_at = ? where id = ? and status = 'running' and pty_process_id = ?",
         )
         .bind(exit_status(code).as_str())
         .bind(&now)
         .bind(code)
         .bind(&now)
         .bind(&row.id)
+        .bind(pty)
         .execute(app.db.write())
-        .await?;
-        events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+        .await?
+        .rows_affected();
+        if ended > 0 {
+            lock(&self.relaunches).remove(&row.id);
+            events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+        }
         Ok(())
     }
 
