@@ -844,6 +844,16 @@ impl AppState {
         matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.workbench_missing()
     }
 
+    /// Whether a change asked for now can be sent. If not, says so: nothing is queued to send
+    /// later, and the screen must not show a change that didn't happen.
+    pub(super) fn can_change(&mut self) -> bool {
+        let ready = self.can_mutate();
+        if !ready {
+            self.action_failed(None, "Not connected. Try again once Patterm reconnects.");
+        }
+        ready
+    }
+
     pub fn reconnecting(&self) -> bool {
         self.conn == ConnState::Disconnected
             || (self.net.is_some() && self.conn == ConnState::Connecting)
@@ -1978,6 +1988,8 @@ impl AppState {
                         Some("agent_interrupt") => Some("Could not stop the agent"),
                         Some("agent_queue") => Some("Could not change the queued message"),
                         Some("agent_task_stop") => Some("Could not stop the task"),
+                        Some("agent_unsnooze") => Some("Could not wake the agent"),
+                        Some("agent_dismiss_reminder") => Some("Could not dismiss the reminder"),
                         Some("agent_configure") => Some("Could not change the setting"),
                         Some("agent_goal") => Some("Could not change the goal"),
                         Some("term_paste") => Some("Could not paste into the terminal"),
@@ -3681,6 +3693,8 @@ mod tests {
             ("agent_task_stop:task", None, "Could not stop the task", true),
             ("agent_goal:set", None, "Could not change the goal", true),
             ("agent_interrupt", None, "Could not stop the agent", true),
+            ("agent_unsnooze", None, "Could not wake the agent", true),
+            ("agent_dismiss_reminder", None, "Could not dismiss the reminder", true),
             (claim.as_str(), None, "Could not take control", false),
             ("term_paste:pty", None, "Could not paste into the terminal", false),
         ] {
@@ -3701,6 +3715,74 @@ mod tests {
                 "{id}"
             );
             assert_eq!(s.conversation.reading, reads, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_action_taken_offline_says_so_and_changes_nothing() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Disconnected;
+        let session = s.selected_session_id.clone().unwrap();
+        let index = s.sessions.iter().position(|row| row.id == session).unwrap();
+        s.sessions[index].status = "exited".into();
+        s.sessions[index].snooze = Some(patterm_protocol::snooze::AgentSnooze {
+            snoozed_at: Some("2026-12-14T09:00:00Z".into()),
+            reminder: Some("Look again".into()),
+        });
+        s.conversation_status = "working".into();
+        s.demo_failed_send();
+        s.select_bot("assistant");
+        s.ask_close_session(&session);
+        let todo = s.context.todos[0].id.clone();
+        let shown = |s: &AppState| {
+            format!(
+                "{:?} {:?} {} {:?} {:?} {:?} {} {} {}",
+                s.sessions[index],
+                s.conversation.snapshot,
+                s.conversation_status,
+                s.context.todos,
+                s.bots.focus,
+                s.bots.messages(),
+                s.messages.len(),
+                s.conversation.send_failure("m_demo_failed").is_some(),
+                s.shell.confirm.is_some()
+            )
+        };
+        let before = shown(&s);
+        let actions: [(&str, &dyn Fn(&mut AppState)); 17] = [
+            ("wake", &|s| s.wake_agent()),
+            ("dismiss", &|s| s.dismiss_snooze_reminder()),
+            ("restart", &|s| s.restart_agent()),
+            ("stop", &|s| s.interrupt_agent()),
+            ("queue", &|s| {
+                s.update_queue("queued_demo_1", patterm_protocol::agents::QueueAction::Cancel)
+            }),
+            ("task", &|s| s.stop_task("task_demo_1")),
+            ("goal", &|s| s.goal_action("clear")),
+            ("todo", &|s| {
+                s.set_todo_status(&todo, patterm_protocol::context::TodoStatus::Completed)
+            }),
+            ("bot message", &|s| s.send_bot_message()),
+            ("bot stop", &|s| s.interrupt_bot()),
+            ("project", &|s| s.wake_project("proj_patterm")),
+            ("message", &|s| s.send_chat_message()),
+            ("retry", &|s| s.retry_send("m_demo_failed")),
+            ("send again", &|s| s.send_uncertain_again()),
+            ("bot retry", &|s| s.retry_bot_message("demo-failed-1")),
+            ("close", &|s| s.accept_confirm()),
+            ("close request", &|s| {
+                s.answer_close_request(patterm_protocol::notifications::CloseRequestDecision::Close)
+            }),
+        ];
+        for (name, action) in actions {
+            s.shell.feedback = None;
+            action(&mut s);
+            assert!(
+                matches!(&s.shell.feedback, Some((shell::Feedback::ActionFailed(text), None))
+                    if text == "Not connected. Try again once Patterm reconnects."),
+                "{name}"
+            );
+            assert_eq!(shown(&s), before, "{name}");
         }
     }
 

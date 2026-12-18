@@ -1525,7 +1525,7 @@ impl AppState {
             return;
         };
         let (allowed, enabled) = self.bots.focus.get(&bot_id).copied().unwrap_or_default();
-        if !allowed {
+        if !allowed || !self.can_change() {
             return;
         }
         self.bots.focus.insert(bot_id.clone(), (allowed, !enabled));
@@ -1546,7 +1546,7 @@ impl AppState {
         let Some(bot) = self.bots.selected().cloned() else {
             return;
         };
-        if !self.bot_controlling() {
+        if !self.can_change() || !self.bot_controlling() {
             return;
         }
         if self.conn == ConnState::Live {
@@ -1999,7 +1999,7 @@ impl AppState {
     /// Send the composer to the selected bot, optimistically: the bubble shows and the
     /// composer clears at once, and the stored copy replaces the bubble when it arrives.
     pub fn send_bot_message(&mut self) {
-        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+        if !self.can_change() {
             return;
         }
         let raw = self.bots.composer.text.clone();
@@ -2036,7 +2036,7 @@ impl AppState {
 
     /// Retry a failed send under the same client ID, so the server stores it once.
     pub fn retry_bot_message(&mut self, client_id: &str) {
-        if self.bot_observing() {
+        if !self.can_change() || self.bot_observing() {
             return;
         }
         let Some((bot_id, text)) = self
@@ -2307,8 +2307,12 @@ impl AppState {
             if !ok && self.bots.control.holds(process_id) {
                 self.bots.error = Some(error.unwrap_or_else(|| "Could not take control".into()));
             }
+            return;
         }
-        // bot_unsub / bot_interrupt replies need no work.
+        if id.starts_with("bot_interrupt:") && !ok {
+            self.bots.error = Some(error.unwrap_or_else(|| "Could not stop the bot".into()));
+        }
+        // bot_unsub replies need no work.
     }
 
     /// Apply a pushed `assistant-event` (`BotEvent`). Returns true when it was one.
@@ -2455,7 +2459,7 @@ impl AppState {
             self.bots.control.controlling = true;
             return;
         }
-        if self.conn != ConnState::Live {
+        if !self.can_change() {
             return;
         }
         let (Some(net), Some(process_id)) =
@@ -2532,7 +2536,7 @@ impl AppState {
 
     /// Send one answer for the request `key`. Only the controller answers, once at a time.
     fn send_bot_interaction(&mut self, key: &str, tool: &str, mut arguments: Value) -> bool {
-        if !self.bot_controlling() || self.bots.control.is_responding(key) {
+        if !self.can_change() || !self.bot_controlling() || self.bots.control.is_responding(key) {
             return false;
         }
         if self.conn == ConnState::Demo {

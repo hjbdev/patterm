@@ -1649,7 +1649,7 @@ impl AppState {
     }
 
     pub fn send_chat_message(&mut self) {
-        if !self.prompt_target_ready() {
+        if !self.can_change() || !self.prompt_target_ready() {
             return;
         }
         if self.goal_mode() {
@@ -1728,7 +1728,9 @@ impl AppState {
     /// Resend a prompt whose send failed, reusing its message id: the host answers a repeated
     /// id instead of delivering the prompt twice.
     pub fn retry_send(&mut self, message_id: &str) {
-        if !self.conversation_controlling() || self.conversation.send_failure(message_id).is_none()
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.send_failure(message_id).is_none()
         {
             return;
         }
@@ -1858,6 +1860,9 @@ impl AppState {
 
     /// Stop the running turn.
     pub fn interrupt_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if !self.agent_rpc(
             "agent_interrupt".into(),
             "patterm:agent:interrupt",
@@ -1871,7 +1876,10 @@ impl AppState {
     }
 
     fn send_interaction(&mut self, key: &str, tool: &str, args: Value) -> bool {
-        if !self.conversation_controlling() || self.conversation.is_responding(key) {
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.is_responding(key)
+        {
             return false;
         }
         if self.conn == ConnState::Demo {
@@ -2060,6 +2068,9 @@ impl AppState {
 
     /// Wake a snoozed agent (`useSnooze.unsnooze`: `DELETE /api/processes/{id}/snooze`).
     pub fn wake_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_unsnooze".into(), "/snooze");
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -2071,6 +2082,9 @@ impl AppState {
     /// Dismiss the reminder a woken agent came back with (`useSnooze.dismissReminder`:
     /// `DELETE /api/processes/{id}/snooze/reminder`). The agent stays awake.
     pub fn dismiss_snooze_reminder(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -2098,6 +2112,9 @@ impl AppState {
 
     /// Take control of the agent from another client.
     pub fn take_control(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if self.conn == ConnState::Demo {
             self.conversation.observing = false;
         } else if self.conn == ConnState::Live
@@ -2113,7 +2130,7 @@ impl AppState {
 
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
     pub fn restart_agent(&mut self) {
-        if self.conversation.restarting {
+        if self.conversation.restarting || !self.can_change() {
             return;
         }
         self.conversation.recovery_error = None;
@@ -2127,7 +2144,7 @@ impl AppState {
         if sent {
             self.conversation.restarting = true;
         } else if let Some(session_id) = self.selected_session_id.clone() {
-            // Offline: there is no host to restart, so the agent comes back locally.
+            // Demo: there is no host to restart, so the agent comes back locally.
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.status = "running".into();
             }
@@ -2232,6 +2249,9 @@ impl AppState {
 
     /// Pause, resume or clear the agent's goal (`IntegratedGoalChip` actions).
     pub fn goal_action(&mut self, action: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.conversation.goal_open = false;
         self.agent_rpc(
             "agent_goal".into(),
@@ -2385,7 +2405,7 @@ impl AppState {
 
     /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
     pub fn send_uncertain_again(&mut self) {
-        if !self.conversation_controlling() {
+        if !self.can_change() || !self.conversation_controlling() {
             return;
         }
         let Some(uncertain) = self.conversation.uncertain.take() else {
@@ -2446,6 +2466,9 @@ impl AppState {
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_queue:{message_id}"),
             "patterm:agent:queue",
@@ -2464,6 +2487,9 @@ impl AppState {
     }
 
     pub fn stop_task(&mut self, task_id: &str) {
+        if !self.can_change() {
+            return;
+        }
         if self.conversation.native_agent.is_some() {
             self.interrupt_native_agent(task_id);
             return;
@@ -2482,6 +2508,9 @@ impl AppState {
     }
 
     pub fn configure_selector(&mut self, selector: &str, value: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_configure:{selector}"),
             "patterm:agent:configure",
@@ -4245,7 +4274,7 @@ impl AppState {
             || !self.conversation.restart_needs_server
             || !self.can_restart_agent()
             || !self.agent_is_local()
-            || self.conn != ConnState::Live
+            || !self.can_change()
         {
             return;
         }

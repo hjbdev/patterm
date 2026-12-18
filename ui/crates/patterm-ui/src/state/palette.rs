@@ -2954,6 +2954,13 @@ impl AppState {
                 return;
             }
         }
+        // Closing would lose what was typed.
+        if self.nav.palette.page().is_entry()
+            && let Some(message) = self.palette_connection_error()
+        {
+            self.nav.palette.error = Some(message);
+            return;
+        }
         // Renames stay open until the server answers, so a refusal is shown here and can be
         // corrected without losing the page. Demo renames settle locally and close.
         if matches!(row.action, PaletteAction::RenameAgent) {
@@ -3124,6 +3131,9 @@ impl AppState {
     }
 
     fn palette_send_run_input(&mut self, id: &str, input: Map<String, Value>) {
+        if !self.can_change() {
+            return;
+        }
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
             return;
         };
@@ -3211,6 +3221,9 @@ impl AppState {
             body["label"] = Value::String(message.to_owned());
             body["body"] = Value::String(message.to_owned());
         }
+        if !self.can_change() {
+            return;
+        }
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
             return;
         };
@@ -3226,7 +3239,7 @@ impl AppState {
         self.launch_with_prompt(Some(prompt));
     }
 
-    fn rename_connection_error(&self) -> Option<String> {
+    fn palette_connection_error(&self) -> Option<String> {
         match self.conn {
             ConnState::Demo => None,
             ConnState::Live if self.workbench_missing() => {
@@ -3401,10 +3414,6 @@ impl AppState {
     /// Rename the pinned agent target through the same allowlisted route Vue uses, keeping
     /// its title until a snapshot confirms or a refusal rolls it back.
     fn palette_rename_agent(&mut self, name: &str) {
-        if let Some(message) = self.rename_connection_error() {
-            self.nav.palette.error = Some(message);
-            return;
-        }
         let Some(draft) = self.nav.palette.rename_draft.clone() else {
             self.nav.palette.error = Some("This agent is no longer available.".into());
             return;
@@ -3414,10 +3423,6 @@ impl AppState {
     }
 
     fn palette_rename_process(&mut self, command: &str, name: &str, previous_hint: Option<&str>) {
-        if let Some(message) = self.rename_connection_error() {
-            self.nav.palette.error = Some(message);
-            return;
-        }
         let Some(process_id) = command.strip_prefix("process:rename:").filter(|id| !id.is_empty())
         else {
             self.nav.palette.error = Some("This process is no longer available.".into());
@@ -4009,7 +4014,7 @@ impl AppState {
 
     /// Link a project worktree to the agent (`worktree_attach`).
     pub fn link_session_worktree(&mut self, worktree_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4037,7 +4042,7 @@ impl AppState {
 
     /// `ContextWorktreeRow` Unlink (`worktree_detach`). The agent's own worktree stays.
     pub fn unlink_session_worktree(&mut self, worktree_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4053,7 +4058,7 @@ impl AppState {
 
     /// Assign a project todo to the agent (`todo_assign`).
     pub fn assign_session_todo(&mut self, todo_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4076,7 +4081,7 @@ impl AppState {
 
     /// `ContextTodoRow` Unassign (`todo_unassign`).
     pub fn unassign_session_todo(&mut self, todo_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4095,7 +4100,7 @@ impl AppState {
 
     /// Attach a project scratchpad to the agent (`scratchpad_attach`).
     pub fn attach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4116,7 +4121,7 @@ impl AppState {
 
     /// `ContextScratchpadRow` Detach (`scratchpad_detach`).
     pub fn detach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4549,6 +4554,26 @@ mod sidebar_view_tests {
         app.sync_from_held_workbench();
         assert_eq!(app.sessions[0].title, "Authoritative other");
         assert!(app.nav.palette.pending_renames.is_empty());
+    }
+
+    #[test]
+    fn a_page_submitted_offline_stays_open_with_its_text() {
+        let mut app = AppState::demo();
+        app.open_palette();
+        app.palette_drill(&PaletteAction::OpenEntry(PaletteEntry {
+            command: "timer:set:process_1".into(),
+            title: "Set timer".into(),
+            placeholder: String::new(),
+            kind: PaletteEntryKind::Timer,
+            value: String::new(),
+        }));
+        app.nav.palette.query = TextEdit::new("10m check the build");
+        app.conn = ConnState::Disconnected;
+        app.palette_run_highlighted();
+        let palette = &app.nav.palette;
+        assert!(palette.open && palette.entry().is_some());
+        assert_eq!(palette.query.text, "10m check the build");
+        assert_eq!(palette.error.as_deref(), Some("No connection to the server."));
     }
 
     #[test]
