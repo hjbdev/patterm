@@ -9350,7 +9350,29 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 - llama.cpp and ggml v0.7.0 (prebuilt binary). Compiled into the node-llama-cpp binaries, with nlohmann/json. They run the optional semantic search model on the CPU.
 
-- Shared licence text 27 (MIT License) — see below.
+```text
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ```text
 MIT License
@@ -9375,12 +9397,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## MIT
-
-- llama.cpp and ggml (bundled in llama-cpp-sys-4) 0.12.0 (statically linked). Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search.
-
-- Shared licence text 27 (MIT License) — see below.
 
 ## MIT
 
@@ -10887,7 +10903,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 - rune-theme-opencode 0.0.1 (Rust crate)
 - rune-transfer 0.0.1 (Rust crate)
 
-- Shared licence text 28 (MIT License) — see below.
+- Shared licence text 27 (MIT License) — see below.
 
 ## MIT
 
@@ -12894,7 +12910,7 @@ SOFTWARE.
 
 - rune-highlights 0.0.1 (Rust crate)
 
-- Shared licence text 28 (MIT License) — see below.
+- Shared licence text 27 (MIT License) — see below.
 
 - Shared licence text 8 (Apache License) — see below.
 
@@ -13851,7 +13867,7 @@ THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 29 (Copyright (c) 2014 Alex Crichton) — see below.
+- Shared licence text 28 (Copyright (c) 2014 Alex Crichton) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -15934,7 +15950,7 @@ DEALINGS IN THE SOFTWARE.
 
 - getrandom 0.2.17 (Rust crate)
 
-- Shared licence text 30 (Apache License) — see below.
+- Shared licence text 29 (Apache License) — see below.
 
 ```text
 Copyright (c) 2018-2024 The rust-random Project Developers
@@ -15969,7 +15985,7 @@ DEALINGS IN THE SOFTWARE.
 
 - getrandom 0.3.4 (Rust crate)
 
-- Shared licence text 30 (Apache License) — see below.
+- Shared licence text 29 (Apache License) — see below.
 
 ```text
 Copyright (c) 2018-2025 The rust-random Project Developers
@@ -16005,7 +16021,7 @@ DEALINGS IN THE SOFTWARE.
 - getrandom 0.4.3 (Rust crate)
 - getrandom 0.4.4 (Rust crate)
 
-- Shared licence text 30 (Apache License) — see below.
+- Shared licence text 29 (Apache License) — see below.
 
 ```text
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -17302,41 +17318,6 @@ SOFTWARE.
 
 ```text
 Copyright (c) The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-```
-
-## MIT OR Apache-2.0
-
-- llama-cpp-4 0.12.0 (Rust crate)
-- llama-cpp-sys-4 0.12.0 (Rust crate)
-
-- Shared licence text 3 (Apache License) — see below.
-
-```text
-Copyright (c) Eugene Hauptmann
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -19109,22 +19090,22 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 ```
 
-- Shared licence text 31 (Copyright 2018 Developers of the Rand project) — see below.
+- Shared licence text 30 (Copyright 2018 Developers of the Rand project) — see below.
 
 ## MIT OR Apache-2.0
 
 - rand_core 0.6.4 (Rust crate)
 - rand_core 0.9.5 (Rust crate)
 
-- Shared licence text 32 (Apache License) — see below.
+- Shared licence text 31 (Apache License) — see below.
 
-- Shared licence text 31 (Copyright 2018 Developers of the Rand project) — see below.
+- Shared licence text 30 (Copyright 2018 Developers of the Rand project) — see below.
 
 ## MIT OR Apache-2.0
 
 - rand_core 0.10.1 (Rust crate)
 
-- Shared licence text 32 (Apache License) — see below.
+- Shared licence text 31 (Apache License) — see below.
 
 ```text
 Copyright (c) 2018-2026 The Rand Project Developers
@@ -19158,7 +19139,7 @@ DEALINGS IN THE SOFTWARE.
 
 - rand_pcg 0.10.3 (Rust crate)
 
-- Shared licence text 32 (Apache License) — see below.
+- Shared licence text 31 (Apache License) — see below.
 
 ```text
 Copyright (c) 2014-2017 Melissa O'Neill and PCG Project contributors
@@ -19459,7 +19440,7 @@ DEALINGS IN THE SOFTWARE.
 
 - reqwest 0.12.28 (Rust crate)
 
-- Shared licence text 33 (Apache License) — see below.
+- Shared licence text 32 (Apache License) — see below.
 
 ```text
 Copyright (c) 2016-2025 Sean McArthur
@@ -19487,7 +19468,7 @@ THE SOFTWARE.
 
 - reqwest 0.13.5 (Rust crate)
 
-- Shared licence text 33 (Apache License) — see below.
+- Shared licence text 32 (Apache License) — see below.
 
 ```text
 Copyright (c) 2016-2026 Sean McArthur
@@ -23019,7 +23000,7 @@ SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 29 (Copyright (c) 2014 Alex Crichton) — see below.
+- Shared licence text 28 (Copyright (c) 2014 Alex Crichton) — see below.
 
 ## MIT/Apache-2.0
 
@@ -24573,49 +24554,49 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 - memchr 2.8.4 (Rust crate)
 - termcolor 1.4.1 (Rust crate)
 
-- Shared licence text 34 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
+- Shared licence text 33 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
 
-- Shared licence text 35 (The MIT License (MIT)) — see below.
+- Shared licence text 34 (The MIT License (MIT)) — see below.
 
-- Shared licence text 36 (This is free and unencumbered software released into the public domain.) — see below.
+- Shared licence text 35 (This is free and unencumbered software released into the public domain.) — see below.
 
 ## Unlicense OR MIT
 
 - byteorder-lite 0.1.0 (Rust crate)
 
-- Shared licence text 35 (The MIT License (MIT)) — see below.
+- Shared licence text 34 (The MIT License (MIT)) — see below.
 
-- Shared licence text 36 (This is free and unencumbered software released into the public domain.) — see below.
+- Shared licence text 35 (This is free and unencumbered software released into the public domain.) — see below.
 
 ## Unlicense OR MIT
 
 - winapi-util 0.1.11 (Rust crate)
 
-- Shared licence text 34 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
+- Shared licence text 33 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
 
-- Shared licence text 37 (The MIT License (MIT)) — see below.
+- Shared licence text 36 (The MIT License (MIT)) — see below.
 
-- Shared licence text 36 (This is free and unencumbered software released into the public domain.) — see below.
+- Shared licence text 35 (This is free and unencumbered software released into the public domain.) — see below.
 
 ## Unlicense/MIT
 
 - same-file 1.0.6 (Rust crate)
 
-- Shared licence text 34 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
+- Shared licence text 33 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
 
-- Shared licence text 37 (The MIT License (MIT)) — see below.
+- Shared licence text 36 (The MIT License (MIT)) — see below.
 
-- Shared licence text 36 (This is free and unencumbered software released into the public domain.) — see below.
+- Shared licence text 35 (This is free and unencumbered software released into the public domain.) — see below.
 
 ## Unlicense/MIT
 
 - walkdir 2.5.1 (Rust crate)
 
-- Shared licence text 34 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
+- Shared licence text 33 (This project is dual-licensed under the Unlicense and MIT licenses.) — see below.
 
-- Shared licence text 35 (The MIT License (MIT)) — see below.
+- Shared licence text 34 (The MIT License (MIT)) — see below.
 
-- Shared licence text 36 (This is free and unencumbered software released into the public domain.) — see below.
+- Shared licence text 35 (This is free and unencumbered software released into the public domain.) — see below.
 
 ## Zlib
 
@@ -24714,7 +24695,7 @@ The above copyright notice and this permission notice (including the next paragr
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-- Shared licence text 38 (Copyright (c) 2019 Daniel "Lokathor" Gee.) — see below.
+- Shared licence text 37 (Copyright (c) 2019 Daniel "Lokathor" Gee.) — see below.
 
 ## Zlib OR Apache-2.0 OR MIT
 
@@ -24724,7 +24705,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 - Shared licence text 4 (Permission is hereby granted, free of charge, to any) — see below.
 
-- Shared licence text 38 (Copyright (c) 2019 Daniel "Lokathor" Gee.) — see below.
+- Shared licence text 37 (Copyright (c) 2019 Daniel "Lokathor" Gee.) — see below.
 
 ## Shared licence texts
 
@@ -26601,32 +26582,6 @@ SOFTWARE.
 ```text
 MIT License
 
-Copyright (c) 2023-2026 The ggml authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### Shared licence text 28: MIT License
-
-```text
-MIT License
-
 Copyright (c) 2026 Anomaly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -26648,7 +26603,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Shared licence text 29: Copyright (c) 2014 Alex Crichton
+### Shared licence text 28: Copyright (c) 2014 Alex Crichton
 
 ```text
 Copyright (c) 2014 Alex Crichton
@@ -26678,7 +26633,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 30: Apache License
+### Shared licence text 29: Apache License
 
 ```text
 Apache License
@@ -26884,7 +26839,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Shared licence text 31: Copyright 2018 Developers of the Rand project
+### Shared licence text 30: Copyright 2018 Developers of the Rand project
 
 ```text
 Copyright 2018 Developers of the Rand project
@@ -26915,7 +26870,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 32: Apache License
+### Shared licence text 31: Apache License
 
 ```text
 Apache License
@@ -27107,7 +27062,7 @@ APPENDIX: How to apply the Apache License to your work.
    identification within third-party archives.
 ```
 
-### Shared licence text 33: Apache License
+### Shared licence text 32: Apache License
 
 ```text
 Apache License
@@ -27313,7 +27268,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Shared licence text 34: This project is dual-licensed under the Unlicense and MIT licenses.
+### Shared licence text 33: This project is dual-licensed under the Unlicense and MIT licenses.
 
 ```text
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -27321,7 +27276,7 @@ This project is dual-licensed under the Unlicense and MIT licenses.
 You may use this code under the terms of either license.
 ```
 
-### Shared licence text 35: The MIT License (MIT)
+### Shared licence text 34: The MIT License (MIT)
 
 ```text
 The MIT License (MIT)
@@ -27347,7 +27302,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Shared licence text 36: This is free and unencumbered software released into the public domain.
+### Shared licence text 35: This is free and unencumbered software released into the public domain.
 
 ```text
 This is free and unencumbered software released into the public domain.
@@ -27376,7 +27331,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <http://unlicense.org/>
 ```
 
-### Shared licence text 37: The MIT License (MIT)
+### Shared licence text 36: The MIT License (MIT)
 
 ```text
 The MIT License (MIT)
@@ -27402,7 +27357,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Shared licence text 38: Copyright (c) 2019 Daniel "Lokathor" Gee.
+### Shared licence text 37: Copyright (c) 2019 Daniel "Lokathor" Gee.
 
 ```text
 Copyright (c) 2019 Daniel "Lokathor" Gee.

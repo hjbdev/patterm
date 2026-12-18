@@ -1387,14 +1387,6 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .filter(|preview| !preview.trim().is_empty())
         {
             let mut line = row().w_full().min_w(0.0).clip_soft(0.0);
-            if matched.semantic == Some(true) {
-                line = line.child(
-                    text("Related \u{b7} ")
-                        .font(ty::caption())
-                        .color(c.text_muted_80)
-                        .single_line(),
-                );
-            }
             let strong = TextStyle::new(12.0, 600.0).lh(16.5);
             for segment in match_segments(preview) {
                 line = line.child(

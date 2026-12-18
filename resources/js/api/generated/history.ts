@@ -54,11 +54,7 @@ sessionClosedAt?: string | null, };
 
 export type FamilyRoot = { id: string, title: string | null, };
 
-export type FamilySearch = { conversations: Array<FamilyHit>,
-/**
- * Whether semantic matches were fused in.
- */
-semantic: boolean, };
+export type FamilySearch = { conversations: Array<FamilyHit>, };
 
 export type ImportBatch = { id: string, trigger: string, provider: string | null, sourceId: string | null, projectId: string | null, startedAt: string, finishedAt: string | null, status: string, filesSeen: number, filesImported: number, conversationsImported: number, messagesImported: number, skippedCount: number, errorCount: number, };
 
@@ -82,8 +78,4 @@ export type Message = { id: string, conversationId: string, providerMessageId: s
 /**
  * A message hit's excerpt; a title or path hit is already visible in the row.
  */
-export type SearchMatch = { messageId: string | null, preview: string | null,
-/**
- * Found by semantic search alone.
- */
-semantic?: boolean, };
+export type SearchMatch = { messageId: string | null, preview: string | null, };

@@ -535,12 +535,6 @@ async fn serve() -> anyhow::Result<u8> {
         }
     };
 
-    // Close model-install admission as soon as shutdown begins, before the
-    // routine and bot launches resolve or drain. A request that already
-    // resolved history is refused by the installer slot; history.stop still
-    // cancels and settles later.
-    history.close_install();
-
     // Stop in the reverse of starting: sockets and listeners, the database,
     // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
     // they're dropped first.

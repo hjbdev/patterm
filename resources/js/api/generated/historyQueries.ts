@@ -77,7 +77,7 @@ export type HistoryResumed = { session_id: string, process_id: string, harness: 
 
 /**
  * `GET /api/projects/{project}/history/search`: one hit per
- * conversation, keyword and semantic.
+ * conversation.
  */
 export type HistorySearchQuery = { query: string, provider?: HistoryProvider, resumable?: boolean,
 /**

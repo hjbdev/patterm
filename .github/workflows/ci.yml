@@ -75,7 +75,7 @@ jobs:
         if: matrix.workspace == 'server'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libclang-dev pkg-config libdbus-1-dev libx11-dev
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev libx11-dev
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update

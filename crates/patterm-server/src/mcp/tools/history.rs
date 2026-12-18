@@ -23,7 +23,6 @@ pub fn register(registry: &mut Registry) {
             "Results are restricted to the active caller project and exclude unlinked conversations.",
             "For a message result, call history_get with conversation_id and anchor_message_id. For a conversation result, pass conversation_id only.",
             "Call spawn_agent with conversation_id to resume the provider conversation with its original context.",
-            "When the owner has turned on semantic search on this host, results also include messages related in meaning, marked match: \"semantic\". A plain-language description of what you are looking for works as well as exact words.",
         ])
         .reads()
         .handle(search);
@@ -84,16 +83,10 @@ async fn search(call: Call, args: SearchArgs) -> AppResult<Value> {
         provider: args.provider.map(history_provider),
         limit: args.limit,
     };
-    let semantic = history.semantic.query(&call.app.db, &input.query).await;
     let found = history
         .history
         .reader()
-        .hybrid_search_messages(
-            &input,
-            semantic
-                .as_ref()
-                .map(|(vector, deadline)| history.semantic.semantic_query(vector, *deadline)),
-        )
+        .search_messages(&input)
         .await
         .map_err(|error| AppError::msg(error.to_string()))?;
     Ok(serde_json::to_value(found)?)

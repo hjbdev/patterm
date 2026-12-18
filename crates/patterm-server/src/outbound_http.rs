@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// Outbound HTTP client wrapper for services (`telemetry`, `updates`, `browser`,
-/// `usage::prices`, `history::model_installer`). Each [`crate::app::AppState`] holds
+/// `usage::prices`). Each [`crate::app::AppState`] holds
 /// its own instance so parallel tests can install isolated fakes.
 #[derive(Clone)]
 pub struct OutboundHttp {

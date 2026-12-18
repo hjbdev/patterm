@@ -23,7 +23,6 @@ mod remote;
 mod routines;
 mod search;
 mod secrets;
-mod semantic;
 mod session;
 mod settings;
 mod telemetry;
@@ -173,7 +172,6 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
         .get("/api/events", events::connect)
         .merge(remote::routes())
         // Owner-local: the model and index never leave this host.
-        .merge(semantic::routes())
         .merge(hosts::routes())
         .merge(uploads::routes())
         .merge(relayed_api)

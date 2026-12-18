@@ -24,7 +24,6 @@ use tokio::sync::watch;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::history::semantic::SemanticSearchSettings;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
 
@@ -601,10 +600,6 @@ async fn changed_settings(db: &Database) -> AppResult<Vec<String>> {
         ("appearance", section::<AppearanceSettings>(db).await?),
         ("workspace_layout", section::<WorkspaceLayout>(db).await?),
         ("usage_plans", section::<UsagePlanSettings>(db).await?),
-        (
-            "semantic_search",
-            section::<SemanticSearchSettings>(db).await?,
-        ),
     ];
     let mut changed = Vec::new();
     for (name, (value, fallback)) in sections {

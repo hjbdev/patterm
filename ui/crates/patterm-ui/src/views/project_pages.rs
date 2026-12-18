@@ -202,8 +202,7 @@ fn search_field(
         .min_w(0.0)
 }
 
-/// The history search field runs the server's hybrid keyword + semantic
-/// search after a short debounce, as Vue's `HistorySearchField` does.
+/// The history search field runs the server's search after a short debounce, as Vue's `HistorySearchField` does.
 fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
     TextInput::new(value)
         .placeholder("Search history")
@@ -1708,9 +1707,6 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
     let mut preview_text = String::new();
     let mut preview_spans = Vec::new();
     if let Some(raw) = entry.preview() {
-        if entry.is_semantic() {
-            preview_text.push_str("Related · ");
-        }
         // Search previews mark matches with control characters; only spans carry the mark.
         for (index, part) in raw.split(['\u{2}', '\u{3}']).enumerate() {
             if part.is_empty() {

@@ -223,7 +223,7 @@ impl SettingsSection {
                 "alerts push toasts urgency subagent quiet routine turns sources permission bells"
             }
             Self::History => {
-                "import resume semantic search embedding model index imports reset re-import"
+                "import resume imports reset re-import"
             }
             Self::Usage => {
                 "quota plans subscription price pricing currency exchange rate usd dollar runaway alerts threads"
@@ -417,8 +417,6 @@ pub enum SettingsConfirm {
     Unpair { host_id: String, name: String },
     RemoveMcp { id: String, name: String, pin: HostPin },
     ResetHistoryImports { pin: HostPin },
-    RemoveHistoryModel { pin: HostPin },
-    RebuildHistoryIndex { pin: HostPin },
 }
 
 /// One summary provider's availability (`GET /api/settings/auto-summaries` `providers`).
@@ -1885,9 +1883,8 @@ impl AppState {
         let topics: Vec<ChangeTopic> = serde_json::from_value(topics.clone()).unwrap_or_default();
         let settings_changed = topics.contains(&ChangeTopic::Settings);
         let mcp_changed = topics.contains(&ChangeTopic::McpServers);
-        let semantic_changed = topics.contains(&ChangeTopic::SemanticSearch);
         let updates_changed = topics.contains(&ChangeTopic::Updates);
-        if !updates_changed && !settings_changed && !mcp_changed && !semantic_changed {
+        if !updates_changed && !settings_changed && !mcp_changed {
             return;
         }
         if settings_changed {
@@ -1920,12 +1917,6 @@ impl AppState {
         }
         if mcp_changed && self.settings.host.selected().is_none() {
             self.mcp_reload_list();
-        }
-        if semantic_changed
-            && self.settings.section == SettingsSection::History
-            && self.settings.host.selected().is_none()
-        {
-            self.settings_history_on_semantic_changed();
         }
         if updates_changed
             && self.settings.host.selected().is_none()
@@ -2675,12 +2666,6 @@ impl AppState {
             Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => self.mcp_delete(id, pin),
             Some(SettingsConfirm::ResetHistoryImports { pin }) => {
                 self.settings_history_reset_imports(&pin)
-            }
-            Some(SettingsConfirm::RemoveHistoryModel { pin }) => {
-                self.settings_history_remove_model(&pin)
-            }
-            Some(SettingsConfirm::RebuildHistoryIndex { pin }) => {
-                self.settings_history_rebuild_index(&pin)
             }
             None => {}
         }
@@ -5390,66 +5375,6 @@ mod tests {
             }
             other => panic!("expected a POST, got {other:?}"),
         }
-        match history::history_semantic_read_command(&scope, 2, 5) {
-            NetCommand::HttpGet { id, path } => {
-                assert_eq!(id, "settings:history_semantic_read:2:5#h0");
-                assert_eq!(path, "/api/settings/semantic-search");
-            }
-            other => panic!("expected a GET, got {other:?}"),
-        }
-        for (command, method, suffix, body) in [
-            (
-                history::history_semantic_install_command(&scope, 2),
-                "POST",
-                "install",
-                json!({}),
-            ),
-            (
-                history::history_semantic_cancel_command(&scope, 2),
-                "POST",
-                "cancel",
-                json!({}),
-            ),
-            (
-                history::history_semantic_rebuild_command(&scope, 2),
-                "POST",
-                "rebuild",
-                json!({}),
-            ),
-            (
-                history::history_semantic_remove_command(&scope, 2),
-                "POST",
-                "remove",
-                json!({ "confirmed": true }),
-            ),
-            (
-                history::history_semantic_update_command(&scope, 2, true),
-                "PUT",
-                "enable",
-                json!({ "enabled": true }),
-            ),
-            (
-                history::history_semantic_update_command(&scope, 2, false),
-                "PUT",
-                "disable",
-                json!({ "enabled": false }),
-            ),
-        ] {
-            let (id, path, actual, got_body) = match command {
-                NetCommand::HttpPost { id, path, body } => (id, path, "POST", body),
-                NetCommand::HttpPut { id, path, body } => (id, path, "PUT", body),
-                other => panic!("expected a POST or PUT, got {other:?}"),
-            };
-            assert_eq!(actual, method);
-            assert_eq!(id, format!("settings:history_semantic_write:2:{suffix}#h0"));
-            let expected_path = if method == "PUT" {
-                "/api/settings/semantic-search".to_owned()
-            } else {
-                format!("/api/settings/semantic-search/{suffix}")
-            };
-            assert_eq!(path, expected_path);
-            assert_eq!(got_body, Some(body));
-        }
         let mut paired = HostScope::default();
         paired.select(Some("mac-studio".into()));
         match history::history_import_command(&paired, 2) {
@@ -5462,14 +5387,13 @@ mod tests {
     }
 
     #[test]
-    fn history_imports_semantic_lifecycle_pins_and_resets_work_together() {
+    fn history_imports_pins_and_resets_work_together() {
         let mut s = live_connected();
         s.tab = Tab::Settings;
         s.settings.section = SettingsSection::History;
         s.settings_history_enter();
         assert_eq!(s.settings.history.session, 0);
         assert_eq!(s.settings.history.import_seq, 1);
-        assert_eq!(s.settings.history.semantic_seq, 1);
 
         s.settings_on_net_reply(
             "settings:history_import_status:0:1#h0",
@@ -5482,142 +5406,6 @@ mod tests {
         );
         assert_eq!(s.settings.history.status.batches[0].conversations_imported, 4);
         assert_eq!(s.settings.history.status.files[0].path, "/tmp/session.jsonl");
-
-        let absent = json!({
-            "enabled": false,
-            "model": {
-                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
-                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
-                "dimensions": 512, "install": { "status": "absent" }
-            },
-            "index": { "state": "off", "counts": null, "error": null },
-            "threads": 2
-        });
-        s.settings_on_net_reply(
-            "settings:history_semantic_read:0:1#h0",
-            true,
-            Some(absent),
-            None,
-        );
-        assert_eq!(
-            s.settings.history.model_description(),
-            "Downloads EmbeddingGemma 2 (Q8_0, Apache-2.0) from Hugging Face: 310 MB. Nothing is sent to an external service when you search."
-        );
-        assert!(!s.settings.history.can_toggle());
-
-        s.settings_history_model_action();
-        assert!(s.settings.history.semantic_busy);
-        let downloading = json!({
-            "enabled": false,
-            "model": {
-                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
-                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
-                "dimensions": 512,
-                "install": { "status": "downloading", "receivedBytes": 154927728, "totalBytes": 309855456 }
-            },
-            "index": { "state": "off", "counts": null, "error": null },
-            "threads": 2
-        });
-        s.settings_on_net_reply(
-            "settings:history_semantic_write:0:install#h0",
-            true,
-            Some(downloading),
-            None,
-        );
-        assert!(!s.settings.history.semantic_busy);
-        assert_eq!(s.settings.history.percent(), 50);
-        assert!(s.settings.history.model_description().contains("Downloading EmbeddingGemma 2 (Q8_0, Apache-2.0): 155 MB of 310 MB"));
-
-        let mut tx = rune::Tx::default();
-        assert!(!s.history_settings_poll(1.0, &mut tx));
-        assert_eq!(s.settings.history.semantic_seq, 3);
-        let installed_off = json!({
-            "enabled": false,
-            "model": {
-                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
-                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
-                "dimensions": 512, "install": { "status": "installed" }
-            },
-            "index": { "state": "off", "counts": null, "error": null },
-            "threads": 2
-        });
-        s.settings_on_net_reply(
-            "settings:history_semantic_read:0:3#h0",
-            true,
-            Some(installed_off),
-            None,
-        );
-        assert!(s.settings.history.installed() && s.settings.history.can_toggle());
-        assert_eq!(
-            s.settings.history.model_description(),
-            "EmbeddingGemma 2 (Q8_0, Apache-2.0), 310 MB on this host."
-        );
-
-        let waiting = json!({
-            "enabled": true,
-            "model": {
-                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
-                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
-                "dimensions": 512, "install": { "status": "installed" }
-            },
-            "index": {
-                "state": "waiting",
-                "counts": { "conversations": 12, "indexed": 3, "pending": 9, "failed": 1, "passages": 10, "lastError": null },
-                "error": null
-            },
-            "threads": 2
-        });
-        s.settings_history_toggle_semantic();
-        assert!(s.settings.history.semantic_busy);
-        s.settings_on_net_reply(
-            "settings:history_semantic_write:0:enable#h0",
-            true,
-            Some(waiting.clone()),
-            None,
-        );
-        assert!(!s.settings.history.semantic_busy);
-        assert!(s.settings.history.enabled());
-        assert_eq!(
-            s.settings.history.index_description(),
-            "3 of 12 conversations indexed · 9 queued · 1 failed, retrying later. Waiting for imports to finish."
-        );
-        assert!(s.settings.history.ready_to_rebuild());
-
-        s.settings_ask(SettingsConfirm::RebuildHistoryIndex {
-            pin: s.settings.host.pin(),
-        });
-        s.settings_run_confirm();
-        assert!(s.settings.history.semantic_busy);
-        s.settings_on_net_reply(
-            "settings:history_semantic_write:0:rebuild#h0",
-            true,
-            Some(waiting.clone()),
-            None,
-        );
-        assert!(!s.settings.history.semantic_busy);
-
-        s.settings_ask(SettingsConfirm::RemoveHistoryModel {
-            pin: s.settings.host.pin(),
-        });
-        s.settings_run_confirm();
-        assert!(s.settings.history.semantic_busy);
-        let removed = json!({
-            "enabled": false,
-            "model": {
-                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
-                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
-                "dimensions": 512, "install": { "status": "absent" }
-            },
-            "index": { "state": "off", "counts": null, "error": null },
-            "threads": 2
-        });
-        s.settings_on_net_reply(
-            "settings:history_semantic_write:0:remove#h0",
-            true,
-            Some(removed),
-            None,
-        );
-        assert!(!s.settings.history.installed() && !s.settings.history.semantic_busy);
 
         s.settings_history_import_now();
         assert!(s.settings.history.import_busy());
@@ -5665,14 +5453,13 @@ mod tests {
         let local_pin = s.settings.host.pin();
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.history.status.files.is_empty());
-        assert!(s.settings.history.semantic.is_none());
         s.settings_on_net_reply(
-            "settings:history_semantic_read:0:3#h0",
+            "settings:history_import_status:0:3#h0",
             true,
-            Some(waiting),
+            Some(json!({ "batches": [], "files": [{ "id": "late" }] })),
             None,
         );
-        assert!(s.settings.history.semantic.is_none(), "late reply dropped on paired page");
+        assert!(s.settings.history.status.files.is_empty(), "late reply dropped on paired page");
         s.settings.confirm = Some(SettingsConfirm::ResetHistoryImports { pin: local_pin });
         s.settings_run_confirm();
         assert!(

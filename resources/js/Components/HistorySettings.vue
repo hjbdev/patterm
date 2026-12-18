@@ -24,7 +24,6 @@
       </template>
     </SettingsSection>
 
-    <SemanticSearchSettings />
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
   </SettingsPanel>
 </template>
@@ -35,7 +34,6 @@ import { historyApi, typedApi, type HistoryImportStatus } from '../api/client';
 import { useAppearanceSettings } from '../Composables/useAppearanceSettings';
 import { Button } from './ui/button';
 import { Switch } from './ui/switch';
-import SemanticSearchSettings from './SemanticSearchSettings.vue';
 import SettingsPanel from './settings/SettingsPanel.vue';
 import SettingsRow from './settings/SettingsRow.vue';
 import SettingsSection from './settings/SettingsSection.vue';
