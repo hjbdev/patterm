@@ -151,10 +151,13 @@ fn ws_url(server_url: &str) -> Option<String> {
     Some(format!("{ws_proto}//{host}/api/events"))
 }
 
+const SESSION_TIMEOUT_MS: u64 = 20_000;
+
 fn connect_flow(state: Rc<RefCell<WebState>>) {
     spawn_local(async move {
         let server_url = state.borrow().server_url.clone();
-        match fetch_text("GET", &api_url(&server_url, "/api/session"), None).await {
+        let session = api_url(&server_url, "/api/session");
+        match fetch_with_init("GET", &session, None, Some(SESSION_TIMEOUT_MS)).await {
             Ok((status, body)) if (200..300).contains(&status) => {
                 if let Ok(session) = serde_json::from_str::<ServerSession>(&body) {
                     if session.password_set && !session.signed_in {

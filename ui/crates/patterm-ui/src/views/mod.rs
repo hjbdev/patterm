@@ -61,7 +61,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mobile = w < 640.0 || (cfg!(target_os = "android") && h < 480.0);
     s.startup.phone.set(Some(mobile));
     s.sheet_bottom.set(cx.safe_area()[2].max(cx.keyboard_inset()));
-    let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
+    let waiting = s.waiting();
     let phone = mobile || cfg!(target_os = "android");
     if waiting && (!s.startup.ready || s.startup.licences) {
         if phone {
@@ -119,7 +119,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
     };
 
-    if waiting {
+    if s.show_waiting_notice() {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.
         let c = theme::c();
@@ -3287,7 +3287,11 @@ mod verification {
         settle(&mut rt);
         assert!(find_live(&rt, "startup-project-0").is_some());
         assert!(find_live(&rt, "mobile-back-btn").is_none());
-        rt.update(|s, _| s.startup.ready = true);
+        rt.update(|s, tx| {
+            s.startup.ready = true;
+            s.waiting_poll(0.0, tx);
+            s.waiting_poll(2.1, tx);
+        });
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_some());
         assert!(find_live(&rt, "connection-status").is_some());
@@ -3346,6 +3350,16 @@ mod verification {
                 },
                 tx,
             );
+            s.waiting_poll(0.0, tx);
+            s.waiting_poll(1.5, tx);
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "connection-status").is_none(),
+            "a short drop goes unmentioned"
+        );
+        rt.update(|s, tx| {
+            s.waiting_poll(2.1, tx);
         });
         settle(&mut rt);
         assert!(find_live(&rt, "connection-status").is_some());

@@ -3229,7 +3229,7 @@ impl AppState {
     fn rename_connection_error(&self) -> Option<String> {
         match self.conn {
             ConnState::Demo => None,
-            ConnState::Live if self.workbench_retrying() => {
+            ConnState::Live if self.workbench_missing() => {
                 Some("Workspace unavailable. Try again when it reconnects.".into())
             }
             ConnState::Live if self.net.is_none() => Some("No connection to the server.".into()),
