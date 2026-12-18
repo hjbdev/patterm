@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
@@ -23,6 +24,10 @@ use crate::error::AppResult;
 use crate::events::{self, DataChanged};
 use crate::pairing::Peers;
 
+/// How long a dropped host's records stay. Redials come after about 1, 3 and
+/// 8 seconds.
+const DROPPED_GRACE: Duration = Duration::from_secs(15);
+
 /// Paired hosts' workbenches and bots, by host ID.
 #[derive(Default)]
 pub struct Remotes {
@@ -30,6 +35,8 @@ pub struct Remotes {
     bots: HashMap<String, Vec<Value>>,
     fetching: HashSet<String>,
     refetch: HashSet<String>,
+    /// The link generation each host last lost.
+    dropped: HashMap<String, u64>,
 }
 
 struct Remote {
@@ -121,7 +128,7 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
         Applied::Resync => {
             // Keep the last complete projection while asking for a fresh base.
             // Another local invalidation can merge it during the round trip. A
-            // real disconnect still calls forget, and apply fences late replies.
+            // lasting disconnect still calls forget, and apply fences late replies.
             let full = peers
                 .request_via(
                     host_id,
@@ -387,6 +394,7 @@ pub fn forget(peers: &Peers, host_id: &str) {
         let mut inner = state.lock();
         let remotes = &mut inner.workbenches;
         remotes.refetch.remove(host_id);
+        remotes.dropped.remove(host_id);
         let bots = remotes.bots.remove(host_id).is_some();
         remotes.hosts.remove(host_id).is_some() || bots
     };
@@ -397,8 +405,37 @@ pub fn forget(peers: &Peers, host_id: &str) {
     }
 }
 
-/// This host's workbench with the connected paired hosts' records whose
-/// agents show here.
+/// A host's link closed. Its records stay for a while, so a brief drop
+/// doesn't take its agents and terminals off the screen. The latest close
+/// decides when they go.
+pub fn dropped(peers: &Peers, host_id: &str, generation: u64) {
+    peers
+        .relay()
+        .lock()
+        .workbenches
+        .dropped
+        .insert(host_id.to_owned(), generation);
+    let (peers, host_id) = (peers.clone(), host_id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(DROPPED_GRACE).await;
+        expire(&peers, &host_id, generation);
+    });
+}
+
+/// Forgets a dropped host unless it has returned or dropped again since.
+fn expire(peers: &Peers, host_id: &str, generation: u64) {
+    let away = {
+        let inner = peers.relay().lock();
+        !inner.connected.contains_key(host_id)
+            && inner.workbenches.dropped.get(host_id) == Some(&generation)
+    };
+    if away {
+        forget(peers, host_id);
+    }
+}
+
+/// This host's workbench with the paired hosts' records whose agents show
+/// here, as each last sent them.
 pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<WorkbenchSnapshot> {
     let peers = &app.peers;
     peers.relay().bind_app(app);
@@ -417,7 +454,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
     }
     let names = names(app).await?;
     for (name, host_id, show_agents) in &names.peers {
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let Some((_, projects)) = remotes.iter().find(|(id, _)| id == host_id) else {
@@ -629,7 +666,7 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
         let Some(host_bots) = bots.get(host_id) else {
             continue;
         };
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let view = view(&app.db, name, host_id, &names.me).await?;
@@ -659,6 +696,34 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_dropped_hosts_records_stay_until_its_latest_drop_expires() {
+        let peers = Peers::default();
+        let connect = |generation: u64| {
+            let mut inner = peers.relay().lock();
+            let name = ("workstation".to_owned(), generation);
+            inner.connected.insert("host_a".to_owned(), name);
+            let bots = &mut inner.workbenches.bots;
+            bots.insert("host_a".to_owned(), vec![json!({ "id": "bot_1" })]);
+        };
+        let kept = || peers.relay().lock().workbenches.bots.contains_key("host_a");
+        connect(1);
+        super::super::disconnected(&peers, "host_a", 1);
+        assert!(kept());
+        connect(2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it returned");
+        super::super::disconnected(&peers, "host_a", 2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it has only just dropped again");
+        expire(&peers, "host_a", 2);
+        assert!(!kept());
+        connect(3);
+        super::super::disconnected(&peers, "host_a", 3);
+        super::super::unpaired(&peers, "host_a");
+        assert!(!kept(), "unpairing doesn't wait");
+    }
 
     #[test]
     fn mixed_version_projects_keep_only_true_shares_history() {
