@@ -19,6 +19,7 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
+use crate::components::overlay::with_code_copy;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
 use crate::motion;
@@ -110,7 +111,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     let selected = s.bots.selected();
     let show_picker = selected.is_none() || (mobile && s.bots.picker_open);
     let body = match selected {
-        Some(bot) if !show_picker => chat_pane(s, k, bot, mobile, &mut layer),
+        Some(bot) if !show_picker => {
+            chat_pane(s, k, bot, mobile, mobile || cx.touch_controls(), &mut layer)
+        }
         _ => picker_pane(s, mobile),
     };
     // The Work log slides over the chat, which stays a pure messenger underneath.
@@ -422,7 +425,14 @@ fn is_live(s: &AppState, bot: &BotItem) -> bool {
     bot.enabled && (bot.remote || bot.process_id.is_some() || s.conn == ConnState::Demo)
 }
 
-fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El>) -> El {
+fn chat_pane(
+    s: &AppState,
+    k: &Kit,
+    bot: &BotItem,
+    mobile: bool,
+    touch: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let live = is_live(s, bot);
     let mut pane = col()
@@ -462,7 +472,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
     if !live {
         pane = pane.child(stopped_bar(s, bot));
     }
-    pane.child(feed(s, k, bot, mobile)).child(composer(s, bot, mobile, live))
+    pane.child(feed(s, k, bot, mobile, touch)).child(composer(s, bot, mobile, live))
 }
 
 /// `BotPage.vue` header: `pb-3 pt-4`, a `max-w-[50rem] gap-3 px-4` row with the 28px avatar,
@@ -1098,7 +1108,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
 
 /// `BotChat.vue` feed: `px-3 py-4 sm:px-4`, a centred `max-w-[50rem]` column of runs, with
 /// `Load older messages` above and the typing dots below while the bot responds.
-fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
+fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, touch: bool) -> El {
     let md_style = theme::patterm_markdown_style(k);
     let messages = s.bots.messages();
     let page = s.bots.page();
@@ -1121,7 +1131,7 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     } else {
         column = column.children(rows.iter().map(|row| {
             let message = &messages[row.index];
-            let el = feed_row(message, row, &md_style, mobile);
+            let el = feed_row(message, row, &md_style, s.shell.copied_key(), mobile, touch);
             if s.bots.arrival.as_deref() == Some(message.key()) {
                 motion::reveal(el, 5.0)
             } else {
@@ -1312,7 +1322,14 @@ fn attachment_chips(m: &BotMessage) -> Option<El> {
     )
 }
 
-fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool) -> El {
+fn feed_row(
+    m: &BotMessage,
+    row_info: &FeedRow,
+    md: &MarkdownStyle,
+    copied_key: Option<&str>,
+    mobile: bool,
+    touch: bool,
+) -> El {
     let c = ds::c();
     let key = m.key().to_owned();
     let small = r::MD;
@@ -1342,11 +1359,17 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
             ])
             .fill(c.composer_bg)
             .child(
-                crate::components::overlay::markdown(&m.message.text, mobile)
-                    .selectable(true)
-                    .scroll_wide(true)
-                    .wrap_anywhere(true)
-                    .render(md),
+                with_code_copy(
+                    crate::components::overlay::markdown(&m.message.text, mobile),
+                    &m.message.text,
+                    format!("bot-msg-{key}"),
+                    copied_key,
+                    touch,
+                )
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_anywhere(true)
+                .render(md),
             );
         col()
             .w_full()

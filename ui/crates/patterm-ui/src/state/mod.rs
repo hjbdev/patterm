@@ -1155,7 +1155,7 @@ impl AppState {
                 }
             }
             Tab::Figure => {}
-            Tab::ProjectPages => self.ensure_context_loaded(),
+            Tab::ProjectPages => self.open_context_page(),
             Tab::NewConversation => {}
             Tab::Settings => self.ensure_settings_loaded(),
             Tab::Routines => self.ensure_routines_loaded(),
