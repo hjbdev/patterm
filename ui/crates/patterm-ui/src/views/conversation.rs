@@ -187,18 +187,22 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                     prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
                 }))
                 .children(
-                    (s.reconnecting()
+                    ((s.reconnecting() || s.conversation.read_failures > 0)
                         && !preview
                         && s.messages.is_empty()
                         && s.conversation_error.is_none()
                         && s.active_session().is_some())
                     .then(|| {
                         prose(
-                            text("This conversation will load when you reconnect.")
-                                .key("conv-offline-empty")
-                                .font(ty::body())
-                                .color(c.text_muted)
-                                .wrap(),
+                            text(if s.reconnecting() {
+                                "This conversation will load when you reconnect."
+                            } else {
+                                "Still loading this conversation…"
+                            })
+                            .key("conv-offline-empty")
+                            .font(ty::body())
+                            .color(c.text_muted)
+                            .wrap(),
                         )
                     }),
                 )

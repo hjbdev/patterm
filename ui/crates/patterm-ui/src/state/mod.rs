@@ -868,6 +868,7 @@ impl AppState {
                 tx.wake_after(std::time::Duration::from_secs_f64(at - now));
             }
         }
+        self.conversation_read_poll(now, tx);
         self.apply_layout_change();
         #[cfg(target_os = "android")]
         {
@@ -1662,9 +1663,9 @@ impl AppState {
                         self.receive_window(conv, tx);
                         return;
                     } else {
-                        self.conversation_loading = false;
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
+                        self.conversation_read_failed(
+                            error.unwrap_or_else(|| "Conversation unavailable".into()),
+                        );
                     }
                     self.finish_conversation_read();
                     return;
@@ -1689,11 +1690,11 @@ impl AppState {
                             self.refresh_conversation();
                         }
                     } else {
-                        self.conversation_loading = false;
                         self.subscribed_agent_process = None;
                         self.conversation.observing = true;
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Subscription failed".into()));
+                        self.conversation_read_failed(
+                            error.unwrap_or_else(|| "Subscription failed".into()),
+                        );
                     }
                     return;
                 }
@@ -3537,6 +3538,60 @@ mod tests {
             );
             assert_eq!(s.conversation.reading, reads, "{id}");
         }
+    }
+
+    #[test]
+    fn a_failed_thread_read_is_retried_before_it_is_shown() {
+        let mut s = AppState::demo();
+        s.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.tab = Tab::Conversation;
+        let process = s.active_agent_process_id().unwrap().to_owned();
+        s.subscribed_agent_process = Some(process.clone());
+        s.conversation.reading = false;
+        let tx = &mut rune::Tx::default();
+        let mut now = 0.0;
+        s.refresh_conversation();
+        // Each wait is twice the last, and the thread is never left unread.
+        for (shown, wait) in [(false, 1.0), (false, 2.0), (true, 4.0), (true, 8.0)] {
+            assert!(s.conversation.reading);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("conv:{}:{process}", s.conversation_read),
+                    ok: false,
+                    result: None,
+                    error: Some("Host unavailable".into()),
+                },
+                tx,
+            );
+            assert_eq!(s.conversation_error.is_some(), shown);
+            s.conversation_read_poll(now, tx);
+            s.conversation_read_poll(now + wait - 0.1, tx);
+            assert!(!s.conversation.reading);
+            now += wait;
+            s.conversation_read_poll(now, tx);
+        }
+        assert!(s.conversation.reading);
+        s.on_net_event(
+            NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true,
+                result: Some(serde_json::json!(AgentConversation {
+                    process_id: process,
+                    epoch: "back".into(),
+                    harness: "claude".into(),
+                    capabilities: None,
+                    snapshot: ConversationUiState::demo_interactive().snapshot.unwrap(),
+                })),
+                error: None,
+            },
+            tx,
+        );
+        assert_eq!(s.conversation_error, None);
+        assert_eq!(s.conversation.read_failures, 0);
     }
 
     #[test]
