@@ -825,7 +825,8 @@ mod tests {
             /// and checks it hashes to the receipt. Returns the reply kind.
             fn apply(&mut self, reply: &serde_json::Value) -> &'static str {
                 let subscribed: AgentSubscribed =
-                    serde_json::from_value(reply["result"].clone()).expect("subscribed");
+                    serde_json::from_value(reply["result"].clone())
+                        .unwrap_or_else(|error| panic!("{error}: {reply}"));
                 assert!(subscribed.snapshot_error.is_none(), "{reply}");
                 let sync = subscribed.sync.expect("a bundled reply");
                 let compact = match (&subscribed.conversation, &sync.gzip) {
@@ -1087,7 +1088,8 @@ mod tests {
             let owner_id = owner_id.clone();
             async move {
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while !viewer.peers.connected(&owner_id) {
+                    // The relay is ready a little after the link itself.
+                    while super::super::name_of(&viewer.peers, &owner_id).is_none() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
