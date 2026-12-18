@@ -203,19 +203,18 @@ async fn resize(terminals: &Terminals, process_id: &str, size: &TerminalSize) ->
     }
     params["resize_seq"] = json!(terminals.next_resize_seq(process_id, size.resize_seq));
     terminals
-        .request("terminal.process.resize", process_id, params)
+        .request_reattaching("terminal.process.resize", process_id, || params.clone())
         .await
         .map_err(super::HostError::into_http)
 }
 
 /// The host streams a terminal's damage while any client subscribes to it.
 pub async fn sync(terminals: &Terminals, sockets: &Sockets, process_id: &str) -> AppResult<()> {
-    let subscribed = sockets.subscribed(process_id);
     terminals
-        .request(
+        .request_reattaching(
             "terminal.process.subscribe",
             process_id,
-            json!({ "subscribed": subscribed }),
+            || json!({ "subscribed": sockets.subscribed(process_id) }),
         )
         .await
         .map_err(super::HostError::into_http)?;

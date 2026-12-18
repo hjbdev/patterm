@@ -14,6 +14,7 @@ pub mod socket;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ use crate::hosts::{
     Frame, Generation, HostConnection, HostError, Role, Supervisor, child_environment,
 };
 use crate::util::lock;
+
+/// How long a resize or subscription waits for a lost host to be reattached.
+const REATTACH_WAIT: Duration = Duration::from_secs(5);
 
 /// One terminal a host holds, as `terminal.process.list` reports it.
 #[derive(Clone, Debug, Deserialize)]
@@ -224,6 +228,28 @@ impl Terminals {
             lock(&self.resize_seqs).remove(process_id);
         }
         result
+    }
+
+    /// Like [`Self::request`], but waits out a lost connection that is being
+    /// reattached. Only for requests that describe what a terminal should be
+    /// like now, which are safe to send twice; never for input.
+    pub async fn request_reattaching(
+        &self,
+        method: &str,
+        process_id: &str,
+        params: impl Fn() -> Value,
+    ) -> Result<Value, HostError> {
+        let give_up = Instant::now() + REATTACH_WAIT;
+        loop {
+            match self.request(method, process_id, params()).await {
+                Err(HostError::ConnectionLost | HostError::Io(_))
+                    if Instant::now() < give_up && !self.stopping() =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                reply => return reply,
+            }
+        }
     }
 
     /// Stops a terminal. `true` when it had already exited by itself.
