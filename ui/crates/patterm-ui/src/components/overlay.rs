@@ -185,8 +185,10 @@ fn sheet_shell<S: UsageTelemetryHost>(
 /// inert text. Rune routes a stationary touch hold to the link's secondary press, cancelling
 /// the tap, so phones also get the copy and open sheet. Larger non-Android windows keep the
 /// standard desktop context menu.
+///
+/// A single newline breaks the line, as agents and chat expect.
 pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
-    let md = rune_kit::Markdown::new(source);
+    let md = rune_kit::Markdown::new(source).hard_breaks(true);
     // Handlers disable Rune's full Markdown cache. Keep it for ordinary text.
     if !(source.contains([':', '[', '<']) || source.contains("www.")) {
         return md;
@@ -197,6 +199,43 @@ pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
     } else {
         md
     }
+}
+
+/// Puts a Copy button on each code block, shown on hover and always on touch screens. `key`
+/// names the text among those on screen. Text without a block keeps Rune's full Markdown cache.
+pub fn with_code_copy(
+    md: rune_kit::Markdown,
+    source: &str,
+    key: String,
+    copied_key: Option<&str>,
+    mobile: bool,
+) -> rune_kit::Markdown {
+    if !["```", "~~~", "    "].iter().any(|mark| source.contains(mark)) {
+        return md;
+    }
+    let copied = copied_key.filter(|copied| copied.starts_with(&key)).map(str::to_owned);
+    md.code_frame_key((&key, &copied, mobile)).code_frame(move |card, code| {
+        let copy = format!("{key}-code-{}", code.index);
+        let button = super::transcript::copy_icon(
+            copied.as_ref() == Some(&copy),
+            copy.clone(),
+            code.source.trim_end_matches('\n').to_owned(),
+            "Copy code",
+        )
+        .fill(ds::c().surface)
+        .pin(None, Some(6.0), Some(6.0), None);
+        col()
+            .key(format!("{copy}-block"))
+            .w_full()
+            .min_w(0.0)
+            .hover_group()
+            .child(card)
+            .child(if mobile {
+                button
+            } else {
+                button.group_opacity(0.0, 1.0)
+            })
+    })
 }
 
 /// User messages stay plain text. Mark standalone web addresses without parsing Markdown.

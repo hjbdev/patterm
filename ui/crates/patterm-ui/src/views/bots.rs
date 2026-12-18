@@ -19,6 +19,7 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
+use crate::components::overlay::with_code_copy;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
 use crate::motion;
@@ -1121,7 +1122,7 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     } else {
         column = column.children(rows.iter().map(|row| {
             let message = &messages[row.index];
-            let el = feed_row(message, row, &md_style, mobile);
+            let el = feed_row(message, row, &md_style, s.shell.copied_key(), mobile);
             if s.bots.arrival.as_deref() == Some(message.key()) {
                 motion::reveal(el, 5.0)
             } else {
@@ -1312,7 +1313,13 @@ fn attachment_chips(m: &BotMessage) -> Option<El> {
     )
 }
 
-fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool) -> El {
+fn feed_row(
+    m: &BotMessage,
+    row_info: &FeedRow,
+    md: &MarkdownStyle,
+    copied_key: Option<&str>,
+    mobile: bool,
+) -> El {
     let c = ds::c();
     let key = m.key().to_owned();
     let small = r::MD;
@@ -1342,11 +1349,17 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
             ])
             .fill(c.composer_bg)
             .child(
-                crate::components::overlay::markdown(&m.message.text, mobile)
-                    .selectable(true)
-                    .scroll_wide(true)
-                    .wrap_anywhere(true)
-                    .render(md),
+                with_code_copy(
+                    crate::components::overlay::markdown(&m.message.text, mobile),
+                    &m.message.text,
+                    format!("bot-msg-{key}"),
+                    copied_key,
+                    mobile,
+                )
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_anywhere(true)
+                .render(md),
             );
         col()
             .w_full()
