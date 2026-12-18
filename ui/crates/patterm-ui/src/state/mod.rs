@@ -266,6 +266,9 @@ pub struct AppState {
 
     pub terminal_grid: TerminalGrid,
     pub terminal_controlling: bool,
+    /// The server says this client doesn't have control. Unlike `!terminal_controlling`, this is
+    /// false while that isn't known, such as during a reconnect.
+    pub terminal_shared: bool,
     terminal_control_seen: bool,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
@@ -461,6 +464,7 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::empty(92, 26),
             terminal_controlling: false,
+            terminal_shared: false,
             terminal_control_seen: false,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
@@ -768,6 +772,7 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::sample_demo(),
             terminal_controlling: true,
+            terminal_shared: false,
             terminal_control_seen: false,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
@@ -836,7 +841,7 @@ impl AppState {
     }
 
     pub(super) fn can_mutate(&self) -> bool {
-        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.workbench_retrying()
+        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.workbench_missing()
     }
 
     pub fn reconnecting(&self) -> bool {
@@ -1411,8 +1416,26 @@ impl AppState {
             .unwrap_or(0)
     }
 
+    /// The last refresh failed, and another is on its way.
     pub fn workbench_retrying(&self) -> bool {
         self.conn == ConnState::Live && self.workbench_failures > 0
+    }
+
+    /// Refreshes are failing and there is no earlier workspace to work from. With one, only
+    /// the lists can be out of date, and the server still checks every write.
+    pub fn workbench_missing(&self) -> bool {
+        self.workbench_retrying() && self.held_workbench.is_none()
+    }
+
+    fn workbench_read_failed(&mut self) {
+        self.workbench_failures = self.workbench_failures.saturating_add(1);
+        if self.workbench_missing() {
+            if let Some(net) = &self.net {
+                net.block_writes(true);
+            }
+        } else {
+            self.finish_workbench_rebind();
+        }
     }
 
     /// Tell the user that something they did was refused, with the server's reason if it
@@ -1564,6 +1587,7 @@ impl AppState {
                     self.clear_demo_state_for_live();
                 }
                 self.terminal_controlling = false;
+                self.terminal_shared = false;
                 self.conversation.observing = true;
                 self.context_invalidate();
                 self.workbench_failures = 0;
@@ -1624,6 +1648,7 @@ impl AppState {
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);
                 self.terminal_controlling = false;
+                self.terminal_shared = false;
                 self.conversation.observing = true;
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
@@ -1825,10 +1850,7 @@ impl AppState {
                             self.request_workbench_sync(true);
                             return;
                         }
-                        if let Some(net) = &self.net {
-                            net.block_writes(true);
-                        }
-                        self.workbench_failures = self.workbench_failures.saturating_add(1);
+                        self.workbench_read_failed();
                         return;
                     };
                     let (changed, needs_resync) =
@@ -1837,10 +1859,7 @@ impl AppState {
                         if !full {
                             self.request_workbench_sync(true);
                         } else {
-                            if let Some(net) = &self.net {
-                                net.block_writes(true);
-                            }
-                            self.workbench_failures = self.workbench_failures.saturating_add(1);
+                            self.workbench_read_failed();
                         }
                         return;
                     }
@@ -3801,6 +3820,26 @@ mod tests {
         s.finish_workbench_rebind();
         assert_eq!(s.subscribed_pty_process.as_deref(), Some("term"));
         s.release_terminal();
+        // A failed refresh leaves a workspace that has already loaded usable.
+        s.workbench_failures = 1;
+        assert!(!s.can_mutate());
+        s.held_workbench = Some(HeldWorkbench {
+            epoch: "e1".into(),
+            version: 1,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: Vec::new(),
+                harnesses: Vec::new(),
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        s.workbench_rebind = true;
+        s.workbench_read_failed();
+        assert!(s.workbench_retrying() && s.can_mutate());
+        assert_eq!(s.subscribed_pty_process.as_deref(), Some("term"));
+        s.release_terminal();
+        s.held_workbench = None;
+        s.workbench_failures = 0;
         s.tab = Tab::Conversation;
         s.release_visible_agent();
         s.startup.ready = true;

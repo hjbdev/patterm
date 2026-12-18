@@ -133,12 +133,17 @@ impl TerminalGrid {
 
     pub fn clear_for_process(&mut self, process_id: &str) {
         self.process_id = process_id.to_owned();
-        self.epoch = 0;
-        self.last_frame_seq = None;
-        self.last_resize_seq = 0;
+        self.expect_snapshot();
         self.cells.fill(TermCell::default());
         self.ui = super::TerminalUiState::default();
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Keeps the screen as it is until a new subscription's first snapshot replaces it.
+    pub fn expect_snapshot(&mut self) {
+        self.epoch = 0;
+        self.last_frame_seq = None;
+        self.last_resize_seq = 0;
     }
 
     /// Parses a binary v2/v3 frame and applies it if not stale. Returns `true` if grid changed.
@@ -749,6 +754,21 @@ mod tests {
         let old = encode_test_frame(3, 0, 10, 1, 2, "pty_1", 4, 2, &[], &[]);
         assert!(!grid.apply_bytes(&old).unwrap());
         assert_eq!(grid.process_id, "pty_2");
+    }
+
+    #[test]
+    fn a_new_subscription_keeps_the_screen_until_its_snapshot() {
+        let cell = |ch| [(0, 0, vec![(ch, 0, 0, 256, 0, 257)])];
+        let mut grid = TerminalGrid::empty(4, 2);
+        let before = encode_test_frame(3, 0, 50, 7, 9, "pty", 4, 2, &cell('A'), &[]);
+        assert!(grid.apply_bytes(&before).unwrap());
+        grid.expect_snapshot();
+        assert_eq!(grid.cells[0].ch, 'A');
+        let damage = encode_test_frame(3, 1, 51, 7, 9, "pty", 4, 2, &cell('B'), &[]);
+        assert!(!grid.apply_bytes(&damage).unwrap(), "damage needs a snapshot first");
+        let snapshot = encode_test_frame(3, 0, 1, 2, 1, "pty", 4, 2, &cell('C'), &[]);
+        assert!(grid.apply_bytes(&snapshot).unwrap());
+        assert_eq!(grid.cells[0].ch, 'C');
     }
 
     #[test]

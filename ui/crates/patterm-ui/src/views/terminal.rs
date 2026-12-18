@@ -142,7 +142,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     // Vue browser-only shared terminal banner (Penpot Page 05).
-    let shared_banner = (!s.terminal_controlling).then(|| {
+    let shared_banner = s.terminal_shared.then(|| {
         row()
             .key("term-shared-banner")
             .w_full()
@@ -153,7 +153,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             .fill(c.muted.alpha(0.40))
             .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
             .child(
-                text("Viewing shared terminal — another window has control.")
+                text("View only. Take control to type here.")
                     .font(ty::caption())
                     .color(c.text_muted)
                     .grow(1.0)

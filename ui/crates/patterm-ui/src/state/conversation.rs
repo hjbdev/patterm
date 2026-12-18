@@ -2309,7 +2309,7 @@ impl AppState {
             || ui.missing_peer.is_some()
             || self.conn != ConnState::Live
             || self.tab != super::Tab::Conversation
-            || self.workbench_retrying()
+            || self.workbench_missing()
             || self.passive_library()
         {
             return;
@@ -2510,7 +2510,7 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.workbench_retrying() || self.passive_library() {
+        if self.workbench_missing() || self.passive_library() {
             return;
         }
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {

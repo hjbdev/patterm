@@ -134,7 +134,7 @@ fn composer_card(
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
     let offline =
-        s.reconnecting() || s.workbench_retrying() || s.conversation.missing_peer.is_some();
+        s.reconnecting() || s.workbench_missing() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
     // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
     let busy = !ended

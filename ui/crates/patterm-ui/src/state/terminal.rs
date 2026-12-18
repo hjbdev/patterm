@@ -12,7 +12,7 @@ impl TerminalProvider for AppState {
 
     fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
         let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
-        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() && !self.reconnecting() {
+        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
             Some(&self.terminal_grid)
         } else {
             None
@@ -24,6 +24,7 @@ impl AppState {
     pub(super) fn release_terminal(&mut self) {
         self.terminal_control_seen = false;
         self.terminal_controlling = false;
+        self.terminal_shared = false;
         self.terminal_subscribe_seq = 0;
         if let Some(previous) = self.subscribed_pty_process.take()
             && let Some(net) = &self.net
@@ -40,6 +41,7 @@ impl AppState {
     pub(super) fn set_terminal_control(&mut self, controlling: bool) {
         let gained = controlling && !self.terminal_controlling;
         self.terminal_controlling = controlling;
+        self.terminal_shared = !controlling;
         if gained {
             // The pane may have changed size while waiting for ownership.
             self.resize_controlled_terminal();
@@ -48,7 +50,7 @@ impl AppState {
 
     pub fn ensure_terminal_subscribed(&mut self) {
         let Some(net) = self.net.clone() else { return };
-        if self.conn != ConnState::Live || self.workbench_retrying() {
+        if self.conn != ConnState::Live || self.workbench_missing() {
             return;
         }
         let Some(pty_id) = self.selected_pty_id.clone() else {
@@ -59,7 +61,11 @@ impl AppState {
         }
         self.release_terminal();
         self.subscribed_pty_process = Some(pty_id.clone());
-        self.terminal_grid.clear_for_process(&pty_id);
+        if self.terminal_grid.process_id == pty_id {
+            self.terminal_grid.expect_snapshot();
+        } else {
+            self.terminal_grid.clear_for_process(&pty_id);
+        }
         self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
         self.terminal_subscribe_seq = self.terminal_resize_seq;
         let (cols, rows) = self.terminal_cols_rows;
