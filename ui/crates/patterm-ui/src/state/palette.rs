@@ -1420,7 +1420,7 @@ impl AppState {
             PALETTE_RUN_ID => {
                 if !ok {
                     self.shell.launch_error = None;
-                    self.conn_detail = error.unwrap_or_else(|| "Command failed".into());
+                    self.action_failed(error, "Command failed");
                     return;
                 }
                 let Some(result) = result else { return };

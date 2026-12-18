@@ -868,6 +868,7 @@ impl AppState {
                 tx.wake_after(std::time::Duration::from_secs_f64(at - now));
             }
         }
+        self.conversation_read_poll(now, tx);
         self.apply_layout_change();
         #[cfg(target_os = "android")]
         {
@@ -1359,6 +1360,13 @@ impl AppState {
         self.conn == ConnState::Live && self.workbench_failures > 0
     }
 
+    /// Tell the user that something they did was refused, with the server's reason if it
+    /// gave one.
+    fn action_failed(&mut self, error: Option<String>, fallback: &str) {
+        let message = error.unwrap_or_else(|| fallback.to_owned());
+        self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
+    }
+
     fn request_workbench_sync(&mut self, force_full: bool) {
         if self.workbench_fetch_in_flight {
             self.workbench_fetch_dirty = true;
@@ -1655,9 +1663,9 @@ impl AppState {
                         self.receive_window(conv, tx);
                         return;
                     } else {
-                        self.conversation_loading = false;
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
+                        self.conversation_read_failed(
+                            error.unwrap_or_else(|| "Conversation unavailable".into()),
+                        );
                     }
                     self.finish_conversation_read();
                     return;
@@ -1682,11 +1690,11 @@ impl AppState {
                             self.refresh_conversation();
                         }
                     } else {
-                        self.conversation_loading = false;
                         self.subscribed_agent_process = None;
                         self.conversation.observing = true;
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Subscription failed".into()));
+                        self.conversation_read_failed(
+                            error.unwrap_or_else(|| "Subscription failed".into()),
+                        );
                     }
                     return;
                 }
@@ -1695,7 +1703,7 @@ impl AppState {
                     // owner change can already have superseded the acknowledgement.
                     if !ok && key == self.conversation.subscription && self.conn == ConnState::Live
                     {
-                        self.conversation_error = error;
+                        self.action_failed(error, "Could not take control");
                     }
                     return;
                 }
@@ -1886,9 +1894,23 @@ impl AppState {
                         );
                         return;
                     }
-                    if id == "agent_interrupt" {
-                        self.conversation_error =
-                            Some(error.unwrap_or_else(|| "Failed to stop agent response".into()));
+                    let refused = match id.split(':').next() {
+                        Some("agent_interrupt") => Some("Could not stop the agent"),
+                        Some("agent_queue") => Some("Could not change the queued message"),
+                        Some("agent_task_stop") => Some("Could not stop the task"),
+                        Some("agent_configure") => Some("Could not change the setting"),
+                        Some("agent_goal") => Some("Could not change the goal"),
+                        Some("term_paste") => Some("Could not paste into the terminal"),
+                        _ => None,
+                    };
+                    if let Some(fallback) = refused {
+                        self.action_failed(error, fallback);
+                        // These show their result before the server answers, so put back
+                        // what it last sent.
+                        if id.starts_with("agent_") {
+                            self.sync_from_held_workbench();
+                            self.refresh_conversation();
+                        }
                         return;
                     }
                     if let Some(err) = error {
@@ -1970,7 +1992,8 @@ impl AppState {
                 }
                 "terminal-lifecycle" => {
                     if let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) {
-                        self.conn_detail = format!("Terminal stream stopped: {}", failed.message);
+                        let message = format!("Terminal stream stopped: {}", failed.message);
+                        self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
                     }
                 }
                 "notifications-changed" => {
@@ -3467,6 +3490,108 @@ mod tests {
         assert!(app.bots.composer.text.is_empty());
         app.select_bot("assistant");
         assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn a_refused_agent_action_says_so_and_reads_the_thread_again() {
+        let mut s = AppState::demo();
+        s.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        let claim = format!("agent_claim:{}", s.conversation.subscription);
+        for (id, error, shown, reads) in [
+            (
+                "agent_configure:model",
+                Some("Model unavailable"),
+                "Model unavailable",
+                true,
+            ),
+            (
+                "agent_queue:message",
+                None,
+                "Could not change the queued message",
+                true,
+            ),
+            ("agent_task_stop:task", None, "Could not stop the task", true),
+            ("agent_goal:set", None, "Could not change the goal", true),
+            ("agent_interrupt", None, "Could not stop the agent", true),
+            (claim.as_str(), None, "Could not take control", false),
+            ("term_paste:pty", None, "Could not paste into the terminal", false),
+        ] {
+            s.shell.feedback = None;
+            s.conversation.reading = false;
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: id.into(),
+                    ok: false,
+                    result: None,
+                    error: error.map(str::to_owned),
+                },
+                &mut rune::Tx::default(),
+            );
+            assert_eq!(
+                s.shell.feedback,
+                Some((shell::Feedback::ActionFailed(shown.into()), None)),
+                "{id}"
+            );
+            assert_eq!(s.conversation.reading, reads, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_failed_thread_read_is_retried_before_it_is_shown() {
+        let mut s = AppState::demo();
+        s.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.tab = Tab::Conversation;
+        let process = s.active_agent_process_id().unwrap().to_owned();
+        s.subscribed_agent_process = Some(process.clone());
+        s.conversation.reading = false;
+        let tx = &mut rune::Tx::default();
+        let mut now = 0.0;
+        s.refresh_conversation();
+        // Each wait is twice the last, and the thread is never left unread.
+        for (shown, wait) in [(false, 1.0), (false, 2.0), (true, 4.0), (true, 8.0)] {
+            assert!(s.conversation.reading);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("conv:{}:{process}", s.conversation_read),
+                    ok: false,
+                    result: None,
+                    error: Some("Host unavailable".into()),
+                },
+                tx,
+            );
+            assert_eq!(s.conversation_error.is_some(), shown);
+            s.conversation_read_poll(now, tx);
+            s.conversation_read_poll(now + wait - 0.1, tx);
+            assert!(!s.conversation.reading);
+            now += wait;
+            s.conversation_read_poll(now, tx);
+        }
+        assert!(s.conversation.reading);
+        s.on_net_event(
+            NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true,
+                result: Some(serde_json::json!(AgentConversation {
+                    process_id: process,
+                    epoch: "back".into(),
+                    harness: "claude".into(),
+                    capabilities: None,
+                    snapshot: ConversationUiState::demo_interactive().snapshot.unwrap(),
+                })),
+                error: None,
+            },
+            tx,
+        );
+        assert_eq!(s.conversation_error, None);
+        assert_eq!(s.conversation.read_failures, 0);
     }
 
     #[test]
