@@ -50,6 +50,9 @@ impl Peers {
             self.set_status(&app, &host_id, PeerLinkState::Connecting, error.clone())
                 .await;
             let outcome = self.dial_once(&app, &host_id).await;
+            // It's there, but won't have this host. A 5xx is more likely a
+            // restart.
+            let turned_away = matches!(outcome, Dialled::Refused(400..=499));
             let (failure, refused, jump) = match outcome {
                 Dialled::Unpaired => return,
                 Dialled::Refused(401) => {
@@ -115,7 +118,7 @@ impl Peers {
             if jump {
                 attempt = attempt.max(BACKOFF_MS.len() - 1);
             }
-            let last = if refused {
+            let last = if refused || turned_away {
                 BACKOFF_MS.len() - 1
             } else {
                 UNREACHABLE_STEP
