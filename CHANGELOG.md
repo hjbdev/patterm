@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Watching a busy terminal on a paired host no longer drops the connection between the two hosts when the network is slow.
 - A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead, and typing stays quick while it does.
 - Terminals in Rune stay on screen while reconnecting instead of going blank, and no longer flash a notice that another window has control.
 - Rune no longer turns off sending, saving and other actions when refreshing the workspace fails once. It keeps working with the last lists it loaded and retries in the background.
