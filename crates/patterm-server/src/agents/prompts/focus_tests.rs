@@ -1317,6 +1317,8 @@ async fn a_held_prompt_is_either_withdrawn_or_sent() {
         assert!(submission(&app.db, process, "withdrawn").await?.is_none());
 
         // Once it's being sent, withdrawing is up to the agent.
+        // Held as a real send does, so waking the agent doesn't send it.
+        let _sending = app.agents.send_chain(process).lock_owned().await;
         assert!(store::claim_held(&app.db, process, "sending", "hash").await?);
         assert!(app.agents.held_queue(&app.db, process).await?.is_empty());
         app.agents
