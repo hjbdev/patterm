@@ -24,6 +24,7 @@ use super::history_source::{
     HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_local_matches,
     history_provider_matches, merge_history_recents, merge_history_search,
 };
+use super::record_edit::{RecordEdit, Version};
 use super::types::{ChatRow, ConnState};
 use super::{AppState, url_encode_component};
 use crate::net::NetCommand;
@@ -310,6 +311,9 @@ pub fn todo_status_label(status: TodoStatus) -> &'static str {
     }
 }
 
+/// The most lines `scratchpad_get` returns at once.
+const SCRATCHPAD_PAGE_LINES: i64 = 1000;
+
 struct RecentSession {
     key: (String, String, u64),
     epoch: String,
@@ -392,11 +396,13 @@ pub struct ContextState {
     // Drafts.
     pub todo_draft: TextEdit,
     pub todo_priority: TodoPriority,
-    pub todo_edit_title: TextEdit,
-    pub todo_edit_notes: TextEdit,
+    pub todo_edit: RecordEdit,
     pub scratchpad_draft: TextEdit,
-    pub scratch_edit_title: TextEdit,
-    pub scratch_edit_body: TextEdit,
+    pub scratch_edit: RecordEdit,
+    /// Numbers each load of the open scratchpad, so an older one's pages are dropped.
+    scratch_load: u64,
+    /// The open scratchpad's pages read so far.
+    scratch_pages: Option<Scratchpad>,
     pub worktree_draft: TextEdit,
     pub worktree_base: TextEdit,
     pub link_draft: TextEdit,
@@ -476,11 +482,11 @@ impl ContextState {
             scratch_open: false,
             todo_draft: TextEdit::new(""),
             todo_priority: TodoPriority::Medium,
-            todo_edit_title: TextEdit::new(""),
-            todo_edit_notes: TextEdit::new(""),
+            todo_edit: RecordEdit::default(),
             scratchpad_draft: TextEdit::new(""),
-            scratch_edit_title: TextEdit::new(""),
-            scratch_edit_body: TextEdit::new(""),
+            scratch_edit: RecordEdit::default(),
+            scratch_load: 0,
+            scratch_pages: None,
             worktree_draft: TextEdit::new(""),
             worktree_base: TextEdit::new("HEAD"),
             link_draft: TextEdit::new(""),
@@ -549,11 +555,10 @@ impl ContextState {
         self.scratch_open = false;
         self.link_form_open = false;
         self.todo_draft = TextEdit::new("");
-        self.todo_edit_title = TextEdit::new("");
-        self.todo_edit_notes = TextEdit::new("");
+        self.todo_edit.close();
         self.scratchpad_draft = TextEdit::new("");
-        self.scratch_edit_title = TextEdit::new("");
-        self.scratch_edit_body = TextEdit::new("");
+        self.scratch_edit.close();
+        self.scratch_pages = None;
         self.worktree_draft = TextEdit::new("");
         self.link_draft = TextEdit::new("");
         self.worktree_form = None;
@@ -775,13 +780,11 @@ impl ContextState {
     }
 
     fn sync_selected_drafts(&mut self) {
-        if let Some(todo) = self.selected_todo_record().cloned() {
-            self.todo_edit_title.replace_text(todo.title);
-            self.todo_edit_notes.replace_text(todo.notes.unwrap_or_default());
+        if let Some(todo) = self.selected_todo_record().map(Version::from) {
+            self.todo_edit.open(todo);
         }
-        if let Some(pad) = self.selected_scratchpad_record().cloned() {
-            self.scratch_edit_title.replace_text(pad.title);
-            self.scratch_edit_body.replace_text(pad.body.unwrap_or_default());
+        if let Some(pad) = self.selected_scratchpad_record().map(Version::from) {
+            self.scratch_edit.open(pad);
             self.scratch_editing = false;
         }
     }
@@ -1430,6 +1433,8 @@ impl AppState {
         self.context.history_search_inflight = None;
         self.context.history_search_pending = false;
         self.context.history_search_due_at = None;
+        self.context.todo_edit.disconnected();
+        self.context.scratch_edit.disconnected();
         if self.conn == ConnState::Live {
             self.context.loaded_key = None;
             self.context.session_key = None;
@@ -1459,19 +1464,52 @@ impl AppState {
     pub fn select_todo(&mut self, id: &str) {
         self.context.selected_todo = Some(id.to_owned());
         self.context.page = ProjectPageKind::Todos;
-        let record = self
-            .context
-            .todos
-            .iter()
-            .find(|t| t.id == id)
-            .or_else(|| self.context.session_todos.iter().find(|t| t.id == id))
-            .cloned();
-        if let Some(todo) = record {
-            self.context.todo_edit_title.replace_text(todo.title);
-            self.context.todo_edit_notes.replace_text(todo.notes.unwrap_or_default());
-        }
+        self.context.todo_edit.close();
         self.open_tab(crate::state::Tab::ProjectPages);
         self.ensure_context_loaded();
+        if self.conn != ConnState::Demo {
+            self.load_todo();
+        } else if let Some(todo) = self.context.selected_todo_record().map(Version::from) {
+            // Only demo rows have their notes.
+            self.context.todo_edit.open(todo);
+        }
+    }
+
+    /// Reads the whole open todo. Its editor opens once it arrives.
+    fn load_todo(&self) {
+        let (ConnState::Live, Some(net), Some(id)) =
+            (self.conn, &self.net, &self.context.selected_todo)
+        else {
+            return;
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!("ctx:{}:todo_get", self.context.seq),
+            path: format!("/api/projects/{}/context/todo_get", url_encode_component(&project_id)),
+            body: Some(json!({ "todo_id": id })),
+        });
+    }
+
+    fn on_todo(&mut self, todo: &Todo) {
+        if self.context.selected_todo.as_deref() != Some(todo.id.as_str()) {
+            return;
+        }
+        let edit = &mut self.context.todo_edit;
+        if edit.opened().is_some() {
+            edit.refresh(todo.into());
+        } else {
+            edit.open(todo.into());
+        }
+    }
+
+    /// Reads the open todo again when the list shows a newer version.
+    fn refresh_open_todo(&mut self) {
+        let Some(listed) = self.context.selected_todo_record().map(|todo| todo.revision) else {
+            return;
+        };
+        if self.context.todo_edit.opened().is_none_or(|opened| opened.revision < listed) {
+            self.load_todo();
+        }
     }
 
     pub fn open_session_todo(&mut self, id: &str) {
@@ -1642,46 +1680,111 @@ impl AppState {
         if !self.can_mutate() {
             return;
         }
-        let Some(id) = self.context.selected_todo.clone() else {
+        let Some(save) = self.context.todo_edit.begin_save() else {
             return;
         };
-        let Some(todo) = self.context.todos.iter().find(|t| t.id == id).cloned() else {
-            return;
-        };
-        let title = self.context.todo_edit_title.text.trim().to_owned();
-        if title.is_empty() {
-            self.context.error = Some("A todo needs a title.".into());
+        if self.conn == ConnState::Live {
+            self.send_record_save(
+                "todo",
+                &save.id,
+                json!({
+                    "todo_id": save.id,
+                    "revision": save.revision,
+                    "title": save.title,
+                    "notes": save.body,
+                }),
+            );
             return;
         }
-        let notes = self.context.todo_edit_notes.text.clone();
-        let project_id = self.context_project_id().unwrap_or_default();
-        if self.conn == ConnState::Live {
-            let Some(net) = self.net.clone() else { return };
-            net.send(NetCommand::HttpPost {
-                id: format!("ctx:{}:mutate", self.context.seq),
-                path: format!(
-                    "/api/projects/{}/context/todo_update",
-                    url_encode_component(&project_id)
-                ),
-                body: Some(json!({
-                    "todo_id": id,
-                    "revision": todo.revision,
-                    "title": title,
-                    "notes": notes,
-                })),
-            });
-        } else {
-            for list in [&mut self.context.todos, &mut self.context.session_todos] {
-                if let Some(item) = list.iter_mut().find(|t| t.id == id) {
-                    item.title = title.clone();
-                    item.notes = (!notes.trim().is_empty()).then(|| notes.clone());
-                    item.revision += 1;
-                    item.updated_at = "2026-12-08T12:02:00Z".into();
-                }
+        for list in [&mut self.context.todos, &mut self.context.session_todos] {
+            if let Some(item) = list.iter_mut().find(|t| t.id == save.id) {
+                item.title = save.title.clone();
+                item.notes = (!save.body.trim().is_empty()).then(|| save.body.clone());
+                item.revision += 1;
+                item.updated_at = "2026-12-08T12:02:00Z".into();
             }
         }
+        self.context.todo_edit.saved(Version {
+            revision: save.revision + 1,
+            ..save
+        });
         self.context.notice = Some("Todo saved".into());
         self.context_bump();
+    }
+
+    /// Its reply shows on the record's editor (`on_record_saved`).
+    fn send_record_save(&mut self, kind: &str, id: &str, body: Value) {
+        let Some(net) = &self.net else { return };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!("ctx:{}:{kind}_save:{id}", self.context.seq),
+            path: format!(
+                "/api/projects/{}/context/{kind}_update",
+                url_encode_component(&project_id)
+            ),
+            body: Some(body),
+        });
+    }
+
+    fn on_record_saved(
+        &mut self,
+        op: &str,
+        record_id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let todo = op == "todo_save";
+        let value = result.unwrap_or_default();
+        let saved = match (ok, todo) {
+            (false, _) => None,
+            (true, true) => serde_json::from_value::<Todo>(value).ok().map(|t| Version::from(&t)),
+            (true, false) => {
+                serde_json::from_value::<Scratchpad>(value).ok().map(|p| Version::from(&p))
+            }
+        };
+        let edit = if todo {
+            &mut self.context.todo_edit
+        } else {
+            &mut self.context.scratch_edit
+        };
+        let stored = saved.is_some();
+        let failure = match saved {
+            Some(saved) => {
+                edit.saved(saved);
+                None
+            }
+            None => edit.save_failed(
+                record_id,
+                error.unwrap_or_else(|| "The save couldn't be confirmed.".into()),
+            ),
+        };
+        if stored {
+            self.context.notice = Some(
+                if todo {
+                    "Todo saved"
+                } else {
+                    "Scratchpad saved"
+                }
+                .to_owned(),
+            );
+            if !todo && !self.context.scratch_edit.dirty() {
+                self.context.scratch_editing = false;
+            }
+        }
+        // Reading again shows the new version, or the one that won a conflict.
+        self.context_bump();
+        self.ensure_context_loaded();
+        self.ensure_session_context_loaded();
+        if failure.is_some() {
+            self.context.error = failure;
+        }
+    }
+
+    /// Drops the open todo's unsaved text and shows the latest version.
+    pub fn discard_todo_edits(&mut self) {
+        self.context.todo_edit.discard();
+        self.refresh_open_todo();
     }
 
     pub fn create_scratchpad(&mut self, for_session: bool) {
@@ -1739,80 +1842,150 @@ impl AppState {
     }
 
     pub fn select_scratchpad(&mut self, id: &str) {
+        self.context.scratch_edit.close();
         self.context.selected_scratchpad = Some(id.to_owned());
         self.context.page = ProjectPageKind::Scratchpads;
         self.context.scratch_open = true;
-        self.context.sync_selected_drafts();
-        if let (ConnState::Live, Some(net)) = (self.conn, self.net.clone()) {
-            let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
-                return;
-            };
-            if pad.body.is_none() {
-                let project_id = self.context_project_id().unwrap_or_default();
-                net.send(NetCommand::HttpPost {
-                    id: format!("ctx:{}:scratchpad_get", self.context.seq),
-                    path: format!(
-                        "/api/projects/{}/context/scratchpad_get",
-                        url_encode_component(&project_id)
-                    ),
-                    body: Some(json!({ "scratchpad_id": id, "mode": "full" })),
-                });
-            }
+        self.context.scratch_editing = false;
+        let loaded = self.context.selected_scratchpad_record().filter(|pad| pad.body.is_some());
+        match loaded.map(Version::from) {
+            Some(pad) => self.context.scratch_edit.open(pad),
+            None => self.load_scratchpad(),
         }
         self.open_tab(crate::state::Tab::ProjectPages);
+    }
+
+    /// Reads the whole open scratchpad, a page of lines at a time.
+    fn load_scratchpad(&mut self) {
+        self.context.scratch_load = self.context.scratch_load.wrapping_add(1);
+        self.context.scratch_pages = None;
+        self.read_scratchpad_page(0);
+    }
+
+    fn read_scratchpad_page(&mut self, offset: i64) {
+        let (ConnState::Live, Some(net), Some(id)) =
+            (self.conn, &self.net, &self.context.selected_scratchpad)
+        else {
+            return;
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!(
+                "ctx:{}:scratchpad_get:{}",
+                self.context.seq, self.context.scratch_load
+            ),
+            path: format!(
+                "/api/projects/{}/context/scratchpad_get",
+                url_encode_component(&project_id)
+            ),
+            body: Some(json!({
+                "scratchpad_id": id,
+                "mode": "content",
+                "offset": offset,
+                "limit": SCRATCHPAD_PAGE_LINES,
+            })),
+        });
+    }
+
+    /// One page of the open scratchpad. Its editor opens once it has them all.
+    fn on_scratchpad_page(&mut self, page: Scratchpad) {
+        if self.context.selected_scratchpad.as_deref() != Some(page.id.as_str()) {
+            return;
+        }
+        let next = page.offset.unwrap_or_default() + SCRATCHPAD_PAGE_LINES;
+        let more = page.truncated == Some(true);
+        let pad = match self.context.scratch_pages.take() {
+            Some(pages) if pages.revision != page.revision => {
+                // It changed between pages, so they don't belong together.
+                self.load_scratchpad();
+                return;
+            }
+            Some(mut pages) => {
+                let body = pages.body.get_or_insert_default();
+                body.push('\n');
+                body.push_str(page.body.as_deref().unwrap_or_default());
+                pages
+            }
+            None => page,
+        };
+        if more {
+            self.context.scratch_pages = Some(pad);
+            self.read_scratchpad_page(next);
+            return;
+        }
+        let version = Version::from(&pad);
+        if let Some(item) = self.context.scratchpads.iter_mut().find(|p| p.id == pad.id) {
+            *item = pad;
+        }
+        let edit = &mut self.context.scratch_edit;
+        if edit.opened().is_some() {
+            edit.refresh(version);
+        } else if self.context.scratch_open {
+            edit.open(version);
+        }
+    }
+
+    /// Reads the open scratchpad again when the list shows a newer version.
+    fn refresh_open_scratchpad(&mut self) {
+        if !self.context.scratch_open {
+            return;
+        }
+        let Some(listed) = self.context.selected_scratchpad_record().map(|pad| pad.revision) else {
+            return;
+        };
+        if self.context.scratch_edit.opened().is_none_or(|opened| opened.revision < listed) {
+            self.load_scratchpad();
+        }
     }
 
     pub fn save_scratchpad(&mut self) {
         if !self.can_mutate() {
             return;
         }
-        let Some(id) = self.context.selected_scratchpad.clone() else {
+        let Some(save) = self.context.scratch_edit.begin_save() else {
             return;
         };
-        let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
-            return;
-        };
-        let title = self.context.scratch_edit_title.text.trim().to_owned();
-        if title.is_empty() {
-            self.context.error = Some("A scratchpad needs a title.".into());
+        if self.conn == ConnState::Live {
+            self.send_record_save(
+                "scratchpad",
+                &save.id,
+                json!({
+                    "scratchpad_id": save.id,
+                    "revision": save.revision,
+                    "title": save.title,
+                    "body": save.body,
+                }),
+            );
             return;
         }
-        let body = self.context.scratch_edit_body.text.clone();
-        let project_id = self.context_project_id().unwrap_or_default();
-        if self.conn == ConnState::Live {
-            let Some(net) = self.net.clone() else { return };
-            net.send(NetCommand::HttpPost {
-                id: format!("ctx:{}:mutate", self.context.seq),
-                path: format!(
-                    "/api/projects/{}/context/scratchpad_update",
-                    url_encode_component(&project_id)
-                ),
-                body: Some(json!({
-                    "scratchpad_id": id,
-                    "revision": pad.revision,
-                    "title": title,
-                    "body": body,
-                })),
-            });
-        } else {
-            for list in [
-                &mut self.context.scratchpads,
-                &mut self.context.session_scratchpads,
-            ] {
-                if let Some(item) = list.iter_mut().find(|p| p.id == id) {
-                    item.title = title.clone();
-                    item.body = Some(body.clone());
-                    item.revision += 1;
-                    item.updated_at = "2026-12-08T12:03:00Z".into();
-                }
+        for list in [
+            &mut self.context.scratchpads,
+            &mut self.context.session_scratchpads,
+        ] {
+            if let Some(item) = list.iter_mut().find(|p| p.id == save.id) {
+                item.title = save.title.clone();
+                item.body = Some(save.body.clone());
+                item.revision += 1;
+                item.updated_at = "2026-12-08T12:03:00Z".into();
             }
         }
+        self.context.scratch_edit.saved(Version {
+            revision: save.revision + 1,
+            ..save
+        });
         self.context.scratch_editing = false;
         self.context.notice = Some("Scratchpad saved".into());
         self.context_bump();
     }
 
+    /// Drops the open scratchpad's unsaved text and shows the latest version.
+    pub fn discard_scratchpad_edits(&mut self) {
+        self.context.scratch_edit.discard();
+        self.refresh_open_scratchpad();
+    }
+
     pub fn close_scratchpad(&mut self) {
+        self.context.scratch_edit.close();
         self.context.scratch_open = false;
         self.context.scratch_editing = false;
     }
@@ -2002,6 +2175,7 @@ impl AppState {
 
     /// Closes the todo dialog.
     pub fn close_todo(&mut self) {
+        self.context.todo_edit.close();
         self.context.selected_todo = None;
     }
 
@@ -2575,11 +2749,25 @@ impl AppState {
             let op = after.split(':').next().unwrap_or(after);
             op_name = op;
             let current = match kind {
-                "ctx" if op != "mutate" => Some(self.context.seq),
+                "ctx" if !matches!(op, "mutate" | "todo_save" | "scratchpad_save") => {
+                    Some(self.context.seq)
+                }
                 "ctxs" => Some(self.context.session_seq),
                 _ => None,
             };
             if current.is_some_and(|n| seq.parse::<u64>().ok() != Some(n)) {
+                return;
+            }
+            if kind == "ctx" && matches!(op, "todo_save" | "scratchpad_save") {
+                let record_id = after.split_once(':').map_or("", |(_, id)| id);
+                self.on_record_saved(op, record_id, ok, result, error);
+                return;
+            }
+            if kind == "ctx"
+                && op == "scratchpad_get"
+                && after.split_once(':').and_then(|(_, n)| n.parse().ok())
+                    != Some(self.context.scratch_load)
+            {
                 return;
             }
             if kind == "ctx" && op == "history" {
@@ -2625,6 +2813,11 @@ impl AppState {
             };
             let op = op.split(':').next().unwrap_or(op);
             if op == "mutate" {
+                // A change of our own, such as to the status, is the open
+                // editor's next version, not someone else's.
+                if let Ok(todo) = serde_json::from_value::<Todo>(value) {
+                    self.on_todo(&todo);
+                }
                 self.context_bump();
                 if self.conn == ConnState::Live {
                     self.ensure_context_loaded();
@@ -2660,22 +2853,25 @@ impl AppState {
                         }
                         Err(_) => ctx.error = Some(format!("Invalid response for {op}")),
                     }
+                    if op == "scratchpad_list" {
+                        self.refresh_open_scratchpad();
+                    } else {
+                        self.refresh_open_todo();
+                    }
                 }
                 "worktrees" => {
                     if let Ok(list) = serde_json::from_value::<WorktreeList>(value) {
                         self.context.worktrees = list.worktrees;
                     }
                 }
+                "todo_get" => {
+                    if let Ok(todo) = serde_json::from_value::<Todo>(value) {
+                        self.on_todo(&todo);
+                    }
+                }
                 "scratchpad_get" => {
-                    if let Ok(pad) = serde_json::from_value::<Scratchpad>(value) {
-                        if let Some(item) =
-                            self.context.scratchpads.iter_mut().find(|p| p.id == pad.id)
-                        {
-                            *item = pad.clone();
-                        }
-                        if self.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
-                            self.context.sync_selected_drafts();
-                        }
+                    if let Ok(page) = serde_json::from_value::<Scratchpad>(value) {
+                        self.on_scratchpad_page(page);
                     }
                 }
                 _ => {}
@@ -3445,6 +3641,223 @@ mod tests {
         // A lazy re-open must keep the local edits rather than reload fixtures.
         app.ensure_context_loaded();
         assert_eq!(app.context.todos.len(), todos_before + 1);
+    }
+
+    /// A live app with the project's pages open.
+    fn live_records() -> AppState {
+        let mut app = AppState::live();
+        app.selected_project_id = Some("proj_a".into());
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app
+    }
+
+    fn reply(app: &mut AppState, op: &str, value: Value) {
+        let id = format!("ctx:{}:{op}", app.context.seq);
+        app.on_context_reply(&id, true, Some(value), None);
+    }
+
+    fn todo_json(id: &str, revision: i64, notes: &str) -> Value {
+        json!({
+            "id": id, "project_id": "proj_a", "title": id, "notes": notes,
+            "status": "open", "priority": "medium", "revision": revision,
+            "created_at": "", "updated_at": "", "completed_at": null,
+            "assignments": [], "blockers": [], "lease": null, "blocked": false,
+        })
+    }
+
+    /// Lists todos as the server does, without their notes.
+    fn list_todos(app: &mut AppState, todos: &[(&str, i64)]) {
+        let mut rows: Vec<Value> =
+            todos.iter().map(|(id, revision)| todo_json(id, *revision, "")).collect();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("notes");
+        }
+        reply(app, "todo_list", json!({ "items": rows, "total": rows.len() }));
+    }
+
+    fn open_todo(app: &mut AppState, id: &str, revision: i64, notes: &str) {
+        app.select_todo(id);
+        reply(app, "todo_get", todo_json(id, revision, notes));
+    }
+
+    fn pad_json(revision: i64, page: Value) -> Value {
+        let mut pad = json!({
+            "id": "pad", "project_id": "proj_a", "title": "Pad", "status": "active",
+            "revision": revision, "created_at": "", "updated_at": "",
+        });
+        pad.as_object_mut().unwrap().extend(page.as_object().unwrap().clone());
+        pad
+    }
+
+    fn list_pad(app: &mut AppState, revision: i64) {
+        let row = pad_json(revision, json!({}));
+        reply(app, "scratchpad_list", json!({ "items": [row], "total": 1 }));
+    }
+
+    fn pad_page(app: &mut AppState, revision: i64, offset: i64, body: &str, truncated: bool) {
+        let op = format!("scratchpad_get:{}", app.context.scratch_load);
+        let page = json!({ "body": body, "offset": offset, "truncated": truncated });
+        reply(app, &op, pad_json(revision, page));
+    }
+
+    #[test]
+    fn a_todo_save_names_the_version_that_was_opened() {
+        let mut app = live_records();
+        list_todos(&mut app, &[("a", 3), ("b", 1)]);
+        app.select_todo("a");
+        app.save_todo_edits();
+        assert!(app.context.todo_edit.opened().is_none(), "its notes haven't loaded");
+        reply(&mut app, "todo_get", todo_json("a", 3, "Original"));
+        assert_eq!(app.context.todo_edit.body.text, "Original");
+        app.context.todo_edit.body.replace_text("Mine");
+
+        // An agent changes it, and the list behind the dialog is read again.
+        list_todos(&mut app, &[("a", 4), ("b", 1)]);
+        assert!(
+            app.context.todo_edit.error.is_none(),
+            "a list row can't show what changed"
+        );
+        reply(&mut app, "todo_get", todo_json("a", 4, "Agent's"));
+        assert_eq!(app.context.todo_edit.body.text, "Mine");
+        assert!(
+            app.context.todo_edit.error.is_some(),
+            "the conflict shows before saving"
+        );
+
+        // The text outlives a visit to another todo, with its version.
+        open_todo(&mut app, "b", 1, "");
+        assert_eq!(app.context.todo_edit.body.text, "");
+        app.close_todo();
+        open_todo(&mut app, "a", 4, "Agent's");
+        assert_eq!(app.context.todo_edit.body.text, "Mine");
+        assert_eq!(app.context.todo_edit.begin_save().unwrap().revision, 3);
+
+        // The server refuses it, by when the lists may have a new sequence.
+        app.on_context_reply(
+            "ctx:0:todo_save:a",
+            false,
+            None,
+            Some("Revision conflict: latest revision is 4".into()),
+        );
+        assert_eq!(app.context.todo_edit.body.text, "Mine");
+        assert!(app.context.todo_edit.error.is_some() && !app.context.todo_edit.saving());
+        assert!(app.context.notice.is_none());
+
+        app.discard_todo_edits();
+        reply(&mut app, "todo_get", todo_json("a", 4, "Agent's"));
+        assert_eq!(app.context.todo_edit.body.text, "Agent's");
+        assert!(app.context.todo_edit.error.is_none() && !app.context.todo_edit.dirty());
+    }
+
+    #[test]
+    fn a_todo_save_keeps_what_was_typed_while_it_was_sent() {
+        let mut app = live_records();
+        list_todos(&mut app, &[("a", 3)]);
+        open_todo(&mut app, "a", 3, "Original");
+        app.save_todo_edits();
+        assert!(!app.context.todo_edit.saving(), "nothing to save");
+
+        app.context.todo_edit.body.replace_text("First");
+        app.save_todo_edits();
+        assert!(app.context.todo_edit.saving());
+        app.discard_todo_edits();
+        assert_eq!(app.context.todo_edit.body.text, "First", "too late to discard");
+        app.context.todo_edit.body.replace_text("First, then more");
+        app.on_context_reply("ctx:0:todo_save:a", true, Some(todo_json("a", 4, "First")), None);
+        assert_eq!(app.context.notice.as_deref(), Some("Todo saved"));
+        assert_eq!(app.context.todo_edit.body.text, "First, then more");
+        assert_eq!(app.context.todo_edit.begin_save().unwrap().revision, 4);
+
+        // Undone and closed while that save is sent: still newer than it.
+        app.context.todo_edit.body.replace_text("First");
+        app.close_todo();
+        let sent = todo_json("a", 5, "First, then more");
+        app.on_context_reply("ctx:0:todo_save:a", true, Some(sent), None);
+        open_todo(&mut app, "a", 5, "First, then more");
+        let save = app.context.todo_edit.begin_save().unwrap();
+        assert_eq!((save.revision, save.body.as_str()), (5, "First"));
+    }
+
+    #[test]
+    fn a_todo_opened_while_reconnecting_waits_for_its_notes() {
+        let mut app = live_records();
+        list_todos(&mut app, &[("a", 3)]);
+        app.conn = ConnState::Disconnected;
+        app.select_todo("a");
+        assert!(app.context.todo_edit.opened().is_none());
+
+        app.conn = ConnState::Live;
+        list_todos(&mut app, &[("a", 3)]);
+        reply(&mut app, "todo_get", todo_json("a", 3, "Original"));
+        assert_eq!(app.context.todo_edit.body.text, "Original");
+    }
+
+    #[test]
+    fn our_own_status_change_does_not_conflict_with_unsaved_notes() {
+        let mut app = live_records();
+        list_todos(&mut app, &[("a", 3)]);
+        open_todo(&mut app, "a", 3, "Original");
+        app.context.todo_edit.body.replace_text("Mine");
+        reply(&mut app, "mutate", todo_json("a", 4, "Original"));
+        assert!(app.context.todo_edit.error.is_none());
+        let save = app.context.todo_edit.begin_save().unwrap();
+        assert_eq!((save.revision, save.body.as_str()), (4, "Mine"));
+    }
+
+    #[test]
+    fn a_scratchpad_opens_whole_and_cannot_be_saved_before_then() {
+        let mut app = live_records();
+        list_pad(&mut app, 5);
+        app.select_scratchpad("pad");
+        app.save_scratchpad();
+        assert!(!app.context.scratch_edit.saving(), "its text hasn't loaded");
+
+        pad_page(&mut app, 5, 0, "one\ntwo", true);
+        assert!(
+            app.context.scratch_edit.opened().is_none(),
+            "only part of it has loaded"
+        );
+
+        // It changes before the second page, so the pages don't fit together.
+        pad_page(&mut app, 6, SCRATCHPAD_PAGE_LINES, "three", false);
+        assert!(app.context.scratch_edit.opened().is_none());
+        pad_page(&mut app, 6, 0, "ONE\ntwo", true);
+        pad_page(&mut app, 6, SCRATCHPAD_PAGE_LINES, "three", false);
+        let edit = &app.context.scratch_edit;
+        assert_eq!(edit.body.text, "ONE\ntwo\nthree");
+        assert_eq!(edit.opened().unwrap().revision, 6);
+        assert!(!edit.dirty());
+    }
+
+    #[test]
+    fn a_scratchpad_conflict_keeps_the_text_until_it_is_discarded() {
+        let mut app = live_records();
+        list_pad(&mut app, 5);
+        app.select_scratchpad("pad");
+        pad_page(&mut app, 5, 0, "Original", false);
+        app.context.scratch_edit.body.replace_text("Mine");
+
+        list_pad(&mut app, 6);
+        pad_page(&mut app, 6, 0, "Agent's", false);
+        assert_eq!(app.context.scratch_edit.body.text, "Mine");
+        assert!(app.context.scratch_edit.error.is_some());
+        assert_eq!(app.context.scratch_edit.begin_save().unwrap().revision, 5);
+        app.on_context_reply(
+            "ctx:0:scratchpad_save:pad",
+            false,
+            None,
+            Some("Revision conflict: latest revision is 6".into()),
+        );
+        assert_eq!(app.context.scratch_edit.body.text, "Mine");
+
+        app.discard_scratchpad_edits();
+        pad_page(&mut app, 6, 0, "Agent's", false);
+        assert_eq!(app.context.scratch_edit.body.text, "Agent's");
+        assert!(app.context.scratch_edit.error.is_none());
     }
 
     #[test]
