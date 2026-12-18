@@ -8332,9 +8332,17 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     git(&path, &["add", "b.txt"]);
     git(&path, &["checkout", "-q", "--detach"]);
     git(&path, &["commit", "-qm", "two"]);
-    let refused = remove().await.expect_err("unreachable commit");
+    std::fs::write(format!("{path}/b.txt"), "stashed\n").expect("write");
+    git(&path, &["stash", "-q"]);
+    let refused = remove().await.expect_err("a commit only a stash has");
     assert!(refused.contains("any branch"), "{refused}");
     git(&path, &["checkout", "-q", "-B", "patterm/feature-one"]);
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        git(&path, &["update-index", &format!("--{flag}"), "b.txt"]);
+        let refused = remove().await.expect_err(flag);
+        assert!(refused.contains("b.txt"), "{refused}");
+        git(&path, &["update-index", &format!("--no-{flag}"), "b.txt"]);
+    }
     let mut running = std::process::Command::new("sleep")
         .arg("60")
         .current_dir(&path)

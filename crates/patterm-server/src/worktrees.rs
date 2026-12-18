@@ -220,7 +220,7 @@ pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
 
 /// Removes a finished worktree's directory, then forgets it. Refuses, and
 /// changes nothing, while a process runs there or Git would lose work. A main
-/// checkout, or a directory that's already gone, is only forgotten.
+/// checkout, a symlink, or a directory that's already gone is only forgotten.
 pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<AbandonedWorktree> {
     let row = find(&app.db, worktree_id).await?;
     let (app, actor) = (app.clone(), actor.clone());
@@ -238,6 +238,10 @@ pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<Ab
 }
 
 async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
+    // A symlink may point at another checkout than it did when it was linked.
+    if path.is_symlink() {
+        return Ok(false);
+    }
     let path = match tokio::fs::canonicalize(path).await {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -265,10 +269,32 @@ async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
             "{name} is still in use by {user}. Stop it, then abandon the worktree again"
         )));
     }
-    // Git keeps uncommitted changes itself, but not commits only HEAD has.
+    // Git refuses for uncommitted changes itself, except in files it was told
+    // to assume unchanged (a lowercase tag) or skip (`S`).
+    let files = git::run(&path, &["ls-files", "-v"])
+        .await
+        .map_err(GitError::into_http)?;
+    if let Some(file) = files
+        .lines()
+        .find(|file| file.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase()))
+    {
+        return Err(AppError::refused(format!(
+            "Git ignores changes to {} in {name}. Clear its assume-unchanged or skip-worktree flag, then abandon the worktree again",
+            &file[2..]
+        )));
+    }
+    // Nor does it check for commits only HEAD has.
     let kept = git::run(
         &path,
-        &["for-each-ref", "--count=1", "--contains", "HEAD", "refs"],
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            "HEAD",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
     )
     .await
     .map_err(GitError::into_http)?;
@@ -298,7 +324,7 @@ async fn user_of(app: &App, directory: &Path) -> AppResult<Option<String>> {
     .await?;
     if let Some((name, _)) = live
         .into_iter()
-        .find(|(_, cwd)| Path::new(cwd).starts_with(directory))
+        .find(|(_, cwd)| std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(directory)))
     {
         return Ok(Some(name));
     }
