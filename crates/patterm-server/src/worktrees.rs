@@ -186,23 +186,39 @@ pub async fn link(
     .await
 }
 
-/// A project's worktrees, oldest first.
+/// A project's worktrees whose folders aren't gone, oldest first.
 pub async fn list(db: &Database, project_id: &str) -> AppResult<Vec<Row>> {
-    Ok(
-        sqlx::query_as::<_, Row>(select_rows!("where project_id = ? order by created_at"))
+    present(
+        sqlx::query_as(select_rows!("where project_id = ? order by created_at"))
             .bind(project_id)
             .fetch_all(db.read())
             .await?,
     )
+    .await
 }
 
-/// Every project's worktrees, oldest first.
+/// Every project's worktrees whose folders aren't gone, oldest first.
 pub async fn list_all(db: &Database) -> AppResult<Vec<Row>> {
-    Ok(
-        sqlx::query_as::<_, Row>(select_rows!("order by created_at"))
+    present(
+        sqlx::query_as(select_rows!("order by created_at"))
             .fetch_all(db.read())
             .await?,
     )
+    .await
+}
+
+/// Leaves out worktrees deleted outside Patterm. Their records stay, because
+/// history links old conversations through them. One whose repository is
+/// missing too is kept: the drive may not be mounted.
+async fn present(rows: Vec<Row>) -> AppResult<Vec<Row>> {
+    tokio::task::spawn_blocking(move || {
+        let gone = |path: &str| matches!(Path::new(path).try_exists(), Ok(false));
+        rows.into_iter()
+            .filter(|row| !gone(&row.worktree_path) || gone(&row.repo_path))
+            .collect()
+    })
+    .await
+    .map_err(AppError::internal)
 }
 
 pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
