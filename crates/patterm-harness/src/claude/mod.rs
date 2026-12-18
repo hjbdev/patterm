@@ -699,7 +699,8 @@ impl ClaudeDriver {
     }
 
     /// Ends the CLI and removes the files the driver wrote.
-    pub fn stop(self) {
+    /// Doesn't wait for a command under way.
+    pub fn stop(&self) {
         lock(&self.state).stop();
     }
 }

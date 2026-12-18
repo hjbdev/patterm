@@ -69,6 +69,9 @@ fn main() -> ExitCode {
             ("realtime_dropped_start_releases_the_waiter", || {
                 Box::pin(realtime_dropped_start_releases_the_waiter())
             }),
+            ("stop_does_not_wait_for_a_command", || {
+                Box::pin(stop_does_not_wait_for_a_command())
+            }),
             ("realtime_socket_start_error_releases_the_waiter", || {
                 Box::pin(realtime_socket_start_error_releases_the_waiter())
             }),
@@ -240,6 +243,26 @@ async fn realtime_dropped_start_releases_the_waiter() {
     assert_eq!(answer["sdp"], "answer-sdp");
     driver.realtime_stop().await.unwrap();
     driver.stop().await;
+}
+
+async fn stop_does_not_wait_for_a_command() {
+    use patterm_protocol::harness_host::{RealtimeStart, RealtimeTransport};
+
+    let scratch = Scratch::new("codex-stop-busy");
+    let (driver, _events) = start(&scratch).await;
+    let waiting = driver.realtime_start(RealtimeStart {
+        transport: RealtimeTransport::Webrtc {
+            sdp: "no-answer".into(),
+        },
+        voice: None,
+        options: None,
+        initial_items: Vec::new(),
+    });
+    tokio::pin!(waiting);
+    let early = tokio::time::timeout(Duration::from_millis(150), &mut waiting).await;
+    assert!(early.is_err(), "the command is still under way");
+    driver.stop().await;
+    assert_eq!(driver.snapshot().status, CodexStatus::Exited);
 }
 
 async fn realtime_socket_start_error_releases_the_waiter() {

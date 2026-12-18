@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent, terminal or paired host that stops responding no longer holds up typing in the others. A stalled paired host could block a local terminal for up to 30 seconds.
 - Rune says when it can’t do something because it isn’t connected. Some buttons did nothing, and others, such as Stop, Restart and cancelling a queued message, looked as if they had worked.
 - If a paired host drops before it answers, Patterm says to check whether the request worked. It used to say the host wasn’t connected, so trying again could start a second agent or process. Rune now shows these errors when you open a terminal or close an agent or terminal, and marks a prompt like that “Unconfirmed” rather than “Not sent”.
+- Stopping a Claude or Codex agent works straight away. If it was partway through a request, such as taking a prompt, it carried on until that finished, though Patterm said it had stopped.
 - A paired host’s terminal says why when its screen is too large to send. It used to just stop updating.
 - Requests waiting on a paired host that has stopped answering no longer stop the rest of Patterm loading or reconnecting. Enough of them made everything else say “Patterm is busy” until they timed out.
 - New agents and terminals on a paired host show up even if that host was too busy to answer at first. They could stay missing until something else changed there.

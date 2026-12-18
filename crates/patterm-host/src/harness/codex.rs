@@ -637,9 +637,7 @@ impl Live for Codex {
 
     fn stop(&self) -> Boxed<'_, ()> {
         Box::pin(async move {
-            if let Some(driver) = self.driver.take()
-                && let Ok(driver) = Arc::try_unwrap(driver)
-            {
+            if let Some(driver) = self.driver.take() {
                 driver.stop().await;
             }
         })
