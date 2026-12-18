@@ -614,6 +614,7 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .await
         .context("starting the terminal hosts failed")?;
     terminals::socket::release_on_leave(app);
+    terminals::socket::refresh_missed(app);
     let ended = processes::reconcile(&app.db, &inventory)
         .await
         .context("reconciling processes failed")?;

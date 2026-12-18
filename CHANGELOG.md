@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
+- A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead.
+- Terminals in Rune stay on screen while reconnecting instead of going blank, and no longer flash a notice that another window has control.
+- Rune no longer turns off sending, saving and other actions when refreshing the workspace fails once. It keeps working with the last lists it loaded and retries in the background.
+- Rune recovers from a dropped connection faster and more quietly. It retries after a quarter of a second, says “Reconnecting…” only if that takes more than two seconds, and gives up on a connection attempt that gets no answer. The desktop and Android apps also notice when a connected server goes silent.
+- The installed service keeps retrying every 5 seconds when Patterm can't start, instead of staying down after five failures in a minute. Reinstall or update to get the new service file.
+- Worktrees whose folders were deleted outside Patterm no longer fill the Worktrees page and agents’ worktree lists. Their records stay, so old conversations keep their project.
 - Rune keeps the line breaks in replies, reports and notes instead of running the lines together, and code blocks in conversations have a Copy button again.
 - Rune says when an action fails: stopping an agent or task, taking control, answering a request, changing the model, goal or queue, pasting into a terminal or running a palette command. It then shows the agent’s real state again.
 - Rune keeps trying to load a conversation after a failed read, so a thread opened while its host was restarting fills in by itself. It shows the error, under the last message, only after three tries.

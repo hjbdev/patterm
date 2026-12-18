@@ -240,3 +240,24 @@ pub fn release_on_leave(app: &App) {
         });
     });
 }
+
+/// Asks for a fresh screen when a client that missed frames has caught up.
+pub fn refresh_missed(app: &App) {
+    let hook_app = app.clone();
+    app.sockets.on_refresh(move |process_id| {
+        if process_id.contains(':') {
+            crate::relay::terminals::refresh(&hook_app.peers, &process_id);
+            return;
+        }
+        let task_app = hook_app.clone();
+        tokio::spawn(async move {
+            let asked = task_app
+                .terminals
+                .request("terminal.process.refresh", &process_id, json!({}))
+                .await;
+            if let Err(error) = asked {
+                tracing::debug!(process_id, %error, "a terminal could not be refreshed");
+            }
+        });
+    });
+}

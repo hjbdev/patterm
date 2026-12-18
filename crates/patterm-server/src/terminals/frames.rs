@@ -24,6 +24,9 @@ pub const LIFECYCLE: u8 = 0x06;
 /// Where a damage frame names its terminal: after the version, kind and
 /// three sequence numbers.
 const DAMAGE_PROCESS_ID_OFFSET: usize = 2 + 1 + 4 + 4 + 4;
+/// Where a damage frame keeps its kind, and the kind holding a whole screen.
+pub const DAMAGE_KIND_OFFSET: usize = 2;
+pub const SNAPSHOT: u8 = 0;
 
 /// The lifecycle fields the server acts on or passes on; terminal-frame titles
 /// and notifications are not forwarded here.
@@ -58,8 +61,9 @@ pub async fn consume(app: App, mut frames: mpsc::Receiver<Incoming>) {
             match damage_process_id(&frame.payload) {
                 Some(process_id) => {
                     let process_id = process_id.to_owned();
+                    let snapshot = frame.payload.get(DAMAGE_KIND_OFFSET) == Some(&SNAPSHOT);
                     app.sockets
-                        .send_frame(&process_id, Bytes::from(frame.payload));
+                        .send_frame(&process_id, Bytes::from(frame.payload), snapshot);
                 }
                 None => tracing::warn!("a terminal host sent an unreadable damage frame"),
             }

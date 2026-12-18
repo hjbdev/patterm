@@ -131,23 +131,8 @@ impl Connection {
                     }
                     return how;
                 }
-                Some(message) = inbox.messages.recv() => {
-                    let size = message_size(&message);
-                    let sent = send(socket, &mut inbox.shutdown, message).await;
-                    inbox.queued_bytes.fetch_sub(size, Ordering::Relaxed);
-                    if let Err(ended) = sent {
-                        return ended;
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    if !answered {
-                        return Some(Shutdown::Terminate);
-                    }
-                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(Bytes::new())).await {
-                        return ended;
-                    }
-                    answered = false;
-                }
+                // Before the heartbeat and what's queued, so a pong or keystroke
+                // that has arrived counts however much is waiting to go out.
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !self.receive(text).await {
@@ -160,6 +145,23 @@ impl Connection {
                     // Binary messages, a close, an error or the end.
                     _ => return None,
                 },
+                _ = heartbeat.tick() => {
+                    if !answered {
+                        return Some(Shutdown::Terminate);
+                    }
+                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(Bytes::new())).await {
+                        return ended;
+                    }
+                    answered = false;
+                }
+                Some(message) = inbox.messages.recv() => {
+                    let size = message_size(&message);
+                    let sent = send(socket, &mut inbox.shutdown, message).await;
+                    inbox.left(size);
+                    if let Err(ended) = sent {
+                        return ended;
+                    }
+                }
             }
         }
     }

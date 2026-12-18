@@ -4330,6 +4330,23 @@ mod tests {
         let resized = s.terminal_resize_seq;
         s.select_pty("pty_a");
         assert!(s.terminal_subscribe_seq > resized);
+        use crate::terminal::TerminalProvider;
+        // A drop keeps the screen, and doesn't claim control was lost.
+        s.terminal_grid.cells[0].ch = 'A';
+        s.set_terminal_control(false);
+        assert!(s.terminal_shared);
+        let tx = &mut rune::Tx::default();
+        s.on_net_event(
+            crate::net::NetEvent::Disconnected {
+                reason: "offline".into(),
+            },
+            tx,
+        );
+        assert!(!s.terminal_shared && s.terminal_grid_for_compositor().is_some());
+        s.on_net_event(crate::net::NetEvent::Connected, tx);
+        s.ensure_terminal_subscribed();
+        assert_eq!(s.terminal_grid.cells[0].ch, 'A');
+        assert!(!s.terminal_shared);
     }
 
     #[test]
