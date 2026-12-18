@@ -83,10 +83,11 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// the link, which has its own egress bound, so it holds what one frame
 /// carries: a screen that fits a browser here fits this.
 const MAX_PEER_QUEUED_BYTES: usize = 16 * 1024 * 1024;
-/// Bytes waiting for one client before it misses terminal frames.
-const BEHIND_BYTES: usize = 512 * 1024;
-/// Bytes left waiting when such a client has caught up.
-const CAUGHT_UP_BYTES: usize = 64 * 1024;
+/// Bytes one client may have left to read, besides one full screen, before it
+/// misses terminal frames. Replies and typing wait behind them.
+const BEHIND_BYTES: usize = 64 * 1024;
+/// Bytes left to read when such a client has caught up.
+const CAUGHT_UP_BYTES: usize = 32 * 1024;
 /// A fresh screen that hasn't arrived by now may be asked for again.
 const REFRESH_PATIENCE: Duration = Duration::from_secs(5);
 /// Messages waiting for one client, whatever their size.
@@ -151,7 +152,15 @@ enum Shutdown {
 /// How far behind one client is, shared by both halves of its queue.
 #[derive(Default)]
 struct Backlog {
-    bytes: AtomicUsize,
+    /// Bytes waiting here.
+    queued: AtomicUsize,
+    /// Those, and the bytes on their way: a slow network holds megabytes,
+    /// which everything sent after them waits behind.
+    unread: AtomicUsize,
+    /// The size of the last full screen sent. One over the limit by itself
+    /// would otherwise put the client behind again, so it would only ever get
+    /// full screens.
+    screen: AtomicUsize,
     /// Terminals whose frames the client has missed, and when a fresh screen
     /// was asked for.
     missed: Mutex<HashMap<String, Option<Instant>>>,
@@ -160,11 +169,18 @@ struct Backlog {
 impl Backlog {
     /// Whether the client gets this terminal frame. Damage applies only on
     /// top of the frames before it, so after a miss it waits for a snapshot.
-    fn takes_frame(&self, process_id: &str, snapshot: bool) -> bool {
-        // Read under the lock, which `due` also takes after a message leaves,
-        // so the last message out can't overlook a miss.
+    fn takes_frame(&self, process_id: &str, size: usize, snapshot: bool) -> bool {
+        // Read under the lock, which `due` also takes after a message is read,
+        // so the last message read can't overlook a miss.
         let mut missed = lock(&self.missed);
-        if self.bytes.load(Ordering::Relaxed) > BEHIND_BYTES {
+        let screen = if snapshot {
+            size
+        } else {
+            self.screen.load(Ordering::Relaxed)
+        };
+        let unread = self.unread.load(Ordering::Relaxed);
+        // One that has caught up takes a frame of any size.
+        if unread > CAUGHT_UP_BYTES && unread + size > BEHIND_BYTES + screen {
             let asked = missed.entry(process_id.to_owned()).or_default();
             if snapshot {
                 *asked = None;
@@ -172,6 +188,7 @@ impl Backlog {
             return false;
         }
         if snapshot {
+            self.screen.store(size, Ordering::Relaxed);
             missed.remove(process_id);
             return true;
         }
@@ -181,7 +198,7 @@ impl Backlog {
     /// The terminals to ask for a fresh screen, once the client has caught up.
     fn due(&self) -> Vec<String> {
         let mut missed = lock(&self.missed);
-        if self.bytes.load(Ordering::Relaxed) > CAUGHT_UP_BYTES {
+        if self.unread.load(Ordering::Relaxed) > CAUGHT_UP_BYTES {
             return Vec::new();
         }
         missed
@@ -226,16 +243,23 @@ impl Inbox {
             }
             message = self.messages.recv() => {
                 let message = message?;
-                self.left(message_size(&message));
+                let size = message_size(&message);
+                self.left(size);
+                self.read(size);
                 Some(message)
             }
         }
     }
 
-    /// Counts a message as gone, and asks for the screens a client that has
-    /// caught up missed.
+    /// Counts a message as sent.
     fn left(&self, size: usize) {
-        self.backlog.bytes.fetch_sub(size, Ordering::Relaxed);
+        self.backlog.queued.fetch_sub(size, Ordering::Relaxed);
+    }
+
+    /// Counts bytes as read by the client, and asks for the screens it missed
+    /// if it has caught up.
+    fn read(&self, size: usize) {
+        self.backlog.unread.fetch_sub(size, Ordering::Relaxed);
         self.sockets.refresh_missed(self.client, &self.backlog);
     }
 }
@@ -363,13 +387,16 @@ impl Sockets {
             let Some(outbox) = lock(&self.0.clients).get(&client).cloned() else {
                 continue;
             };
-            if outbox.backlog.takes_frame(process_id, snapshot) {
+            if outbox
+                .backlog
+                .takes_frame(process_id, frame.len(), snapshot)
+            {
                 outbox.push(Message::Binary(frame.clone()));
             } else {
                 missed.push((client, outbox.backlog));
             }
         }
-        // Normally the last message to leave asks; this asks again when that
+        // Normally the last message read asks; this asks again when that
         // request brought nothing.
         for (client, backlog) in missed {
             self.refresh_missed(client, &backlog);
@@ -1067,7 +1094,8 @@ impl Outbox {
     /// Queues a message, or drops the client when its queue is full.
     fn push(&self, message: Message) {
         let size = message_size(&message);
-        let queued = self.backlog.bytes.fetch_add(size, Ordering::Relaxed) + size;
+        self.backlog.unread.fetch_add(size, Ordering::Relaxed);
+        let queued = self.backlog.queued.fetch_add(size, Ordering::Relaxed) + size;
         let bound = if self.peer {
             MAX_PEER_QUEUED_BYTES
         } else {
@@ -1160,7 +1188,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::Relaxed), 0);
 
         // Catching up asks once, and damage waits for the answer.
-        assert_eq!(drain(&mut slow_inbox).await, 5);
+        assert_eq!(drain(&mut slow_inbox).await, 4);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 0);
@@ -1168,6 +1196,23 @@ mod tests {
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 2);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        // A screen over the limit doesn't by itself put the client behind.
+        let screen = Bytes::from(vec![0; BEHIND_BYTES * 2]);
+        sockets.send_frame("pty", screen.clone(), true);
+        sockets.send_frame("pty", damage(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        // Two of them do.
+        sockets.send_frame("pty", screen.clone(), false);
+        sockets.send_frame("pty", screen.clone(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+
+        // A smaller terminal's screen doesn't hold back a larger one's.
+        sockets.send_frame("pty", damage(), true);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+        sockets.send_frame("pty", screen, false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
     }
 
     #[test]

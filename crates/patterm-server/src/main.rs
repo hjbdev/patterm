@@ -503,7 +503,12 @@ async fn serve() -> anyhow::Result<u8> {
             .into_make_service_with_connect_info::<SocketAddr>();
         servers.push(tokio::spawn(async move {
             // Through `tap_io`, axum knows the peer address of a custom listener.
-            axum::serve(listener.tap_io(|_| ()), service)
+            let listener = listener.tap_io(|stream| {
+                // Small frames go at once instead of waiting on the last one's
+                // acknowledgement.
+                let _ = stream.set_nodelay(true);
+            });
+            axum::serve(listener, service)
                 .with_graceful_shutdown(async move {
                     // An error means the sender is gone, which also means stop.
                     let _ = stopped.wait_for(|stop| *stop).await;

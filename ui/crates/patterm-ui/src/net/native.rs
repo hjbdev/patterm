@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::{COOKIE, ORIGIN, SET_COOKIE};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -533,7 +533,9 @@ async fn run_loop(
         }
 
         // A server that accepts the connection but never answers must not hold up the retry.
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req))
+        // No delay: keystrokes and pongs go at once.
+        let connecting = connect_async_with_config(req, None, true);
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
             .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
         match connected {
