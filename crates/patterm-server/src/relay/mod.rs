@@ -181,10 +181,9 @@ pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
 }
 
 /// A link generation closed, whether it ended or was retired by an unpair
-/// or re-pair. If it is the one this host last connected, what it held
-/// here is dropped: its records leave the workbench, and this host's
-/// browsers lose control of its processes. A newer generation keeps its
-/// own.
+/// or re-pair. If it is the one this host last connected, this host's
+/// browsers lose control of its processes, and its records leave the
+/// workbench unless it returns shortly. A newer generation keeps its own.
 pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     let (name, client) = {
         let mut inner = peers.relay().lock();
@@ -216,16 +215,17 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         sockets.disconnect_peer(client);
     }
     if let Some(name) = name {
-        workbench::forget(peers, host_id);
+        workbench::dropped(peers, host_id, generation);
         conversations::disconnected(peers, &name);
         terminals::disconnected(peers, &name);
     }
     notifications::reset(peers);
 }
 
-/// A host was unpaired: forget the windows it sent, which a reconnect
-/// keeps. Its records go with its link generation, as for any close.
+/// A host was unpaired: forget its records and the windows it sent, which a
+/// reconnect keeps.
 pub fn unpaired(peers: &Peers, host_id: &str) {
+    workbench::forget(peers, host_id);
     let mut inner = peers.relay().lock();
     inner.peer_windows.retain(|(host, _, _)| host != host_id);
     inner.bases_refused.remove(host_id);
@@ -473,8 +473,8 @@ mod tests {
 
     // A reconnect keeps a host's windows as bases; an unpair drops them,
     // and only that host's.
-    #[test]
-    fn peer_windows_outlive_reconnects_but_not_unpairing() {
+    #[tokio::test]
+    async fn peer_windows_outlive_reconnects_but_not_unpairing() {
         let peers = Peers::default();
         let window = |n: usize| crate::agents::PeerWindow {
             token: n.to_string(),

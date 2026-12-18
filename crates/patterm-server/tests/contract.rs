@@ -12750,6 +12750,17 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
         "019a0000-0000-7000-8000-000000000003"
     );
     running.stop().await;
+
+    // A terminal opened while the link is down waits for it to return.
+    host_a.app.peers.retire(&host_b_id, 1000, "Dropped");
+    let reply = client
+        .call(
+            "patterm:terminal:subscribe",
+            json!({ "process_id": "workstation:pty_b1", "subscribed": true }),
+        )
+        .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert!(host_a.app.sockets.subscribed("workstation:pty_b1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
