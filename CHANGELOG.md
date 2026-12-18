@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
+- Saving a todo or scratchpad in Rune no longer overwrites changes an agent made while you had it open. Rune keeps your text, says it changed and lets you discard your edits to load the latest. Text you haven’t saved also stays when you open another record.
 - External MCP servers that support `io.modelcontextprotocol/events` (such as Erode) now negotiate the extension on Patterm’s live hub connection and poll subscribed `issue.mentioned` events into the Assistant’s workspace inbox/relay.
 - If a host loses its launch reply, Patterm can now pick up the agent when it appears or release the conversation when the host confirms it never started.
 - Rune checks which conversations are already running before offering Resume in History, the palette and the conversation picker.
