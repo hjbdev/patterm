@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An agent, terminal or paired host that stops responding no longer holds up typing in the others. A stalled paired host could block a local terminal for up to 30 seconds.
 - Rune says when it can’t do something because it isn’t connected. Some buttons did nothing, and others, such as Stop, Restart and cancelling a queued message, looked as if they had worked.
+- New agents and terminals on a paired host show up even if that host was too busy to answer at first. They could stay missing until something else changed there.
 - A paired host that’s out of reach is tried again every 10 seconds or so, instead of once a minute, so it’s back soon after the network is.
 - Rune keeps a paired host’s terminal open, with its last screen, while that host is unavailable, instead of switching to another terminal.
 - A paired host’s agents and terminals stay on screen when its connection drops briefly, instead of vanishing until it returns. They go after 15 seconds without it.
