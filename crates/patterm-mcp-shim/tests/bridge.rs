@@ -525,9 +525,8 @@ fn does_not_retry_when_the_bearer_is_unchanged() {
 
 #[test]
 fn answers_with_an_error_when_the_server_is_down() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/mcp", closed.local_addr().unwrap());
-    drop(closed);
+    // Not a port just closed, which another test's server may be given.
+    let url = "http://127.0.0.1:1/mcp".to_owned();
     let helper = MockHelper::start(&url, "token-synthetic", "token-synthetic");
     let mut harness = Harness::start(&helper);
     harness.send(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }));

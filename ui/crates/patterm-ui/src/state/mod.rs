@@ -844,6 +844,16 @@ impl AppState {
         matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.workbench_missing()
     }
 
+    /// Whether a change asked for now can be sent. If not, says so: nothing is queued to send
+    /// later, and the screen must not show a change that didn't happen.
+    pub(super) fn can_change(&mut self) -> bool {
+        let ready = self.can_mutate();
+        if !ready {
+            self.action_failed(None, "Not connected. Try again once Patterm reconnects.");
+        }
+        ready
+    }
+
     pub fn reconnecting(&self) -> bool {
         self.conn == ConnState::Disconnected
             || (self.net.is_some() && self.conn == ConnState::Connecting)
@@ -1375,7 +1385,7 @@ impl AppState {
             .as_ref()
             .and_then(|id| self.projects.iter().find(|p| &p.id == id))
             .or_else(|| {
-                if self.conversation.missing_peer.is_some() {
+                if self.waiting_for_peer() {
                     None
                 } else {
                     self.projects.first()
@@ -1978,6 +1988,8 @@ impl AppState {
                         Some("agent_interrupt") => Some("Could not stop the agent"),
                         Some("agent_queue") => Some("Could not change the queued message"),
                         Some("agent_task_stop") => Some("Could not stop the task"),
+                        Some("agent_unsnooze") => Some("Could not wake the agent"),
+                        Some("agent_dismiss_reminder") => Some("Could not dismiss the reminder"),
                         Some("agent_configure") => Some("Could not change the setting"),
                         Some("agent_goal") => Some("Could not change the goal"),
                         Some("term_paste") => Some("Could not paste into the terminal"),
@@ -2243,7 +2255,6 @@ impl AppState {
         {
             self.conversation.missing_peer = None;
         }
-        let waiting_for_peer = self.conversation.missing_peer.is_some();
         self.projects = projects;
         self.sessions = sessions;
         self.reconcile_pending_closes();
@@ -2276,6 +2287,7 @@ impl AppState {
         self.startup.ready = true;
         self.processes = processes;
         self.worktrees = worktrees;
+        let waiting_for_peer = self.waiting_for_peer();
         self.palette_reconcile_renames();
         self.bots_sync_sessions(bot_sessions);
         self.shell.sync_bots(shell_bots);
@@ -2320,11 +2332,14 @@ impl AppState {
                 .map(|s| s.id.clone());
             self.switch_session(session);
         }
-        if self.selected_pty_id.as_ref().is_none_or(|id| {
-            !self.processes.iter().any(|p| {
-                &p.pty_process_id == id && Some(&p.project_id) == self.selected_project_id.as_ref()
+        if self.missing_terminal_host().is_none()
+            && self.selected_pty_id.as_ref().is_none_or(|id| {
+                !self.processes.iter().any(|p| {
+                    &p.pty_process_id == id
+                        && Some(&p.project_id) == self.selected_project_id.as_ref()
+                })
             })
-        }) {
+        {
             let replacement = self
                 .processes
                 .iter()
@@ -2671,6 +2686,87 @@ mod tests {
         app.sync_from_held_workbench();
         assert!(app.selected_session_id.is_none());
         assert!(app.conversation.missing_peer.is_none());
+    }
+
+    #[test]
+    fn a_terminal_stays_open_while_its_paired_host_is_away() {
+        let process = |id: &str| {
+            serde_json::json!({
+                "id": id, "projectId": "p", "name": id, "kind": "command", "status": "running",
+                "command": "bash", "argv": [], "autoRestart": false,
+                "ptyProcessId": id, "activity": "idle", "startedAt": "2026-12-14T09:00:00Z"
+            })
+        };
+        let local = serde_json::json!({
+            "project":{"id":"p","name":"Project","path":"/p","kind":"workspace","contextRevision":0},
+            "projectSessions":[], "processes":[process("pty_here")], "worktrees":[], "timers":[]
+        });
+        let mut linked = local.clone();
+        linked["project"]["remotes"] = serde_json::json!([{
+            "host":"desk","hostId":"original","projectId":"desk:q","contextRevision":0
+        }]);
+        let mut closed = linked.clone();
+        linked["processes"].as_array_mut().unwrap().push(process("desk:pty"));
+        closed["processes"] = serde_json::json!([process("pty_here")]);
+        let mut remote = local.clone();
+        remote["project"]["id"] = "desk:q".into();
+        remote["project"]["host"] = "desk".into();
+        remote["project"]["hostId"] = "original".into();
+        remote["processes"] = serde_json::json!([process("desk:pty")]);
+        remote["processes"][0]["projectId"] = "desk:q".into();
+
+        let mut app = AppState::live();
+        app.tab = Tab::Terminal;
+        app.conn = ConnState::Live;
+        let show = |app: &mut AppState, projects: &[&serde_json::Value]| {
+            app.held_workbench = Some(HeldWorkbench {
+                epoch: "e".into(),
+                version: 1,
+                snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                    projects: projects
+                        .iter()
+                        .map(|p| serde_json::from_value((*p).clone()).unwrap())
+                        .collect(),
+                    harnesses: vec![],
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            });
+            app.sync_from_held_workbench();
+        };
+        show(&mut app, &[&linked]);
+        app.select_pty("desk:pty");
+        show(&mut app, &[&local]);
+        assert_eq!(app.missing_terminal_host(), Some("desk"));
+        assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+        show(&mut app, &[&linked]);
+        assert_eq!(app.missing_terminal_host(), None);
+        assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+        // Closed on a host that's still here, it gives way as before.
+        show(&mut app, &[&closed]);
+        assert_eq!(app.selected_pty_id.as_deref(), Some("pty_here"));
+
+        // A project that exists only on the host stays selected too, in the drawer as well.
+        for drawer in [false, true] {
+            app.tab = if drawer {
+                Tab::Conversation
+            } else {
+                Tab::Terminal
+            };
+            app.shell.terminal_drawer_open = drawer;
+            show(&mut app, &[&local, &remote]);
+            app.selected_project_id = Some("desk:q".into());
+            app.bind_pty("desk:pty");
+            for projects in [&[&local][..], &[&local, &remote][..]] {
+                show(&mut app, projects);
+                assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+                assert_eq!(app.selected_project_id.as_deref(), Some("desk:q"));
+                assert_eq!(app.active_project().is_some(), projects.len() == 2);
+            }
+        }
+        // Moving on is the user's choice.
+        app.select_pty("pty_here");
+        assert_eq!(app.missing_terminal_host(), None);
     }
 
     #[test]
@@ -3597,6 +3693,8 @@ mod tests {
             ("agent_task_stop:task", None, "Could not stop the task", true),
             ("agent_goal:set", None, "Could not change the goal", true),
             ("agent_interrupt", None, "Could not stop the agent", true),
+            ("agent_unsnooze", None, "Could not wake the agent", true),
+            ("agent_dismiss_reminder", None, "Could not dismiss the reminder", true),
             (claim.as_str(), None, "Could not take control", false),
             ("term_paste:pty", None, "Could not paste into the terminal", false),
         ] {
@@ -3617,6 +3715,74 @@ mod tests {
                 "{id}"
             );
             assert_eq!(s.conversation.reading, reads, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_action_taken_offline_says_so_and_changes_nothing() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Disconnected;
+        let session = s.selected_session_id.clone().unwrap();
+        let index = s.sessions.iter().position(|row| row.id == session).unwrap();
+        s.sessions[index].status = "exited".into();
+        s.sessions[index].snooze = Some(patterm_protocol::snooze::AgentSnooze {
+            snoozed_at: Some("2026-12-14T09:00:00Z".into()),
+            reminder: Some("Look again".into()),
+        });
+        s.conversation_status = "working".into();
+        s.demo_failed_send();
+        s.select_bot("assistant");
+        s.ask_close_session(&session);
+        let todo = s.context.todos[0].id.clone();
+        let shown = |s: &AppState| {
+            format!(
+                "{:?} {:?} {} {:?} {:?} {:?} {} {} {}",
+                s.sessions[index],
+                s.conversation.snapshot,
+                s.conversation_status,
+                s.context.todos,
+                s.bots.focus,
+                s.bots.messages(),
+                s.messages.len(),
+                s.conversation.send_failure("m_demo_failed").is_some(),
+                s.shell.confirm.is_some()
+            )
+        };
+        let before = shown(&s);
+        let actions: [(&str, &dyn Fn(&mut AppState)); 17] = [
+            ("wake", &|s| s.wake_agent()),
+            ("dismiss", &|s| s.dismiss_snooze_reminder()),
+            ("restart", &|s| s.restart_agent()),
+            ("stop", &|s| s.interrupt_agent()),
+            ("queue", &|s| {
+                s.update_queue("queued_demo_1", patterm_protocol::agents::QueueAction::Cancel)
+            }),
+            ("task", &|s| s.stop_task("task_demo_1")),
+            ("goal", &|s| s.goal_action("clear")),
+            ("todo", &|s| {
+                s.set_todo_status(&todo, patterm_protocol::context::TodoStatus::Completed)
+            }),
+            ("bot message", &|s| s.send_bot_message()),
+            ("bot stop", &|s| s.interrupt_bot()),
+            ("project", &|s| s.wake_project("proj_patterm")),
+            ("message", &|s| s.send_chat_message()),
+            ("retry", &|s| s.retry_send("m_demo_failed")),
+            ("send again", &|s| s.send_uncertain_again()),
+            ("bot retry", &|s| s.retry_bot_message("demo-failed-1")),
+            ("close", &|s| s.accept_confirm()),
+            ("close request", &|s| {
+                s.answer_close_request(patterm_protocol::notifications::CloseRequestDecision::Close)
+            }),
+        ];
+        for (name, action) in actions {
+            s.shell.feedback = None;
+            action(&mut s);
+            assert!(
+                matches!(&s.shell.feedback, Some((shell::Feedback::ActionFailed(text), None))
+                    if text == "Not connected. Try again once Patterm reconnects."),
+                "{name}"
+            );
+            assert_eq!(shown(&s), before, "{name}");
         }
     }
 

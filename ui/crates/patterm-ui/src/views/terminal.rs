@@ -142,7 +142,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     // Vue browser-only shared terminal banner (Penpot Page 05).
-    let shared_banner = s.terminal_shared.then(|| {
+    let away = s.missing_terminal_host();
+    let shared_banner = (s.terminal_shared && away.is_none()).then(|| {
         row()
             .key("term-shared-banner")
             .w_full()
@@ -216,6 +217,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .fill(c.surface)
         .child(header)
         .children(super::browser::phone_server_card(s, mobile))
+        .children(away.map(away_notice))
         .children(shared_banner)
         .children(search_open.then(|| search_bar(s, k)))
         .child(canvas_frame);
@@ -225,6 +227,25 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             .then(|| super::terminal_touch::bar(s, k)),
     );
     pane
+}
+
+/// Says the terminal's paired host is away, over the last screen it sent.
+pub(super) fn away_notice(host: &str) -> El {
+    let c = theme::c();
+    row()
+        .key("term-away-notice")
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .fill(c.muted.alpha(0.40))
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
+        .child(
+            text(format!("{host} is unavailable. This is the last screen it sent."))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 /// The in-pane find bar (`FindBar`), matching the Vue pane's selection-preserving search.

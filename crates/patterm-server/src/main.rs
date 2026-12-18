@@ -533,10 +533,6 @@ async fn serve() -> anyhow::Result<u8> {
     let code = tokio::select! {
         () = app.lifecycle.restart_requested() => RESTART_EXIT_CODE,
         () = app.lifecycle.quit_requested() => 0,
-        () = app.terminals.lost() => {
-            tracing::error!("a terminal host connection ended; restarting to reconnect");
-            RESTART_EXIT_CODE
-        }
         signal = stop_signal() => {
             signal?;
             0

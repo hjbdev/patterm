@@ -11,17 +11,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
 use patterm_protocol::workbench::{ProjectWorkbench, RemoteProject, WorkbenchSnapshot};
 use serde_json::{Value, json};
 
+use super::REPEAT_AFTER;
 use super::{READ_TIMEOUT, ids::View, names, view};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::events::{self, DataChanged};
-use crate::pairing::Peers;
+use crate::pairing::{PeerError, Peers};
+
+/// How long a dropped host's records stay. Redials come after about 1, 3 and
+/// 8 seconds.
+const DROPPED_GRACE: Duration = Duration::from_secs(15);
 
 /// Paired hosts' workbenches and bots, by host ID.
 #[derive(Default)]
@@ -30,6 +36,8 @@ pub struct Remotes {
     bots: HashMap<String, Vec<Value>>,
     fetching: HashSet<String>,
     refetch: HashSet<String>,
+    /// The link generation each host last lost.
+    dropped: HashMap<String, u64>,
 }
 
 struct Remote {
@@ -49,7 +57,8 @@ enum Applied {
 
 /// Reads the host's workbench and bots again, after a connect or its
 /// `workbench.changed`. Reads for one host don't overlap; a request that
-/// arrives during one reads again once it ends.
+/// arrives during one reads again once it ends. One the host was too busy to
+/// answer is made again, as nothing else would ask until its next change.
 pub async fn refresh(app: &App, host_id: &str) {
     let peers = &app.peers;
     {
@@ -61,42 +70,49 @@ pub async fn refresh(app: &App, host_id: &str) {
             return;
         }
     }
-    let mut changed = false;
     loop {
-        match read(app, host_id).await {
-            Ok(read) => changed |= read,
+        let mut changed = false;
+        let mut repeat = false;
+        match read(app, host_id, &mut changed).await {
+            Ok(()) => {}
             Err(error) => {
+                repeat = super::worth_repeating(&error);
                 // Never log a remote error body or any workspace contents.
                 let cause = match error {
-                    crate::pairing::PeerError::Timeout => "timeout",
-                    crate::pairing::PeerError::Busy => "busy",
-                    crate::pairing::PeerError::Closed => "closed",
-                    crate::pairing::PeerError::NotConnected => "offline",
-                    crate::pairing::PeerError::Remote { .. } => "refused",
+                    PeerError::Timeout => "timeout",
+                    PeerError::Busy => "busy",
+                    PeerError::Closed => "closed",
+                    PeerError::NotConnected => "offline",
+                    PeerError::Remote { .. } => "refused",
                 };
                 tracing::warn!(host = host_id, cause, "paired workbench refresh failed");
             }
         }
+        if changed {
+            crate::workbench::Workbench::invalidate(app).await;
+        }
+        if repeat {
+            tokio::time::sleep(REPEAT_AFTER).await;
+        }
         let state = peers.relay();
         let mut inner = state.lock();
         let remotes = &mut inner.workbenches;
-        if !remotes.refetch.remove(host_id) || !peers.connected(host_id) {
+        let asked = remotes.refetch.remove(host_id);
+        if !(asked || repeat) || !peers.connected(host_id) {
             remotes.fetching.remove(host_id);
             break;
         }
-    }
-    if changed {
-        crate::workbench::Workbench::invalidate(app).await;
     }
 }
 
 /// One read, on the host's link generation now. What it brings applies
 /// only while that generation is current, so a late reply can't put back
-/// records its link's close removed.
-async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+/// records its link's close removed. Sets `changed` if it brought anything new,
+/// even when part of it failed.
+async fn read(app: &App, host_id: &str, changed: &mut bool) -> Result<(), PeerError> {
     let peers = &app.peers;
     let Some(generation) = peers.generation(host_id) else {
-        return Ok(false);
+        return Ok(());
     };
     let since = {
         let state = peers.relay();
@@ -117,11 +133,11 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
         peers.request_via(host_id, generation, "bots.read", None, READ_TIMEOUT),
     );
     let workbench = workbench?;
-    let mut changed = match apply(peers, host_id, generation, &workbench) {
+    *changed = match apply(peers, host_id, generation, &workbench) {
         Applied::Resync => {
             // Keep the last complete projection while asking for a fresh base.
             // Another local invalidation can merge it during the round trip. A
-            // real disconnect still calls forget, and apply fences late replies.
+            // lasting disconnect still calls forget, and apply fences late replies.
             let full = peers
                 .request_via(
                     host_id,
@@ -138,13 +154,15 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
     };
     let bots = match bots {
         Ok(Value::Array(bots)) => bots,
+        // Keep the bots it had until it can answer.
+        Err(error) if super::worth_repeating(&error) => return Err(error),
         _ => Vec::new(),
     };
     let bots_changed = {
         let state = peers.relay();
         let mut inner = state.lock();
         if !inner.current(host_id, generation) {
-            return Ok(changed);
+            return Ok(());
         }
         let previous = inner
             .workbenches
@@ -171,9 +189,9 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
             },
         )
         .await;
-        changed = true;
+        *changed = true;
     }
-    Ok(changed)
+    Ok(())
 }
 
 fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied {
@@ -387,6 +405,7 @@ pub fn forget(peers: &Peers, host_id: &str) {
         let mut inner = state.lock();
         let remotes = &mut inner.workbenches;
         remotes.refetch.remove(host_id);
+        remotes.dropped.remove(host_id);
         let bots = remotes.bots.remove(host_id).is_some();
         remotes.hosts.remove(host_id).is_some() || bots
     };
@@ -397,8 +416,37 @@ pub fn forget(peers: &Peers, host_id: &str) {
     }
 }
 
-/// This host's workbench with the connected paired hosts' records whose
-/// agents show here.
+/// A host's link closed. Its records stay for a while, so a brief drop
+/// doesn't take its agents and terminals off the screen. The latest close
+/// decides when they go.
+pub fn dropped(peers: &Peers, host_id: &str, generation: u64) {
+    peers
+        .relay()
+        .lock()
+        .workbenches
+        .dropped
+        .insert(host_id.to_owned(), generation);
+    let (peers, host_id) = (peers.clone(), host_id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(DROPPED_GRACE).await;
+        expire(&peers, &host_id, generation);
+    });
+}
+
+/// Forgets a dropped host unless it has returned or dropped again since.
+fn expire(peers: &Peers, host_id: &str, generation: u64) {
+    let away = {
+        let inner = peers.relay().lock();
+        !inner.connected.contains_key(host_id)
+            && inner.workbenches.dropped.get(host_id) == Some(&generation)
+    };
+    if away {
+        forget(peers, host_id);
+    }
+}
+
+/// This host's workbench with the paired hosts' records whose agents show
+/// here, as each last sent them.
 pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<WorkbenchSnapshot> {
     let peers = &app.peers;
     peers.relay().bind_app(app);
@@ -417,7 +465,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
     }
     let names = names(app).await?;
     for (name, host_id, show_agents) in &names.peers {
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let Some((_, projects)) = remotes.iter().find(|(id, _)| id == host_id) else {
@@ -629,7 +677,7 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
         let Some(host_bots) = bots.get(host_id) else {
             continue;
         };
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let view = view(&app.db, name, host_id, &names.me).await?;
@@ -659,6 +707,34 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_dropped_hosts_records_stay_until_its_latest_drop_expires() {
+        let peers = Peers::default();
+        let connect = |generation: u64| {
+            let mut inner = peers.relay().lock();
+            let name = ("workstation".to_owned(), generation);
+            inner.connected.insert("host_a".to_owned(), name);
+            let bots = &mut inner.workbenches.bots;
+            bots.insert("host_a".to_owned(), vec![json!({ "id": "bot_1" })]);
+        };
+        let kept = || peers.relay().lock().workbenches.bots.contains_key("host_a");
+        connect(1);
+        super::super::disconnected(&peers, "host_a", 1);
+        assert!(kept());
+        connect(2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it returned");
+        super::super::disconnected(&peers, "host_a", 2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it has only just dropped again");
+        expire(&peers, "host_a", 2);
+        assert!(!kept());
+        connect(3);
+        super::super::disconnected(&peers, "host_a", 3);
+        super::super::unpaired(&peers, "host_a");
+        assert!(!kept(), "unpairing doesn't wait");
+    }
 
     #[test]
     fn mixed_version_projects_keep_only_true_shares_history() {

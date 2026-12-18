@@ -7,6 +7,8 @@
 //! generation: a reconnect subscribes again and asks each pane to re-read
 //! its snapshot; nothing is replayed.
 
+use std::collections::VecDeque;
+
 use serde_json::{Value, json};
 
 use patterm_protocol::agents::ConversationEvents;
@@ -178,18 +180,18 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64, name: &s
         return;
     };
     let prefix = format!("{name}:");
-    let ids: Vec<String> = sockets
+    let mut waiting: VecDeque<String> = sockets
         .subscribed_with_prefix(&prefix)
         .into_iter()
         .map(|(process_id, _)| process_id)
         .filter(|process_id| is(peers, process_id))
         .collect();
-    for process_id in ids {
+    while let Some(process_id) = waiting.pop_front() {
         let raw = process_id
             .strip_prefix(&prefix)
             .unwrap_or(&process_id)
             .to_owned();
-        let Some(_turn) = deferred_turn(peers, host_id, generation, name, &raw, true).await else {
+        let Some(turn) = deferred_turn(peers, host_id, generation, name, &raw, true).await else {
             continue;
         };
         let reply = peers
@@ -230,6 +232,11 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64, name: &s
                     ?error,
                     "a paired host's conversation could not be subscribed again"
                 );
+                if super::worth_repeating(&error) {
+                    drop(turn);
+                    waiting.push_back(process_id);
+                    tokio::time::sleep(super::REPEAT_AFTER).await;
+                }
             }
         }
     }
