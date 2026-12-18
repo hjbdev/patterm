@@ -82,6 +82,8 @@ impl AppState {
         self.diff_file_diffs.clear();
         self.diff_review.notes.clear();
         self.diff_review.truncated = summary.truncated;
+        self.diff_review.base =
+            summary.base.reference.filter(|_| summary.scope == DiffScope::Branch);
         let (wt_id, scope_str) = rest.rsplit_once(':').unwrap_or((rest, "branch"));
         self.diff_review.source = Some((wt_id.to_owned(), scope_str.to_owned()));
         self.diff_review.files = summary.files;
@@ -282,6 +284,8 @@ pub struct DiffReview {
     pub notes: HashMap<String, String>,
     /// Some untracked files were not listed.
     pub truncated: bool,
+    /// The branch a Branch diff starts from, when the server found one.
+    pub base: Option<String>,
     /// The worktree and scope the files came from, for per-file fetches.
     source: Option<(String, String)>,
 }
@@ -441,6 +445,7 @@ impl DiffReview {
         let review = DiffReview {
             files,
             selected: Some("resources/js/Components/WorktreeFileDiff.vue".into()),
+            base: Some("main".into()),
             ..DiffReview::default()
         };
         (review, diffs)
