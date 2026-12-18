@@ -37,7 +37,8 @@ pub const DEFAULT_TIMEOUT_SECONDS: u32 = 60;
 pub const MAX_TIMEOUT_SECONDS: u32 = 300;
 /// What a run may return and log before psychoscript truncates it.
 const MAX_OUTPUT_BYTES: usize = 128_000;
-/// What a script may hold in memory, so a runaway one can't exhaust the machine's.
+/// The most memory a script's values may take. Its console output isn't counted:
+/// the engine caps that only once the script ends.
 pub const MAX_HEAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Whether `help` answers this caller in code mode's shape. A session that

@@ -507,7 +507,8 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        // Its own process group, so what the shell started ends with it.
+        // Its own process group, so what the shell started ends with it, unless
+        // that moved to another group, as GNU `timeout` does.
         .process_group(0);
 
     let mut child = command
