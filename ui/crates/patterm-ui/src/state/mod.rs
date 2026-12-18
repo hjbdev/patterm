@@ -266,6 +266,9 @@ pub struct AppState {
 
     pub terminal_grid: TerminalGrid,
     pub terminal_controlling: bool,
+    /// The server says another client has control. Unlike `!terminal_controlling`, this is
+    /// false while that isn't known, such as during a reconnect.
+    pub terminal_shared: bool,
     terminal_control_seen: bool,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
@@ -449,6 +452,7 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::empty(92, 26),
             terminal_controlling: false,
+            terminal_shared: false,
             terminal_control_seen: false,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
@@ -753,6 +757,7 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::sample_demo(),
             terminal_controlling: true,
+            terminal_shared: false,
             terminal_control_seen: false,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
@@ -1505,6 +1510,7 @@ impl AppState {
                     self.clear_demo_state_for_live();
                 }
                 self.terminal_controlling = false;
+                self.terminal_shared = false;
                 self.conversation.observing = true;
                 self.context_invalidate();
                 self.workbench_failures = 0;
@@ -1565,6 +1571,7 @@ impl AppState {
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);
                 self.terminal_controlling = false;
+                self.terminal_shared = false;
                 self.conversation.observing = true;
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;

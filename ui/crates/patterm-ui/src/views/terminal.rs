@@ -142,7 +142,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     // Vue browser-only shared terminal banner (Penpot Page 05).
-    let shared_banner = (!s.terminal_controlling).then(|| {
+    let shared_banner = s.terminal_shared.then(|| {
         row()
             .key("term-shared-banner")
             .w_full()
@@ -221,7 +221,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(canvas_frame);
     #[cfg(target_os = "android")]
     let pane = pane.children(
-        (s.terminal_controlling && active_pty.is_some() && !search_open)
+        (!s.terminal_shared && active_pty.is_some() && !search_open)
             .then(|| super::terminal_touch::bar(s, k)),
     );
     pane

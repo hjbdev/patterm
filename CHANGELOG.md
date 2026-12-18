@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Terminals in Rune stay on screen while reconnecting instead of going blank, and no longer flash a notice that another window has control.
 - The installed service keeps retrying every 5 seconds when Patterm can't start, instead of staying down after five failures in a minute. Reinstall or update to get the new service file.
 - Worktrees whose folders were deleted outside Patterm no longer fill the Worktrees page and agents’ worktree lists. Their records stay, so old conversations keep their project.
 - Rune keeps the line breaks in replies, reports and notes instead of running the lines together, and code blocks in conversations have a Copy button again.
