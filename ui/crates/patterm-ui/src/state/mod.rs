@@ -1375,7 +1375,7 @@ impl AppState {
             .as_ref()
             .and_then(|id| self.projects.iter().find(|p| &p.id == id))
             .or_else(|| {
-                if self.conversation.missing_peer.is_some() {
+                if self.waiting_for_peer() {
                     None
                 } else {
                     self.projects.first()
@@ -2243,7 +2243,6 @@ impl AppState {
         {
             self.conversation.missing_peer = None;
         }
-        let waiting_for_peer = self.conversation.missing_peer.is_some();
         self.projects = projects;
         self.sessions = sessions;
         self.reconcile_pending_closes();
@@ -2276,6 +2275,7 @@ impl AppState {
         self.startup.ready = true;
         self.processes = processes;
         self.worktrees = worktrees;
+        let waiting_for_peer = self.waiting_for_peer();
         self.palette_reconcile_renames();
         self.bots_sync_sessions(bot_sessions);
         self.shell.sync_bots(shell_bots);
@@ -2320,11 +2320,14 @@ impl AppState {
                 .map(|s| s.id.clone());
             self.switch_session(session);
         }
-        if self.selected_pty_id.as_ref().is_none_or(|id| {
-            !self.processes.iter().any(|p| {
-                &p.pty_process_id == id && Some(&p.project_id) == self.selected_project_id.as_ref()
+        if self.missing_terminal_host().is_none()
+            && self.selected_pty_id.as_ref().is_none_or(|id| {
+                !self.processes.iter().any(|p| {
+                    &p.pty_process_id == id
+                        && Some(&p.project_id) == self.selected_project_id.as_ref()
+                })
             })
-        }) {
+        {
             let replacement = self
                 .processes
                 .iter()
@@ -2671,6 +2674,87 @@ mod tests {
         app.sync_from_held_workbench();
         assert!(app.selected_session_id.is_none());
         assert!(app.conversation.missing_peer.is_none());
+    }
+
+    #[test]
+    fn a_terminal_stays_open_while_its_paired_host_is_away() {
+        let process = |id: &str| {
+            serde_json::json!({
+                "id": id, "projectId": "p", "name": id, "kind": "command", "status": "running",
+                "command": "bash", "argv": [], "autoRestart": false,
+                "ptyProcessId": id, "activity": "idle", "startedAt": "2026-12-14T09:00:00Z"
+            })
+        };
+        let local = serde_json::json!({
+            "project":{"id":"p","name":"Project","path":"/p","kind":"workspace","contextRevision":0},
+            "projectSessions":[], "processes":[process("pty_here")], "worktrees":[], "timers":[]
+        });
+        let mut linked = local.clone();
+        linked["project"]["remotes"] = serde_json::json!([{
+            "host":"desk","hostId":"original","projectId":"desk:q","contextRevision":0
+        }]);
+        let mut closed = linked.clone();
+        linked["processes"].as_array_mut().unwrap().push(process("desk:pty"));
+        closed["processes"] = serde_json::json!([process("pty_here")]);
+        let mut remote = local.clone();
+        remote["project"]["id"] = "desk:q".into();
+        remote["project"]["host"] = "desk".into();
+        remote["project"]["hostId"] = "original".into();
+        remote["processes"] = serde_json::json!([process("desk:pty")]);
+        remote["processes"][0]["projectId"] = "desk:q".into();
+
+        let mut app = AppState::live();
+        app.tab = Tab::Terminal;
+        app.conn = ConnState::Live;
+        let show = |app: &mut AppState, projects: &[&serde_json::Value]| {
+            app.held_workbench = Some(HeldWorkbench {
+                epoch: "e".into(),
+                version: 1,
+                snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                    projects: projects
+                        .iter()
+                        .map(|p| serde_json::from_value((*p).clone()).unwrap())
+                        .collect(),
+                    harnesses: vec![],
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            });
+            app.sync_from_held_workbench();
+        };
+        show(&mut app, &[&linked]);
+        app.select_pty("desk:pty");
+        show(&mut app, &[&local]);
+        assert_eq!(app.missing_terminal_host(), Some("desk"));
+        assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+        show(&mut app, &[&linked]);
+        assert_eq!(app.missing_terminal_host(), None);
+        assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+        // Closed on a host that's still here, it gives way as before.
+        show(&mut app, &[&closed]);
+        assert_eq!(app.selected_pty_id.as_deref(), Some("pty_here"));
+
+        // A project that exists only on the host stays selected too, in the drawer as well.
+        for drawer in [false, true] {
+            app.tab = if drawer {
+                Tab::Conversation
+            } else {
+                Tab::Terminal
+            };
+            app.shell.terminal_drawer_open = drawer;
+            show(&mut app, &[&local, &remote]);
+            app.selected_project_id = Some("desk:q".into());
+            app.bind_pty("desk:pty");
+            for projects in [&[&local][..], &[&local, &remote][..]] {
+                show(&mut app, projects);
+                assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+                assert_eq!(app.selected_project_id.as_deref(), Some("desk:q"));
+                assert_eq!(app.active_project().is_some(), projects.len() == 2);
+            }
+        }
+        // Moving on is the user's choice.
+        app.select_pty("pty_here");
+        assert_eq!(app.missing_terminal_host(), None);
     }
 
     #[test]

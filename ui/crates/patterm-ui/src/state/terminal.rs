@@ -38,6 +38,25 @@ impl AppState {
         }
     }
 
+    /// The paired host the open terminal runs on, while it's away. Its records went with it,
+    /// which doesn't mean the terminal closed, so the terminal stays open until it returns.
+    pub fn missing_terminal_host(&self) -> Option<&str> {
+        let pty_id = self.selected_pty_id.as_deref()?;
+        let (host, _) = pty_id.split_once(':')?;
+        let listed = self.processes.iter().any(|p| p.pty_process_id == pty_id);
+        (!listed && !self.peers.contains_key(host)).then_some(host)
+    }
+
+    /// Whether the open conversation, or the open terminal and its project, belong to a paired
+    /// host that is away.
+    pub(super) fn waiting_for_peer(&self) -> bool {
+        let terminal_open = self.tab == Tab::Terminal || self.shell.terminal_drawer_open;
+        self.conversation.missing_peer.is_some()
+            || (terminal_open
+                && self.missing_terminal_host().is_some()
+                && !self.projects.iter().any(|p| Some(&p.id) == self.selected_project_id.as_ref()))
+    }
+
     pub(super) fn set_terminal_control(&mut self, controlling: bool) {
         let gained = controlling && !self.terminal_controlling;
         self.terminal_controlling = controlling;
