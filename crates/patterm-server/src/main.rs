@@ -19,7 +19,7 @@ use axum::serve::ListenerExt as _;
 use patterm_server::access::ServerAccess;
 use patterm_server::agents::Agents;
 use patterm_server::app::{App, AppOverrides, AppState, init_logging};
-use patterm_server::automations::{Automations, migrate_legacy_routines};
+use patterm_server::automations::{Automations, fail_unfinished_runs, migrate_legacy_routines};
 use patterm_server::config::ServerConfig;
 use patterm_server::mcp::McpSocket;
 use patterm_server::peer::CheckedListener;
@@ -370,6 +370,9 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     migrate_legacy_routines(&app.db)
         .await
         .context("migrating legacy routines to automations failed")?;
+    fail_unfinished_runs(&app.db, None, "Patterm stopped before this run finished.")
+        .await
+        .context("ending interrupted automation runs failed")?;
     Ok((config, lock, app, plan))
 }
 

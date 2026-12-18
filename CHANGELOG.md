@@ -27,9 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+<<<<<<< origin/main
+- Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
+=======
 - Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
 - Rune shows a todo’s notes when you open it. They were always blank, so saving any change to the todo deleted them.
 - Saving a todo or scratchpad in Rune no longer overwrites changes an agent made while you had it open. Rune keeps your text, says it changed and lets you discard your edits to load the latest. Text you haven’t saved also stays when you open another record.
+>>>>>>> origin/patterm/keep-context-edits
 - External MCP servers that support `io.modelcontextprotocol/events` (such as Erode) now negotiate the extension on Patterm’s live hub connection and poll subscribed `issue.mentioned` events into the Assistant’s workspace inbox/relay.
 - If a host loses its launch reply, Patterm can now pick up the agent when it appears or release the conversation when the host confirms it never started.
 - Rune checks which conversations are already running before offering Resume in History, the palette and the conversation picker.
@@ -50,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rune stays interactive while reconnecting. You can switch threads, read saved previews and edit drafts. Send your draft when the connection returns.
 - Rune keeps the open conversation and draft visible when a paired host drops out. It resumes the thread when the same host returns unless you have switched threads.
 - A paired workspace stays visible during a full refresh. Delayed heartbeat checks no longer run back to back after a stall.
+- If Patterm stops while an automation is starting, the automation no longer runs twice. The interrupted run shows as failed in its history.
+- An automation that can’t run is no longer retried five times a second, and no longer holds up the others.
+- An automation that expired while Patterm was stopped no longer runs once more at the next start.
 
 ## [0.9.0-beta.9] - 2026-12-16
 
