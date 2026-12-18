@@ -606,7 +606,8 @@ impl MediaStore {
         let mut inner = self.lock();
         let mut any = false;
         for entry in inner.entries.values_mut().filter(|entry| entry.decoding) {
-            let done = |image: &Image| image.size().is_some() || image.error().is_some();
+            // A decoder publishes the size just before the picture can be drawn.
+            let done = |image: &Image| image.is_ready() || image.error().is_some();
             if entry.image.as_ref().is_none_or(done) {
                 entry.decoding = false;
                 any = true;
@@ -1008,7 +1009,9 @@ mod tests {
         s.media.mark_requested(&hash(1));
         assert!(!s.media.should_request(&hash(2), true));
         let image = s.decode_data_url(RED_PNG, 32.0).expect("png");
-        assert!(image.wait().is_ok());
+        while !image.is_ready() {
+            std::thread::yield_now();
+        }
         s.media.accept(&hash(0), image);
         assert!(!s.media.should_request(&hash(2), true), "its memory use is uncounted");
         assert!(s.poll_media(), "a finished decode runs the view again");
@@ -1140,7 +1143,11 @@ mod tests {
                 Some(&json!({"mime":"image/png","data":data})),
                 None,
             );
-            st.transcript_image(&key, None).unwrap().wait().unwrap();
+            let image = st.transcript_image(&key, None).unwrap();
+            // `wait` can return before the picture can be drawn.
+            while !image.is_ready() {
+                std::thread::yield_now();
+            }
             st.poll_media();
         });
         rt.settle_all();
