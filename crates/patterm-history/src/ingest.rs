@@ -428,7 +428,6 @@ impl Run<'_, '_> {
         let mut unrecorded_error = false;
         let mut watermark: Option<f64> = None;
         for file in files {
-            self.history.writer.train_first_dictionary().await?;
             self.totals.files_seen += 1;
             self.report(Some(&file.path));
             match self.file(source, &adapter, &file, &mut watermark).await {
@@ -1151,6 +1150,7 @@ impl Run<'_, '_> {
             created_at: now.clone(),
             imported_at: now,
         };
+        self.history.writer.train_first_dictionary().await?;
         self.history.writer.save_conversation(&row, write).await?;
         let last_row = match rows.last() {
             Some(last) => Some(last.id.clone()),

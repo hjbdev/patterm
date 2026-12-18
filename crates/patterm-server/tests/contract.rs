@@ -4512,49 +4512,47 @@ async fn auto_summary_native_import_redaction_order() {
 }
 
 /// A new database has no dictionary. One is trained as soon as there are
-/// enough messages, within the first import, and later messages use it.
+/// enough messages, within the first import, and later conversations use it,
+/// even from one file, as OpenCode keeps them.
 #[tokio::test]
 async fn a_new_history_starts_compressing_during_its_first_import() {
-    use patterm_history::{
-        History, ImportInputs, ImportRequest, LinkContext, Options, Provider, Source,
-    };
+    use patterm_history::{History, ImportInputs, ImportRequest, Options, Provider, Source};
     use sqlx::Connection as _;
     let root = tempfile::tempdir().expect("root");
-    let projects = root.path().join("claude/projects/-work");
-    std::fs::create_dir_all(&projects).expect("project directory");
-    for (name, messages) in [("a", 6000), ("b", 50)] {
-        let rows: String = (0..messages)
-            .map(|at| {
-                let row = json!({
-                    "type": "user",
-                    "uuid": format!("{name}-{at}"),
-                    "timestamp": "2099-01-01T00:00:00.000Z",
-                    "sessionId": name,
-                    "message": {"role": "user", "content": [{"type": "text", "text": format!(
-                        "Message {at} of {name}: run the affected tests for module {}, then report what failed and why.", at * 7919
-                    )}]},
-                });
-                format!("{row}\n")
-            })
-            .collect();
-        std::fs::write(projects.join(format!("{name}.jsonl")), rows).expect("transcript");
-    }
+    let source = root.path().join("opencode.db");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}?mode=rwc", source.display()))
+        .await
+        .expect("opencode.db");
+    sqlx::raw_sql(
+        "create table session_v2 (id text primary key, directory text, title text, version text,
+           time_created integer, time_updated integer, parent_id text, agent text, model text,
+           metadata text, time_archived integer);
+         create table session_message (id text primary key, session_id text, type text, seq integer,
+           time_created integer, time_updated integer, data text);
+         insert into session_v2 (id, directory, title, version, time_created, time_updated, metadata)
+           values ('a', '/work', 'Newer, so read first', '2', 2, 2, '{}'), ('b', '/work', 'Older', '2', 1, 1, '{}');
+         with recursive at(n) as (select 0 union all select n + 1 from at where n < 6049)
+         insert into session_message select 'm' || n, iif(n < 6000, 'a', 'b'), 'user', n, n, n,
+           json_object('files', json_array(), 'time', json_object(), 'text',
+             'Message ' || n || ': run the affected tests for module ' || (n * 7919) || ', then report what failed and why.')
+           from at;",
+    )
+    .execute(&mut db)
+    .await
+    .expect("conversations");
+    db.close().await.expect("close");
+
     let path = root.path().join("history.db");
     let history = History::open(&path, Options::default())
         .await
         .expect("history");
     let inputs = ImportInputs {
         sources: vec![Source::for_path(
-            Provider::Claude,
-            root.path().join("claude").to_str().expect("root"),
-            Some("source_native".into()),
+            Provider::Opencode,
+            source.to_str().expect("path"),
+            None,
         )],
-        link: LinkContext {
-            sessions: Vec::new(),
-            worktrees: Vec::new(),
-            projects: Vec::new(),
-        },
-        secrets: Vec::new(),
+        ..ImportInputs::default()
     };
     history
         .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
