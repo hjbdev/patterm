@@ -28,7 +28,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection};
 
-use crate::codec::{RAW_BELOW, train};
+use crate::codec::train;
 use crate::staging::{Cell, TableDigest, cells, check_free, free_bytes, sidecar};
 use crate::write::{NewConversation, NewMessage, write_conversation, write_message};
 use crate::{Error, HEADER_DOCS, History, Options, Result};
@@ -48,11 +48,9 @@ const WRITE_HEADROOM: u64 = 2 * WAL_CHECKPOINT + 4 * BATCH_BYTES as u64;
 /// Index documents per transaction, and the most payload they may expand to.
 const FTS_WINDOW: i64 = 500;
 const FTS_WINDOW_BYTES: f64 = BATCH_BYTES as f64;
-/// Dictionary training: evenly spaced windows of consecutive messages, each
-/// sample cut to a size zstd trains on quickly.
+/// Dictionary training: evenly spaced windows of consecutive messages.
 const TRAINING_WINDOWS: i64 = 600;
 const TRAINING_WINDOW_ROWS: i64 = 30;
-const TRAINING_SAMPLE_BYTES: usize = 64 << 10;
 
 /// Which source conversations to import.
 #[derive(Debug, Clone, Copy)]
@@ -899,18 +897,13 @@ async fn train_on(
         );
         for row in read(source, report, &sql, &[]).await? {
             for index in 0..4 {
-                if let Some(mut value) = row
-                    .try_get::<Option<String>, _>(index)?
-                    .map(String::into_bytes)
-                {
-                    value.truncate(TRAINING_SAMPLE_BYTES);
-                    samples.push(value);
+                if let Some(value) = row.try_get::<Option<String>, _>(index)? {
+                    samples.push(value.into_bytes());
                 }
             }
         }
     }
-    samples.retain(|sample| sample.len() >= RAW_BELOW);
-    Ok(train(&samples))
+    Ok(train(samples))
 }
 
 impl std::fmt::Display for ImportReport {

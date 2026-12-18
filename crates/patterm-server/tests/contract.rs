@@ -4511,6 +4511,74 @@ async fn auto_summary_native_import_redaction_order() {
     }
 }
 
+/// A new database has no dictionary. One is trained as soon as there are
+/// enough messages, within the first import, and later messages use it.
+#[tokio::test]
+async fn a_new_history_starts_compressing_during_its_first_import() {
+    use patterm_history::{
+        History, ImportInputs, ImportRequest, LinkContext, Options, Provider, Source,
+    };
+    use sqlx::Connection as _;
+    let root = tempfile::tempdir().expect("root");
+    let projects = root.path().join("claude/projects/-work");
+    std::fs::create_dir_all(&projects).expect("project directory");
+    for (name, messages) in [("a", 6000), ("b", 50)] {
+        let rows: String = (0..messages)
+            .map(|at| {
+                let row = json!({
+                    "type": "user",
+                    "uuid": format!("{name}-{at}"),
+                    "timestamp": "2099-01-01T00:00:00.000Z",
+                    "sessionId": name,
+                    "message": {"role": "user", "content": [{"type": "text", "text": format!(
+                        "Message {at} of {name}: run the affected tests for module {}, then report what failed and why.", at * 7919
+                    )}]},
+                });
+                format!("{row}\n")
+            })
+            .collect();
+        std::fs::write(projects.join(format!("{name}.jsonl")), rows).expect("transcript");
+    }
+    let path = root.path().join("history.db");
+    let history = History::open(&path, Options::default())
+        .await
+        .expect("history");
+    let inputs = ImportInputs {
+        sources: vec![Source::for_path(
+            Provider::Claude,
+            root.path().join("claude").to_str().expect("root"),
+            Some("source_native".into()),
+        )],
+        link: LinkContext {
+            sessions: Vec::new(),
+            worktrees: Vec::new(),
+            projects: Vec::new(),
+        },
+        secrets: Vec::new(),
+    };
+    history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("import");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("history.db");
+    let stored: Vec<(String, String, i64)> = sqlx::query_as(
+        "select c.provider_conversation_id, typeof(m.text), count(*) from conversation_messages m
+         join conversations c on c.id = m.conversation_id group by 1, 2 order by 1, 2",
+    )
+    .fetch_all(&mut db)
+    .await
+    .expect("stored");
+    assert_eq!(
+        stored,
+        [
+            ("a".to_owned(), "text".to_owned(), 6000),
+            ("b".to_owned(), "blob".to_owned(), 50)
+        ]
+    );
+}
+
 async fn seed_summary_agent(
     db: &patterm_server::database::Database,
     process: &str,

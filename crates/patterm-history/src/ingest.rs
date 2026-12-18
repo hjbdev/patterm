@@ -428,6 +428,7 @@ impl Run<'_, '_> {
         let mut unrecorded_error = false;
         let mut watermark: Option<f64> = None;
         for file in files {
+            self.history.writer.train_first_dictionary().await?;
             self.totals.files_seen += 1;
             self.report(Some(&file.path));
             match self.file(source, &adapter, &file, &mut watermark).await {
