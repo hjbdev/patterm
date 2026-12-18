@@ -83,10 +83,11 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// the link, which has its own egress bound, so it holds what one frame
 /// carries: a screen that fits a browser here fits this.
 const MAX_PEER_QUEUED_BYTES: usize = 16 * 1024 * 1024;
-/// Bytes one client hasn't read yet before it misses terminal frames.
-const BEHIND_BYTES: usize = 512 * 1024;
+/// Bytes one client hasn't read yet, besides its last full screen, before it
+/// misses terminal frames. Replies and typing wait behind them.
+const BEHIND_BYTES: usize = 64 * 1024;
 /// Bytes left to read when such a client has caught up.
-const CAUGHT_UP_BYTES: usize = 64 * 1024;
+const CAUGHT_UP_BYTES: usize = 32 * 1024;
 /// A fresh screen that hasn't arrived by now may be asked for again.
 const REFRESH_PATIENCE: Duration = Duration::from_secs(5);
 /// Messages waiting for one client, whatever their size.
@@ -156,6 +157,10 @@ struct Backlog {
     /// Those, and the bytes on their way: a slow network holds megabytes,
     /// which everything sent after them waits behind.
     unread: AtomicUsize,
+    /// The size of the last full screen sent. One over the limit by itself
+    /// would otherwise put the client behind again, so it would only ever get
+    /// full screens.
+    screen: AtomicUsize,
     /// Terminals whose frames the client has missed, and when a fresh screen
     /// was asked for.
     missed: Mutex<HashMap<String, Option<Instant>>>,
@@ -164,11 +169,12 @@ struct Backlog {
 impl Backlog {
     /// Whether the client gets this terminal frame. Damage applies only on
     /// top of the frames before it, so after a miss it waits for a snapshot.
-    fn takes_frame(&self, process_id: &str, snapshot: bool) -> bool {
+    fn takes_frame(&self, process_id: &str, size: usize, snapshot: bool) -> bool {
         // Read under the lock, which `due` also takes after a message is read,
         // so the last message read can't overlook a miss.
         let mut missed = lock(&self.missed);
-        if self.unread.load(Ordering::Relaxed) > BEHIND_BYTES {
+        let limit = BEHIND_BYTES + self.screen.load(Ordering::Relaxed);
+        if self.unread.load(Ordering::Relaxed) > limit {
             let asked = missed.entry(process_id.to_owned()).or_default();
             if snapshot {
                 *asked = None;
@@ -176,6 +182,7 @@ impl Backlog {
             return false;
         }
         if snapshot {
+            self.screen.store(size, Ordering::Relaxed);
             missed.remove(process_id);
             return true;
         }
@@ -374,7 +381,10 @@ impl Sockets {
             let Some(outbox) = lock(&self.0.clients).get(&client).cloned() else {
                 continue;
             };
-            if outbox.backlog.takes_frame(process_id, snapshot) {
+            if outbox
+                .backlog
+                .takes_frame(process_id, frame.len(), snapshot)
+            {
                 outbox.push(Message::Binary(frame.clone()));
             } else {
                 missed.push((client, outbox.backlog));
@@ -1177,6 +1187,13 @@ mod tests {
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 0);
         sockets.send_frame("pty", damage(), true);
+        sockets.send_frame("pty", damage(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        // A screen over the limit doesn't by itself put the client behind.
+        let screen = Bytes::from(vec![0; BEHIND_BYTES * 2]);
+        sockets.send_frame("pty", screen, true);
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 2);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
