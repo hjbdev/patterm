@@ -22,6 +22,7 @@ use rune_kit::syntax::{self, Paint};
 use crate::components::overlay::with_code_copy;
 use crate::ds::{self, r};
 use crate::motion;
+use crate::state::conversation::send_unconfirmed;
 use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
@@ -2747,7 +2748,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
     let mut stack = col().w_full().min_w(0.0).gap(8.0).items_end().child(content);
 
     if let Some(error) = failure {
-        let unconfirmed = error.starts_with("Connection lost") || error == "Delivery uncertain";
+        let unconfirmed = send_unconfirmed(&error);
         let on_retry = ctx.hooks.on_retry_send;
         let id = m.id.clone();
         stack = stack.child(

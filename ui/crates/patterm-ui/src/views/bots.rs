@@ -24,7 +24,7 @@ use crate::components::transcript::{self, SendDelivery, TranscriptHooks, Transcr
 use crate::ds::{self, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
-use crate::state::conversation::answer_key;
+use crate::state::conversation::{answer_key, send_unconfirmed};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
 use crate::theme::{self, icons};
@@ -1446,13 +1446,11 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text(
-                        if m.error.as_deref().is_some_and(|e| e.starts_with("Connection lost")) {
-                            "Unconfirmed"
-                        } else {
-                            "Not sent"
-                        },
-                    )
+                    text(if m.error.as_deref().is_some_and(send_unconfirmed) {
+                        "Unconfirmed"
+                    } else {
+                        "Not sent"
+                    })
                     .font(stamp_text())
                     .color(c.danger)
                     .single_line(),

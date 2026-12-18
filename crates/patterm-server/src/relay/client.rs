@@ -455,7 +455,7 @@ impl Relay<'_> {
             .generation(self.host_id)
             .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
         if !self.current(generation) {
-            return Err(PeerError::Closed.message(self.name));
+            return Err(PeerError::NotConnected.message(self.name));
         }
         let reply = self
             .peers
@@ -518,7 +518,7 @@ impl Relay<'_> {
             .generation(self.host_id)
             .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
         if !self.current(generation) {
-            return Err(PeerError::Closed.message(self.name));
+            return Err(PeerError::NotConnected.message(self.name));
         }
         let added = sockets
             .subscribe_remote(caller.client, &process_id, || self.current(generation))

@@ -2363,10 +2363,7 @@ impl AppState {
     fn check_unconfirmed(&self, proc_id: &str) {
         let Some(net) = &self.net else { return };
         for (mid, error) in &self.conversation.optimistic {
-            if error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Connection lost") || e == "Delivery uncertain")
-            {
+            if error.as_deref().is_some_and(send_unconfirmed) {
                 net.send(NetCommand::HttpGet {
                     id: format!("delivery:{mid}"),
                     path: format!(
@@ -3368,7 +3365,8 @@ pub fn is_patterm_command(name: &str) -> bool {
 /// - this client's socket was lost (`Connection lost…`);
 /// - a server fault, shown only as "Server Error", such as a harness host that timed
 ///   out after the command was written, here or on a paired host;
-/// - a paired host's link closed or did not answer in time (`PeerError::message`).
+/// - a paired host did not answer in time (`PeerError::message`), or its link closed, which
+///   reads `Connection lost…` too, or "The link closed." from an older server.
 ///
 /// A refusal (a 4xx message, a busy agent, a host that is not connected) stays a
 /// refusal: nothing reached the agent, so the draft can be edited and sent.
@@ -3378,6 +3376,11 @@ pub fn command_failure_ambiguous(error: &str) -> bool {
         || error == "The link closed."
         || error.ends_with(" did not answer in time.")
         || error.starts_with("The agent may have received this")
+}
+
+/// Whether a message marked with `error` may still have reached its agent.
+pub fn send_unconfirmed(error: &str) -> bool {
+    error == "Delivery uncertain" || command_failure_ambiguous(error)
 }
 
 /// `isOpenCodeVersionMismatch` (`OpenCodeServiceErrors.ts`).
@@ -5532,6 +5535,10 @@ mod upload_tests {
             ("t3a", Some("Server Error")),
             ("t3b", None),
             ("t3d", Some("The link closed.")),
+            (
+                "t3h",
+                Some("Connection lost. workstation dropped before it answered."),
+            ),
             ("t3e", Some("workstation did not answer in time.")),
         ] {
             app.conversation.uncertain = None;
@@ -5554,6 +5561,8 @@ mod upload_tests {
             );
             assert!(app.conversation.recovery_error.is_none());
         }
+        assert!(send_unconfirmed("workstation did not answer in time."));
+        assert!(!send_unconfirmed("workstation is not connected."));
         // A definitive refusal leaves nothing pending: the draft stays to edit and send.
         for (token, error) in [
             ("t3f", "workstation is not connected."),
