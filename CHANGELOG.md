@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Semantic history search. History search matches keywords, as it already did when semantic search was off or too slow to answer. The first start after updating deletes the downloaded model.
+- The old WebKitGTK window, `patterm-shell`, and the browser client’s support for it. The native Rune app replaced it on Linux.
 
 ### Fixed
 

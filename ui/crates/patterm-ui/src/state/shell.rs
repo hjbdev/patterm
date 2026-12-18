@@ -532,8 +532,6 @@ pub enum Feedback {
     Saved,
     /// A short confirmation such as a completed MCP callback paste.
     Notice(String),
-    /// A pasted image over the desktop shell's limit (`shell_clipboard`).
-    PasteTooLarge,
     /// A conversation history import that failed (`import_notices`).
     ImportFailed(String),
     /// A sidebar row action was refused or its delivery is unknown.

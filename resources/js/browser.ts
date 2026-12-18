@@ -191,7 +191,6 @@ function createBrowserApi(): Window['patterm'] {
   // drag, so the browser's user-activation window normally still applies.
   function handleTerminalClientRequest(request: TerminalClientRequest): void {
     if (request.kind === 'clipboard') {
-      if (window.pattermShell) return window.pattermShell.writeClipboard(request.text);
       // navigator.clipboard only exists on secure (HTTPS or localhost) pages.
       if (!navigator.clipboard) console.warn('Terminal copy needs an HTTPS page');
       else void navigator.clipboard.writeText(request.text).catch((error: unknown) => console.warn('Terminal copy was blocked by the browser', error));
@@ -290,12 +289,8 @@ function createBrowserApi(): Window['patterm'] {
     pickFileOrDirectory: async () => window.prompt('File or directory path on the server'),
     showItemInFolder: (filename) => navigator.clipboard.writeText(filename),
     readClipboardText: () => navigator.clipboard.readText(),
-    // WebKitGTK's readText() returns nothing for another app's text, so the
-    // shell reads its clipboard natively.
-    readClipboardPaste: async () => window.pattermShell
-      ? { ...await window.pattermShell.readClipboard(), formats: [] }
-      : { text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] },
-    writeClipboardText: async (text) => window.pattermShell ? window.pattermShell.writeClipboard(text) : navigator.clipboard.writeText(text),
+    readClipboardPaste: async () => ({ text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] }),
+    writeClipboardText: async (text) => navigator.clipboard.writeText(text),
     uploadFile: async (file, processId) => {
       // The server applies 10 MiB to anything but an MP4, QuickTime or WebM video.
       if (file.size > 100 * 1024 * 1024) throw new Error('Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video');
@@ -370,7 +365,6 @@ function createBrowserApi(): Window['patterm'] {
     onAssistantEvent: (handler) => listen(assistantListeners, handler),
     onVoiceAudio: (handler) => listen(voiceAudioListeners, handler),
     voiceAudio: (args) => socketRequest('patterm:voice:audio', args),
-    ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
     pushKey: () => pushApi.key(),
     pushSubscribe: (subscription) => pushApi.subscribe(subscription as PushSubscribe),
     pushUnsubscribe: (args) => pushApi.unsubscribe(args as PushUnsubscribe),

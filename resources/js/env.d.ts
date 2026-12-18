@@ -21,15 +21,6 @@ declare global {
   const __PATTERM_VERSION__: string;
 
   interface Window {
-    // The desktop shell's bridge (crates/patterm-shell), which loads the
-    // browser client. Absent in a browser.
-    pattermShell?: {
-      notify(notification: { id: string; title: string; body: string; urgency: 'low' | 'normal' | 'high'; url: string }): void;
-      setBadge(count: number): void;
-      readClipboard(): Promise<{ text: string; hasImage: boolean }>;
-      writeClipboard(text: string): void;
-      onNavigate(handler: (url: string) => void): () => void;
-    };
     patterm: {
       runtime?: 'browser' | 'desktop';
       // The Rust server's page advertises the typed API; absent elsewhere.
@@ -101,7 +92,7 @@ declare global {
       // Shell voice transport: PCM over the signed-in Patterm socket.
       onVoiceAudio?(handler: (event: unknown) => void): () => void;
       voiceAudio?(args: { call_id: string; data: string; sample_rate: number; num_channels: number; samples_per_channel?: number }): Promise<unknown>;
-      // Desktop app and shell: a native notification was clicked.
+      // Desktop app: a native notification was clicked.
       onNavigate?(handler: (url: string) => void): () => void;
       // Desktop only: the window was closed; confirm quitting in the app.
       onQuitRequest?(handler: (request: { id: number; detail: string }) => void): () => void;

@@ -13,7 +13,6 @@ pub mod fonts;
 pub mod history;
 pub mod motion;
 pub mod net;
-pub mod shell_clipboard;
 pub mod state;
 pub mod terminal;
 pub mod theme;
@@ -425,7 +424,6 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
             s.images = rune::ImageCache::new(waker.clone());
             crate::state::attachment_preview::set_waker(waker.clone());
             crate::state::settings::notifications::set_waker(waker.clone());
-            shell_clipboard::set_waker(waker.clone());
             s.figures.set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
