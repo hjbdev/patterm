@@ -366,14 +366,13 @@ impl State {
             });
             changed = true;
         }
-        if let Some(native) = &mut task.native_agent {
-            if let Some(kind) = task_type {
-                if native.task_type.as_deref() != Some(kind) {
-                    native.task_type = Some(kind.to_owned());
-                    native.readable = native_readable(id, Some(kind));
-                    changed = true;
-                }
-            }
+        if let Some(native) = &mut task.native_agent
+            && let Some(kind) = task_type
+            && native.task_type.as_deref() != Some(kind)
+        {
+            native.task_type = Some(kind.to_owned());
+            native.readable = native_readable(id, Some(kind));
+            changed = true;
         }
         if matches!(task.label.as_str(), "" | "Background task" | "Agent")
             && let Some(label) = native_label(description, subagent_type)

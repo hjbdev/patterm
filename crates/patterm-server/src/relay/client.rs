@@ -1055,7 +1055,7 @@ fn peer_lacks_upload_method(error: &PeerError) -> bool {
     matches!(
         error,
         PeerError::Remote { status, message }
-            if matches!(*status, 403 | 404 | 405) && message.contains("Unknown peer method")
+            if matches!(*status, 403..=405) && message.contains("Unknown peer method")
     )
 }
 
@@ -1273,6 +1273,7 @@ impl Drop for RemoteUploadGuard {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
 

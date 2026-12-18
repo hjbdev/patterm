@@ -1057,7 +1057,7 @@ mod tests {
             peer.host_id = "host_mac_new".into();
         }
         s.hosts_on_reply();
-        assert!(s.mention_hosts.hosts.get("mac-studio").is_none());
+        assert!(!s.mention_hosts.hosts.contains_key("mac-studio"));
         s.mention_hosts.hosts.insert(
             "mac-studio".into(),
             MentionHostPresets {

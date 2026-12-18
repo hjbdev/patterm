@@ -3615,7 +3615,7 @@ impl AppState {
                     .iter()
                     .filter_map(|r| r.record.last_run.as_ref()),
             )
-            .find(|r| matches(*r))
+            .find(|r| matches(r))
             .cloned()
     }
 

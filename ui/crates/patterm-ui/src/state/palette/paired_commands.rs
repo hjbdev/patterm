@@ -165,7 +165,7 @@ impl AppState {
             let unknown = self.conn != ConnState::Live
                 || refused
                     .as_deref()
-                    .is_some_and(|message| delivery_unknown(message));
+                    .is_some_and(delivery_unknown);
             let message = if unknown {
                 "Delivery unknown. Check the current state before trying again.".into()
             } else {

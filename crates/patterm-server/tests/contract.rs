@@ -11,6 +11,8 @@
 //! `hashPassword("correct horse ﬁ")`, then `signIn("correct horse fi")` with
 //! the clock at 1700000000000.
 
+#![expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
+
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -8402,7 +8404,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
             400,
         ),
     ] {
-        app.post(&format!("/api/upload?{query}"))
+        app.post(format!("/api/upload?{query}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .body("hello\n")
@@ -8605,7 +8607,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
     // and the original stays where it was uploaded.
     let upload = |name: &str, body: Vec<u8>| {
         let request = app
-            .post(&format!("/api/upload?name={name}"))
+            .post(format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .body(body);
@@ -8765,7 +8767,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         assert_eq!(std::fs::read(&path).expect("original"), body);
     }
     for name in ["big.mp4", "big.bin"] {
-        app.post(&format!("/api/upload?name={name}"))
+        app.post(format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .header(
@@ -9389,6 +9391,9 @@ async fn voice_start_over_socket_requires_the_controlling_client() {
     )
     .await
     .expect("seed voice session");
+    // Routes the bot's process to its session, as a launch does. No host is
+    // attached, so following its events fails, which this test does not need.
+    let _ = app.0.agents.track(&app.0, "session_assistant").await;
     let router = app.clone().into_router();
     tokio::spawn(async move {
         axum::serve(
@@ -11757,7 +11762,7 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
     let cursor = page1["nextBefore"].as_str().expect("nextBefore");
     let page2: serde_json::Value = server
         .app
-        .get(&format!("/api/bots/assistant/messages?limit=2&before={cursor}"))
+        .get(format!("/api/bots/assistant/messages?limit=2&before={cursor}"))
         .header("host", HOST)
         .await
         .assert_ok()

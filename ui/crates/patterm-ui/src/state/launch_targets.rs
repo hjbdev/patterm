@@ -216,9 +216,7 @@ impl AppState {
     /// The paired host's permanent id the current target must belong to, when known.
     pub fn launch_target_host_id(&self) -> Option<String> {
         if let Some(pin) = &self.shell.launch_target {
-            if pin.host.is_none() {
-                return None;
-            }
+            pin.host.as_ref()?;
             if let Some(id) = &pin.host_id {
                 return Some(id.clone());
             }

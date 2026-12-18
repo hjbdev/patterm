@@ -643,6 +643,7 @@ pub fn percent_decode(segment: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
 
@@ -1172,7 +1173,7 @@ mod tests {
             path.starts_with(uploads_b.to_str().expect("UTF-8")),
             "{path}"
         );
-        assert_eq!(std::fs::read(&path).expect("stored"), synthetic);
+        assert_eq!(std::fs::read(path).expect("stored"), synthetic);
         assert!(!data_a.path().join("uploads").exists());
         assert_eq!(count_files(&part_dir), 0);
 

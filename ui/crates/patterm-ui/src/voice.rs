@@ -38,7 +38,7 @@ pub struct Signal {
 }
 
 thread_local! {
-    static SIGNALS: RefCell<VecDeque<Signal>> = RefCell::new(VecDeque::new());
+    static SIGNALS: RefCell<VecDeque<Signal>> = const { RefCell::new(VecDeque::new()) };
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]

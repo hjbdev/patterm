@@ -1024,7 +1024,7 @@ mod tests {
         assert_eq!(events["events"][2]["parentId"], "process_7");
 
         let older_cursor =
-            format!("archive:{{\"before\":\"2026\",\"end\":10,\"anchor\":\"process_7\"}}");
+            "archive:{\"before\":\"2026\",\"end\":10,\"anchor\":\"process_7\"}".to_string();
         let older = view.qualify_older_page(json!({
             "cursor": older_cursor.clone(),
             "messages": [{

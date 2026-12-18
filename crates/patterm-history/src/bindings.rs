@@ -1,6 +1,6 @@
 //! Writes the history records' TypeScript bindings to
 //! `resources/js/api/generated/history.ts`, as patterm-protocol writes the
-//! rest of the client API's.
+//! rest of the client API's: set `UPDATE_BINDINGS=1`, or the test only checks.
 
 use std::path::Path;
 
@@ -27,6 +27,8 @@ fn export_bindings() {
         export(&config).expect("history binding");
     }
     let generated = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/js/api/generated");
+    let update = std::env::var_os("UPDATE_BINDINGS").is_some();
+    let mut stale = Vec::new();
     for entry in std::fs::read_dir(staging.path()).expect("staged bindings") {
         let staged = entry.expect("staged binding").path();
         let exported = std::fs::read_to_string(&staged).expect("binding");
@@ -35,8 +37,17 @@ fn export_bindings() {
             .map(|line| format!("{}\n", line.trim_end()))
             .collect();
         let target = generated.join(staged.file_name().expect("file name"));
-        if std::fs::read_to_string(&target).ok().as_deref() != Some(finished.as_str()) {
+        if std::fs::read_to_string(&target).ok().as_deref() == Some(finished.as_str()) {
+            continue;
+        }
+        if update {
             std::fs::write(&target, finished).expect("write binding");
+        } else {
+            stale.push(target);
         }
     }
+    assert!(
+        stale.is_empty(),
+        "stale TypeScript bindings: {stale:?}. Run `UPDATE_BINDINGS=1 cargo test -p patterm-history export_bindings`"
+    );
 }

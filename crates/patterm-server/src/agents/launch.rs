@@ -402,7 +402,6 @@ async fn settle_uncertain_launch(
                     return;
                 }
                 Err(error) => {
-                    let error = AppError::from(error);
                     abandon_started(&app, &launched, &error).await;
                     return;
                 }
@@ -637,11 +636,11 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         }
         return Err(unwakeable("it has ended".to_owned()));
     }
-    if let Some(saved) = &info.saved {
-        if let Err(error) = save_settings(&app.db, session_id, saved).await {
-            stop_woken(app, session_id).await;
-            return Err(error);
-        }
+    if let Some(saved) = &info.saved
+        && let Err(error) = save_settings(&app.db, session_id, saved).await
+    {
+        stop_woken(app, session_id).await;
+        return Err(error);
     }
     Ok(())
 }

@@ -1303,7 +1303,7 @@ fn bots_list(s: &AppState) -> El {
         );
     }
     let active = (s.tab == Tab::Bots)
-        .then(|| s.bots.selected_bot_id.as_deref())
+        .then_some(s.bots.selected_bot_id.as_deref())
         .flatten();
     list = list.children(bots.into_iter().map(|bot| {
         let selected = active == Some(bot.id.as_str());

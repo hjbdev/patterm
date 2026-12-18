@@ -3275,7 +3275,7 @@ mod tests {
         assert_eq!(rt.state.selected_native_agent(), Some("fresh_child"));
         assert_eq!(rt.state.task_drawer_root().map(|t| t.label.as_str()), Some("Fresh child"));
         assert!(!rt.state.native_agent_can_interrupt("fresh_child"), "interrupt waits for the owner's listing");
-        assert!(live(&rt, "task-drawer") && live(&rt, "task-drawer-unreadable") == false);
+        assert!(live(&rt, "task-drawer") && !live(&rt, "task-drawer-unreadable"));
     }
 
     #[test]

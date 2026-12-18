@@ -419,7 +419,7 @@ impl Harnesses {
         };
         let listed = match connection.request("harness.list", json!({})).await {
             Ok(listed) => listed,
-            Err(error) if matches!(error, HostError::ConnectionLost | HostError::Io(_)) => {
+            Err(HostError::ConnectionLost | HostError::Io(_)) => {
                 let Some(connection) = self.connection_for(supervisor, generation).await? else {
                     return Ok(ListedSession::Missing);
                 };

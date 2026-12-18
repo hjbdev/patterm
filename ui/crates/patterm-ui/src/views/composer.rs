@@ -583,7 +583,7 @@ fn goal_chip(
     let support = s
         .conversation
         .snapshot()
-        .and_then(|snap| snap.controls.goals.clone());
+        .and_then(|snap| snap.controls.goals);
     let complete = goal.status == GoalStatus::Complete;
     let tint = match goal.status {
         GoalStatus::Active => c.primary,

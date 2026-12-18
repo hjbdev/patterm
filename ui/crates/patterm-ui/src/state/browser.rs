@@ -465,7 +465,7 @@ impl AppState {
         let next = phone
             .then_some(())
             .filter(|_| self.tab == Tab::Terminal)
-            .and_then(|_| self.selected_pty_id.as_deref())
+            .and(self.selected_pty_id.as_deref())
             .and_then(|pty| {
                 let process = self.processes.iter().find(|p| p.pty_process_id == pty)?;
                 let owner = process.owner_process_id.as_deref()?;

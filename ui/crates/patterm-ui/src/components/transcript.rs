@@ -4028,7 +4028,7 @@ mod tests {
                 send: SendDelivery::Sent,
             })
             .collect();
-        let style = theme::patterm_markdown_style(&theme::patterm_kit());
+        let style = theme::patterm_markdown_style(theme::patterm_kit());
         col().key("test-root").w_full().children(render_grouped(
             &items,
             &s.expanded_rows,
