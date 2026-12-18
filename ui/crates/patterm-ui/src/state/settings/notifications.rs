@@ -357,6 +357,9 @@ impl AppState {
     }
 
     fn notifications_update(&mut self, change: impl FnOnce(&mut NotificationSettings)) {
+        if !self.can_change() {
+            return;
+        }
         if self.settings_live() && !self.settings.notifications_loaded {
             self.settings.notifications_ui.error =
                 Some("Still loading notification settings — retrying from server".into());
