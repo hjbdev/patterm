@@ -354,8 +354,10 @@ doesn't start. Uploads and images aren't included.
 
 `history.db` isn't backed up, because it can be many gigabytes. Patterm can
 import it again from the harnesses' own transcripts, except conversations whose
-transcripts have since been deleted. To keep those too, stop Patterm and copy
-`history.db` with its `-wal` and `-shm` files yourself before you update.
+transcripts have since been deleted. `history.db` also records which
+conversations you deleted, so importing again can bring those back. To keep
+both, stop Patterm and copy `history.db` with its `-wal` and `-shm` files
+yourself before you update.
 
 Patterm refuses to open a database that a newer version has migrated, and names
 the migrations it doesn't know. `install.sh` keeps the build it replaced in
@@ -373,7 +375,8 @@ To roll back an update that migrated the databases:
    directory and check it against `manifest.json` with `sha256sum`.
 3. Leave `history.db` where it is. If the older build refuses to open it, stop
    Patterm and move `history.db` and its `-wal` and `-shm` files out too. Put
-   your own copy back, or start without one and Patterm imports history again.
+   your own copy back, or start without one and Patterm imports history again,
+   including conversations you had deleted.
 4. Swap `~/.local/share/patterm-desktop.previous`, or the build `install.sh`
    named when it failed, back into place as
    `~/.local/share/patterm-desktop`, and start the service.
