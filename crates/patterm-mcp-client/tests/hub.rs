@@ -404,11 +404,12 @@ async fn test_errors_never_quote_a_configured_secret() {
         enabled: false,
         delivery: Delivery::Codemode,
     };
-    // Replies to `initialize` with a JSON-RPC error and exits.
+    // Replies to `initialize` with a JSON-RPC error and exits. The client may
+    // kill it on reading the reply, so that comes last.
     let script = r#"read -r line
 id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
-printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
 echo "auth failed for $KEY with pin $PIN" >&2
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
 sleep 1"#;
     let stdio = ServerConfig {
         id: "stdio".to_owned(),
