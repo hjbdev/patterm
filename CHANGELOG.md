@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
 - External MCP servers that support `io.modelcontextprotocol/events` (such as Erode) now negotiate the extension on Patterm’s live hub connection and poll subscribed `issue.mentioned` events into the Assistant’s workspace inbox/relay.
 - If a host loses its launch reply, Patterm can now pick up the agent when it appears or release the conversation when the host confirms it never started.
 - Rune checks which conversations are already running before offering Resume in History, the palette and the conversation picker.
