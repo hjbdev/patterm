@@ -156,9 +156,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         | Some((Feedback::ActionFailed(notice), _)) => {
             Some((notice.as_str(), &icons::ALERT_TRIANGLE))
         }
-        Some((Feedback::PasteTooLarge, _)) => {
-            Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
-        }
         Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some(("Saved", &icons::CHECK)),
         _ => None,
     };

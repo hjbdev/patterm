@@ -35,5 +35,5 @@ export function rememberNewConversationHarness(harness: string): void {
 // Ctrl+N opens a new conversation only where Patterm has its own window: a
 // browser tab loses it to the browser.
 export function newConversationShortcut(): boolean {
-  return window.patterm?.runtime !== 'browser' || Boolean(window.pattermShell) || Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
+  return window.patterm?.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
 }

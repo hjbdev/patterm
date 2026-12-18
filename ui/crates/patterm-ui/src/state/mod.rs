@@ -196,8 +196,6 @@ pub struct AppState {
     pub link_menu: Option<String>,
     /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
     pub sheet_bottom: std::cell::Cell<f32>,
-    /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
-    pub shell_paste: Option<crate::shell_clipboard::Pending>,
     /// Bumped by every composer, project, thread or tab change so a picker opened for an older
     /// draft cannot attach files or show errors after the user returns to the same draft.
     pub(super) attachment_picker_epoch: u64,
@@ -395,7 +393,6 @@ impl AppState {
             startup: PhoneStartup::default(),
             link_menu: None,
             sheet_bottom: Default::default(),
-            shell_paste: None,
             attachment_picker_epoch: 0,
             upload_seq: 0,
             server_url: default_server_url(),
@@ -700,7 +697,6 @@ impl AppState {
             startup: PhoneStartup::default(),
             link_menu: None,
             sheet_bottom: Default::default(),
-            shell_paste: None,
             attachment_picker_epoch: 0,
             upload_seq: 0,
             server_url: default_server_url(),
@@ -876,7 +872,6 @@ impl AppState {
                 changed = true;
             }
         }
-        changed |= self.shell_paste_poll();
         changed |= self.attachment_preview_poll();
         changed |= self.poll_media();
         changed |= self.typefaces_poll(tx);

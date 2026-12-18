@@ -315,8 +315,7 @@ function crates() {
     // Every workspace member is Patterm's own code; list what they pull in.
     const members = new Set(metadata.workspace_members);
     const reached = new Set();
-    // The old web shell stays in the repository but no release includes it.
-    const pending = [...members].filter((id) => byId.get(id).name !== 'patterm-shell');
+    const pending = [...members];
     while (pending.length) {
       const id = pending.pop();
       if (reached.has(id)) continue;
