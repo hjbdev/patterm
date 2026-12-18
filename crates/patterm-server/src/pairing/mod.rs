@@ -93,10 +93,12 @@ pub struct PeerCaller {
 /// refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerError {
+    /// The call never left this host.
     NotConnected,
     Timeout,
     /// This host's own egress bound.
     Busy,
+    /// The link closed before an answer came: the call may have run there.
     Closed,
     /// The other host's handler refused or failed, with the status it
     /// would give a local client.
@@ -111,7 +113,7 @@ impl PeerError {
     pub fn for_owner(self, name: &str) -> AppError {
         match self {
             Self::NotConnected | Self::Closed => {
-                AppError::http(StatusCode::BAD_GATEWAY, format!("{name} is not connected."))
+                AppError::http(StatusCode::BAD_GATEWAY, self.message(name))
             }
             Self::Timeout => AppError::http(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -140,7 +142,11 @@ impl PeerError {
     pub fn message(&self, name: &str) -> String {
         match self {
             Self::NotConnected => format!("{name} is not connected."),
-            Self::Closed => "The link closed.".to_owned(),
+            // Clients read "Connection lost" as a request that may have worked.
+            Self::Closed => format!(
+                "Connection lost. {name} dropped before it answered. \
+                 Check whether this worked before trying again."
+            ),
             Self::Timeout => format!("{name} did not answer in time."),
             Self::Busy => format!("Too many requests to {name} are waiting; try again."),
             Self::Remote { status, message } if (400..500).contains(status) => message.clone(),
@@ -487,7 +493,7 @@ impl Peers {
             return Err(PeerError::NotConnected);
         };
         if generation.is_some_and(|generation| generation != link.generation) {
-            return Err(PeerError::Closed);
+            return Err(PeerError::NotConnected);
         }
         let id = link.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = oneshot::channel();
@@ -510,7 +516,7 @@ impl Peers {
         }
         frame["timeout_ms"] = json!(timeout.as_millis() as u64);
         if !link.send(frame.to_string()) {
-            return Err(PeerError::Closed);
+            return Err(PeerError::NotConnected);
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => reply.map(|reply| (reply, link.generation)),
