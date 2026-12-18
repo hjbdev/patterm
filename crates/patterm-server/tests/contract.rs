@@ -9393,6 +9393,37 @@ async fn bots_round_trip() {
             "voice": { "available": false, "active": false },
             "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
         }));
+
+    // A bot this version can't read is left out, and nothing is saved over
+    // it, even when another bot needs its profile copied.
+    let stored = || async {
+        let raw = patterm_server::settings::read_raw(&app.db, "bots.v1")
+            .await
+            .expect("read bot settings")
+            .expect("bot settings");
+        serde_json::from_str::<serde_json::Value>(&raw).expect("bot settings JSON")
+    };
+    let mut value = stored().await;
+    let bots = value["bots"].as_array_mut().expect("bots");
+    bots[1].as_object_mut().expect("helper").remove("harness");
+    let mut newer = saved["bots"][1].clone();
+    newer["id"] = json!("newer");
+    newer["name"] = json!("Newer");
+    newer["harness"] = json!("from-a-newer-version");
+    bots.push(newer);
+    sqlx::query("update settings set value = ? where key = 'bots.v1'")
+        .bind(value.to_string())
+        .execute(app.db.write())
+        .await
+        .expect("seed");
+    let overview: serde_json::Value = get("/api/settings/bots").await.json();
+    assert_eq!(overview["bots"].as_array().map(Vec::len), Some(2));
+    let refused = put(json!({ "userName": "Sam" })).await;
+    refused.assert_status(422);
+    let refused: serde_json::Value = refused.json();
+    let message = refused["message"].as_str().expect("message");
+    assert!(message.contains("can't read Newer"), "{message}");
+    assert_eq!(stored().await, value);
 }
 
 /// A client that reconnects reads each bot's live presence with its states:
