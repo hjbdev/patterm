@@ -178,7 +178,9 @@ impl Backlog {
         } else {
             self.screen.load(Ordering::Relaxed)
         };
-        if self.unread.load(Ordering::Relaxed) + size > BEHIND_BYTES + screen {
+        let unread = self.unread.load(Ordering::Relaxed);
+        // One that has caught up takes a frame of any size.
+        if unread > CAUGHT_UP_BYTES && unread + size > BEHIND_BYTES + screen {
             let asked = missed.entry(process_id.to_owned()).or_default();
             if snapshot {
                 *asked = None;
@@ -1203,6 +1205,12 @@ mod tests {
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         // Two of them do.
         sockets.send_frame("pty", screen.clone(), false);
+        sockets.send_frame("pty", screen.clone(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+
+        // A smaller terminal's screen doesn't hold back a larger one's.
+        sockets.send_frame("pty", damage(), true);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
         sockets.send_frame("pty", screen, false);
         assert_eq!(drain(&mut slow_inbox).await, 1);
     }
