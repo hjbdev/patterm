@@ -112,16 +112,9 @@ impl PeerError {
     /// The error an owner's route answers with, by the status mapping.
     pub fn for_owner(self, name: &str) -> AppError {
         match self {
-            Self::NotConnected => {
-                AppError::http(StatusCode::BAD_GATEWAY, format!("{name} is not connected."))
+            Self::NotConnected | Self::Closed => {
+                AppError::http(StatusCode::BAD_GATEWAY, self.message(name))
             }
-            Self::Closed => AppError::http(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "The connection to {name} dropped before it answered. \
-                     Check whether this worked before trying again."
-                ),
-            ),
             Self::Timeout => AppError::http(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("{name} did not answer in time."),
@@ -149,7 +142,11 @@ impl PeerError {
     pub fn message(&self, name: &str) -> String {
         match self {
             Self::NotConnected => format!("{name} is not connected."),
-            Self::Closed => "The link closed.".to_owned(),
+            // Clients read "Connection lost" as a request that may have worked.
+            Self::Closed => format!(
+                "Connection lost. {name} dropped before it answered. \
+                 Check whether this worked before trying again."
+            ),
             Self::Timeout => format!("{name} did not answer in time."),
             Self::Busy => format!("Too many requests to {name} are waiting; try again."),
             Self::Remote { status, message } if (400..500).contains(status) => message.clone(),

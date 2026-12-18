@@ -327,6 +327,7 @@ fn close_delivery_unknown(error: &str) -> bool {
         || error.contains("network")
         || error.contains("error sending request")
         || error.contains("timed out")
+        || error.contains("did not answer in time")
         || error.contains("timeout")
         || error.contains("aborted")
 }
@@ -4453,6 +4454,8 @@ impl AppState {
                         .map(str::to_owned);
                     self.shell.pending_drawer_process = pty;
                     self.request_workbench_sync(false);
+                } else {
+                    self.action_failed(error, "Could not open a terminal.");
                 }
                 true
             }
@@ -6200,6 +6203,19 @@ mod close_tests {
             state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["a"]
         );
+    }
+
+    #[test]
+    fn a_terminal_that_may_have_opened_says_so() {
+        let mut state = AppState::demo();
+        let lost = "Connection lost. workstation dropped before it answered.";
+        assert!(state.apply_shell_rpc("spawn_terminal", false, None, Some(lost.into())));
+        assert!(
+            matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
+        );
+        assert!(close_delivery_unknown(lost));
+        assert!(close_delivery_unknown("workstation did not answer in time."));
+        assert!(!close_delivery_unknown("workstation is not connected."));
     }
 
     #[test]
