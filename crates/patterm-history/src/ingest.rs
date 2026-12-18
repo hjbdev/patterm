@@ -1150,8 +1150,8 @@ impl Run<'_, '_> {
             created_at: now.clone(),
             imported_at: now,
         };
-        self.history.writer.train_first_dictionary().await?;
         self.history.writer.save_conversation(&row, write).await?;
+        self.history.writer.train_first_dictionary().await?;
         let last_row = match rows.last() {
             Some(last) => Some(last.id.clone()),
             None if appended_from.is_some() => self.last_stored_id(&id).await?,
