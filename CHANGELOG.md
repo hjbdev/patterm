@@ -54,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If Patterm stops while an automation is starting, the automation no longer runs twice. The interrupted run shows as failed in its history.
 - An automation that can’t run is no longer retried five times a second, and no longer holds up the others.
 - An automation that expired while Patterm was stopped no longer runs once more at the next start.
+- Agents started by an automation are told to report back when they finish, so their results reach you.
+- An automation run whose agent closed no longer shows as running for ever. If the agent never reported, the run shows as failed.
+- Deleting an automation made as a routine in an older version no longer brings it back at the next start.
 
 ## [0.9.0-beta.9] - 2026-12-16
 

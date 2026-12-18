@@ -38,7 +38,7 @@ use crate::memory::ASSISTANT_PROJECT_ID;
 use crate::notifications::{self, Dedupe, Raise};
 use crate::routines::Reported;
 use crate::routines::launch::{self, Launch};
-use crate::routines::schedule::{PromptValues, parse_iso, render_prompt};
+use crate::routines::schedule::{PromptValues, format_local, parse_iso, render_prompt};
 use crate::time::now_iso;
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 
@@ -192,6 +192,12 @@ impl Automations {
                     _ = app.automations.wake.notified() => continue,
                     _ = shutdown_rx.changed() => return,
                 }
+            }
+
+            match finish_ended_runs(&app.db).await {
+                Ok(0) => {}
+                Ok(_) => events::data_changed(&app, &[ChangeTopic::Routines]).await,
+                Err(error) => tracing::warn!(%error, "ended automation runs weren't recorded"),
             }
 
             let delay = match next_due_and_dispatch(&app).await {
@@ -551,14 +557,7 @@ impl Automations {
     }
 
     pub async fn delete(&self, app: &App, id: &str) -> AppResult<()> {
-        let deleted = sqlx::query("delete from automations where id = ?")
-            .bind(id)
-            .execute(app.db.write())
-            .await?
-            .rows_affected();
-        if deleted == 0 {
-            return Err(AppError::http(StatusCode::NOT_FOUND, "Unknown automation"));
-        }
+        delete_automation(&app.db, id).await?;
         self.wake();
         events::data_changed(app, &[ChangeTopic::Routines]).await;
         Ok(())
@@ -828,6 +827,51 @@ impl Automations {
             detail: "Report saved.",
         }))
     }
+}
+
+async fn delete_automation(db: &Database, id: &str) -> AppResult<()> {
+    let mut tx = db.begin().await?;
+    let deleted = sqlx::query("delete from automations where id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if deleted == 0 {
+        return Err(AppError::http(StatusCode::NOT_FOUND, "Unknown automation"));
+    }
+    // Otherwise `migrate_legacy_routines` would bring it back at the next start.
+    sqlx::query("delete from routines where id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Ends runs whose agent has stopped, and fails those it never reported on.
+/// Returns how many ended.
+async fn finish_ended_runs(db: &Database) -> AppResult<u64> {
+    const UNREPORTED: &str = "The agent ended before it reported.";
+    let ended = sqlx::query(
+        "update automation_runs
+         set finished_at = coalesce((select exited_at from processes where id = process_id), ?),
+             excerpt = iif(status = 'running', ?, excerpt),
+             output = iif(status = 'running', concat_ws(char(10, 10), ?, output), output),
+             outcome = iif(status = 'running', 'failed', outcome),
+             status = iif(status = 'running', 'failed', status)
+         where finished_at is null and process_id is not null
+           and status in ('running', 'reported')
+           and not exists (
+               select 1 from processes where id = process_id and status = 'running'
+           )",
+    )
+    .bind(now_iso())
+    .bind(UNREPORTED)
+    .bind(UNREPORTED)
+    .execute(db.write())
+    .await?
+    .rows_affected();
+    Ok(ended)
 }
 
 async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
@@ -1247,7 +1291,7 @@ async fn execute_row(
     let mut mark_target_gone_done = false;
 
     if let Some(prompt) = dispatch_prompt {
-        match dispatch_target(app, &row, &target, &prompt).await {
+        match dispatch_target(app, &row, &target, &scheduled_for, &prompt).await {
             Ok(Some((pid, sid))) => {
                 spawned_process = Some(pid);
                 spawned_session = Some(sid);
@@ -1477,6 +1521,7 @@ async fn dispatch_target(
     app: &App,
     row: &AutomationRow,
     target: &AutomationTarget,
+    scheduled_for: &str,
     prompt: &str,
 ) -> Result<Option<(String, String)>, TargetDispatchError> {
     match target {
@@ -1545,7 +1590,7 @@ async fn dispatch_target(
                         "orchestrator"
                     },
                     name: row.name.clone(),
-                    initial_prompt: prompt.to_owned(),
+                    initial_prompt: agent_instructions(row, scheduled_for, prompt),
                 },
             )
             .await
@@ -1553,6 +1598,22 @@ async fn dispatch_target(
             Ok(Some((started.process_id, started.session_id)))
         }
     }
+}
+
+/// What a new agent is told: which automation started it, to report back, then its task.
+fn agent_instructions(row: &AutomationRow, scheduled_for: &str, prompt: &str) -> String {
+    let when = parse_iso(scheduled_for)
+        .and_then(|at| format_local(at, &row.timezone))
+        .unwrap_or_default();
+    let mut lines = format!(
+        "[Patterm automation \"{}\", run for {when} {}]\n\
+         A Patterm automation started you. Do the task below without waiting for the user. When you finish, call report_to_parent once with a short summary of what you did and where any output is, such as file paths or URLs; use status blocked or failed if you could not finish.",
+        row.name, row.timezone
+    );
+    if row.project_id.is_none() {
+        lines.push_str("\nYou have no project of your own: get_project_status without project_id lists every project, and project tools need project_id.");
+    }
+    format!("{lines}\n\n{prompt}")
 }
 
 async fn surface_failure(
@@ -2309,6 +2370,10 @@ mod tests {
                 .expect("cursors");
         assert_eq!(previous.as_deref(), Some("2026-12-04T09:00:01Z"));
         assert_eq!(since.as_deref(), Some("2026-12-03T09:05:00Z"));
+
+        delete_automation(&db, "daily").await.expect("delete");
+        migrate_legacy_routines(&db).await.expect("the next start");
+        assert!(load_row(&db, "daily").await.is_err(), "it stays deleted");
     }
 
     #[tokio::test]
@@ -2373,6 +2438,52 @@ mod tests {
         .expect("runs");
         let failed = |id: &str| (id.to_owned(), "failed".into(), "Patterm stopped.".into());
         assert_eq!(runs, [failed("hourly"), failed("once")]);
+    }
+
+    #[tokio::test]
+    async fn runs_end_when_their_agent_does() {
+        let dir = tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("app.db"))
+            .await
+            .expect("db");
+        db.migrate().await.expect("migrate");
+        sqlx::raw_sql(
+            "insert into projects (id, name, path, created_at, updated_at) values ('p', 'P', '/p', '', '');
+             insert into processes (id, project_id, kind, name, status, exited_at, created_at, updated_at) values
+               ('live', 'p', 'agent', 'A', 'running', null, '', ''),
+               ('closed', 'p', 'agent', 'A', 'closed', '2026-12-01T10:05:00.000Z', '', '');
+             insert into automations (id, name, trigger_json, timezone, action_type, action_json, target_json, created_by_type, created_at, updated_at)
+               values ('a', 'A', '{}', 'UTC', 'prompt', '{}', '{}', 'user', '', '');
+             insert into automation_runs (id, automation_id, scheduled_for, process_id, status, outcome, output, excerpt, created_at) values
+               ('1 working', 'a', '', 'live', 'running', 'fired', 'Task', 'Task', ''),
+               ('2 starting', 'a', '', null, 'running', null, null, null, ''),
+               ('3 unreported', 'a', '', 'closed', 'running', 'fired', 'Task', 'Task', ''),
+               ('4 reported', 'a', '', 'closed', 'reported', 'fired', 'Task', 'All good', ''),
+               ('5 still open', 'a', '', 'live', 'reported', 'fired', 'Task', 'All good', '');",
+        )
+        .execute(db.write())
+        .await
+        .expect("seed");
+
+        assert_eq!(finish_ended_runs(&db).await.expect("finish"), 2);
+        assert_eq!(finish_ended_runs(&db).await.expect("finish"), 0);
+        let runs: Vec<String> = sqlx::query_scalar(
+            "select concat_ws(' | ', id, status, outcome, output, excerpt, finished_at)
+             from automation_runs order by id",
+        )
+        .fetch_all(db.read())
+        .await
+        .expect("runs");
+        assert_eq!(
+            runs,
+            [
+                "1 working | running | fired | Task | Task",
+                "2 starting | running",
+                "3 unreported | failed | failed | The agent ended before it reported.\n\nTask | The agent ended before it reported. | 2026-12-01T10:05:00.000Z",
+                "4 reported | reported | fired | Task | All good | 2026-12-01T10:05:00.000Z",
+                "5 still open | reported | fired | Task | All good",
+            ]
+        );
     }
 
     #[tokio::test]
