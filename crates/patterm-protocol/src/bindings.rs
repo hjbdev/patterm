@@ -424,7 +424,7 @@ fn export_bindings() {
     );
 
     let generated = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/js/api/generated");
-    let update = std::env::var_os("UPDATE_BINDINGS").is_some();
+    let update = std::env::var("UPDATE_BINDINGS").is_ok_and(|value| value == "1");
     let mut stale = Vec::new();
     for entry in std::fs::read_dir(staging.path()).expect("staged bindings") {
         let staged = entry.expect("staged binding").path();
