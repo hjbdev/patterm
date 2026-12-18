@@ -865,10 +865,18 @@ impl ExitHandler {
                     "a process keeps exiting; it no longer restarts"
                 );
                 let mut tx = app.db.begin().await?;
-                sqlx::query("update processes set auto_restart = 0 where id = ?")
-                    .bind(&row.id)
-                    .execute(&mut *tx)
-                    .await?;
+                let gave_up = sqlx::query(
+                    "update processes set auto_restart = 0 where id = ? and pty_process_id = ?",
+                )
+                .bind(&row.id)
+                .bind(pty)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if gave_up == 0 {
+                    // Restarted by hand meanwhile.
+                    return Ok(());
+                }
                 TimelineEvent {
                     event_type: "process.relaunch_giveup",
                     project_id: Some(&row.project_id),
