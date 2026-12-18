@@ -39,8 +39,9 @@ requires administrator permission, grant your account operator access once with
 `sudo tailscale set --operator="$USER"`. Run Patterm without sudo. See
 [running from source](running-from-source.md) for what each choice does.
 Patterm manages the route only for the default service data directory. With a
-custom `PATTERM_DATA_DIR`, keep Remote access on **This machine** and set up
-Tailscale Serve yourself, as that page describes.
+custom `PATTERM_DATA_DIR`, don't apply a Remote access choice, because it
+replaces `PATTERM_PUBLIC_ORIGIN`. Set that origin and Tailscale Serve up
+yourself, as that page describes.
 
 The installer prepares `patterm.service`, and `patterm --headless` starts it. Later
 launches start the same service; they do not restart it or interrupt its agents.
