@@ -319,7 +319,8 @@ pub struct AppState {
 
 /// How long the workspace must be unavailable before it says so.
 const WAITING_NOTICE_S: f64 = 2.0;
-/// How long a browser reconnect may go unanswered before another is tried.
+/// How long a browser's connection attempt may go unanswered before another is tried.
+#[cfg(target_arch = "wasm32")]
 const RECONNECT_STUCK_S: f64 = 45.0;
 
 /// A small SVG data URL standing in for a project's uploaded logo in the offline demo.
@@ -951,13 +952,20 @@ impl AppState {
                     self.conn_detail = "Reconnecting...".into();
                     changed = true;
                     self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
-                    // Try again if this attempt neither connects nor fails.
-                    self.pending_reconnect_after_s = Some(RECONNECT_STUCK_S);
-                    tx.wake_after(std::time::Duration::from_secs_f64(RECONNECT_STUCK_S));
                 }
             } else {
                 tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.05)));
             }
+        }
+        // Try again if a browser's attempt neither connects nor fails. The native client
+        // gives up on its own.
+        #[cfg(target_arch = "wasm32")]
+        if self.conn == ConnState::Connecting
+            && self.net.is_some()
+            && self.pending_reconnect_at.is_none()
+        {
+            self.pending_reconnect_at = Some(now + RECONNECT_STUCK_S);
+            tx.wake_after(std::time::Duration::from_secs_f64(RECONNECT_STUCK_S));
         }
         changed |= self.waiting_poll(now, tx);
         changed

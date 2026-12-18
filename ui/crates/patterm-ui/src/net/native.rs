@@ -630,8 +630,8 @@ async fn run_loop(
                                     (sink)(NetEvent::TerminalFrame(bytes.to_vec()));
                                 }
                                 Some(Ok(Message::Ping(p))) => {
-                                    if ws_write.send(Message::Pong(p)).await.is_err() {
-                                        shared.disconnected("Connection lost".into());
+                                    if let Err(err) = send(&mut ws_write, Message::Pong(p)).await {
+                                        shared.disconnected(err);
                                         break;
                                     }
                                 }
@@ -707,8 +707,8 @@ async fn run_loop(
                                             subscribe_started.insert(ws_id, started);
                                         }
                                         pending.insert(ws_id, client_id.clone());
-                                        if let Err(err) = ws_write.send(Message::Text(payload.into())).await {
-                                            shared.disconnected(err.to_string());
+                                        if let Err(err) = send(&mut ws_write, Message::Text(payload.into())).await {
+                                            shared.disconnected(err);
                                             break;
                                         }
                                     }
@@ -744,6 +744,19 @@ async fn run_loop(
             break;
         }
         backoff_ms = (backoff_ms * 2).min(5_000);
+    }
+}
+
+/// Sends one message, unless the server stops taking them.
+async fn send(
+    socket: &mut (
+             impl futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin
+         ),
+    message: Message,
+) -> Result<(), String> {
+    match tokio::time::timeout(SERVER_SILENCE, socket.send(message)).await {
+        Ok(sent) => sent.map_err(|err| err.to_string()),
+        Err(_) => Err("The server stopped responding".to_owned()),
     }
 }
 
