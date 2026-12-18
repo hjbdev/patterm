@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead.
 - Rune recovers from a dropped connection faster and more quietly. It retries after a quarter of a second, says “Reconnecting…” only if that takes more than two seconds, and gives up on a connection attempt that gets no answer. The desktop and Android apps also notice when a connected server goes silent.
 - The installed service keeps retrying every 5 seconds when Patterm can't start, instead of staying down after five failures in a minute. Reinstall or update to get the new service file.
 - Worktrees whose folders were deleted outside Patterm no longer fill the Worktrees page and agents’ worktree lists. Their records stay, so old conversations keep their project.
