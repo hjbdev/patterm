@@ -204,9 +204,6 @@ struct Output {
     process_id: String,
     #[serde(default)]
     mode: OutputMode,
-    #[serde(default)]
-    #[allow(dead_code)]
-    since_offset: u64,
     #[schemars(extend("exclusiveMinimum" = 0))]
     max_bytes: Option<i64>,
     #[schemars(extend("exclusiveMinimum" = 0))]
