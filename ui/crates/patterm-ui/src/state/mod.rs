@@ -294,6 +294,12 @@ pub struct AppState {
     pub next_msg_seq: u64,
     pub pending_reconnect_after_s: Option<f64>,
     pub pending_reconnect_at: Option<f64>,
+    /// Browser reconnects tried since the last connection.
+    reconnect_attempts: u32,
+    /// When the workspace last became unavailable, and whether that has lasted long
+    /// enough to mention.
+    waiting_since: Option<f64>,
+    waiting_notice: bool,
     pub(crate) subscribed_agent_process: Option<String>,
     pub(crate) subscribed_pty_process: Option<String>,
     pub(crate) diff_loaded_for: Option<(String, DiffScope)>,
@@ -310,6 +316,11 @@ pub struct AppState {
     retry_at: Option<f64>,
     live_hydrated: bool,
 }
+
+/// How long the workspace must be unavailable before it says so.
+const WAITING_NOTICE_S: f64 = 2.0;
+/// How long a browser reconnect may go unanswered before another is tried.
+const RECONNECT_STUCK_S: f64 = 45.0;
 
 /// A small SVG data URL standing in for a project's uploaded logo in the offline demo.
 const DEMO_RUNE_LOGO: &str = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%237c3aed'/%3E%3Cpath d='M7 18V6h6a3.5 3.5 0 0 1 0 7H7m6 0 4 5' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
@@ -471,6 +482,9 @@ impl AppState {
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
             pending_reconnect_at: None,
+            reconnect_attempts: 0,
+            waiting_since: None,
+            waiting_notice: false,
             subscribed_agent_process: None,
             subscribed_pty_process: None,
             diff_loaded_for: None,
@@ -780,6 +794,9 @@ impl AppState {
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
             pending_reconnect_at: None,
+            reconnect_attempts: 0,
+            waiting_since: None,
+            waiting_notice: false,
             subscribed_agent_process: None,
             subscribed_pty_process: None,
             diff_loaded_for: None,
@@ -824,6 +841,15 @@ impl AppState {
     pub fn reconnecting(&self) -> bool {
         self.conn == ConnState::Disconnected
             || (self.net.is_some() && self.conn == ConnState::Connecting)
+    }
+
+    /// The workspace on screen can't be refreshed or changed right now.
+    pub fn waiting(&self) -> bool {
+        self.reconnecting() || self.starting() || self.workbench_retrying()
+    }
+
+    pub fn show_waiting_notice(&self) -> bool {
+        self.waiting() && self.waiting_notice
     }
 
     pub fn show_sign_in(&self) -> bool {
@@ -924,12 +950,33 @@ impl AppState {
                     self.conn = ConnState::Connecting;
                     self.conn_detail = "Reconnecting...".into();
                     changed = true;
+                    self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+                    // Try again if this attempt neither connects nor fails.
+                    self.pending_reconnect_after_s = Some(RECONNECT_STUCK_S);
+                    tx.wake_after(std::time::Duration::from_secs_f64(RECONNECT_STUCK_S));
                 }
             } else {
                 tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.05)));
             }
         }
+        changed |= self.waiting_poll(now, tx);
         changed
+    }
+
+    /// A short drop recovers by itself, so it is only mentioned once it lasts.
+    pub(crate) fn waiting_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let shown = self.waiting_notice;
+        if self.waiting() {
+            let left = *self.waiting_since.get_or_insert(now) + WAITING_NOTICE_S - now;
+            self.waiting_notice = left <= 0.0;
+            if left > 0.0 {
+                tx.wake_after(std::time::Duration::from_secs_f64(left));
+            }
+        } else {
+            self.waiting_since = None;
+            self.waiting_notice = false;
+        }
+        self.waiting_notice != shown
     }
 
     fn apply_layout_change(&mut self) {
@@ -1478,6 +1525,9 @@ impl AppState {
                 self.wire = wire::Windows::default();
                 self.context_invalidate();
                 self.reset_mention_presets();
+                // A retry now would take the sign-in form away.
+                self.pending_reconnect_at = None;
+                self.pending_reconnect_after_s = None;
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -1496,6 +1546,7 @@ impl AppState {
                 self.auth_error = None;
                 self.pending_reconnect_at = None;
                 self.pending_reconnect_after_s = None;
+                self.reconnect_attempts = 0;
                 self.subscribed_agent_process = None;
                 self.subscribed_pty_process = None;
                 self.diff_loaded_for = None;
@@ -1599,8 +1650,10 @@ impl AppState {
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.intent = preview::Intent::default();
-                    self.pending_reconnect_after_s = Some(2.5);
-                    tx.wake_after(std::time::Duration::from_secs_f64(2.5));
+                    let delay = (0.25 * 2_f64.powi(self.reconnect_attempts.min(5) as i32)).min(5.0);
+                    self.pending_reconnect_at = None;
+                    self.pending_reconnect_after_s = Some(delay);
+                    tx.wake_after(std::time::Duration::from_secs_f64(delay));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 let _ = tx;

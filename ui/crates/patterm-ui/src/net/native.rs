@@ -319,6 +319,12 @@ impl SharedHttp {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The server pings every 15 seconds, so this long without a word is three missed pings.
+const SERVER_SILENCE: Duration = Duration::from_secs(50);
+/// The first retry after losing a connection; each failure doubles it, up to five seconds.
+const FIRST_RETRY_MS: u64 = 250;
+
 /// How long the keyring may take before the sign-in form is shown.
 const RESTORE_GRACE: Duration = Duration::from_millis(500);
 
@@ -425,7 +431,7 @@ async fn run_loop(
 
     #[cfg(target_os = "android")]
     let cache_serial = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    let mut backoff_ms = 1_000u64;
+    let mut backoff_ms = FIRST_RETRY_MS;
     let mut next_ws_id = 1u64;
 
     // A saved Android session can authenticate directly at the socket. Fall back to the
@@ -485,7 +491,7 @@ async fn run_loop(
                         NetCommand::SignIn { password } => {
                             if let Some(new_cookie) = perform_sign_in(&shared, &password).await {
                                 shared.signed_in(new_cookie);
-                                backoff_ms = 1_000;
+                                backoff_ms = FIRST_RETRY_MS;
                                 break;
                             }
                         }
@@ -526,10 +532,14 @@ async fn run_loop(
             }
         }
 
-        match connect_async(req).await {
+        // A server that accepts the connection but never answers must not hold up the retry.
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(req))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
+        match connected {
             Ok((ws_stream, _)) => {
                 shared.timings.record("connection", connection_started, None, true);
-                backoff_ms = 1_000;
+                backoff_ms = FIRST_RETRY_MS;
                 let generation = socket.fetch_add(1, Ordering::AcqRel) + 1;
                 (sink)(NetEvent::Connected);
                 #[cfg(target_os = "android")]
@@ -590,11 +600,15 @@ async fn run_loop(
                 // Subscribe replies still in flight, for the debug timing record only.
                 let mut subscribe_started: HashMap<u64, Instant> = HashMap::new();
 
+                let silence = tokio::time::sleep(SERVER_SILENCE);
+                tokio::pin!(silence);
+
                 loop {
                     tokio::select! {
                         biased;
                         _ = writes.next(), if !writes.is_empty() => {}
                         msg = ws_read.next() => {
+                            silence.as_mut().reset(tokio::time::Instant::now() + SERVER_SILENCE);
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
                                     if !subscribe_started.is_empty()
@@ -638,6 +652,10 @@ async fn run_loop(
                                 }
                                 _ => {}
                             }
+                        }
+                        _ = &mut silence => {
+                            shared.disconnected("The server stopped responding".to_owned());
+                            break;
                         }
                         cmd = rx.recv() => {
                             let Some((issued,cmd)) = cmd else {

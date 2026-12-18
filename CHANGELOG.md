@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune recovers from a dropped connection faster and more quietly. It retries after a quarter of a second, says “Reconnecting…” only if that takes more than two seconds, and notices a server that has gone silent instead of waiting on it indefinitely.
 - Rune says when an action fails: stopping an agent or task, taking control, answering a request, changing the model, goal or queue, pasting into a terminal or running a palette command. It then shows the agent’s real state again.
 - Rune keeps trying to load a conversation after a failed read, so a thread opened while its host was restarting fills in by itself. It shows the error, under the last message, only after three tries.
 - A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
