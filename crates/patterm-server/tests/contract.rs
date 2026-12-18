@@ -4511,6 +4511,72 @@ async fn auto_summary_native_import_redaction_order() {
     }
 }
 
+/// A new database has no dictionary. One is trained as soon as there are
+/// enough messages, within the first import, and later conversations use it,
+/// even from one file, as OpenCode keeps them.
+#[tokio::test]
+async fn a_new_history_starts_compressing_during_its_first_import() {
+    use patterm_history::{History, ImportInputs, ImportRequest, Options, Provider, Source};
+    use sqlx::Connection as _;
+    let root = tempfile::tempdir().expect("root");
+    let source = root.path().join("opencode.db");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}?mode=rwc", source.display()))
+        .await
+        .expect("opencode.db");
+    sqlx::raw_sql(
+        "create table session_v2 (id text primary key, directory text, title text, version text,
+           time_created integer, time_updated integer, parent_id text, agent text, model text,
+           metadata text, time_archived integer);
+         create table session_message (id text primary key, session_id text, type text, seq integer,
+           time_created integer, time_updated integer, data text);
+         insert into session_v2 (id, directory, title, version, time_created, time_updated, metadata)
+           values ('a', '/work', 'Newer, so read first', '2', 2, 2, '{}'), ('b', '/work', 'Older', '2', 1, 1, '{}');
+         with recursive at(n) as (select 0 union all select n + 1 from at where n < 6049)
+         insert into session_message select 'm' || n, iif(n < 6000, 'a', 'b'), 'user', n, n, n,
+           json_object('files', json_array(), 'time', json_object(), 'text',
+             'Message ' || n || ': run the affected tests for module ' || (n * 7919) || ', then report what failed and why.')
+           from at;",
+    )
+    .execute(&mut db)
+    .await
+    .expect("conversations");
+    db.close().await.expect("close");
+
+    let path = root.path().join("history.db");
+    let history = History::open(&path, Options::default())
+        .await
+        .expect("history");
+    let inputs = ImportInputs {
+        sources: vec![Source::for_path(
+            Provider::Opencode,
+            source.to_str().expect("path"),
+            None,
+        )],
+        ..ImportInputs::default()
+    };
+    history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("import");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("history.db");
+    let stored: Vec<(String, String, i64)> = sqlx::query_as(
+        "select c.provider_conversation_id, typeof(m.text), count(*) from conversation_messages m
+         join conversations c on c.id = m.conversation_id group by 1, 2 order by 1, 2",
+    )
+    .fetch_all(&mut db)
+    .await
+    .expect("stored");
+    assert_eq!(
+        stored,
+        [
+            ("a".to_owned(), "text".to_owned(), 6000),
+            ("b".to_owned(), "blob".to_owned(), 50)
+        ]
+    );
+}
+
 async fn seed_summary_agent(
     db: &patterm_server::database::Database,
     process: &str,
