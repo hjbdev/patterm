@@ -10,7 +10,8 @@ use super::link::{Expected, LinkEnd};
 use super::transport::{self, Transport};
 use super::{
     BACKOFF_MS, CLOSE_INCOMPATIBLE, CLOSE_PROTOCOL, CLOSE_UNPAIRED, HELLO_TIMEOUT, MAX_FRAME_BYTES,
-    PEER_LINK_PATH, Peers, hosts, incompatible_reason, pairing_blocked, peer_name,
+    PEER_LINK_PATH, Peers, UNREACHABLE_STEP, hosts, incompatible_reason, pairing_blocked,
+    peer_name,
 };
 use crate::app::App;
 
@@ -114,7 +115,12 @@ impl Peers {
             if jump {
                 attempt = attempt.max(BACKOFF_MS.len() - 1);
             }
-            let step = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+            let last = if refused {
+                BACKOFF_MS.len() - 1
+            } else {
+                UNREACHABLE_STEP
+            };
+            let step = BACKOFF_MS[attempt.min(last)];
             attempt += 1;
             let jitter = 0.8 + rand::random::<f64>() * 0.4;
             if !self.connected(&host_id) {

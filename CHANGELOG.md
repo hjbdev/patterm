@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A paired host that was out of reach reconnects within about 15 seconds of the network returning, instead of a minute or more.
 - A paired host’s agents and terminals stay on screen when its connection drops briefly, instead of vanishing until it returns. They go after 15 seconds without it.
 - Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
 - A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead.
