@@ -378,7 +378,7 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
                         .min_w(0.0)
                         .px(12.0)
                         .py(10.0)
-                        .child(rune_kit::Markdown::new(result).render(&md)),
+                        .child(rune_kit::Markdown::new(result).hard_breaks(true).render(&md)),
                 ),
         );
     }
@@ -539,7 +539,7 @@ fn board_view(k: &Kit, board: &Board) -> El {
                     .border(1.0, c.border_60)
                     .fill(c.surface.alpha(0.60))
                     .child(head)
-                    .child(rune_kit::Markdown::new(&message.text).render(&md))
+                    .child(rune_kit::Markdown::new(&message.text).hard_breaks(true).render(&md))
             },
         )));
     }
