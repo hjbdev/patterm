@@ -1467,9 +1467,10 @@ impl AppState {
         self.context.todo_edit.close();
         self.open_tab(crate::state::Tab::ProjectPages);
         self.ensure_context_loaded();
-        if self.conn == ConnState::Live {
+        if self.conn != ConnState::Demo {
             self.load_todo();
         } else if let Some(todo) = self.context.selected_todo_record().map(Version::from) {
+            // Only demo rows have their notes.
             self.context.todo_edit.open(todo);
         }
     }
@@ -3779,6 +3780,20 @@ mod tests {
         open_todo(&mut app, "a", 5, "First, then more");
         let save = app.context.todo_edit.begin_save().unwrap();
         assert_eq!((save.revision, save.body.as_str()), (5, "First"));
+    }
+
+    #[test]
+    fn a_todo_opened_while_reconnecting_waits_for_its_notes() {
+        let mut app = live_records();
+        list_todos(&mut app, &[("a", 3)]);
+        app.conn = ConnState::Disconnected;
+        app.select_todo("a");
+        assert!(app.context.todo_edit.opened().is_none());
+
+        app.conn = ConnState::Live;
+        list_todos(&mut app, &[("a", 3)]);
+        reply(&mut app, "todo_get", todo_json("a", 3, "Original"));
+        assert_eq!(app.context.todo_edit.body.text, "Original");
     }
 
     #[test]
