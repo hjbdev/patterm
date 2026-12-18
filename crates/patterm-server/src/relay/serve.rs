@@ -418,6 +418,13 @@ async fn forward(
     let closed = peers.generation_closed(&host_id, generation);
     tokio::pin!(closed);
     loop {
+        // What waits here meanwhile counts against this client, which then
+        // misses terminal frames and gets a fresh screen (`Sockets`), instead
+        // of filling the link ahead of everything else on it.
+        tokio::select! {
+            () = &mut closed => break,
+            () = peers.caught_up(&host_id, generation) => {}
+        }
         let message = tokio::select! {
             () = &mut closed => break,
             message = inbox.next() => match message {

@@ -26,8 +26,21 @@ const MAX_PENDING: usize = 128;
 const MAX_CONCURRENT: usize = 4;
 /// A client that doesn't answer a ping by the next one is dropped.
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// Bytes sent between the pings that measure how far a client has read. Less
+/// than `CAUGHT_UP_BYTES`, as what follows the last ping isn't confirmed.
+pub const CONFIRM_BYTES: usize = 16 * 1024;
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The ping payload for `sent` bytes; its pong returns it.
+pub fn sent_payload(sent: usize) -> Bytes {
+    Bytes::copy_from_slice(&sent.to_le_bytes())
+}
+
+/// The bytes a pong says were read, if it answers a [`sent_payload`].
+pub fn read_payload(payload: &[u8]) -> Option<usize> {
+    payload.try_into().map(usize::from_le_bytes).ok()
+}
 
 /// Serves one client until it leaves or the server drops it.
 pub async fn serve(
@@ -121,6 +134,9 @@ impl Connection {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.reset();
         let mut answered = true;
+        // A ping carries the bytes sent before it, and its pong returns them
+        // once the client has read that far, through any proxy between.
+        let (mut sent, mut pinged, mut read) = (0_usize, 0_usize, 0_usize);
         loop {
             tokio::select! {
                 biased;
@@ -147,7 +163,16 @@ impl Connection {
                             return Some(Shutdown::Terminate);
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => answered = true,
+                    Some(Ok(Message::Pong(payload))) => {
+                        answered = true;
+                        // A pong never confirms more than was sent.
+                        if let Some(total) = read_payload(&payload)
+                            && (read..=sent).contains(&total)
+                        {
+                            inbox.read(total - read);
+                            read = total;
+                        }
+                    }
                     // axum answers pings itself.
                     Some(Ok(Message::Ping(_))) => {}
                     // Binary messages, a close, an error or the end.
@@ -157,17 +182,25 @@ impl Connection {
                     if !answered {
                         return Some(Shutdown::Terminate);
                     }
-                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(Bytes::new())).await {
+                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
                         return ended;
                     }
+                    pinged = sent;
                     answered = false;
                 }
                 Some(message) = inbox.messages.recv() => {
                     let size = message_size(&message);
-                    let sent = send(socket, &mut inbox.shutdown, message).await;
+                    let result = send(socket, &mut inbox.shutdown, message).await;
                     inbox.left(size);
-                    if let Err(ended) = sent {
+                    if let Err(ended) = result {
                         return ended;
+                    }
+                    sent += size;
+                    if sent - pinged >= CONFIRM_BYTES {
+                        if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
+                            return ended;
+                        }
+                        pinged = sent;
                     }
                 }
             }
