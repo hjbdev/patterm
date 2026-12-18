@@ -14,7 +14,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
+use patterm_protocol::socket::{
+    ServerEvent, TerminalClipboard, TerminalMouseMode, TerminalStreamFailed,
+};
 use serde_json::{Value, json};
 
 use super::RELAY_TIMEOUT;
@@ -304,7 +306,8 @@ pub fn control_lost(peers: &Peers, host_id: &str, generation: u64, payload: Opti
     sockets.revoke(&format!("{name}:{process_id}"));
 }
 
-/// A paired host's terminal changed its mouse reporting.
+/// A paired host's terminal changed its mouse reporting, or its host stopped
+/// sending it.
 pub fn lifecycle(peers: &Peers, host_id: &str, generation: u64, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
@@ -320,20 +323,25 @@ pub fn lifecycle(peers: &Peers, host_id: &str, generation: u64, payload: Option<
     let Some(process_id) = payload["processId"].as_str() else {
         return;
     };
-    if payload["event"] != "mouse_mode" {
-        return;
-    }
-    let mouse: MouseReporting =
-        serde_json::from_value(payload["mouse"].clone()).unwrap_or_default();
     let qualified = format!("{name}:{process_id}");
-    sockets.send_to_subscribers(
-        &qualified,
-        &ServerEvent::TerminalLifecycle(TerminalMouseMode {
+    let event = match payload["event"].as_str() {
+        Some("mouse_mode") => ServerEvent::TerminalLifecycle(TerminalMouseMode {
             process_id: qualified.clone(),
             event: "mouse_mode".to_owned(),
-            mouse,
+            mouse: serde_json::from_value(payload["mouse"].clone()).unwrap_or_default(),
         }),
-    );
+        Some("stream_failed") => {
+            let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) else {
+                return;
+            };
+            ServerEvent::TerminalStreamFailed(TerminalStreamFailed {
+                process_id: qualified.clone(),
+                ..failed
+            })
+        }
+        _ => return,
+    };
+    sockets.send_to_subscribers(&qualified, &event);
 }
 
 /// A program in a paired host's terminal copied text: it goes to the
