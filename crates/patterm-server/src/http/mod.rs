@@ -220,6 +220,25 @@ pub struct InFlight {
     files: AtomicUsize,
 }
 
+impl InFlight {
+    /// Gives an API request's place to others until the result is dropped. For
+    /// one waiting on a paired host, whose link bounds its own requests, so a
+    /// host that stops answering can't use up the places local requests need.
+    pub fn lend_place(&self) -> LentPlace<'_> {
+        self.api.fetch_sub(1, Ordering::Relaxed);
+        LentPlace(&self.api)
+    }
+}
+
+#[must_use]
+pub struct LentPlace<'a>(&'a AtomicUsize);
+
+impl Drop for LentPlace<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Answers 503 past the bounds, before any other work. Runs outermost.
 async fn limit(State(app): State<App>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
@@ -435,6 +454,22 @@ mod tests {
             builder = builder.header(header::ORIGIN, origin);
         }
         builder.body(Body::empty()).expect("the request")
+    }
+
+    #[test]
+    fn a_request_waiting_on_a_paired_host_leaves_room_for_another() {
+        let in_flight = InFlight::default();
+        let take = || Slot::take(&in_flight.api, 1);
+        let waiting = take().expect("a place");
+        assert!(take().is_none());
+
+        let lent = in_flight.lend_place();
+        let local = take().expect("the lent place");
+        drop(lent);
+        drop(local);
+        assert!(take().is_none(), "the waiting request has its place back");
+        drop(waiting);
+        assert!(take().is_some());
     }
 
     #[test]
