@@ -1931,18 +1931,6 @@ impl AppState {
         }
 
         let Some(process_id) = bot.process_id.clone() else {
-            // A bot that has never run starts when its page opens. A failed
-            // start waits for Start again, or for the page to be opened again.
-            let unused = bot.session_id.is_none()
-                && self.bots.page().loaded
-                && self.bots.messages().is_empty();
-            if unused
-                && self.tab == Tab::Bots
-                && !self.bots.picker_open
-                && self.bots.error.is_none()
-            {
-                self.restart_bot(false);
-            }
             return;
         };
         if self.bots.subscribed_process.as_deref() == Some(process_id.as_str()) {
@@ -2191,7 +2179,6 @@ impl AppState {
             match parsed {
                 Some((messages, has_more, next_before)) => {
                     self.bots.apply_page(bot_id, messages, has_more, next_before);
-                    self.bots_ensure_conversation();
                 }
                 None => {
                     if let Some(page) = self.bots.pages.get_mut(bot_id) {
@@ -3936,41 +3923,6 @@ mod tests {
         bot.enabled = true;
         app.bots.control.reset(Some("proc_bot".into()));
         app
-    }
-
-    #[test]
-    fn opening_a_bot_that_has_never_run_starts_it_once() {
-        let mut app = live_bot();
-        app.attach_net(crate::net::NetClient::connect(
-            "http://127.0.0.1:9".into(),
-            std::sync::Arc::new(|_| {}),
-        ));
-        app.conn = ConnState::Live;
-        app.tab = Tab::Bots;
-        app.bots.picker_open = false;
-        let page = || Some(serde_json::json!({ "messages": [], "hasMore": false }));
-        let bot = app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
-        bot.process_id = None;
-        bot.session_id = None;
-        app.bots.conversations.clear();
-        app.bots.pages.clear();
-
-        app.select_bot("assistant");
-        assert!(!app.bots.busy, "its chat isn't loaded yet, so it may have run before");
-        app.bots_on_net_reply("bot_msgs:assistant", true, page(), None);
-        assert!(app.bots.busy);
-
-        app.bots_on_net_reply("bot_start:assistant", false, None, Some("No harness".into()));
-        app.bots_ensure_conversation();
-        assert!(!app.bots.busy, "a failed start isn't retried by itself");
-        assert_eq!(app.bots.error.as_deref(), Some("No harness"));
-
-        // One that ran and was stopped stays stopped.
-        let bot = app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
-        bot.session_id = Some("session".into());
-        app.bots.error = None;
-        app.bots_ensure_conversation();
-        assert!(!app.bots.busy);
     }
 
     #[test]
