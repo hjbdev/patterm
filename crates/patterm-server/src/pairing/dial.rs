@@ -212,6 +212,8 @@ async fn connect(
     let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|error| Dialled::Failed(error.to_string()))?;
+    // Small frames, such as the pongs that let more output through, go at once.
+    let _ = tcp.set_nodelay(true);
     let stream: Box<dyn Io> = if secure {
         use rustls_platform_verifier::ConfigVerifierExt as _;
         let config = rustls::ClientConfig::with_platform_verifier()
