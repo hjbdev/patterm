@@ -856,7 +856,7 @@ async fn finish_ended_runs(db: &Database) -> AppResult<u64> {
         "update automation_runs
          set finished_at = coalesce((select exited_at from processes where id = process_id), ?),
              excerpt = iif(status = 'running', ?, excerpt),
-             output = iif(status = 'running', ?, output),
+             output = iif(status = 'running', concat_ws(char(10, 10), ?, output), output),
              outcome = iif(status = 'running', 'failed', outcome),
              status = iif(status = 'running', 'failed', status)
          where finished_at is null and process_id is not null
@@ -2479,7 +2479,7 @@ mod tests {
             [
                 "1 working | running | fired | Task | Task",
                 "2 starting | running",
-                "3 unreported | failed | failed | The agent ended before it reported. | The agent ended before it reported. | 2026-12-01T10:05:00.000Z",
+                "3 unreported | failed | failed | The agent ended before it reported.\n\nTask | The agent ended before it reported. | 2026-12-01T10:05:00.000Z",
                 "4 reported | reported | fired | Task | All good | 2026-12-01T10:05:00.000Z",
                 "5 still open | reported | fired | Task | All good",
             ]
