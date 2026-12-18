@@ -8,7 +8,9 @@ use std::io::{BufRead as _, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use patterm_harness::claude::{ClaudeDriver, ClaudeEvent, ClaudeLaunch, ClaudeStatus, UserContent};
+use patterm_harness::claude::{
+    ClaudeDriver, ClaudeError, ClaudeEvent, ClaudeLaunch, ClaudeStatus, UserContent,
+};
 use patterm_harness::{Event, PermissionReply};
 use serde_json::{Value, json};
 use support::Scratch;
@@ -40,6 +42,9 @@ fn main() -> ExitCode {
             }),
             ("failed_start_removes_the_context", || {
                 Box::pin(failed_start_removes_the_context())
+            }),
+            ("stop_then_prompt_is_refused", || {
+                Box::pin(stop_then_prompt_is_refused())
             }),
             ("exit_then_prompt_resumes", || {
                 Box::pin(exit_then_prompt_resumes())
@@ -261,6 +266,28 @@ async fn failed_start_removes_the_context() {
         }
         assert!(!file.exists());
     }
+}
+
+async fn stop_then_prompt_is_refused() {
+    let scratch = Scratch::new("claude-stopped");
+    let (driver, _events) = start(&scratch);
+    driver.stop();
+    let late = || {
+        let content = vec![UserContent::Text {
+            text: "hello".into(),
+        }];
+        driver.prompt(Uuid::new_v4(), content)
+    };
+    assert!(matches!(late(), Err(ClaudeError::NotRunning)));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while driver.snapshot().running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Claude exits");
+    assert!(matches!(late(), Err(ClaudeError::NotRunning)));
+    assert!(!driver.snapshot().running);
 }
 
 async fn exit_then_prompt_resumes() {

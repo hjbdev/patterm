@@ -454,6 +454,10 @@ impl ClaudeDriver {
             return Err(ClaudeError::EmptyPrompt);
         }
         let mut state = lock(&self.state);
+        // One that was under way when the agent stopped must not restart it.
+        if state.stopping {
+            return Err(ClaudeError::NotRunning);
+        }
         if !state.child.as_ref().is_some_and(Child::writable) {
             state.start_process(true)?;
         }
@@ -699,7 +703,8 @@ impl ClaudeDriver {
     }
 
     /// Ends the CLI and removes the files the driver wrote.
-    pub fn stop(self) {
+    /// Doesn't wait for a command under way.
+    pub fn stop(&self) {
         lock(&self.state).stop();
     }
 }

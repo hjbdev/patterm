@@ -523,8 +523,8 @@ impl CodexDriver {
     }
 
     /// Ends app-server, waiting briefly so a quick restart on the same
-    /// thread cannot meet the exiting one.
-    pub async fn stop(self) {
+    /// thread cannot meet the exiting one, but not for a command under way.
+    pub async fn stop(&self) {
         let exited = {
             let mut state = lock(&self.state);
             let (sender, receiver) = oneshot::channel();
