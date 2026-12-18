@@ -165,9 +165,13 @@ To keep agents running on a machine that stays on, run Patterm as a background
 service and open it in any browser:
 
 ```sh
-patterm --headless                    # http://localhost:8787 on that machine
-patterm --headless --tailscale-serve  # private HTTPS on your tailnet
+patterm --headless  # http://localhost:8787 on that machine
 ```
+
+To reach it from your other devices over private HTTPS, choose **Tailscale** in
+Settings › Remote access. If you use a custom `PATTERM_DATA_DIR`, leave that
+setting alone and set up Tailscale Serve yourself, as
+[running from source](docs/running-from-source.md) describes.
 
 Closing the browser stops nothing; agents, processes, timers and imports keep
 running. See [Linux server](https://patterm.com/docs/linux-server) and

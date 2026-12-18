@@ -32,32 +32,19 @@ patterm --headless
 Pass `--debug` to give the desktop app the debug build instead; the service
 always runs the release build.
 
-For automatic Tailscale hostname detection and HTTPS proxy setup, run this on the
-machine hosting Patterm:
+To open Patterm from your other devices, choose **Tailscale** in Settings ›
+Remote access. Tailscale must already be installed and connected. Restrict the
+machine's TCP port 443 to your identity in tailnet policy first. If Tailscale
+requires administrator permission, grant your account operator access once with
+`sudo tailscale set --operator="$USER"`. Run Patterm without sudo. See
+[running from source](running-from-source.md) for what each choice does.
+Patterm manages the route only for the default service data directory. With a
+custom `PATTERM_DATA_DIR`, don't apply a Remote access choice, because it
+replaces `PATTERM_PUBLIC_ORIGIN`. Set that origin and Tailscale Serve up
+yourself, as that page describes.
 
-```sh
-patterm --headless --tailscale-serve
-```
-
-Tailscale must already be installed and connected. Restrict the machine's TCP
-port 443 to your identity in tailnet policy before running this command. If
-Tailscale requires administrator permission, grant your account operator access
-once with `sudo tailscale set --operator="$USER"`. Run Patterm without sudo.
-Tailscale may print a link to enable HTTPS during setup.
-
-The command detects the machine's full Tailscale DNS name, prepares the user
-service, starts it, and configures `tailscale serve --bg --https=443` to proxy to
-the service's local port. It prints the HTTPS URL when setup succeeds. Existing
-service settings are retained, with only the browser origin updated if needed.
-If that update requires stopping a running service, it exits with instructions
-instead of interrupting agents. Conflicting routes and Funnel exposure on the
-endpoint are rejected. Repeating the command reuses a matching Serve route.
-It does not enable service startup at login or lingering.
-
-The first headless launch prepares `patterm.service` with a localhost origin
-(`http://localhost:8787` by default). Set `PATTERM_PUBLIC_ORIGIN` for a configured
-Tailscale origin. Existing service configuration is preserved. Subsequent launches
-start the same service; they do not restart it or interrupt its agents.
+The installer prepares `patterm.service`, and `patterm --headless` starts it. Later
+launches start the same service; they do not restart it or interrupt its agents.
 Use `systemctl --user stop patterm.service` to stop it. Starting the service does
 not enable startup at login or persistence after logout; see [running from source](running-from-source.md).
 Desktop and server keep separate data directories.

@@ -218,7 +218,7 @@ still ends its live PTYs.
 
 Run these steps on the server, as the account that owns Patterm and its agent CLI
 logins. This procedure updates an installation made with `./install.sh` and
-started with `patterm --headless --tailscale-serve`. It uses the default
+started with `patterm --headless`. It uses the default
 installation, configuration, and data paths. Adjust those paths if your
 installation differs. Node >=24.11 <27, pnpm v11, and Rust/Cargo must be available
 on the server.
@@ -279,15 +279,15 @@ on the server.
 4. Start the installed service and verify it:
 
    ```sh
-   ~/.local/bin/patterm --headless --tailscale-serve
+   ~/.local/bin/patterm --headless
    systemctl --user status patterm.service --no-pager
    journalctl --user -u patterm.service -n 100 --no-pager
    curl --fail http://127.0.0.1:8787/health
    tailscale serve status
    ```
 
-   The launcher reuses the existing matching Serve route and prints the server's
-   detected HTTPS URL. Open that URL from another device on your tailnet, reload
+   `tailscale serve status` prints the server's HTTPS URL if Remote access is set
+   to Tailscale. Open that URL from another device on your tailnet, reload
    the browser, and check projects, history, and a resumed agent conversation.
    Keep HTTPS access restricted to your Tailscale identity.
 
