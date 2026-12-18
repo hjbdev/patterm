@@ -47,6 +47,9 @@ pub const PEER_PAIR_PATH: &str = "/api/peer/pair";
 pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+/// The last step for a host that can't be reached, so that it's back soon
+/// after the network is. One that turns this host away goes on to the rest.
+pub(super) const UNREACHABLE_STEP: usize = 3;
 /// How long a closing link waits for the other side's close frame.
 pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 

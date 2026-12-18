@@ -10,7 +10,8 @@ use super::link::{Expected, LinkEnd};
 use super::transport::{self, Transport};
 use super::{
     BACKOFF_MS, CLOSE_INCOMPATIBLE, CLOSE_PROTOCOL, CLOSE_UNPAIRED, HELLO_TIMEOUT, MAX_FRAME_BYTES,
-    PEER_LINK_PATH, Peers, hosts, incompatible_reason, pairing_blocked, peer_name,
+    PEER_LINK_PATH, Peers, UNREACHABLE_STEP, hosts, incompatible_reason, pairing_blocked,
+    peer_name,
 };
 use crate::app::App;
 
@@ -49,6 +50,9 @@ impl Peers {
             self.set_status(&app, &host_id, PeerLinkState::Connecting, error.clone())
                 .await;
             let outcome = self.dial_once(&app, &host_id).await;
+            // It's there, but won't have this host. A 5xx is more likely a
+            // restart.
+            let turned_away = matches!(outcome, Dialled::Refused(400..=499));
             let (failure, refused, jump) = match outcome {
                 Dialled::Unpaired => return,
                 Dialled::Refused(401) => {
@@ -114,7 +118,12 @@ impl Peers {
             if jump {
                 attempt = attempt.max(BACKOFF_MS.len() - 1);
             }
-            let step = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+            let last = if refused || turned_away {
+                BACKOFF_MS.len() - 1
+            } else {
+                UNREACHABLE_STEP
+            };
+            let step = BACKOFF_MS[attempt.min(last)];
             attempt += 1;
             let jitter = 0.8 + rand::random::<f64>() * 0.4;
             if !self.connected(&host_id) {

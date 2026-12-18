@@ -509,11 +509,14 @@ pub async fn record_connection(db: &Database, host_id: &str, error: Option<&str>
         }
         Some(error) => {
             let error: String = error.chars().take(500).collect();
-            sqlx::query("update paired_hosts set last_error = ? where host_id = ?")
-                .bind(error)
-                .bind(host_id)
-                .execute(db.write())
-                .await?;
+            // Often the same error as last time, which isn't written again.
+            sqlx::query(
+                "update paired_hosts set last_error = ?1 where host_id = ?2 and last_error is not ?1",
+            )
+            .bind(error)
+            .bind(host_id)
+            .execute(db.write())
+            .await?;
         }
     }
     Ok(())
