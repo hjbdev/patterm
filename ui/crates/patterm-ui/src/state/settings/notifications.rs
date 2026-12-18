@@ -371,9 +371,6 @@ impl AppState {
             return;
         };
         change(&mut self.settings.notifications);
-        self.settings
-            .notifications_ui
-            .sync_workday(&self.settings.notifications.workday_start);
         if self.settings_live() {
             let seq = {
                 let ui = &mut self.settings.notifications_ui;
@@ -417,6 +414,10 @@ impl AppState {
             return;
         }
         self.notifications_update(move |settings| settings.workday_start = text);
+        // Puts the field back if the change was refused.
+        self.settings
+            .notifications_ui
+            .sync_workday(&self.settings.notifications.workday_start);
     }
 
     pub fn settings_notifications_test(&mut self) {

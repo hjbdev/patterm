@@ -2768,19 +2768,20 @@ mod tests {
         });
         let shown = |s: &AppState| {
             format!(
-                "{:?} {:?} {:?} {:?} {:?} {:?} {} {}",
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {}",
                 s.settings.appearance,
                 s.settings.idle_compaction,
                 s.settings.labels,
                 s.settings.hosts,
                 s.settings.notifications,
+                s.settings.notifications_ui.workday.value(),
                 s.settings.bots,
                 s.settings.label_editor.is_some(),
                 s.settings.confirm.is_some(),
             )
         };
         let before = shown(&s);
-        let changes: [(&str, &dyn Fn(&mut AppState)); 8] = [
+        let changes: [(&str, &dyn Fn(&mut AppState)); 9] = [
             ("appearance", &|s| {
                 s.settings_set_personal_project(!s.settings.appearance.personal_project)
             }),
@@ -2793,6 +2794,11 @@ mod tests {
             ("label delete", &|s| s.settings_delete_label(&label)),
             ("unpair", &|s| s.settings_run_confirm()),
             ("notifications", &|s| s.settings_toggle_notification("toasts")),
+            ("workday start", &|s| {
+                let ten = rune_kit::TimeValue::hm(10, 0);
+                s.settings.notifications_ui.workday.set_value(ten);
+                s.settings_notifications_workday_changed(ten);
+            }),
             ("bot", &|s| s.settings_toggle_bot(&bot)),
         ];
         for (name, change) in changes {
