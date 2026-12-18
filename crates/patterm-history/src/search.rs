@@ -139,10 +139,6 @@ pub struct ConversationHit {
 pub struct SearchMatch {
     pub message_id: Option<String>,
     pub preview: Option<String>,
-    /// Found by semantic search alone.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional, as = "Option<bool>")]
-    pub semantic: bool,
 }
 
 /// A history row for workspace search, merged with the app's own records.
@@ -340,7 +336,6 @@ impl Reader {
                 SearchMatch {
                     message_id: None,
                     preview: None,
-                    semantic: false,
                 }
             } else {
                 let (message_id, text): (String, String) = sqlx::query_as(
@@ -355,7 +350,6 @@ impl Reader {
                 SearchMatch {
                     message_id: Some(message_id),
                     preview: matcher.preview(&text),
-                    semantic: false,
                 }
             };
             conversations.push(ConversationHit {

@@ -168,13 +168,6 @@ const linked = [
     license: 'MIT',
     files: ['musl.COPYRIGHT'],
     note: "The C library that Rust's musl targets bundle."
-  },
-  {
-    name: 'llama.cpp and ggml (bundled in llama-cpp-sys-4)',
-    version: '0.12.0',
-    license: 'MIT',
-    files: ['llama.cpp.LICENSE'],
-    note: "Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search."
   }
 ];
 // Libraries the native Linux desktop app (ui/crates/patterm-ui) loads from the

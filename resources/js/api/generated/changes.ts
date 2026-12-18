@@ -6,4 +6,4 @@
  * clients as versioned snapshot patches; the other topics are refetch
  * signals.
  */
-export type ChangeTopic = "workbench" | "context" | "settings" | "mcp-servers" | "routines" | "history" | "updates" | "semantic-search" | "browser" | "secrets" | "layout";
+export type ChangeTopic = "workbench" | "context" | "settings" | "mcp-servers" | "routines" | "history" | "updates" | "browser" | "secrets" | "layout";

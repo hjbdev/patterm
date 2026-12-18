@@ -54,8 +54,6 @@ pub struct HistoryEntry {
 pub struct HistoryMatch {
     pub message_id: Option<String>,
     pub preview: Option<String>,
-    /// Found by semantic search alone.
-    pub semantic: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -106,12 +104,6 @@ impl HistoryEntry {
             .as_ref()
             .and_then(|matched| matched.preview.as_deref())
             .filter(|preview| !preview.trim().is_empty())
-    }
-
-    pub fn is_semantic(&self) -> bool {
-        self.matched
-            .as_ref()
-            .is_some_and(|matched| matched.semantic == Some(true))
     }
 
     /// The host name shown beside a paired host's result.
@@ -760,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_dto_parses_legacy_and_new_fields_and_semantic_preview() {
+    fn shared_dto_parses_legacy_and_new_fields_and_preview() {
         let rows = HistoryList::parse(json!({"conversations": [{
             "id": "conv",
             "provider": "agy",
@@ -780,7 +772,6 @@ mod tests {
             row.session_closed_at.as_deref(),
             Some("2026-12-17T10:00:00Z")
         );
-        assert!(row.is_semantic());
         assert_eq!(row.preview(), Some("needle"));
         assert!(resumable_entry_base(row));
         assert!(history_project_allowed(

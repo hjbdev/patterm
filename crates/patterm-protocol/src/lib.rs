@@ -33,7 +33,6 @@ pub mod remote;
 pub mod routines;
 pub mod search;
 pub mod secrets;
-pub mod semantic;
 pub mod session;
 pub mod settings;
 pub mod snooze;

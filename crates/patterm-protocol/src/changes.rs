@@ -16,7 +16,6 @@ pub enum ChangeTopic {
     Routines,
     History,
     Updates,
-    SemanticSearch,
     Browser,
     Secrets,
     Layout,

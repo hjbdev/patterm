@@ -411,15 +411,6 @@ fn export_bindings() {
             figures::TemplatePublisher,
             figures::TemplateVersion,
             figures::TemplateHistory,
-            semantic::SemanticSearchStatus,
-            semantic::SemanticModelStatus,
-            semantic::SemanticModelInstall,
-            semantic::SemanticIndexStatus,
-            semantic::SemanticIndexState,
-            semantic::SemanticIndexCounts,
-            semantic::SemanticModelRequest,
-            semantic::SemanticSearchUpdate,
-            semantic::SemanticRemoveRequest,
         ]
     );
 

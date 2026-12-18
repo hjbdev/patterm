@@ -1183,7 +1183,7 @@ impl AppState {
     }
 
     /// The history search field changed: wait 180ms before reading the
-    /// server, as Vue does, so semantic embedding is not asked per keypress.
+    /// server, as Vue does, so it is not asked per keypress.
     pub fn history_query_changed(&mut self, tx: &mut rune::Tx) {
         if self.conn != ConnState::Live || self.context_project_id().is_none() {
             return;
@@ -3516,7 +3516,7 @@ mod tests {
     }
 
     #[test]
-    fn history_search_debounces_latest_query_and_renders_semantic_preview() {
+    fn history_search_debounces_latest_query_and_renders_preview() {
         let mut app = AppState::live();
         app.selected_project_id = Some("proj_a".into());
         app.attach_net(crate::net::NetClient::connect(
@@ -3539,14 +3539,12 @@ mod tests {
             "ctx:0:search",
             true,
             Some(json!({
-                "semantic": true,
                 "conversations": [{
                     "id": "conv_sem",
                     "provider": "claude",
                     "title": "Rollout notes",
                     "match": {
-                        "preview": "we shipped the release to production",
-                        "semantic": true
+                        "preview": "we shipped the release to production"
                     }
                 }]
             })),
@@ -3557,7 +3555,6 @@ mod tests {
         let visible = app.context.visible_history();
         assert_eq!(visible[0].id, "conv_sem");
         assert_eq!(visible[0].preview(), Some("we shipped the release to production"));
-        assert!(visible[0].is_semantic());
 
         // A query typed while the previous read is in flight supersedes its reply.
         app.context.history_query = TextEdit::new("first");
@@ -3763,7 +3760,6 @@ mod tests {
         hit.matched = Some(HistoryMatch {
             message_id: Some("msg_9".into()),
             preview: Some("match".into()),
-            semantic: Some(false),
         });
         app.context.history_query = TextEdit::new("find");
         app.context.search_query = "find".into();

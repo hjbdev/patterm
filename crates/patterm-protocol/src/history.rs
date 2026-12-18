@@ -53,7 +53,7 @@ pub struct HistoryListQuery {
 }
 
 /// `GET /api/projects/{project}/history/search`: one hit per
-/// conversation, keyword and semantic.
+/// conversation.
 #[derive(Clone, Debug, Default, Deserialize, TS)]
 #[serde(default)]
 #[ts(export_to = "historyQueries.ts")]

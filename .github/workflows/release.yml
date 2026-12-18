@@ -150,7 +150,7 @@ jobs:
       - name: Install Rust Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libclang-dev pkg-config libdbus-1-dev libx11-dev
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev libx11-dev
       - uses: ./.github/actions/cache-rust
         with:
           variant: release-rust

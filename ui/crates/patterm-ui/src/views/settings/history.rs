@@ -1,8 +1,8 @@
-//! Settings › Conversation history (`HistorySettings.vue` + `SemanticSearchSettings.vue`).
+//! Settings › Conversation history (`HistorySettings.vue`).
 //! Local-only, like Vue's typed server UI: a paired host shows only the note that imports
-//! and semantic search are managed on that host.
+//! are managed on that host.
 
-use rune::{Color, El, col, el, icon, row, text};
+use rune::{Color, El, col, icon, row, text};
 use rune_kit::{Kit, Switch};
 
 use super::{Fit, settings_row, settings_section};
@@ -10,13 +10,9 @@ use crate::components::forms;
 use crate::ds::{self, r, ty};
 use crate::state::AppState;
 use crate::state::settings::SettingsConfirm;
-use crate::state::settings::history::SemanticModelInstall;
 use crate::theme::icons;
 
 const IMPORT_REMOTE_NOTE: &str = "History imports are managed directly on that host.";
-const SEMANTIC_REMOTE_NOTE: &str = "Semantic search is managed directly on that host.";
-const SEMANTIC_DESCRIPTION: &str = "Find conversations by meaning as well as by their words. The model and index stay on this host and run on its CPU.";
-
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) -> Vec<El> {
     if s.settings.host.selected().is_some() {
         let note = |key: &'static str, message: &'static str| -> El {
@@ -37,17 +33,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) ->
                 note("settings-history-remote-import-note", IMPORT_REMOTE_NOTE),
                 fit,
             ),
-            settings_section(
-                "history-semantic",
-                "Semantic search",
-                Some(SEMANTIC_DESCRIPTION),
-                None,
-                note(
-                    "settings-history-remote-semantic-note",
-                    SEMANTIC_REMOTE_NOTE,
-                ),
-                fit,
-            ),
         ];
     }
     vec![
@@ -57,14 +42,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) ->
             None,
             None,
             import_content(s, k, fit),
-            fit,
-        ),
-        settings_section(
-            "history-semantic",
-            "Semantic search",
-            Some(SEMANTIC_DESCRIPTION),
-            None,
-            semantic_content(s, k, fit),
             fit,
         ),
     ]
@@ -206,112 +183,6 @@ fn import_content(s: &AppState, k: &Kit, fit: Fit) -> El {
         ));
     if let Some(error) = &history.import_error {
         content = content.child(alert("settings-history-import-error", error));
-    }
-    content
-}
-
-fn semantic_content(s: &AppState, k: &Kit, fit: Fit) -> El {
-    let c = ds::c();
-    let history = &s.settings.history;
-    let busy = history.semantic_busy;
-    let state_present = history.semantic.is_some();
-    let install = history.install().cloned();
-    let (model_label, model_disabled) = match &install {
-        Some(SemanticModelInstall::Downloading { .. }) => ("Cancel", busy),
-        Some(SemanticModelInstall::Installed) => ("Remove…", busy),
-        Some(SemanticModelInstall::Verifying) => ("Install", true),
-        Some(SemanticModelInstall::Error { .. }) => ("Retry", busy || !state_present),
-        Some(SemanticModelInstall::Absent) => ("Install", busy || !state_present),
-        None => ("Install", true),
-    };
-    let model_row = settings_row(
-        "Embedding model",
-        Some(history.model_description()),
-        forms::compact_outline_button(
-            model_label,
-            model_disabled,
-            |st: &mut AppState| st.settings_history_model_action(),
-            k,
-        )
-        .key("settings-history-model-action"),
-        false,
-        fit,
-    );
-    let mut model_col = col().w_full().gap(12.0).child(model_row);
-    if matches!(install, Some(SemanticModelInstall::Downloading { .. })) {
-        let fraction = (history.percent() as f32 / 100.0).clamp(0.0, 1.0);
-        model_col = model_col.child(
-            row()
-                .key("settings-history-model-progress")
-                .role("progressbar")
-                .label("Model download")
-                .w_full()
-                .h(4.0)
-                .radius(r::FULL)
-                .clip_soft(0.0)
-                .fill(c.muted)
-                .child(
-                    el().key("settings-history-model-progress-fill")
-                        .w_frac(fraction)
-                        .h_full()
-                        .radius(r::FULL)
-                        .fill(c.primary.alpha(0.60)),
-                ),
-        );
-    }
-    if let Some(error) = history.model_error() {
-        model_col = model_col.child(alert("settings-history-model-error", &error));
-    }
-
-    let enabled = history.enabled();
-    let can_toggle = history.can_toggle();
-    let semantic_switch = Switch::new(enabled)
-        .flat()
-        .label("Use semantic search")
-        .hide_label()
-        .disabled(!can_toggle)
-        .on_toggle(|st: &mut AppState| st.settings_history_toggle_semantic())
-        .build(k)
-        .key("settings-history-enabled");
-
-    let mut content = col()
-        .w_full()
-        .gap(20.0)
-        .child(model_col)
-        .child(settings_row(
-            "Use semantic search",
-            Some(
-                "Adds related conversations to history search and the resume picker. Keyword search keeps working while the index builds."
-                    .into(),
-            ),
-            semantic_switch,
-            true,
-            fit,
-        ));
-    if history.index_visible() {
-        let mut index_col = col().w_full().gap(12.0).child(settings_row(
-            "Index",
-            Some(history.index_description()),
-            forms::compact_outline_button(
-                "Rebuild…",
-                busy || !history.ready_to_rebuild(),
-                |st: &mut AppState| {
-                    let pin = st.settings.host.pin();
-                    st.settings_ask(SettingsConfirm::RebuildHistoryIndex { pin });
-                },
-                k,
-            )
-            .key("settings-history-rebuild"),
-            false,
-            fit,
-        ));
-        if let Some(error) = history.index_error() {
-            index_col = index_col.child(alert("settings-history-index-error", &error));
-        }
-        content = content.child(index_col);
-    }
-    if let Some(error) = &history.semantic_error {
-        content = content.child(alert("settings-history-semantic-error", error));
     }
     content
 }

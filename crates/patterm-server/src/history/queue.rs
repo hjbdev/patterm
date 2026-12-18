@@ -221,7 +221,7 @@ impl State {
     }
 }
 
-/// Runs after each job with its outcome, such as waking semantic search.
+/// Runs after each job with its outcome, such as waking automatic summaries.
 pub type OnFinished = Arc<dyn Fn(&Action, &Value) + Send + Sync>;
 
 #[derive(Clone)]

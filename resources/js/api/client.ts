@@ -20,7 +20,6 @@ import type { CommandContext, CommandList, CommandResult, RunCommand } from './g
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
 import type { AppearanceSettings, IdleCompaction, IdleCompactionSettings, WorkspaceLayout } from './generated/settings';
-import type { SemanticSearchStatus, SemanticSearchUpdate } from './generated/semantic';
 import type { AutoSummarySettings, AutoSummaryStatus } from './generated/autoSummaries';
 import type { DiffFileContents, DiffScope, DiffSummary } from './generated/diffs';
 import type { HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink } from './generated/hosts';
@@ -132,17 +131,6 @@ export const settingsApi = {
       on('/api/settings/auto-summaries/control', host),
       { session_id: sessionId, project_id: projectId, operation }
     )
-};
-
-// Owner-local semantic search: the model and index never leave this host, so
-// these never take a host or relay.
-export const semanticApi = {
-  status: () => apiRequest<SemanticSearchStatus>('GET', '/api/settings/semantic-search'),
-  update: (input: SemanticSearchUpdate) => apiRequest<SemanticSearchStatus>('PUT', '/api/settings/semantic-search', input),
-  install: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/install', {}),
-  cancel: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/cancel', {}),
-  rebuild: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/rebuild', {}),
-  remove: () => apiRequest<SemanticSearchStatus>('POST', '/api/settings/semantic-search/remove', { confirmed: true })
 };
 
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;

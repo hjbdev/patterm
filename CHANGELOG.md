@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - “Scheduled” in Rune’s sidebar, command palette and phone Library is now “Automations”.
 - The project sidebar in Rune on desktop gives each thread more room. Idle subagents fold into a count, while working ones and any that need you stay visible. Close a thread from its context menu or with a middle click.
 
+### Removed
+
+- Semantic history search. History search matches keywords, as it already did when semantic search was off or too slow to answer. The first start after updating deletes the downloaded model.
+
 ### Fixed
 
 - External MCP servers that support `io.modelcontextprotocol/events` (such as Erode) now negotiate the extension on Patterm’s live hub connection and poll subscribed `issue.mentioned` events into the Assistant’s workspace inbox/relay.

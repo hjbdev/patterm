@@ -207,14 +207,6 @@ pub struct ConversationPage {
 pub(crate) const IMPORT_STALE_MS: f64 = 5.0 * 60_000.0;
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageText {
-    pub conversation_id: String,
-    pub seq: i64,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct Tail {
     pub conversation: Option<Conversation>,
     pub messages: Vec<Message>,
@@ -561,8 +553,7 @@ impl Reader {
         })
     }
 
-    /// Conversations by ID, for results semantic search found that keyword
-    /// search did not.
+    /// Conversations by ID.
     pub async fn conversations_by_ids(&self, ids: &[String]) -> Result<Vec<Conversation>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -575,35 +566,6 @@ impl Reader {
             .bind(serde_json::to_string(ids).unwrap_or_default())
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    /// Visible messages' text by message ID.
-    pub async fn message_texts(&self, ids: &[String]) -> Result<HashMap<String, MessageText>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let sql = format!(
-            "select m.id, m.conversation_id, m.seq, history_text(m.text, m.dict_id) as text from conversation_messages m
-            where m.id in (select value from json_each(?)) and {}",
-            visible(self.quiet, "m")
-        );
-        let rows: Vec<(String, String, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(serde_json::to_string(ids).unwrap_or_default())
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, conversation_id, seq, text)| {
-                (
-                    id,
-                    MessageText {
-                        conversation_id,
-                        seq,
-                        text,
-                    },
-                )
-            })
-            .collect())
     }
 
     /// The imported conversation for a Patterm session, by the session or by

@@ -92,8 +92,6 @@ pub struct FamilyHit {
 #[ts(export_to = "history.ts")]
 pub struct FamilySearch {
     pub conversations: Vec<FamilyHit>,
-    /// Whether semantic matches were fused in.
-    pub semantic: bool,
 }
 
 /// Codex runs a Guardian thread to judge each auto-approved action. It
@@ -228,20 +226,15 @@ impl Reader {
         Ok(roots)
     }
 
-    /// The history browser's search: one hit per conversation, keyword and
-    /// semantic, each naming the family it belongs to when it is a
-    /// subagent's thread.
-    #[cfg(feature = "semantic")]
+    /// The history browser's search: one hit per conversation, each naming
+    /// the family it belongs to when it is a subagent's thread.
     pub async fn search_families(
         &self,
         input: &crate::ConversationSearch,
         sessions: &[crate::SessionState],
-        semantic: Option<crate::semantic::SemanticQuery<'_>>,
         links: &[ParentLink],
     ) -> Result<FamilySearch> {
-        let found = self
-            .hybrid_search_conversations(input, sessions, semantic)
-            .await?;
+        let found = self.search_conversations(input, sessions).await?;
         let ids: Vec<String> = found
             .conversations
             .iter()
@@ -249,7 +242,6 @@ impl Reader {
             .collect();
         let mut roots = self.family_roots(&input.project_id, &ids, links).await?;
         Ok(FamilySearch {
-            semantic: found.semantic,
             conversations: found
                 .conversations
                 .into_iter()
