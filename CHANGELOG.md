@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
 - Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
 - Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
 - Rune shows a todo’s notes when you open it. They were always blank, so saving any change to the todo deleted them.
@@ -54,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If Patterm stops while an automation is starting, the automation no longer runs twice. The interrupted run shows as failed in its history.
 - An automation that can’t run is no longer retried five times a second, and no longer holds up the others.
 - An automation that expired while Patterm was stopped no longer runs once more at the next start.
-- A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
+- Waiting for agents to report no longer reads the whole activity log twice a second.
 - If Patterm stops while sending a queued prompt, the prompt is no longer lost. It stays in the queue, marked as possibly not delivered, and is never sent twice.
 - Queued prompts now follow an agent you restart or resume, and are sent once it’s ready. They used to stay with the old process.
 - Cancelling a queued prompt just as it’s picked up no longer sends it anyway.
