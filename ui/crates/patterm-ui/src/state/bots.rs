@@ -1470,6 +1470,13 @@ impl AppState {
             return;
         };
         self.bots.error = None;
+        if !self.can_mutate() {
+            self.bots.error = Some(format!(
+                "Not connected. Start {} again once Patterm reconnects.",
+                bot.name
+            ));
+            return;
+        }
         if self.conn != ConnState::Live {
             // Offline demo: the bot simply comes back, its Work log fresh when asked.
             if fresh {
@@ -4011,6 +4018,16 @@ mod tests {
         app.bots.control.replies.insert("lost".into(), "perm".into());
         app.conn = ConnState::Disconnected;
         assert!(!app.bot_controlling());
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id = None;
+        app.restart_bot(false);
+        assert_eq!(
+            app.bots.selected().unwrap().process_id,
+            None,
+            "a start isn't faked offline"
+        );
+        assert!(app.bots.error.take().is_some_and(|e| e.starts_with("Not connected")));
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id =
+            Some("proc_bot".into());
         app.conn = ConnState::Live;
         app.bots_on_connected();
         assert!(!app.bot_controlling() && app.bot_observing());

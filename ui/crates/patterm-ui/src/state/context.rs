@@ -2072,6 +2072,7 @@ impl AppState {
             return;
         }
         let base = self.context.worktree_base.text.trim().to_owned();
+        let path = self.context.worktree_path_draft.text.trim().to_owned();
         let project_id = self.context_project_id().unwrap_or_default();
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else { return };
@@ -2081,6 +2082,7 @@ impl AppState {
                 body: Some(json!({
                     "name": name,
                     "base_ref": if base.is_empty() { "HEAD".to_owned() } else { base },
+                    "worktree_path": (!path.is_empty()).then_some(path),
                 })),
             });
         } else {
@@ -2097,7 +2099,11 @@ impl AppState {
             let wt = Worktree {
                 id: format!("wt_{}", crate::state::uuid::new_v4()),
                 repo_path: project_path.clone(),
-                worktree_path: format!("{project_path}/.worktrees/{slug}"),
+                worktree_path: if path.is_empty() {
+                    format!("{project_path}/.worktrees/{slug}")
+                } else {
+                    path
+                },
                 branch: Some(format!("patterm/{slug}")),
                 host: None,
             };
@@ -3616,13 +3622,16 @@ mod tests {
         app.create_scratchpad(false);
         assert!(app.context.scratchpads.iter().any(|p| p.title == "Offline pad"));
 
+        app.open_worktree_form(WorktreeForm::Create);
         app.context.worktree_draft.replace_text("offline-test");
-        app.create_worktree();
+        app.context.worktree_path_draft.replace_text("/srv/elsewhere");
+        app.submit_worktree_form();
         assert!(
             app.context
                 .worktrees
                 .iter()
-                .any(|w| w.branch.as_deref() == Some("patterm/offline-test"))
+                .any(|w| w.branch.as_deref() == Some("patterm/offline-test")
+                    && w.worktree_path == "/srv/elsewhere")
         );
 
         app.context.link_draft.replace_text("https://example.com/docs");
