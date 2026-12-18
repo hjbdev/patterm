@@ -2,11 +2,12 @@
 //! `SettingsService.bots` and `updateBots` did (`app/Bots/BotSettings.ts`).
 //!
 //! Each saved bot reads on its own, so one this version can't read is left
-//! out instead of hiding every bot. The assistant is always there, first,
-//! reaching every project; until its entry is saved it comes from the
-//! assistant's settings from before it was a bot. A saved bot that still
-//! names a profile gets a copy of that profile's settings, and the copy is
-//! saved, so later edits to the profile leave the bot as it is.
+//! out instead of hiding every bot, and stays in the saved value. The
+//! assistant is always there, first, reaching every project; until its entry
+//! is saved it comes from the assistant's settings from before it was a bot.
+//! A saved bot that still names a profile gets a copy of that profile's
+//! settings, and the copy is saved, so later edits to the profile leave the
+//! bot as it is.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -179,9 +180,9 @@ pub async fn update(app: &App, input: &Value) -> AppResult<Saved> {
         ));
     }
     let presets = presets::parse(stored.presets.clone());
-    let current = load(&stored).settings;
-    let settings = merged(record, current, &presets).map_err(Invalid::into_error)?;
-    let json = serde_json::to_string(&settings)?;
+    let loaded = load(&stored);
+    let settings = merged(record, loaded.settings, &presets).map_err(Invalid::into_error)?;
+    let json = with_unreadable(&settings, loaded.unreadable)?;
     let changed = settings::write_raw_in(&mut tx, KEY, &json).await?;
     tx.commit().await?;
     let saved = Saved {
@@ -230,6 +231,28 @@ struct Loaded {
     settings: BotSettings,
     /// Whether the stored value should be replaced by what was read.
     stale: bool,
+    /// Saved bots this version can't read, as they were saved.
+    unreadable: Vec<Value>,
+}
+
+/// Settings to store, with the bots that couldn't be read after the rest. A
+/// listed bot replaces an unreadable one with its ID.
+fn with_unreadable(settings: &BotSettings, unreadable: Vec<Value>) -> AppResult<String> {
+    let mut kept = unreadable
+        .into_iter()
+        .filter(|saved| {
+            let id = saved.get("id").and_then(Value::as_str);
+            !settings.bots.iter().any(|bot| Some(bot.id.as_str()) == id)
+        })
+        .peekable();
+    if kept.peek().is_none() {
+        return Ok(serde_json::to_string(settings)?);
+    }
+    let mut value = serde_json::to_value(settings)?;
+    if let Some(bots) = value["bots"].as_array_mut() {
+        bots.extend(kept);
+    }
+    Ok(value.to_string())
 }
 
 fn load(stored: &Stored) -> Loaded {
@@ -250,10 +273,14 @@ fn load(stored: &Stored) -> Loaded {
             .any(|bot| bot.get("id").and_then(Value::as_str) == Some(ASSISTANT_BOT_ID));
     let presets = presets::parse(stored.presets.clone());
     let legacy = (!migrated).then(|| legacy(stored.legacy.as_deref(), &presets));
-    let readable: Vec<Bot> = listed
-        .iter()
-        .filter_map(|bot| checked_bot(&with_own_profile(bot, &presets)).ok())
-        .collect();
+    let mut readable = Vec::new();
+    let mut unreadable = Vec::new();
+    for bot in listed {
+        match checked_bot(&with_own_profile(bot, &presets)) {
+            Ok(read) => readable.push(read),
+            Err(_) => unreadable.push(bot.clone()),
+        }
+    }
     let user_name = match record.get("userName") {
         Some(user_name) => user_name.clone(),
         None => legacy
@@ -261,11 +288,15 @@ fn load(stored: &Stored) -> Loaded {
             .and_then(|legacy| legacy.user_name.clone())
             .map_or(Value::Null, Value::String),
     };
-    let settings = checked_settings(readable, &user_name).unwrap_or_default();
+    let settings = checked_settings(readable, &user_name);
+    // Only a value that was read in full is ever replaced without a save.
+    let complete =
+        settings.is_ok() && unreadable.is_empty() && (stored.bots.is_none() || saved.is_object());
     let fallback = default_assistant(legacy.as_ref(), &presets);
     Loaded {
-        settings: with_assistant(settings, fallback),
-        stale: !migrated || listed.iter().any(names_profile),
+        settings: with_assistant(settings.unwrap_or_default(), fallback),
+        stale: complete && (!migrated || listed.iter().any(names_profile)),
+        unreadable,
     }
 }
 
