@@ -855,7 +855,7 @@ impl AppState {
         if self.conn == ConnState::Demo {
             return true;
         }
-        if !self.settings_bots_live() {
+        if !self.can_change() || !self.settings_bots_live() {
             return false;
         }
         if !self.settings.bots_loaded {

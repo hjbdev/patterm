@@ -2294,37 +2294,39 @@ impl AppState {
         });
     }
 
-    pub fn settings_set_personal_project(&mut self, on: bool) {
-        self.settings.appearance.personal_project = on;
+    fn update_appearance(&mut self, change: impl FnOnce(&mut AppearanceSettings)) {
+        if !self.can_change() {
+            return;
+        }
+        change(&mut self.settings.appearance);
         self.settings_save_appearance();
+    }
+
+    pub fn settings_set_personal_project(&mut self, on: bool) {
+        self.update_appearance(|a| a.personal_project = on);
     }
 
     pub fn settings_set_tool_names(&mut self, on: bool) {
-        self.settings.appearance.conversation_tool_names = on;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.conversation_tool_names = on);
     }
 
     pub fn settings_set_import_toasts(&mut self, on: bool) {
-        self.settings.appearance.history_import_toasts = on;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.history_import_toasts = on);
     }
 
     pub fn settings_set_terminal_container(&mut self, on: bool) {
-        self.settings.appearance.terminal_container = on;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.terminal_container = on);
     }
 
     pub fn settings_set_ui_font(&mut self, wire: &str) {
         if let Some((preset, _)) = UI_FONTS.iter().find(|(p, _)| wire_name(p) == wire) {
-            self.settings.appearance.ui_font.preset = *preset;
-            self.settings_save_appearance();
+            self.update_appearance(|a| a.ui_font.preset = *preset);
         }
     }
 
     pub fn settings_set_terminal_font(&mut self, wire: &str) {
         if let Some((preset, _)) = TERMINAL_FONTS.iter().find(|(p, _)| wire_name(p) == wire) {
-            self.settings.appearance.terminal_font.preset = *preset;
-            self.settings_save_appearance();
+            self.update_appearance(|a| a.terminal_font.preset = *preset);
         }
     }
 
@@ -2337,6 +2339,9 @@ impl AppState {
         {
             return;
         }
+        if !self.can_change() {
+            return;
+        }
         self.settings.appearance.ui_font.custom_family = ui;
         self.settings.appearance.terminal_font.custom_family = term;
         if save {
@@ -2345,8 +2350,7 @@ impl AppState {
     }
 
     pub fn settings_set_diff_viewer(&mut self, viewer: DiffViewer) {
-        self.settings.appearance.diff_viewer = viewer;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.diff_viewer = viewer);
     }
 
     /// Conversation text size in px (12 to 22), for phones when `mobile`.
@@ -2354,13 +2358,13 @@ impl AppState {
         let Some(size) = bounded_from(px) else {
             return;
         };
-        let a = &mut self.settings.appearance;
-        if mobile {
-            a.mobile_conversation_font_size_px = size;
-        } else {
-            a.conversation_font_size_px = size;
-        }
-        self.settings_save_appearance();
+        self.update_appearance(|a| {
+            if mobile {
+                a.mobile_conversation_font_size_px = size;
+            } else {
+                a.conversation_font_size_px = size;
+            }
+        });
     }
 
     /// Terminal text size in px (10 to 24), for phones when `mobile`.
@@ -2368,28 +2372,29 @@ impl AppState {
         let Some(size) = bounded_from(px) else {
             return;
         };
-        let a = &mut self.settings.appearance;
-        if mobile {
-            a.mobile_terminal_font_size_px = size;
-        } else {
-            a.terminal_font_size_px = size;
-        }
-        self.settings_save_appearance();
+        self.update_appearance(|a| {
+            if mobile {
+                a.mobile_terminal_font_size_px = size;
+            } else {
+                a.terminal_font_size_px = size;
+            }
+        });
     }
 
     pub fn settings_set_conversation_width(&mut self, width: ConversationWidth) {
-        self.settings.appearance.conversation_width = width;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.conversation_width = width);
     }
 
     pub fn settings_set_conversation_breakout(&mut self, breakout: ConversationBreakout) {
-        self.settings.appearance.conversation_breakout = breakout;
-        self.settings_save_appearance();
+        self.update_appearance(|a| a.conversation_breakout = breakout);
     }
 
     // ── Idle compaction ────────────────────────────────────────────────────
 
     pub fn settings_toggle_idle_compaction(&mut self, harness: &str) {
+        if !self.can_change() {
+            return;
+        }
         if self.settings_live() && !self.settings.idle_compaction_loaded {
             self.settings.error =
                 Some("Still loading idle compaction settings — retrying from server".into());
@@ -2452,6 +2457,9 @@ impl AppState {
     }
 
     pub fn settings_apply_label_editor(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         let Some(ed) = self.settings.label_editor.as_mut() else {
             return;
         };
@@ -2510,6 +2518,9 @@ impl AppState {
     }
 
     pub fn settings_delete_label(&mut self, id: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.settings.labels.retain(|l| l.id != id);
         self.settings_send(NetCommand::HttpDelete {
             id: "settings:label_delete".into(),
@@ -2688,6 +2699,9 @@ impl AppState {
     }
 
     pub fn settings_run_confirm(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         match self.settings.confirm.take() {
             Some(SettingsConfirm::DeletePreset { id, .. }) => self.settings_delete_preset(&id),
             Some(SettingsConfirm::Unpair { host_id, .. }) => {
@@ -2738,6 +2752,68 @@ mod tests {
         McpSignInVia, McpSignedIn, McpTestResult, McpToolAnnotations, McpToolPermission,
         McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpTransport,
     };
+
+    #[test]
+    fn a_setting_changed_offline_says_so_and_changes_nothing() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Disconnected;
+        let label = s.settings.labels[0].id.clone();
+        let host_id = s.settings.hosts.as_ref().unwrap().peers[0].host_id.clone();
+        let bot = s.settings.bots[0].id.clone();
+        s.settings_edit_label(&label);
+        s.settings.label_editor.as_mut().unwrap().name = TextEdit::new("Renamed");
+        s.settings_ask(SettingsConfirm::Unpair {
+            host_id,
+            name: "workstation".into(),
+        });
+        let shown = |s: &AppState| {
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {}",
+                s.settings.appearance,
+                s.settings.idle_compaction,
+                s.settings.labels,
+                s.settings.hosts,
+                s.settings.notifications,
+                s.settings.notifications_ui.workday.value(),
+                s.settings.bots,
+                s.settings.label_editor.is_some(),
+                s.settings.confirm.is_some(),
+            )
+        };
+        let before = shown(&s);
+        let changes: [(&str, &dyn Fn(&mut AppState)); 9] = [
+            ("appearance", &|s| {
+                s.settings_set_personal_project(!s.settings.appearance.personal_project)
+            }),
+            ("font", &|s| {
+                s.settings.ui_font_custom = TextEdit::new("Comic Sans MS");
+                s.settings_sync_custom_fonts(true);
+            }),
+            ("idle compaction", &|s| s.settings_toggle_idle_compaction("claude")),
+            ("label", &|s| s.settings_apply_label_editor()),
+            ("label delete", &|s| s.settings_delete_label(&label)),
+            ("unpair", &|s| s.settings_run_confirm()),
+            ("notifications", &|s| s.settings_toggle_notification("toasts")),
+            ("workday start", &|s| {
+                let ten = rune_kit::TimeValue::hm(10, 0);
+                s.settings.notifications_ui.workday.set_value(ten);
+                s.settings_notifications_workday_changed(ten);
+            }),
+            ("bot", &|s| s.settings_toggle_bot(&bot)),
+        ];
+        for (name, change) in changes {
+            s.shell.feedback = None;
+            change(&mut s);
+            assert!(
+                matches!(
+                    s.shell.feedback,
+                    Some((crate::state::shell::Feedback::ActionFailed(_), _))
+                ),
+                "{name} says nothing"
+            );
+            assert_eq!(shown(&s), before, "{name} changed the screen");
+        }
+    }
 
     #[test]
     fn mcp_test_posts_to_the_server_and_shows_tools_or_the_error() {

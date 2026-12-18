@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Settings in Rune no longer shows a change as made when it couldn’t be sent, such as a new font, a deleted label or an unpaired host. It says Patterm isn’t connected and leaves the setting as it was.
 - An agent, terminal or paired host that stops responding no longer holds up typing in the others. A stalled paired host could block a local terminal for up to 30 seconds.
 - Rune says when it can’t do something because it isn’t connected. Some buttons did nothing, and others, such as Stop, Restart and cancelling a queued message, looked as if they had worked.
 - A paired host that’s out of reach is tried again every 10 seconds or so, instead of once a minute, so it’s back soon after the network is.
