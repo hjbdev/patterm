@@ -2734,14 +2734,24 @@ mod tests {
         show(&mut app, &[&closed]);
         assert_eq!(app.selected_pty_id.as_deref(), Some("pty_here"));
 
-        // A project that exists only on the host stays selected too.
-        show(&mut app, &[&local, &remote]);
-        app.select_pty("desk:pty");
-        app.selected_project_id = Some("desk:q".into());
-        show(&mut app, &[&local]);
-        assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
-        assert_eq!(app.selected_project_id.as_deref(), Some("desk:q"));
-        assert!(app.active_project().is_none());
+        // A project that exists only on the host stays selected too, in the drawer as well.
+        for drawer in [false, true] {
+            app.tab = if drawer {
+                Tab::Conversation
+            } else {
+                Tab::Terminal
+            };
+            app.shell.terminal_drawer_open = drawer;
+            show(&mut app, &[&local, &remote]);
+            app.selected_project_id = Some("desk:q".into());
+            app.bind_pty("desk:pty");
+            for projects in [&[&local][..], &[&local, &remote][..]] {
+                show(&mut app, projects);
+                assert_eq!(app.selected_pty_id.as_deref(), Some("desk:pty"));
+                assert_eq!(app.selected_project_id.as_deref(), Some("desk:q"));
+                assert_eq!(app.active_project().is_some(), projects.len() == 2);
+            }
+        }
         // Moving on is the user's choice.
         app.select_pty("pty_here");
         assert_eq!(app.missing_terminal_host(), None);
