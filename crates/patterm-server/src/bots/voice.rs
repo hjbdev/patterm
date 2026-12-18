@@ -558,13 +558,7 @@ impl Bots {
         emit(app, &bot_id).await;
     }
 
-    async fn start_voice_message(
-        &self,
-        app: &App,
-        bot_id: &str,
-        session_id: &str,
-        call_id: &str,
-    ) {
+    async fn start_voice_message(&self, app: &App, bot_id: &str, session_id: &str, call_id: &str) {
         let mut metadata = Map::new();
         metadata.insert("callId".to_owned(), Value::from(call_id.to_owned()));
         metadata.insert("status".to_owned(), Value::from("active"));

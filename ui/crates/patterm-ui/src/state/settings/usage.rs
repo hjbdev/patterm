@@ -258,11 +258,7 @@ impl AppState {
         let pin = self.settings.host.pin();
         let st = &mut self.settings.usage;
         if st.currency.text.is_ascii()
-            && st
-                .currency
-                .text
-                .bytes()
-                .any(|byte| byte.is_ascii_lowercase())
+            && st.currency.text.bytes().any(|byte| byte.is_ascii_lowercase())
         {
             st.currency.text.make_ascii_uppercase();
         }
@@ -342,10 +338,7 @@ impl AppState {
         }
         if self.conn == ConnState::Live {
             let pin = self.settings.host.pin();
-            if self
-                .settings_usage_write_path(&pin, USAGE_PLANS_PATH)
-                .is_none()
-            {
+            if self.settings_usage_write_path(&pin, USAGE_PLANS_PATH).is_none() {
                 return;
             }
             self.settings.usage.runaway_alerts = !self.settings.usage.runaway_alerts;

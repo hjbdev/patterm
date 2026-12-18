@@ -25,10 +25,7 @@ impl AppState {
         let mut targets = vec![Self::default_launch_target(project)];
         if project.host.is_none() {
             for remote in &project.remotes {
-                if targets
-                    .iter()
-                    .any(|target| target.target_project_id == remote.project_id)
-                {
+                if targets.iter().any(|target| target.target_project_id == remote.project_id) {
                     continue;
                 }
                 targets.push(LaunchTarget {
@@ -81,9 +78,7 @@ impl AppState {
         let project = self.active_project()?;
         let targets = self.launch_targets_for_project(project);
         let pin = self.shell.launch_target.as_ref();
-        let host = pin
-            .and_then(|pin| pin.host.clone())
-            .or_else(|| project.host.clone());
+        let host = pin.and_then(|pin| pin.host.clone()).or_else(|| project.host.clone());
         let expected_id = pin
             .and_then(|pin| pin.host_id.clone())
             .or_else(|| {
@@ -143,10 +138,7 @@ impl AppState {
                     });
                 };
                 if let Some(pinned) = pin.host_id.as_deref()
-                    && found
-                        .host_id
-                        .as_deref()
-                        .is_some_and(|found| found != pinned)
+                    && found.host_id.as_deref().is_some_and(|found| found != pinned)
                 {
                     return Some(match &pin.host {
                         Some(host) => format!(
@@ -184,10 +176,7 @@ impl AppState {
                     target.target_project_id == pin.target_project_id && target.host == pin.host
                 })?;
                 if let Some(pinned) = pin.host_id.as_deref()
-                    && found
-                        .host_id
-                        .as_deref()
-                        .is_some_and(|found| found != pinned)
+                    && found.host_id.as_deref().is_some_and(|found| found != pinned)
                 {
                     return None;
                 }
@@ -223,10 +212,7 @@ impl AppState {
         }
         let target = self.current_launch_target()?;
         let host = target.host.as_deref()?;
-        target
-            .host_id
-            .clone()
-            .or_else(|| self.peer_host_id(host))
+        target.host_id.clone().or_else(|| self.peer_host_id(host))
     }
 
     /// The route an upload for a new conversation uses: `<host>:new-conversation` for a
@@ -251,8 +237,7 @@ impl AppState {
                 Some("That launch target is no longer available. Choose another.".into());
             return false;
         };
-        let same_project =
-            self.selected_project_id.as_deref() == Some(target.project_id.as_str());
+        let same_project = self.selected_project_id.as_deref() == Some(target.project_id.as_str());
         let previous_host = self.launch_target_host();
         let previous_host_id = self.launch_target_host_id();
         if !same_project {
@@ -364,9 +349,9 @@ impl AppState {
         if let Some(error) = self.launch_target_error() {
             return Err(error);
         }
-        let target = self
-            .current_launch_target()
-            .ok_or_else(|| "This launch target is no longer available. Choose another.".to_owned())?;
+        let target = self.current_launch_target().ok_or_else(|| {
+            "This launch target is no longer available. Choose another.".to_owned()
+        })?;
         Ok(target.host)
     }
 }
@@ -414,10 +399,7 @@ mod tests {
         assert!(s.launch_worktrees().is_empty());
         assert!(s.shell.launch_worktree.is_none());
         assert_eq!(s.active_launch_targets().len(), 3);
-        assert_eq!(
-            s.current_launch_target().unwrap().target_project_id,
-            "proj_patterm"
-        );
+        assert_eq!(s.current_launch_target().unwrap().target_project_id, "proj_patterm");
         assert_eq!(s.launch_upload_route(), None);
         assert!(s.launch_worktrees().iter().all(|worktree| worktree.host.is_none()));
 
@@ -444,7 +426,10 @@ mod tests {
             upload_path("notes.txt", s.launch_upload_route().as_deref()),
             "/api/upload?name=notes.txt&process_id=mac-studio%3Anew-conversation"
         );
-        assert_eq!(s.launch_agents_path(Some("mac-studio")), "/api/agents?figures=rune&host=mac-studio");
+        assert_eq!(
+            s.launch_agents_path(Some("mac-studio")),
+            "/api/agents?figures=rune&host=mac-studio"
+        );
         assert_eq!(s.launch_agents_path(None), "/api/agents?figures=rune");
         let worktrees = s.launch_worktrees();
         assert_eq!(worktrees.len(), 1);
@@ -453,10 +438,7 @@ mod tests {
         // The upload moves to the chosen machine, and a late reply for the old route is dropped.
         let attachment = &s.composer_files()[0];
         assert_eq!(attachment.id, id);
-        assert_eq!(
-            attachment.route.as_deref(),
-            Some("mac-studio:new-conversation")
-        );
+        assert_eq!(attachment.route.as_deref(), Some("mac-studio:new-conversation"));
         assert_ne!(attachment.upload_token, first_token);
         assert_eq!(attachment.status, AttachmentStatus::Ready);
         let moved_token = attachment.upload_token;
@@ -473,31 +455,19 @@ mod tests {
             Some(serde_json::json!({"path":"/remote/notes.txt"})),
             None,
         );
-        assert_eq!(
-            s.composer_files()[0].path.as_deref(),
-            Some("/remote/notes.txt")
-        );
+        assert_eq!(s.composer_files()[0].path.as_deref(), Some("/remote/notes.txt"));
 
         // The palette launch page names the target and offers this project's machines.
         s.open_palette();
         s.palette_push(PalettePage::Launch);
         assert!(s.palette_visible().iter().any(|row| {
             row.label == "Target"
-                && row
-                    .hint
-                    .as_deref()
-                    .is_some_and(|hint| hint.contains("mac-studio"))
+                && row.hint.as_deref().is_some_and(|hint| hint.contains("mac-studio"))
         }));
         s.palette_push(PalettePage::LaunchField(PaletteLaunchField::Target));
         let rows = s.palette_visible();
-        assert!(
-            rows.iter()
-                .any(|row| row.hint.as_deref() == Some("mac-studio") && row.current)
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.hint.as_deref() == Some("This computer"))
-        );
+        assert!(rows.iter().any(|row| row.hint.as_deref() == Some("mac-studio") && row.current));
+        assert!(rows.iter().any(|row| row.hint.as_deref() == Some("This computer")));
         s.close_palette();
 
         // Offline refuses before dispatch, keeping the draft and attachments.
@@ -544,10 +514,7 @@ mod tests {
         assert!(s.choose_launch_target("mac-studio:proj_remote"));
         assert_eq!(s.launch_target_error(), None);
         let attachment = &s.composer_files()[0];
-        assert_eq!(
-            attachment.route.as_deref(),
-            Some("mac-studio:new-conversation")
-        );
+        assert_eq!(attachment.route.as_deref(), Some("mac-studio:new-conversation"));
         assert_eq!(attachment.path, None, "a path on the old host is cleared");
         assert_ne!(attachment.upload_token, moved_token);
 
@@ -586,10 +553,7 @@ mod tests {
         let mut s = AppState::demo();
         s.selected_project_id = Some("proj_rune".into());
         s.open_new_conversation();
-        assert_eq!(
-            s.current_launch_target().unwrap().target_project_id,
-            "proj_rune"
-        );
+        assert_eq!(s.current_launch_target().unwrap().target_project_id, "proj_rune");
         assert_eq!(s.launch_target_error(), None);
 
         s.settings

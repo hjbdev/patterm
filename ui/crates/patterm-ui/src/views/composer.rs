@@ -133,7 +133,8 @@ fn composer_card(
     let state = conversation_cards::effective_status(s);
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
-    let offline = s.reconnecting() || s.workbench_retrying() || s.conversation.missing_peer.is_some();
+    let offline =
+        s.reconnecting() || s.workbench_retrying() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
     // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
     let busy = !ended
@@ -149,13 +150,16 @@ fn composer_card(
     let stoppable = !goal_mode && busy && controlling && (sending || held || !has_draft);
     // `recoveryCommand`: a stopped agent that can resume takes `/restart` or `/resume`.
     let restartable = s.can_restart_agent();
-    let recovery_command = ended && restartable && {
-        let draft = s.composer.text.trim();
-        draft == "/restart"
-            || draft
-                .strip_prefix("/resume")
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    } && s.conversation.attachments.is_empty();
+    let recovery_command = ended
+        && restartable
+        && {
+            let draft = s.composer.text.trim();
+            draft == "/restart"
+                || draft
+                    .strip_prefix("/resume")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        }
+        && s.conversation.attachments.is_empty();
     // Vue `pending`: `/new`, a restart or a send of unknown delivery holds the next send;
     // a send in flight already counts as sending.
     let pending = s.conversation.restarting
@@ -199,7 +203,12 @@ fn composer_card(
         // `ComposerMention`: each chip drawn the way the sent message shows it.
         .pill_style(move |token| {
             pills.get(token).copied().unwrap_or_else(|| {
-                PillStyle::new().bg(mention_bg).fg(mention_fg).radius(r::MD).pad_x(6.0).margin_x(1.0)
+                PillStyle::new()
+                    .bg(mention_bg)
+                    .fg(mention_fg)
+                    .radius(r::MD)
+                    .pad_x(6.0)
+                    .margin_x(1.0)
             })
         })
         .on_edit(|st: &mut AppState| &mut st.composer)
@@ -301,17 +310,13 @@ fn composer_card(
         toolbar = toolbar.child(spacer());
     } else {
         toolbar = match goal {
-            Some(chip) => {
-                toolbar.child(row().min_w(0.0).grow(1.0).shrink().clip_soft(0.0).center_y().child(chip))
-            }
+            Some(chip) => toolbar
+                .child(row().min_w(0.0).grow(1.0).shrink().clip_soft(0.0).center_y().child(chip)),
             None => toolbar.child(spacer()),
         };
         // `IntegratedConversation.vue` `#status` slot: a muted `Working…`, then the meter.
         if busy {
-            let detail = s
-                .conversation
-                .state_detail(state)
-                .filter(|_| working && !compact_bar);
+            let detail = s.conversation.state_detail(state).filter(|_| working && !compact_bar);
             toolbar = toolbar.child(
                 text(detail.unwrap_or_else(|| "Working…".into()))
                     .key("conv-working-label")
@@ -470,15 +475,7 @@ fn composer_card(
         toolbar = toolbar.child(send);
     }
 
-    mount_mention_popup(
-        s,
-        "conv-mentions",
-        "conv-composer-anchor",
-        MENU_W,
-        mobile,
-        k,
-        layer,
-    );
+    mount_mention_popup(s, "conv-mentions", "conv-composer-anchor", MENU_W, mobile, k, layer);
     mount_slash_popup(s, k, mobile, layer);
     mount_resume_picker(s, k, mobile, layer);
     if mobile && s.conversation.drawer.open {
@@ -494,24 +491,12 @@ fn composer_card(
         .radius(r::XL)
         .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
         // The `@` and `/` menus anchor here: `inset-x-2 bottom-full mb-2`.
-        .child(
-            el().key("conv-composer-anchor")
-                .w_full()
-                .h(0.0)
-                .px(8.0)
-                .a11y_hidden(),
-        );
+        .child(el().key("conv-composer-anchor").w_full().h(0.0).px(8.0).a11y_hidden());
     if !s.conversation.attachments.is_empty() && !goal_mode {
         card = card.child(attachment_strip(s));
     }
     card = card
-        .child(
-            col()
-                .key("conv-composer-input-wrap")
-                .w_full()
-                .min_h(56.0)
-                .child(editor),
-        )
+        .child(col().key("conv-composer-input-wrap").w_full().min_h(56.0).child(editor))
         .child(toolbar);
     if working {
         card = card.child(working_border(still));
@@ -580,10 +565,7 @@ fn goal_chip(
 ) -> Option<El> {
     let c = ds::c();
     let goal = s.conversation.goal()?;
-    let support = s
-        .conversation
-        .snapshot()
-        .and_then(|snap| snap.controls.goals);
+    let support = s.conversation.snapshot().and_then(|snap| snap.controls.goals);
     let complete = goal.status == GoalStatus::Complete;
     let tint = match goal.status {
         GoalStatus::Active => c.primary,
@@ -599,7 +581,11 @@ fn goal_chip(
         GoalStatus::Blocked => "Goal blocked",
         GoalStatus::Failed => "Goal failed",
     };
-    let glyph = if complete { &icons::CIRCLE_CHECK } else { &icons::TARGET };
+    let glyph = if complete {
+        &icons::CIRCLE_CHECK
+    } else {
+        &icons::TARGET
+    };
     let open = s.conversation.goal_open;
 
     let mut chip = row()
@@ -626,12 +612,16 @@ fn goal_chip(
     // `max-[480px]:hidden`: a phone keeps the icon and the round.
     if !mobile {
         chip = chip.child(
-            text(if complete { "Goal met".to_owned() } else { goal.objective.clone() })
-                .font(TextStyle::new(12.0, 440.0).lh(16.0))
-                .color(if open { c.primary } else { c.text_muted })
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
+            text(if complete {
+                "Goal met".to_owned()
+            } else {
+                goal.objective.clone()
+            })
+            .font(TextStyle::new(12.0, 440.0).lh(16.0))
+            .color(if open { c.primary } else { c.text_muted })
+            .min_w(0.0)
+            .shrink()
+            .truncate(),
         );
     }
     if let Some(rounds) = goal.rounds.filter(|_| !complete) {
@@ -739,10 +729,11 @@ fn goal_chip(
                 .radius(r::FULL)
                 .fill(c.muted)
                 .child(
-                    el().h(4.0)
-                        .grow(share.max(0.001))
-                        .radius(r::FULL)
-                        .fill(if share >= 0.9 { c.warning } else { c.primary.alpha(0.60) }),
+                    el().h(4.0).grow(share.max(0.001)).radius(r::FULL).fill(if share >= 0.9 {
+                        c.warning
+                    } else {
+                        c.primary.alpha(0.60)
+                    }),
                 )
                 .child(el().h(4.0).grow((1.0 - share).max(0.001))),
         );
@@ -815,21 +806,18 @@ fn goal_chip(
         Some(chip)
     } else {
         Some(
-            crate::components::overlay::popover(
-                "conv-goal",
-                chip,
-                open,
-                |st: &mut AppState| st.conversation.goal_open = false,
-            )
-                .placement(Placement::TopStart)
-                .gutter(6.0)
-                .width(320.0)
-                .padding(12.0)
-                .surface_fill(c.popover)
-                .backdrop_blur(0.0)
-                .label("Goal")
-                .child(body)
-                .build(k, layer),
+            crate::components::overlay::popover("conv-goal", chip, open, |st: &mut AppState| {
+                st.conversation.goal_open = false
+            })
+            .placement(Placement::TopStart)
+            .gutter(6.0)
+            .width(320.0)
+            .padding(12.0)
+            .surface_fill(c.popover)
+            .backdrop_blur(0.0)
+            .label("Goal")
+            .child(body)
+            .build(k, layer),
         )
     }
 }
@@ -863,9 +851,9 @@ pub(super) fn attachment_strip(s: &AppState) -> El {
         .pt(8.0)
         .items_center()
         .children(
-            s.composer_files()
-                .iter()
-                .map(|attachment| attachment_chip(attachment, attachment.remote(active.as_deref()))),
+            s.composer_files().iter().map(|attachment| {
+                attachment_chip(attachment, attachment.remote(active.as_deref()))
+            }),
         )
 }
 
@@ -889,8 +877,19 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
         .gap(8.0)
         .radius(r::MD)
         .items_center()
-        .border(1.0, if failed { c.danger.alpha(0.50) } else { c.border_60 })
-        .fill(if failed { Color::TRANSPARENT } else { c.muted.alpha(0.30) });
+        .border(
+            1.0,
+            if failed {
+                c.danger.alpha(0.50)
+            } else {
+                c.border_60
+            },
+        )
+        .fill(if failed {
+            Color::TRANSPARENT
+        } else {
+            c.muted.alpha(0.30)
+        });
 
     if attachment.image() && !failed {
         let mut tile = col()
@@ -902,19 +901,12 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
             .fill(c.muted)
             .center()
             .a11y_hidden();
-        tile = match attachment
-            .thumbnail
-            .as_ref()
-            .filter(|image| image.error().is_none())
-        {
-            Some(image) => tile
-                .child(icon(&icons::IMAGE, 14.0).color(c.text_muted))
-                .child(
-                    el()
-                        .key(format!("conv-att-thumb-image-{}", attachment.id))
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .pixels_fit(image.pixels(), SurfaceFit::Fill),
-                ),
+        tile = match attachment.thumbnail.as_ref().filter(|image| image.error().is_none()) {
+            Some(image) => tile.child(icon(&icons::IMAGE, 14.0).color(c.text_muted)).child(
+                el().key(format!("conv-att-thumb-image-{}", attachment.id))
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill),
+            ),
             None => tile.child(icon(&icons::IMAGE, 14.0).color(c.text_muted)),
         };
         chip = chip.child(tile);
@@ -1118,12 +1110,7 @@ fn highlighted(name: &str, query: &str) -> El {
             line
         }
         None => line.child(
-            text(name.to_owned())
-                .font(base)
-                .color(c.primary)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
+            text(name.to_owned()).font(base).color(c.primary).min_w(0.0).shrink().truncate(),
         ),
     }
 }
@@ -1176,11 +1163,8 @@ pub(crate) fn mount_mention_popup(
             item
         })
         .collect();
-    let active = (!items.is_empty()).then_some(
-        s.conversation
-            .mention_active
-            .min(items.len().saturating_sub(1)),
-    );
+    let active = (!items.is_empty())
+        .then_some(s.conversation.mention_active.min(items.len().saturating_sub(1)));
     if mobile {
         components::mention_popup_mobile(
             key,
@@ -1241,11 +1225,8 @@ fn mount_slash_popup(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             item
         })
         .collect();
-    let active = (!items.is_empty()).then_some(
-        s.conversation
-            .slash_active
-            .min(items.len().saturating_sub(1)),
-    );
+    let active = (!items.is_empty())
+        .then_some(s.conversation.slash_active.min(items.len().saturating_sub(1)));
     if mobile {
         components::mention_popup_mobile(
             "conv-slash",
@@ -1294,18 +1275,15 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         .width(None)
         .auto_grow(1, 1)
         .on_edit(|st: &mut AppState| {
-            &mut st
-                .conversation
-                .resume
-                .get_or_insert_with(Default::default)
-                .query
+            &mut st.conversation.resume.get_or_insert_with(Default::default).query
         })
         .on_change(|st: &mut AppState, tx| {
             st.resume_query_changed();
             tx.request_poll();
         })
         .on_key_preview(|st: &mut AppState, ev, _| {
-            let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+            let plain =
+                !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
             match ev.key {
                 rune::Key::Down if plain => {
                     st.resume_move(1);
@@ -1381,10 +1359,8 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                     .truncate(),
             );
         if let Some(matched) = entry.matched.as_ref()
-            && let Some(preview) = matched
-                .preview
-                .as_deref()
-                .filter(|preview| !preview.trim().is_empty())
+            && let Some(preview) =
+                matched.preview.as_deref().filter(|preview| !preview.trim().is_empty())
         {
             let mut line = row().w_full().min_w(0.0).clip_soft(0.0);
             let strong = TextStyle::new(12.0, 600.0).lh(16.5);
@@ -1552,8 +1528,7 @@ fn ring_strokes(percent: u32, tone: Color) -> (Color, Color) {
 /// o'clock, round-capped (`r=6`, `stroke-width=2`).
 fn usage_ring(percent: u32, tone: Color, track: Color) -> El {
     let fraction = (percent.min(100) as f32) / 100.0;
-    el()
-        .key("conv-usage-ring")
+    el().key("conv-usage-ring")
         .w(16.0)
         .h(16.0)
         .a11y_hidden()
@@ -1589,9 +1564,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn press(rt: &mut Runtime<AppState>, key: Key) {
@@ -1657,7 +1630,11 @@ mod tests {
         let second = names[1].clone();
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.composer.text, format!("/{second} "));
-        assert_eq!(rt.state.composer.focus, second.len() + 2, "caret sits after the space");
+        assert_eq!(
+            rt.state.composer.focus,
+            second.len() + 2,
+            "caret sits after the space"
+        );
         assert!(rt.state.active_slash_query().is_none());
         assert!(!live(&rt, "conv-slash-content"), "completion closes the menu");
 
@@ -1723,20 +1700,8 @@ mod tests {
 
         // A late unhandled reply never falls back into the current (or another) draft.
         draft(&mut rt, "other thread draft");
-        let token = rt
-            .state
-            .settings
-            .mcp
-            .pending_callback_pastes
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let reply = rt
-            .state
-            .settings
-            .host
-            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        let token = rt.state.settings.mcp.pending_callback_pastes.iter().next().unwrap().clone();
+        let reply = rt.state.settings.host.fence(&format!("settings:mcp:callback_paste:{token}"));
         rt.update(move |s, _| {
             s.settings_on_net_reply(
                 &reply,
@@ -1764,7 +1729,10 @@ mod tests {
         let mut rt = desk();
         rt.update(|s, _| s.conversation.attachments = ConversationUiState::demo_attachments());
         draft(&mut rt, "ship it");
-        assert!(rt.state.attachments_block_send().is_some(), "uploading or failed chips block send");
+        assert!(
+            rt.state.attachments_block_send().is_some(),
+            "uploading or failed chips block send"
+        );
         for id in ["conv-attachments", "conv-send-btn"] {
             assert!(live(&rt, id), "{id} mounted");
         }
@@ -1780,7 +1748,10 @@ mod tests {
         assert_eq!(rt.state.composer.text, "ship it");
         assert_eq!(rt.state.conversation.attachments.len(), 5);
         let pasted = rt.state.conversation.attachments.last().unwrap();
-        assert_eq!((pasted.name.as_str(), pasted.mime.as_str()), ("image.png", "image/png"));
+        assert_eq!(
+            (pasted.name.as_str(), pasted.mime.as_str()),
+            ("image.png", "image/png")
+        );
         assert_eq!(
             pasted.status,
             crate::state::conversation::AttachmentStatus::Ready,
@@ -1792,7 +1763,8 @@ mod tests {
         assert_eq!(rt.state.conversation.attachments.len(), 5);
         // A native file paste attaches each file by path.
         rt.paste_content(
-            rune::ClipboardContent::new("notes.txt").with_files([std::path::PathBuf::from("/tmp/notes.txt")]),
+            rune::ClipboardContent::new("notes.txt")
+                .with_files([std::path::PathBuf::from("/tmp/notes.txt")]),
         );
         settle(&mut rt);
         assert_eq!(rt.state.composer.text, "ship it now");
@@ -1851,8 +1823,9 @@ mod tests {
         // Thread composer: pasted image shows its thumbnail while uploading and ready.
         let mut rt = desk();
         let red = [255, 0, 0, 255];
-        let pasted = rune::ClipboardImage::from_rgba(4, 4, &(0..16).flat_map(|_| red).collect::<Vec<u8>>())
-            .expect("pasted png");
+        let pasted =
+            rune::ClipboardImage::from_rgba(4, 4, &(0..16).flat_map(|_| red).collect::<Vec<u8>>())
+                .expect("pasted png");
         rt.paste_content(rune::ClipboardContent::new("").with_image(pasted));
         settle(&mut rt);
         let attachment = rt.state.conversation.attachments.last().unwrap().clone();
@@ -1887,19 +1860,18 @@ mod tests {
         assert_eq!(dropped.name, "dropped.png");
         wait_thumbnail(&dropped);
         settle(&mut rt);
-        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", dropped.id)), green);
+        assert_color(
+            center_pixel(&mut rt, &format!("conv-att-thumb-{}", dropped.id)),
+            green,
+        );
 
         // A picked path-backed image decodes on the cache worker from the local file.
         let orange = [255, 128, 0, 255];
-        let path = std::env::temp_dir().join(format!(
-            "patterm-composer-thumb-{}.png",
-            crate::state::uuid::new_v4()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("patterm-composer-thumb-{}.png", crate::state::uuid::new_v4()));
         std::fs::write(&path, rgba_png(orange)).expect("write synthetic fixture");
         rt.update(|s, _| {
-            s.add_attachment(
-                rune::FileHandle::from_path(path.clone()).with_mime("image/png"),
-            );
+            s.add_attachment(rune::FileHandle::from_path(path.clone()).with_mime("image/png"));
         });
         settle(&mut rt);
         let picked_path = rt.state.conversation.attachments.last().unwrap().clone();
@@ -1962,7 +1934,10 @@ mod tests {
 
         rt.update(|s, _| s.select_project("proj_rune"));
         settle(&mut rt);
-        assert!(rt.state.composer_files().is_empty(), "a host/project draft does not leak");
+        assert!(
+            rt.state.composer_files().is_empty(),
+            "a host/project draft does not leak"
+        );
         assert!(!live(&rt, &format!("conv-att-thumb-{}", picked.id)));
         rt.update(|s, _| s.select_project("proj_patterm"));
         settle(&mut rt);
@@ -2002,10 +1977,8 @@ mod tests {
             rt.pointer_up(point.0, point.1);
             settle(rt);
         };
-        let fixture = std::env::temp_dir().join(format!(
-            "patterm-drop-{}.png",
-            crate::state::uuid::new_v4()
-        ));
+        let fixture =
+            std::env::temp_dir().join(format!("patterm-drop-{}.png", crate::state::uuid::new_v4()));
         let orange = [255, 128, 0, 255];
         std::fs::write(&fixture, rgba_png(orange)).expect("write synthetic drop fixture");
 
@@ -2030,12 +2003,8 @@ mod tests {
             Some(input),
         );
         settle(&mut rt);
-        let names: Vec<String> = rt
-            .state
-            .composer_files()
-            .iter()
-            .map(|file| file.name.clone())
-            .collect();
+        let names: Vec<String> =
+            rt.state.composer_files().iter().map(|file| file.name.clone()).collect();
         assert_eq!(
             names,
             [
@@ -2116,7 +2085,8 @@ mod tests {
         // takes drops; a pending launch refuses new files and plain text still reaches the input.
         let mut hero_state = AppState::demo();
         hero_state.open_new_conversation();
-        let mut hero = Runtime::new(hero_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut hero =
+            Runtime::new(hero_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut hero);
         let hero_input = drop_point(&hero, "hero-input");
         hero.drop_files(vec![fixture.clone()], Some(hero_input));
@@ -2154,7 +2124,8 @@ mod tests {
         let mut bot_state = AppState::demo();
         bot_state.tab = Tab::Bots;
         bot_state.bots.selected_bot_id = Some("assistant".into());
-        let mut bot = Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut bot =
+            Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut bot);
         let bot_input = drop_point(&bot, "bot-composer-input");
         bot.drop_files(vec![fixture.clone()], Some(bot_input));
@@ -2190,12 +2161,7 @@ mod tests {
         settle(&mut bot);
         assert_eq!(bot.state.composer_files()[0].name, bot_picked.name);
         bot.update(|s, _| {
-            s.bots
-                .bots
-                .iter_mut()
-                .find(|b| b.id == "assistant")
-                .unwrap()
-                .enabled = false;
+            s.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().enabled = false;
         });
         settle(&mut bot);
         let bot_input = drop_point(&bot, "bot-composer-input");
@@ -2234,7 +2200,8 @@ mod tests {
         // New conversation composer paperclip.
         let mut state = AppState::demo();
         state.open_new_conversation();
-        let mut hero = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut hero =
+            Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut hero);
         hero.click("hero-attach");
         settle(&mut hero);
@@ -2250,7 +2217,8 @@ mod tests {
         let mut bot_state = AppState::demo();
         bot_state.tab = Tab::Bots;
         bot_state.bots.selected_bot_id = Some("assistant".into());
-        let mut bot = Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let mut bot =
+            Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut bot);
         bot.click("bot-attach-btn");
         settle(&mut bot);
@@ -2304,10 +2272,16 @@ mod tests {
         settle(&mut rt);
 
         draft(&mut rt, "/co");
-        assert!(!live(&rt, "conv-slash-content"), "desktop popover is not mounted on a phone");
+        assert!(
+            !live(&rt, "conv-slash-content"),
+            "desktop popover is not mounted on a phone"
+        );
         let sheet = rect(&rt, "conv-slash-sheet");
         assert!(
-            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            sheet[0] >= -0.5
+                && sheet[0] + sheet[2] <= 390.5
+                && sheet[1] >= -0.5
+                && sheet[1] + sheet[3] <= 844.5,
             "slash sheet stays in viewport: {sheet:?}"
         );
         let composer = rect(&rt, "conv-composer-card");
@@ -2316,9 +2290,8 @@ mod tests {
             "slash drawer sits above the composer: sheet {sheet:?} composer {composer:?}"
         );
         assert!(
-            rt.elements()
-                .iter()
-                .any(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-slash-option-"))),
+            rt.elements().iter().any(|e| !e.exiting
+                && e.key.as_deref().is_some_and(|k| k.starts_with("conv-slash-option-"))),
             "slash commands keep their option rows"
         );
         assert!(rt.has_focus(), "composer keeps focus while the drawer is passive");
@@ -2330,10 +2303,16 @@ mod tests {
 
         draft(&mut rt, "@car");
         assert!(live(&rt, "conv-mentions-sheet"), "mention drawer opens");
-        assert!(!live(&rt, "conv-mentions-content"), "no anchored mention popup on a phone");
+        assert!(
+            !live(&rt, "conv-mentions-content"),
+            "no anchored mention popup on a phone"
+        );
         let sheet = rect(&rt, "conv-mentions-sheet");
         assert!(
-            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            sheet[0] >= -0.5
+                && sheet[0] + sheet[2] <= 390.5
+                && sheet[1] >= -0.5
+                && sheet[1] + sheet[3] <= 844.5,
             "mention sheet stays in viewport: {sheet:?}"
         );
         let composer = rect(&rt, "conv-composer-card");
@@ -2347,13 +2326,18 @@ mod tests {
         let sheet = rect(&rt, "conv-mentions-sheet");
         let composer = rect(&rt, "conv-composer-card");
         assert!(
-            sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5 && sheet[1] + sheet[3] <= composer[1] + 1.0,
+            sheet[1] >= -0.5
+                && sheet[1] + sheet[3] <= 844.5
+                && sheet[1] + sheet[3] <= composer[1] + 1.0,
             "mention drawer clears keyboard and composer: sheet {sheet:?} composer {composer:?}"
         );
         rt.set_keyboard_inset(0.0);
         settle(&mut rt);
         press(&mut rt, Key::Escape);
-        assert!(!live(&rt, "conv-mentions-sheet"), "Escape dismisses the mention drawer");
+        assert!(
+            !live(&rt, "conv-mentions-sheet"),
+            "Escape dismisses the mention drawer"
+        );
         assert_eq!(rt.state.composer.text, "@car", "Escape keeps the draft");
 
         draft(&mut rt, "@");
@@ -2362,7 +2346,10 @@ mod tests {
         rt.pointer_down(backdrop[0] + 8.0, backdrop[1] + 8.0);
         rt.pointer_up(backdrop[0] + 8.0, backdrop[1] + 8.0);
         settle(&mut rt);
-        assert!(rt.state.active_mention_query().is_none(), "outside press dismisses mentions");
+        assert!(
+            rt.state.active_mention_query().is_none(),
+            "outside press dismisses mentions"
+        );
         assert!(!live(&rt, "conv-mentions-sheet"));
     }
 
@@ -2375,7 +2362,10 @@ mod tests {
         assert!(!live(&rt, "conv-goal-content"), "no anchored goal popover on a phone");
         let sheet = rect(&rt, "conv-goal-sheet");
         assert!(
-            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            sheet[0] >= -0.5
+                && sheet[0] + sheet[2] <= 390.5
+                && sheet[1] >= -0.5
+                && sheet[1] + sheet[3] <= 844.5,
             "goal sheet stays in viewport: {sheet:?}"
         );
         assert!(live(&rt, "conv-goal-body") && live(&rt, "conv-goal-actions"));
@@ -2391,14 +2381,23 @@ mod tests {
             let [cx, _, cw, _] = rect(&rt, "conv-composer-card");
             let right = cx + cw;
             assert!(right <= 390.0 - 6.0, "{status}: composer reaches {right}");
-            assert!(live(&rt, "conv-usage"), "{status}: phones lead the bar with the usage meter");
-            assert!(!live(&rt, "conv-harness"), "{status}: the harness slot is desktop-only");
+            assert!(
+                live(&rt, "conv-usage"),
+                "{status}: phones lead the bar with the usage meter"
+            );
+            assert!(
+                !live(&rt, "conv-harness"),
+                "{status}: the harness slot is desktop-only"
+            );
             assert!(!live(&rt, "conv-status-pill"), "{status}: no invented status pill");
 
             for key in [action, "conv-attach-btn", "conv-drawer-btn"] {
                 let [x, _, w, _] = rect(&rt, key);
                 assert!(w >= 31.5, "{status}: {key} keeps its 32px ({w})");
-                assert!(x >= cx && x + w <= right, "{status}: {key} [{x}, {w}] escapes {right}");
+                assert!(
+                    x >= cx && x + w <= right,
+                    "{status}: {key} [{x}, {w}] escapes {right}"
+                );
             }
             // Every control in the bar, the shrinking model picker included.
             let bar: Vec<_> = rt
@@ -2447,7 +2446,10 @@ mod tests {
     #[test]
     fn goal_toggle_enters_goal_mode_and_sets_a_goal_offline() {
         let mut rt = desk();
-        assert!(!live(&rt, "conv-goal-toggle"), "an open goal shows its chip, not the toggle");
+        assert!(
+            !live(&rt, "conv-goal-toggle"),
+            "an open goal shows its chip, not the toggle"
+        );
         rt.update(|s, _| s.goal_action("clear"));
         settle(&mut rt);
         assert!(live(&rt, "conv-goal-toggle"), "an agent without a goal offers one");
@@ -2459,8 +2461,14 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.goal_mode());
         assert_eq!(rt.state.composer.text, "", "goal mode borrows an empty editor");
-        assert_eq!(super::placeholder(&rt.state, false), "Describe when the work is done…");
-        assert!(rect(&rt, "conv-goal-toggle")[2] > 32.0, "the active toggle reads Goal");
+        assert_eq!(
+            super::placeholder(&rt.state, false),
+            "Describe when the work is done…"
+        );
+        assert!(
+            rect(&rt, "conv-goal-toggle")[2] > 32.0,
+            "the active toggle reads Goal"
+        );
 
         // A goal is plain text: neither `@` nor `/` opens a menu.
         rt.update(|s, _| {
@@ -2478,7 +2486,10 @@ mod tests {
 
         // Escape goes back to messages with the draft restored; the toggle returns to goal mode.
         rt.update(|s, _| {
-            s.handle_composer_goal_key(&KeyEvent { key: Key::Escape, mods: Mods::default() });
+            s.handle_composer_goal_key(&KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
         });
         settle(&mut rt);
         assert!(!rt.state.goal_mode());
@@ -2496,7 +2507,10 @@ mod tests {
             rt.state.conversation.goal().map(|g| g.objective.as_str()),
             Some("All workspace checks pass")
         );
-        assert_eq!(rt.state.composer.text, "a message draft", "the message draft comes back");
+        assert_eq!(
+            rt.state.composer.text, "a message draft",
+            "the message draft comes back"
+        );
         assert!(live(&rt, "conv-goal-chip") && !live(&rt, "conv-goal-toggle"));
     }
 
@@ -2536,14 +2550,13 @@ mod tests {
     fn mention_menu_groups_agents_bots_processes_and_launchers_without_worktrees() {
         let mut rt = desk();
         draft(&mut rt, "@");
-        let groups: Vec<u8> = rt
-            .state
-            .mention_candidates()
-            .iter()
-            .map(|c| c.kind.group())
-            .collect();
+        let groups: Vec<u8> =
+            rt.state.mention_candidates().iter().map(|c| c.kind.group()).collect();
         assert!(!groups.is_empty());
-        assert!(groups.windows(2).all(|w| w[0] <= w[1]), "grouped in order: {groups:?}");
+        assert!(
+            groups.windows(2).all(|w| w[0] <= w[1]),
+            "grouped in order: {groups:?}"
+        );
         assert!(rt.state.mention_candidates().iter().all(|c| !c.id.starts_with("wt:")));
         let own = rt.state.active_agent_process_id().map(str::to_owned);
         assert!(
@@ -2555,7 +2568,10 @@ mod tests {
         );
         let menu = element(&rt, "conv-mentions-content");
         let card = element(&rt, "conv-composer-card");
-        assert!(menu.target[1] + menu.target[3] <= card.target[1], "the menu opens above the card");
+        assert!(
+            menu.target[1] + menu.target[3] <= card.target[1],
+            "the menu opens above the card"
+        );
         assert!(menu.target[3] <= 320.5, "max-h-80: {:?}", menu.target);
         assert_eq!(
             crate::state::conversation::mention_match("cargo-check", "car"),
@@ -2573,7 +2589,10 @@ mod tests {
             Some(10..13)
         );
         // A word-final `Σ` folds to `ς` across the whole name, as the menu's filter folds it.
-        assert_eq!(crate::state::conversation::mention_match("ΝΙΚΟΣ", "νικος"), Some(0..10));
+        assert_eq!(
+            crate::state::conversation::mention_match("ΝΙΚΟΣ", "νικος"),
+            Some(0..10)
+        );
         assert_eq!(
             crate::state::conversation::mention_match("Bot ΝΙΚΟΣ", "ΝΙΚΟΣ"),
             Some(4..14)
@@ -2594,7 +2613,11 @@ mod tests {
             .position(|c| matches!(c.kind, MentionKind::Launcher(_)))
             .expect("harness launchers");
         assert!(first_harness > 0, "presets lead: {launchers:?}");
-        assert!(launchers[..first_harness].iter().all(|c| matches!(c.kind, MentionKind::Preset(_))));
+        assert!(
+            launchers[..first_harness]
+                .iter()
+                .all(|c| matches!(c.kind, MentionKind::Preset(_)))
+        );
         assert!(launchers.iter().any(|c| c.token == "[patterm_preset:claude/Default]"));
         assert!(launchers.iter().any(|c| c.token == "[patterm_harness:claude]"));
 
@@ -2635,9 +2658,10 @@ mod tests {
         let shown = format!("Opus deep and {} cc @nobody", agent.label);
         assert_eq!(rt.state.mention_display(&sent).text, shown);
         assert!(
-            rt.elements().into_iter().filter_map(|e| e.text).any(|t| {
-                t.replace(['\u{2068}', '\u{2069}'], "") == shown
-            }),
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .any(|t| { t.replace(['\u{2068}', '\u{2069}'], "") == shown }),
             "the sent bubble shows named pills"
         );
     }
@@ -2659,7 +2683,10 @@ mod tests {
         settle(&mut rt);
         let token = "[patterm_preset:Workhorse]";
         assert_eq!(outgoing_text(&rt.state.composer), token);
-        assert_eq!(rt.state.mention_chip(token).unwrap().harness.as_deref(), Some("opencode"));
+        assert_eq!(
+            rt.state.mention_chip(token).unwrap().harness.as_deref(),
+            Some("opencode")
+        );
         rt.click("conv-send-btn");
         settle(&mut rt);
         let message = &rt.state.messages.last().unwrap().text;
@@ -2744,21 +2771,37 @@ mod tests {
     fn working_comet_follows_the_composer_and_stills_under_reduced_motion() {
         let mut rt = phone("working");
         let card = rect(&rt, "conv-composer-card");
-        assert_eq!(rect(&rt, "conv-working-comet"), card, "the comet's box is the card's border box");
-        assert_eq!(rt.effect_slots().filter(|s| s.mark == crate::comet::COMET_SLOT).count(), 1);
+        assert_eq!(
+            rect(&rt, "conv-working-comet"),
+            card,
+            "the comet's box is the card's border box"
+        );
+        assert_eq!(
+            rt.effect_slots().filter(|s| s.mark == crate::comet::COMET_SLOT).count(),
+            1
+        );
         assert!(!live(&rt, "conv-working-border"));
 
         // The attachment strip grows the composer; the comet follows.
         rt.update(|s, _| s.conversation.attachments = ConversationUiState::demo_attachments());
         settle(&mut rt);
         let taller = rect(&rt, "conv-composer-card");
-        assert!(taller[3] > card[3] + 20.0, "attachments grow the composer ({} → {})", card[3], taller[3]);
+        assert!(
+            taller[3] > card[3] + 20.0,
+            "attachments grow the composer ({} → {})",
+            card[3],
+            taller[3]
+        );
         assert_eq!(rect(&rt, "conv-working-comet"), taller);
 
         rt.set_system_reduced_motion(true);
         rt.update(|_, _| {});
         settle(&mut rt);
         assert!(!live(&rt, "conv-working-comet"), "no comet under reduced motion");
-        assert_eq!(rect(&rt, "conv-working-border"), taller, "the border brightens instead");
+        assert_eq!(
+            rect(&rt, "conv-working-border"),
+            taller,
+            "the border brightens instead"
+        );
     }
 }

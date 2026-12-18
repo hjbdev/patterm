@@ -172,13 +172,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .child(rate_input(s, fit, k));
     vec![
         settings_section("usage-plans", "Plans", None, None, plans, fit),
-        settings_section(
-            "usage-alerts",
-            "Alerts",
-            None,
-            None,
-            alerts_row(s, fit, k),
-            fit,
-        ),
+        settings_section("usage-alerts", "Alerts", None, None, alerts_row(s, fit, k), fit),
     ]
 }

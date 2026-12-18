@@ -57,10 +57,14 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
             .radius(r::XL)
             .center()
             .children(open.then(|| fan_name(harness, true, open)))
-            .child(icon(glyph, 40.0).color(c.primary)
-                .key(format!("hero-selected-{}", harness.as_str()))
-                .animated_changes().matched(format!("launch-{}", harness.as_str()))
-                .matched_motion(crate::motion::INDICATOR));
+            .child(
+                icon(glyph, 40.0)
+                    .color(c.primary)
+                    .key(format!("hero-selected-{}", harness.as_str()))
+                    .animated_changes()
+                    .matched(format!("launch-{}", harness.as_str()))
+                    .matched_motion(crate::motion::INDICATOR),
+            );
     }
     col()
         .key(format!("hero-fan-{}", harness.as_str()))
@@ -89,7 +93,8 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
                 .child(
                     icon(glyph, 20.0)
                         .key(format!("hero-choice-{}", harness.as_str()))
-                        .animated_changes().matched(format!("launch-{}", harness.as_str()))
+                        .animated_changes()
+                        .matched(format!("launch-{}", harness.as_str()))
                         .matched_motion(crate::motion::INDICATOR)
                         .color(c.text_muted.alpha(0.70))
                         .group_color(c.primary),
@@ -103,9 +108,7 @@ fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
     let index = harnesses.iter().position(|h| *h == current).unwrap_or(0);
     let open = harnesses.len() > 1;
     let before = harnesses[..index].iter().map(|h| fan_item(*h, false, open));
-    let after = harnesses[index + 1..]
-        .iter()
-        .map(|h| fan_item(*h, false, open));
+    let after = harnesses[index + 1..].iter().map(|h| fan_item(*h, false, open));
     // Both wings take the wider side's width so the current tile lands exactly centred.
     let wing = index.max(harnesses.len().saturating_sub(index + 1)) as f32 * FAN_ITEM;
     col().key("hero-fan").w_full().items_center().child(
@@ -118,13 +121,7 @@ fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
     )
 }
 
-fn round_icon_button(
-    key: &str,
-    content: El,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-) -> El {
+fn round_icon_button(key: &str, content: El, label: &str, primary: bool, enabled: bool) -> El {
     let c = ds::c();
     let fill = match (primary, enabled) {
         (true, true) => c.primary,
@@ -280,7 +277,8 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             options.push(ComboboxOption::new(id, id));
         }
     }
-    let label = model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
+    let label =
+        model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
     let choose_model = |st: &mut AppState, id: &str, _: &mut rune::Tx| st.choose_launch_model(id);
     items.push(if mobile {
         components::searchable_select_mobile(
@@ -321,7 +319,9 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
 
     if let Some(id) = model {
         let mut levels = s.launch_reasoning_levels(harness, Some(id));
-        if let Some(level) = &selection.reasoning && !levels.contains(level) {
+        if let Some(level) = &selection.reasoning
+            && !levels.contains(level)
+        {
             levels.push(level.clone());
         }
         if !levels.is_empty() {
@@ -338,8 +338,9 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 }
                 options.push(ComboboxOption::new(level, name));
             }
-            let choose_thinking =
-                |st: &mut AppState, level: &str, _: &mut rune::Tx| st.choose_launch_reasoning(level);
+            let choose_thinking = |st: &mut AppState, level: &str, _: &mut rune::Tx| {
+                st.choose_launch_reasoning(level)
+            };
             items.push(if mobile {
                 components::searchable_select_mobile(
                     "hero-thinking",
@@ -384,9 +385,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let targets = s.all_launch_targets();
     let active = s.active_project();
     let show_target = active.is_some()
-        && (s.projects.len() > 1
-            || targets.len() > 1
-            || s.launch_target_host().is_some());
+        && (s.projects.len() > 1 || targets.len() > 1 || s.launch_target_host().is_some());
     if show_target && let Some(project) = active {
         let options: Vec<ComboboxOption> = targets
             .iter()
@@ -582,12 +581,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         };
         form = form
             .child(
-                row().w_full().center().child(
-                    text(none)
-                        .font(ty::ui_row())
-                        .color(c.text_muted)
-                        .wrap(),
-                ),
+                row()
+                    .w_full()
+                    .center()
+                    .child(text(none).font(ty::ui_row()).color(c.text_muted).wrap()),
             )
             .child(target_pickers(s, k, mobile, layer));
     } else {
@@ -611,7 +608,12 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .auto_grow(1, 7)
             .pill_style(move |token| {
                 pills.get(token).copied().unwrap_or_else(|| {
-                    PillStyle::new().bg(mention_bg).fg(mention_fg).radius(r::MD).pad_x(6.0).margin_x(1.0)
+                    PillStyle::new()
+                        .bg(mention_bg)
+                        .fg(mention_fg)
+                        .radius(r::MD)
+                        .pad_x(6.0)
+                        .margin_x(1.0)
                 })
             })
             .on_edit(|st: &mut AppState| &mut st.shell.launch_prompt)
@@ -636,7 +638,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
         let starting = s.shell.launch_pending
             && s.shell.launch_origin.as_ref().is_some_and(|(project, sent, _)| {
-                s.selected_project_id.as_ref() == Some(project) && s.shell.launch_prompt.text == *sent
+                s.selected_project_id.as_ref() == Some(project)
+                    && s.shell.launch_prompt.text == *sent
             });
         let mut send = if starting {
             let spinner = Loader::new()
@@ -654,7 +657,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             round_icon_button(
                 "hero-send",
                 icon(&icons::ARROW_UP, 16.0).color(c.primary_fg),
-                if s.shell.launch_pending { "Waiting for another agent to start" } else { "Send message" },
+                if s.shell.launch_pending {
+                    "Waiting for another agent to start"
+                } else {
+                    "Send message"
+                },
                 true,
                 can_send,
             )
@@ -701,10 +708,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .children(
                 (!s.composer_files().is_empty()).then(|| super::composer::attachment_strip(s)),
             )
-            .children(
-                s.attachments_block_send()
-                    .map(|why| text(why).color(c.danger).wrap()),
-            )
+            .children(s.attachments_block_send().map(|why| text(why).color(c.danger).wrap()))
             // The `@` menu anchors here, spanning the card (`inset-x-2 bottom-full mb-2`).
             .child(el().key("hero-composer-anchor").w_full().h(0.0).px(8.0).a11y_hidden())
             .child(card)
@@ -713,12 +717,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
         form = form
             // `pb-3.5` under the fan; the floating name sits in the form's top padding.
-            .child(
-                col()
-                    .w_full()
-                    .pb(14.0)
-                    .child(harness_fan(current, &harnesses)),
-            )
+            .child(col().w_full().pb(14.0).child(harness_fan(current, &harnesses)))
             .child(composer)
             .children(
                 s.shell

@@ -34,9 +34,7 @@ const MONTHS: [&str; 12] = [
 fn models_refreshed_label(
     catalog: Option<&patterm_protocol::harnesses::HarnessProviderCatalog>,
 ) -> String {
-    let Some(day) = catalog
-        .and_then(|entry| entry.refreshed_at.as_deref())
-        .and_then(medium_date)
+    let Some(day) = catalog.and_then(|entry| entry.refreshed_at.as_deref()).and_then(medium_date)
     else {
         return "Models never refreshed".into();
     };
@@ -69,9 +67,7 @@ fn medium_date(value: &str) -> Option<String> {
 
 impl SettingsUiState {
     pub fn harness_installation(&self, harness: HarnessId) -> Option<&HarnessInstallation> {
-        self.harnesses
-            .iter()
-            .find(|installation| installation.harness == harness)
+        self.harnesses.iter().find(|installation| installation.harness == harness)
     }
 
     /// The line under a harness heading: `Not discovered`, or its installed version and when
@@ -93,10 +89,7 @@ impl SettingsUiState {
             .version
             .as_deref()
             .filter(|version| !version.is_empty())
-            .map_or_else(
-                || "Installed".to_owned(),
-                |version| format!("Version {version}"),
-            );
+            .map_or_else(|| "Installed".to_owned(), |version| format!("Version {version}"));
         let refreshed = models_refreshed_label(self.catalog.providers.get(harness));
         HarnessStatusInfo {
             text: format!("{installed} · {refreshed}"),
@@ -105,10 +98,7 @@ impl SettingsUiState {
     }
 
     pub fn harness_catalog_error(&self, harness: HarnessId) -> Option<String> {
-        self.catalog
-            .providers
-            .get(harness)
-            .and_then(|entry| entry.error.clone())
+        self.catalog.providers.get(harness).and_then(|entry| entry.error.clone())
     }
 
     pub fn harness_supports_service_tier(&self, harness: HarnessId) -> bool {
@@ -145,7 +135,8 @@ impl AppState {
                 return None;
             }
             if !self.settings.host.holds(pin) {
-                self.settings.error = Some("Settings moved to another host, so nothing was changed.".into());
+                self.settings.error =
+                    Some("Settings moved to another host, so nothing was changed.".into());
                 return None;
             }
             if !self.settings.presets_loaded {
@@ -171,10 +162,7 @@ impl AppState {
         }
         let body = serde_json::to_value(&self.settings.presets).ok();
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:presets_save:{revision}")),
+            id: self.settings.host.fence(&format!("settings:presets_save:{revision}")),
             path,
             body,
         });
@@ -182,13 +170,10 @@ impl AppState {
 
     pub(super) fn settings_apply_presets(&mut self, presets: HarnessPresetSettings) {
         let harness = self.shell.launch_harness;
-        let local_launch = self.settings.host.selected().is_none() && self.launch_target_host().is_none();
+        let local_launch =
+            self.settings.host.selected().is_none() && self.launch_target_host().is_none();
         let selected = local_launch
-            .then(|| {
-                self.settings
-                    .selected_launch_profile(harness, self.shell.launch_preset)
-                    .id
-            })
+            .then(|| self.settings.selected_launch_profile(harness, self.shell.launch_preset).id)
             .flatten();
         self.settings.presets = presets;
         if let Some(id) = selected {
@@ -260,12 +245,7 @@ impl AppState {
             .first()
             .map(|model| model.id.clone())
             .unwrap_or_default();
-        let first = !self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .any(|preset| preset.harness == harness);
+        let first = !self.settings.presets.presets.iter().any(|preset| preset.harness == harness);
         self.settings.preset_editor = Some(PresetEditor {
             id: None,
             harness,
@@ -285,12 +265,7 @@ impl AppState {
 
     pub fn settings_edit_preset(&mut self, id: &str) {
         let (harness, name, model, reasoning, service_tier) = {
-            let Some(preset) = self
-                .settings
-                .presets
-                .presets
-                .iter()
-                .find(|preset| preset.id == id)
+            let Some(preset) = self.settings.presets.presets.iter().find(|preset| preset.id == id)
             else {
                 return;
             };
@@ -302,19 +277,12 @@ impl AppState {
                 preset.service_tier.clone().unwrap_or_default(),
             )
         };
-        let is_default = self
-            .settings
-            .presets
-            .default_preset_id_by_harness
-            .get(harness)
-            == Some(id);
+        let is_default =
+            self.settings.presets.default_preset_id_by_harness.get(harness) == Some(id);
         // A model the cache no longer lists stays editable as a custom ID.
-        let known = model.as_deref().is_some_and(|id| {
-            self.settings
-                .models_for(harness)
-                .iter()
-                .any(|model| model.id == id)
-        });
+        let known = model
+            .as_deref()
+            .is_some_and(|id| self.settings.models_for(harness).iter().any(|model| model.id == id));
         let (model_choice, custom_model) = match model {
             None => (String::new(), String::new()),
             Some(id) if known => (id, String::new()),
@@ -345,12 +313,7 @@ impl AppState {
             .first()
             .map(|entry| entry.id.clone())
             .unwrap_or_default();
-        let first = !self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .any(|preset| preset.harness == harness);
+        let first = !self.settings.presets.presets.iter().any(|preset| preset.harness == harness);
         if let Some(ed) = self.settings.preset_editor.as_mut() {
             ed.harness = harness;
             ed.model_choice = model;
@@ -465,12 +428,8 @@ impl AppState {
         self.settings.preset_editor = None;
         let id = match id {
             Some(id) => {
-                if let Some(preset) = self
-                    .settings
-                    .presets
-                    .presets
-                    .iter_mut()
-                    .find(|preset| preset.id == id)
+                if let Some(preset) =
+                    self.settings.presets.presets.iter_mut().find(|preset| preset.id == id)
                 {
                     preset.name = name;
                     preset.model = model;
@@ -494,21 +453,11 @@ impl AppState {
             }
         };
         if make_default {
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, Some(id));
-        } else if self
-            .settings
-            .presets
-            .default_preset_id_by_harness
-            .get(harness)
+            self.settings.presets.default_preset_id_by_harness.set(harness, Some(id));
+        } else if self.settings.presets.default_preset_id_by_harness.get(harness)
             == Some(id.as_str())
         {
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, None);
+            self.settings.presets.default_preset_id_by_harness.set(harness, None);
         }
         self.send_presets_save(path);
     }
@@ -534,18 +483,9 @@ impl AppState {
         let Some(path) = self.presets_write_target(&pin) else {
             return;
         };
-        self.settings
-            .presets
-            .presets
-            .retain(|preset| preset.id != id);
+        self.settings.presets.presets.retain(|preset| preset.id != id);
         self.settings.preset_editor = None;
-        if self
-            .settings
-            .presets
-            .default_preset_id_by_harness
-            .get(harness)
-            == Some(id)
-        {
+        if self.settings.presets.default_preset_id_by_harness.get(harness) == Some(id) {
             let next = self
                 .settings
                 .presets
@@ -553,10 +493,7 @@ impl AppState {
                 .iter()
                 .find(|preset| preset.harness == harness)
                 .map(|preset| preset.id.clone());
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, next);
+            self.settings.presets.default_preset_id_by_harness.set(harness, next);
         }
         self.send_presets_save(path);
     }

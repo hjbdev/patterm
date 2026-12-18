@@ -43,18 +43,10 @@ impl McpTestState {
             return None;
         };
         if !r.ok {
-            return Some((
-                false,
-                r.error
-                    .clone()
-                    .unwrap_or_else(|| "Could not connect".into()),
-            ));
+            return Some((false, r.error.clone().unwrap_or_else(|| "Could not connect".into())));
         }
         let n = r.tools.len();
-        Some((
-            true,
-            format!("OK · {n} {}", if n == 1 { "tool" } else { "tools" }),
-        ))
+        Some((true, format!("OK · {n} {}", if n == 1 { "tool" } else { "tools" })))
     }
 
     /// Hover detail: the tools' names, or the error (`testTitle`).
@@ -125,15 +117,12 @@ impl CredentialSummary {
                 ..
             } => {
                 summary.header_keys = headers.keys().cloned().collect();
-                summary.oauth_client_id = oauth_client_id
-                    .as_deref()
-                    .is_some_and(|v| !v.trim().is_empty());
-                summary.oauth_client_secret = oauth_client_secret
-                    .as_deref()
-                    .is_some_and(|v| !v.trim().is_empty());
-                summary.oauth_scopes = oauth_scopes
-                    .as_deref()
-                    .is_some_and(|v| !v.trim().is_empty());
+                summary.oauth_client_id =
+                    oauth_client_id.as_deref().is_some_and(|v| !v.trim().is_empty());
+                summary.oauth_client_secret =
+                    oauth_client_secret.as_deref().is_some_and(|v| !v.trim().is_empty());
+                summary.oauth_scopes =
+                    oauth_scopes.as_deref().is_some_and(|v| !v.trim().is_empty());
             }
         }
         if let Some(sign_in) = &server.sign_in {
@@ -156,10 +145,7 @@ impl CredentialSummary {
     fn describe(&self) -> Option<String> {
         let mut parts = Vec::new();
         if !self.env_keys.is_empty() {
-            parts.push(format!(
-                "environment variables ({})",
-                self.env_keys.join(", ")
-            ));
+            parts.push(format!("environment variables ({})", self.env_keys.join(", ")));
         }
         if !self.header_keys.is_empty() {
             parts.push(format!("headers ({})", self.header_keys.join(", ")));
@@ -528,9 +514,7 @@ pub(crate) fn is_mcp_callback_paste(text: &str) -> bool {
     let trimmed = trim_callback_text(text);
     if trimmed.is_empty()
         || trimmed.encode_utf16().count() >= 8192
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch == '\u{feff}')
+        || trimmed.chars().any(|ch| ch.is_whitespace() || ch == '\u{feff}')
         || !trimmed.contains("state=")
     {
         return false;
@@ -687,10 +671,8 @@ fn fill_editor_from_server(ed: &mut McpEditor, server: &McpServerView) {
         } => {
             ed.kind = McpKind::Http;
             ed.url = TextEdit::new(url);
-            ed.headers = headers
-                .iter()
-                .map(|(key, value)| KeyValueField::new(key, value))
-                .collect();
+            ed.headers =
+                headers.iter().map(|(key, value)| KeyValueField::new(key, value)).collect();
             ed.auth = *auth;
             ed.oauth_client_id = TextEdit::new(oauth_client_id.as_deref().unwrap_or(""));
             ed.oauth_client_secret = TextEdit::new(oauth_client_secret.as_deref().unwrap_or(""));
@@ -703,10 +685,7 @@ fn fill_editor_from_server(ed: &mut McpEditor, server: &McpServerView) {
             ed.kind = McpKind::Stdio;
             ed.command = TextEdit::new(command);
             ed.args = TextEdit::new(args.join("\n"));
-            ed.env = env
-                .iter()
-                .map(|(key, value)| KeyValueField::new(key, value))
-                .collect();
+            ed.env = env.iter().map(|(key, value)| KeyValueField::new(key, value)).collect();
             ed.url = TextEdit::new("");
             ed.headers.clear();
             ed.auth = McpAuth::Oauth;
@@ -776,9 +755,7 @@ fn validate_editor(ed: &McpEditor) -> Result<(), String> {
         return Err("Give the server a name.".into());
     }
     if name.chars().count() > 64
-        || !name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
         return Err("Use 1–64 letters, digits, hyphens, or underscores".into());
     }
@@ -848,13 +825,7 @@ impl AppState {
 
     /// Drop the open editor without credentials leaking beyond a save already in flight.
     pub fn settings_close_mcp_editor(&mut self) {
-        if self
-            .settings
-            .mcp
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.busy)
-        {
+        if self.settings.mcp.editor.as_ref().is_some_and(|editor| editor.busy) {
             return;
         }
         self.settings.mcp.editor = None;
@@ -929,10 +900,7 @@ impl AppState {
             return true;
         }
         let token = uuid::new_v4().to_string();
-        self.settings
-            .mcp
-            .pending_callback_pastes
-            .insert(token.clone());
+        self.settings.mcp.pending_callback_pastes.insert(token.clone());
         // Local sign-in works even when the Settings picker points at an offline peer.
         if let Some(net) = &self.net {
             net.send(mcp_callback_paste_command(&self.settings.host, &token, url));
@@ -966,11 +934,7 @@ impl AppState {
             return false;
         }
         let pending = self.settings.mcp.servers.iter().any(|server| {
-            server
-                .sign_in
-                .as_ref()
-                .and_then(|state| state.pending.as_ref())
-                .is_some()
+            server.sign_in.as_ref().and_then(|state| state.pending.as_ref()).is_some()
         });
         if !pending {
             self.settings.mcp.poll_at = None;
@@ -1024,10 +988,7 @@ impl AppState {
                     error: Some("Server is turned off".into()),
                 }
             };
-            self.settings
-                .mcp
-                .tests
-                .insert(id.to_owned(), McpTestState::Done(result));
+            self.settings.mcp.tests.insert(id.to_owned(), McpTestState::Done(result));
             return;
         }
         if self.conn != ConnState::Live {
@@ -1039,10 +1000,7 @@ impl AppState {
         let Some(path) = self.mcp_pinned_path(&pin, &mcp_test_path(id)) else {
             return;
         };
-        self.settings
-            .mcp
-            .tests
-            .insert(id.to_owned(), McpTestState::Running);
+        self.settings.mcp.tests.insert(id.to_owned(), McpTestState::Running);
         self.settings_send(mcp_test_command(&self.settings.host, id, path));
     }
 
@@ -1054,13 +1012,8 @@ impl AppState {
         if self.settings.mcp.busy(id) {
             return;
         }
-        let Some(enabled) = self
-            .settings
-            .mcp
-            .servers
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| !s.enabled)
+        let Some(enabled) =
+            self.settings.mcp.servers.iter().find(|s| s.id == id).map(|s| !s.enabled)
         else {
             return;
         };
@@ -1093,10 +1046,7 @@ impl AppState {
             },
         );
         self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:toggle_read:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:toggle_read:{token}")),
             path,
         });
     }
@@ -1142,14 +1092,7 @@ impl AppState {
     }
 
     pub fn settings_edit_mcp(&mut self, id: &str) {
-        let Some(server) = self
-            .settings
-            .mcp
-            .servers
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-        else {
+        let Some(server) = self.settings.mcp.servers.iter().find(|s| s.id == id).cloned() else {
             return;
         };
         if self.conn == ConnState::Demo {
@@ -1178,10 +1121,7 @@ impl AppState {
         });
         self.settings.mcp.editor = Some(editor);
         self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:edit_load:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:edit_load:{token}")),
             path,
         });
     }
@@ -1377,10 +1317,7 @@ impl AppState {
                 ed.error = None;
             }
             self.settings_send(NetCommand::HttpGet {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:mcp:edit_verify:{token}")),
+                id: self.settings.host.fence(&format!("settings:mcp:edit_verify:{token}")),
                 path,
             });
         } else {
@@ -1396,10 +1333,7 @@ impl AppState {
                 token: token.clone(),
             });
             self.settings_send(NetCommand::HttpPost {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:mcp:edit_save:{token}")),
+                id: self.settings.host.fence(&format!("settings:mcp:edit_save:{token}")),
                 path,
                 body: serde_json::to_value(&payload).ok(),
             });
@@ -1462,10 +1396,7 @@ impl AppState {
         self.settings.mcp.import_busy = true;
         self.settings.mcp.import_token = Some(token.clone());
         self.settings_send(NetCommand::HttpPost {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:import:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:import:{token}")),
             path,
             body: Some(json!({})),
         });
@@ -1508,10 +1439,7 @@ impl AppState {
                 kind,
             },
         );
-        let fence_id = self
-            .settings
-            .host
-            .fence(&format!("settings:mcp:{op}:{token}"));
+        let fence_id = self.settings.host.fence(&format!("settings:mcp:{op}:{token}"));
         self.settings_send(match method {
             McpMethod::Post { body } => NetCommand::HttpPost {
                 id: fence_id,
@@ -1627,10 +1555,7 @@ impl AppState {
             },
         );
         self.settings_send(NetCommand::HttpDelete {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:delete:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:delete:{token}")),
             path,
         });
     }
@@ -1660,10 +1585,7 @@ impl AppState {
             return;
         }
         self.settings.error = None;
-        let path = format!(
-            "/api/mcp-servers/{}/tools",
-            url_encode_component(server_key)
-        );
+        let path = format!("/api/mcp-servers/{}/tools", url_encode_component(server_key));
         let Some(path) = self.mcp_pinned_path(&permissions.pin, &path) else {
             return;
         };
@@ -1672,10 +1594,7 @@ impl AppState {
         permissions.load_token = Some(token.clone());
         self.settings.mcp.permissions = Some(permissions);
         self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:perm_load:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:perm_load:{token}")),
             path,
         });
     }
@@ -1697,10 +1616,7 @@ impl AppState {
             self.settings.error = Some("Not connected, so nothing was changed.".into());
             return;
         }
-        let path = format!(
-            "/api/mcp-servers/{}/tools?refresh=true",
-            url_encode_component(&key)
-        );
+        let path = format!("/api/mcp-servers/{}/tools?refresh=true", url_encode_component(&key));
         let Some(path) = self.mcp_pinned_path(&pin, &path) else {
             return;
         };
@@ -1711,10 +1627,7 @@ impl AppState {
             permissions.load_token = Some(token.clone());
         }
         self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:perm_load:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:perm_load:{token}")),
             path,
         });
     }
@@ -1780,10 +1693,7 @@ impl AppState {
         })
         .ok();
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:perm_set:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:perm_set:{token}")),
             path,
             body,
         });
@@ -1807,10 +1717,7 @@ impl AppState {
                 tools: Vec::new(),
                 error: Some(error.unwrap_or_else(|| "Could not connect".into())),
             });
-            self.settings
-                .mcp
-                .tests
-                .insert(rest.to_owned(), McpTestState::Done(outcome));
+            self.settings.mcp.tests.insert(rest.to_owned(), McpTestState::Done(outcome));
             return;
         }
         let Some(rest) = kind.strip_prefix("mcp:") else {
@@ -2008,17 +1915,12 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        let payload = self
-            .settings
-            .mcp
-            .editor
-            .as_ref()
-            .and_then(|ed| match &ed.pending {
-                Some(PendingEdit::VerifySave { token: t, payload }) if t == token => {
-                    Some(payload.clone())
-                }
-                _ => None,
-            });
+        let payload = self.settings.mcp.editor.as_ref().and_then(|ed| match &ed.pending {
+            Some(PendingEdit::VerifySave { token: t, payload }) if t == token => {
+                Some(payload.clone())
+            }
+            _ => None,
+        });
         let Some(payload) = payload else {
             return;
         };
@@ -2054,10 +1956,7 @@ impl AppState {
             let Some(ed) = self.settings.mcp.editor.as_ref() else {
                 return;
             };
-            (
-                ed.original.as_ref().map(|server| server.id.clone()),
-                ed.pin.clone(),
-            )
+            (ed.original.as_ref().map(|server| server.id.clone()), ed.pin.clone())
         };
         let server = server_id.and_then(|id| list.servers.into_iter().find(|s| s.id == id));
         let Some(server) = server else {
@@ -2112,10 +2011,7 @@ impl AppState {
             token: post_token.clone(),
         });
         self.settings_send(NetCommand::HttpPost {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:edit_save:{post_token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:edit_save:{post_token}")),
             path,
             body: serde_json::to_value(&payload).ok(),
         });
@@ -2142,19 +2038,10 @@ impl AppState {
             && let Some(view) = result.and_then(|v| serde_json::from_value::<McpServerView>(v).ok())
         {
             let view = redact_mcp(view);
-            if let Some(slot) = self
-                .settings
-                .mcp
-                .servers
-                .iter_mut()
-                .find(|s| s.id == view.id)
-            {
+            if let Some(slot) = self.settings.mcp.servers.iter_mut().find(|s| s.id == view.id) {
                 *slot = view;
             } else {
-                self.settings
-                    .mcp
-                    .servers
-                    .retain(|s| !s.id.starts_with("pending_"));
+                self.settings.mcp.servers.retain(|s| !s.id.starts_with("pending_"));
                 self.settings.mcp.servers.push(view);
             }
             if editor_matches {
@@ -2202,11 +2089,7 @@ impl AppState {
             }
         };
         if !ok {
-            finish_error(
-                self,
-                error.unwrap_or_else(|| "Settings request failed".into()),
-                true,
-            );
+            finish_error(self, error.unwrap_or_else(|| "Settings request failed".into()), true);
             return;
         }
         let Some(list) = result.and_then(|v| serde_json::from_value::<McpServerList>(v).ok())
@@ -2215,11 +2098,7 @@ impl AppState {
             return;
         };
         let Some(server) = list.servers.into_iter().find(|s| s.id == id) else {
-            finish_error(
-                self,
-                "That server is gone; nothing was changed.".into(),
-                true,
-            );
+            finish_error(self, "That server is gone; nothing was changed.".into(), true);
             return;
         };
         let Some(path) = self.mcp_pinned_path(&pin, "/api/mcp-servers") else {
@@ -2229,10 +2108,7 @@ impl AppState {
         };
         let save = Self::toggled_save(server, enabled);
         self.settings_send(NetCommand::HttpPost {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp:toggle_save:{token}")),
+            id: self.settings.host.fence(&format!("settings:mcp:toggle_save:{token}")),
             path,
             body: serde_json::to_value(save).ok(),
         });
@@ -2257,13 +2133,7 @@ impl AppState {
         match result.and_then(|v| serde_json::from_value::<McpServerView>(v).ok()) {
             Some(view) => {
                 let view = redact_mcp(view);
-                if let Some(slot) = self
-                    .settings
-                    .mcp
-                    .servers
-                    .iter_mut()
-                    .find(|s| s.id == view.id)
-                {
+                if let Some(slot) = self.settings.mcp.servers.iter_mut().find(|s| s.id == view.id) {
                     *slot = view;
                 }
                 self.shell.feedback = Some((Feedback::Saved, None));
@@ -2318,14 +2188,8 @@ impl AppState {
             (pending.kind, expected),
             (ServerActionKind::SignIn, ServerActionKind::SignIn)
                 | (ServerActionKind::SignOut, ServerActionKind::SignOut)
-                | (
-                    ServerActionKind::CancelSignIn,
-                    ServerActionKind::CancelSignIn
-                )
-                | (
-                    ServerActionKind::CompleteSignIn,
-                    ServerActionKind::CompleteSignIn
-                )
+                | (ServerActionKind::CancelSignIn, ServerActionKind::CancelSignIn)
+                | (ServerActionKind::CompleteSignIn, ServerActionKind::CompleteSignIn)
                 | (ServerActionKind::Delete, ServerActionKind::Delete)
         ) {
             return;
@@ -2345,7 +2209,10 @@ impl AppState {
             ServerActionKind::SignIn => {
                 match result.and_then(|v| serde_json::from_value::<McpSignInStart>(v).ok()) {
                     Some(started) => {
-                        if self.tab == Tab::Settings && let Some(url) = started.authorization_url.filter(|url| !url.is_empty()) {
+                        if self.tab == Tab::Settings
+                            && let Some(url) =
+                                started.authorization_url.filter(|url| !url.is_empty())
+                        {
                             self.settings.mcp.actions.push(McpAction::OpenUrl(url));
                         }
                         self.mcp_reload_list();
@@ -2452,10 +2319,8 @@ impl AppState {
         if ok {
             if let Some(permissions) = self.settings.mcp.permissions.as_mut() {
                 if permissions.server_key == pending.server_key {
-                    if let Some(tool) = permissions
-                        .tools
-                        .iter_mut()
-                        .find(|tool| tool.name == pending.tool_name)
+                    if let Some(tool) =
+                        permissions.tools.iter_mut().find(|tool| tool.name == pending.tool_name)
                     {
                         tool.override_policy = pending.policy;
                         tool.effective_policy = pending.policy.unwrap_or(tool.default_policy);

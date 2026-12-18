@@ -367,11 +367,7 @@ pub fn conversation_markdown_style(k: &Kit, em: f32) -> MarkdownStyle {
         .code_block(p.surface, p.border)
         .code_block_radius(r::BASE)
         .code_block_padding(small, 0.85 * small)
-        .code_block_font(
-            TextStyle::new(small, 400.0)
-                .mono()
-                .lh(em * 13.0 / 14.0 * 1.6),
-        )
+        .code_block_font(TextStyle::new(small, 400.0).mono().lh(em * 13.0 / 14.0 * 1.6))
         .code_margin(1.25 * em, 1.25 * em)
         .quote(p.border, 1.0, 0.9 * em, p.text_muted)
         .rule(p.border)

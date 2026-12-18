@@ -9,24 +9,27 @@ use rune::render::EffectSite;
 use rune::wgpu;
 
 use super::TerminalProvider;
-use crate::fonts::terminal_faces;
 use super::protocol::{
-    FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_UNDERLINE, FLAG_WIDE_SPACER, FLAG_LEADING_WIDE_SPACER,
-    TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
+    FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_LEADING_WIDE_SPACER, FLAG_UNDERLINE,
+    FLAG_WIDE_SPACER, TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
 };
 use crate::comet::{COMET_SLOT, CometPainter};
+use crate::fonts::terminal_faces;
 
 /// `El::effect` slot mark reserving the terminal canvas rectangle.
 pub const TERM_SLOT: u32 = 1;
 
 const ATLAS_SIDE: u32 = 1024;
 
-
 pub fn cell_metrics_pt(font_pt: f32) -> (f32, f32) {
     let faces = terminal_faces();
     let font = faces.primary();
     let advance = font.metrics('M', font_pt).advance_width;
-    let w = if advance > 1.0 { advance } else { font_pt * 0.6 };
+    let w = if advance > 1.0 {
+        advance
+    } else {
+        font_pt * 0.6
+    };
     let h = font
         .horizontal_line_metrics(font_pt)
         .map(|m| m.new_line_size.max(font_pt * 1.38))
@@ -311,7 +314,12 @@ impl TerminalCompositor {
         Self::default()
     }
 
-    fn ensure_gpu(&mut self, device: &wgpu::Device, device_key: DeviceKey, format: wgpu::TextureFormat) {
+    fn ensure_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        device_key: DeviceKey,
+        format: wgpu::TextureFormat,
+    ) {
         if let Some(gpu) = self.gpu.as_mut() {
             if gpu.device_key == device_key {
                 gpu.ensure_pipeline(device, format);
@@ -463,7 +471,8 @@ impl TerminalCompositor {
         let cell_w = (cell_w_pt * scale).max(2.0);
         let cell_h = (cell_h_pt * scale).max(4.0);
 
-        let line_metrics = terminal_faces().primary().horizontal_line_metrics(font_px.round().max(6.0));
+        let line_metrics =
+            terminal_faces().primary().horizontal_line_metrics(font_px.round().max(6.0));
         let (ascent, descent) = line_metrics
             .map(|m| (m.ascent, m.descent))
             .unwrap_or((font_px * 0.78, -font_px * 0.22));
@@ -506,11 +515,7 @@ impl TerminalCompositor {
                         if active { 0.55 } else { 0.30 },
                     );
                 }
-                if grid
-                    .ui
-                    .selection
-                    .is_some_and(|selection| selection.contains(r, c))
-                {
+                if grid.ui.selection.is_some_and(|selection| selection.contains(r, c)) {
                     bg_rgb = blend_rgb(bg_rgb, 0x3b82f6, 0.45);
                 }
 
@@ -564,7 +569,11 @@ impl TerminalCompositor {
                     bg: rgb_to_srgb_vec4(bg_rgb, 1.0),
                     style: [
                         has_glyph,
-                        if cell.flags & FLAG_UNDERLINE != 0 { 1.0 } else { 0.0 },
+                        if cell.flags & FLAG_UNDERLINE != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        },
                         cursor_mode,
                         0.0,
                     ],
@@ -584,11 +593,7 @@ impl TerminalCompositor {
             });
         }
         if needed > 0 {
-            queue.write_buffer(
-                &gpu.instance_buf,
-                0,
-                bytemuck::cast_slice(&self.instances_scratch),
-            );
+            queue.write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&self.instances_scratch));
         }
 
         self.last_grid_gen = grid.generation;

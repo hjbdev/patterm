@@ -752,7 +752,11 @@ impl Discord {
             return Err(AppError::refused(format!("{} isn't running", bot.name)));
         };
         let prompt = discord_prompt(&message.id, dm, &text, &attachments, reply_to.as_ref());
-        match app.agents.send_bot_user_text(app, &process_id, &prompt).await {
+        match app
+            .agents
+            .send_bot_user_text(app, &process_id, &prompt)
+            .await
+        {
             Ok(sent)
                 if matches!(
                     sent.delivery,
@@ -767,7 +771,10 @@ impl Discord {
                     text.as_str()
                 };
                 let mut metadata = serde_json::Map::new();
-                metadata.insert("discordMessageId".to_owned(), Value::from(message.id.clone()));
+                metadata.insert(
+                    "discordMessageId".to_owned(),
+                    Value::from(message.id.clone()),
+                );
                 metadata.insert("dm".to_owned(), Value::from(dm));
                 metadata.insert(
                     "authorId".to_owned(),

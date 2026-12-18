@@ -8,10 +8,10 @@ use patterm_protocol::agents::{
     PermissionChoice, QueueAction,
 };
 use patterm_protocol::conversation::{
-    Change, ControlOption, ControlSelector, Controls, NativeCommand, DeliveryStatus, FormConditionOp, FormField,
-    FormFieldType, FormOption, FormRequest, Goal, GoalStatus, Message, MessageKind, Permission,
-    Question, QuestionOption, QuestionRequest, QueueDelivery, QueuedMessage, Role, Snapshot,
-    Task, TaskStatus, Usage, UsageLimit,
+    Change, ControlOption, ControlSelector, Controls, DeliveryStatus, FormConditionOp, FormField,
+    FormFieldType, FormOption, FormRequest, Goal, GoalStatus, Message, MessageKind, NativeCommand,
+    Permission, Question, QuestionOption, QuestionRequest, QueueDelivery, QueuedMessage, Role,
+    Snapshot, Task, TaskStatus, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
 use rune::{FileDialogError, FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
@@ -43,8 +43,12 @@ impl AppState {
     // Reuse only the displayed tail, never permissions, controls, draft input or
     // pending sends. A preview has no revision and cannot affect reconciliation.
     fn remember_transcript(&mut self) {
-        let Some(session) = self.selected_session_id.as_ref() else { return };
-        let Some(process) = self.conversation.snapshot_owner.take() else { return };
+        let Some(session) = self.selected_session_id.as_ref() else {
+            return;
+        };
+        let Some(process) = self.conversation.snapshot_owner.take() else {
+            return;
+        };
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
         if (self.conn != ConnState::Live && !self.reconnecting())
@@ -58,26 +62,45 @@ impl AppState {
         // prompt the agent accepted or held before the server echoed it.
         let server = self.conversation.server_rows();
         // The preview renders plain prose without its tool anchors.
-        self.messages.retain(|r| r.parent_id.is_none() && server.contains(r.id.as_str()));
+        self.messages
+            .retain(|r| r.parent_id.is_none() && server.contains(r.id.as_str()));
         // Move at most four short tails. Skip large tool dumps instead of
         // retaining their payloads in the browser after leaving a thread.
         let mut budget = 256 * 1024usize;
         let mut count = 0;
         for row in self.messages.iter().rev().take(16) {
-            let bytes = row.text.len() + row.notify_message.len() + [
-                &row.tool_command, &row.tool_patch, &row.tool_args_json,
-                &row.tool_plan, &row.tool_error, &row.title,
-            ].iter().filter_map(|s| s.as_ref()).map(String::len).sum::<usize>();
-            let Some(left) = budget.checked_sub(bytes) else { break };
+            let bytes = row.text.len()
+                + row.notify_message.len()
+                + [
+                    &row.tool_command,
+                    &row.tool_patch,
+                    &row.tool_args_json,
+                    &row.tool_plan,
+                    &row.tool_error,
+                    &row.title,
+                ]
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .map(String::len)
+                .sum::<usize>();
+            let Some(left) = budget.checked_sub(bytes) else {
+                break;
+            };
             budget = left;
             count += 1;
         }
-        if count == 0 { return; }
+        if count == 0 {
+            return;
+        }
         if self.previews.len() >= 4 {
             self.previews.remove(0);
         }
         let rows = self.messages.split_off(self.messages.len() - count);
-        self.previews.push(TranscriptPreview { session: session.clone(), process, rows });
+        self.previews.push(TranscriptPreview {
+            session: session.clone(),
+            process,
+            rows,
+        });
     }
 
     pub(crate) fn transcript_rows(&self) -> &[ChatRow] {
@@ -86,9 +109,8 @@ impl AppState {
             && self.messages.is_empty()
             && let Some(s) = self.active_session()
             && !session_ended(&s.status)
-            && let Some(preview) = self.previews.iter().find(|p| {
-                p.session == s.id && p.process == s.process_id
-            })
+            && let Some(preview) =
+                self.previews.iter().find(|p| p.session == s.id && p.process == s.process_id)
         {
             return &preview.rows;
         }
@@ -125,8 +147,7 @@ impl AppState {
                     .drain(..)
                     .filter(|row| ui.optimistic.contains_key(&row.id))
                     .collect();
-                ui.sent_attachments
-                    .retain(|id, _| ui.optimistic.contains_key(id));
+                ui.sent_attachments.retain(|id, _| ui.optimistic.contains_key(id));
                 let draft = SessionDraft {
                     editor: std::mem::take(&mut self.composer),
                     outgoing,
@@ -146,10 +167,7 @@ impl AppState {
                 self.drafts.insert(id, draft);
             }
         }
-        let draft = next
-            .as_ref()
-            .and_then(|id| self.drafts.remove(id))
-            .unwrap_or_default();
+        let draft = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
         self.selected_session_id = next;
         self.composer = draft.editor;
         self.messages = draft.outgoing;
@@ -186,10 +204,7 @@ impl AppState {
         if self.conversation.optimistic.contains_key(id) {
             return Some((&mut self.conversation, &self.messages));
         }
-        let draft = self
-            .drafts
-            .values_mut()
-            .find(|d| d.ui.optimistic.contains_key(id))?;
+        let draft = self.drafts.values_mut().find(|d| d.ui.optimistic.contains_key(id))?;
         Some((&mut draft.ui, &draft.outgoing))
     }
 }
@@ -213,11 +228,9 @@ impl AppState {
         if self.conn != ConnState::Live || older.pending.is_some() {
             return;
         }
-        let (Some(cursor), Some(process), Some(net)) = (
-            older.cursor.as_deref(),
-            self.active_agent_process_id(),
-            &self.net,
-        ) else {
+        let (Some(cursor), Some(process), Some(net)) =
+            (older.cursor.as_deref(), self.active_agent_process_id(), &self.net)
+        else {
             return;
         };
         let request = uuid::new_v4();
@@ -256,22 +269,14 @@ impl AppState {
             }
             return;
         };
-        let seen: HashSet<_> = self
-            .messages
-            .iter()
-            .chain(&older.rows)
-            .map(|row| row.id.as_str())
-            .collect();
+        let seen: HashSet<_> =
+            self.messages.iter().chain(&older.rows).map(|row| row.id.as_str()).collect();
         let mut rows: Vec<_> = page
             .archived_messages
             .into_iter()
             .filter_map(|v| serde_json::from_value::<super::context::HistoryMessage>(v).ok())
             .filter_map(|m| m.to_row())
-            .chain(
-                page.messages
-                    .into_iter()
-                    .map(|m| super::chat_row::from_message(m, false)),
-            )
+            .chain(page.messages.into_iter().map(|m| super::chat_row::from_message(m, false)))
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
@@ -286,9 +291,7 @@ impl AppState {
         }
         older.loaded = true;
         older.pages += 1;
-        older.cursor = page
-            .cursor
-            .filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
+        older.cursor = page.cursor.filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
     }
 }
 
@@ -680,9 +683,10 @@ fn js_word(ch: char) -> bool {
 
 /// The launch token at the start of `rest`, as its byte length, kind and value.
 fn launch_at(rest: &str) -> Option<(usize, &str, &str)> {
-    let kind = ["preset", "harness"]
-        .into_iter()
-        .find(|kind| rest.strip_prefix("[patterm_").is_some_and(|r| r.starts_with(kind) && r[kind.len()..].starts_with(':')))?;
+    let kind = ["preset", "harness"].into_iter().find(|kind| {
+        rest.strip_prefix("[patterm_")
+            .is_some_and(|r| r.starts_with(kind) && r[kind.len()..].starts_with(':'))
+    })?;
     let head = "[patterm_".len() + kind.len() + 1;
     let close = rest[head..].find([']', '\n'])?;
     (close > 0 && rest[head + close..].starts_with(']'))
@@ -823,18 +827,13 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
             return Some(1);
         }
         let index = name.find(query)?;
-        let boundary = name[..index]
-            .chars()
-            .last()
-            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        let boundary = name[..index].chars().last().is_some_and(|ch| !ch.is_ascii_alphanumeric());
         Some(if boundary { 2 } else { 3 })
     };
     let mut ranked: Vec<(u8, usize, usize, MentionCandidate)> = entries
         .into_iter()
         .enumerate()
-        .filter_map(|(order, entry)| {
-            rank(&entry.name).map(|r| (r, entry.name.len(), order, entry))
-        })
+        .filter_map(|(order, entry)| rank(&entry.name).map(|r| (r, entry.name.len(), order, entry)))
         .collect();
     ranked.sort_by_key(|(r, len, order, _)| (*r, *len, *order));
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
@@ -852,7 +851,10 @@ fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static st
 
 /// Session statuses that mean the agent's process is gone.
 pub fn session_ended(status: &str) -> bool {
-    matches!(status, "exited" | "stopped" | "failed" | "dead" | "closed" | "crashed")
+    matches!(
+        status,
+        "exited" | "stopped" | "failed" | "dead" | "closed" | "crashed"
+    )
 }
 
 /// `taskIsActive`: running, queued or paused.
@@ -931,10 +933,7 @@ pub fn task_count_parts<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<St
 pub fn task_latest<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Option<String> {
     let tasks: Vec<&Task> = tasks.into_iter().collect();
     let live: Vec<&Task> = tasks.iter().rev().copied().filter(|t| task_active(t.status)).collect();
-    let task = live
-        .iter()
-        .find(|t| task_inline_detail(t).is_some())
-        .or_else(|| live.first())?;
+    let task = live.iter().find(|t| task_inline_detail(t).is_some()).or_else(|| live.first())?;
     Some(match task_inline_detail(task) {
         Some(detail) => format!("{} · {detail}", task.label),
         None => task.label.clone(),
@@ -986,31 +985,19 @@ impl ConversationUiState {
     }
 
     pub fn permissions(&self) -> &[Permission] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.permissions.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.permissions.as_slice()).unwrap_or_default()
     }
 
     pub fn questions(&self) -> &[QuestionRequest] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.questions.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.questions.as_slice()).unwrap_or_default()
     }
 
     pub fn forms(&self) -> &[FormRequest] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.forms.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.forms.as_slice()).unwrap_or_default()
     }
 
     pub fn queue(&self) -> &[QueuedMessage] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.queue.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.queue.as_slice()).unwrap_or_default()
     }
 
     /// Vue `shownQueue`: only held or unconfirmed prompts show above the composer; queued and
@@ -1032,10 +1019,7 @@ impl ConversationUiState {
     }
 
     pub fn tasks(&self) -> &[Task] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.tasks.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.tasks.as_slice()).unwrap_or_default()
     }
 
     pub fn usage(&self) -> Option<&Usage> {
@@ -1091,9 +1075,7 @@ impl ConversationUiState {
     }
 
     pub fn chosen(&self, key: &str, label: &str) -> bool {
-        self.answers
-            .get(key)
-            .is_some_and(|chosen| chosen.iter().any(|l| l == label))
+        self.answers.get(key).is_some_and(|chosen| chosen.iter().any(|l| l == label))
     }
 
     pub fn custom_text(&self, key: &str) -> &str {
@@ -1166,16 +1148,12 @@ impl ConversationUiState {
                         .cloned()
                         .unwrap_or_else(|| self.custom_text(&key).to_owned()),
                 ),
-                FormFieldType::Number => self
-                    .custom_text(&key)
-                    .parse::<f64>()
-                    .map(Value::from)
-                    .unwrap_or(Value::Null),
-                FormFieldType::Integer => self
-                    .custom_text(&key)
-                    .parse::<i64>()
-                    .map(Value::from)
-                    .unwrap_or(Value::Null),
+                FormFieldType::Number => {
+                    self.custom_text(&key).parse::<f64>().map(Value::from).unwrap_or(Value::Null)
+                }
+                FormFieldType::Integer => {
+                    self.custom_text(&key).parse::<i64>().map(Value::from).unwrap_or(Value::Null)
+                }
                 FormFieldType::Boolean => Value::Bool(self.chosen(&key, "true")),
                 FormFieldType::Multiselect => Value::Array(
                     self.answers
@@ -1392,10 +1370,7 @@ impl AppState {
         let project = self.mention_project();
         let own = self.mention_self();
         let title_of = |session_id: &str| {
-            self.sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .map(|s| s.title.clone())
+            self.sessions.iter().find(|s| s.id == session_id).map(|s| s.title.clone())
         };
 
         // Agents: live ones in this project, without the agent being messaged.
@@ -1408,19 +1383,17 @@ impl AppState {
                     && Some(sess.process_id.as_str()) != own
                     && !session_ended(&sess.status)
             })
-            .map(|session| {
-                MentionCandidate {
-                    id: format!("agent:{}", session.id),
-                    label: if session.title.trim().is_empty() {
-                        session.harness.clone()
-                    } else {
-                        session.title.clone()
-                    },
-                    name: session.title.clone(),
-                    detail: session.parent_id.as_deref().and_then(title_of),
-                    kind: MentionKind::Agent(session.harness.clone()),
-                    token: session.process_id.clone(),
-                }
+            .map(|session| MentionCandidate {
+                id: format!("agent:{}", session.id),
+                label: if session.title.trim().is_empty() {
+                    session.harness.clone()
+                } else {
+                    session.title.clone()
+                },
+                name: session.title.clone(),
+                detail: session.parent_id.as_deref().and_then(title_of),
+                kind: MentionKind::Agent(session.harness.clone()),
+                token: session.process_id.clone(),
             })
             .collect();
         // Bots that are running, which the agent messages with send_message.
@@ -1450,10 +1423,7 @@ impl AppState {
                 label: process.name.clone(),
                 name: process.name.clone(),
                 detail: process.owner_process_id.as_deref().and_then(|owner| {
-                    self.sessions
-                        .iter()
-                        .find(|s| s.process_id == owner)
-                        .map(|s| s.title.clone())
+                    self.sessions.iter().find(|s| s.process_id == owner).map(|s| s.title.clone())
                 }),
                 kind: MentionKind::Process,
                 token: process.id.clone(),
@@ -1482,7 +1452,9 @@ impl AppState {
         } else {
             let host = self.mention_target_host();
             let name = value.to_lowercase();
-            let mut matching = self.mention_presets_for(host.as_deref()).iter()
+            let mut matching = self
+                .mention_presets_for(host.as_deref())
+                .iter()
                 .filter(|p| p.name.to_lowercase() == name);
             let first = matching.next();
             let unique = first.filter(|_| matching.next().is_none());
@@ -1501,7 +1473,10 @@ impl AppState {
         edit.pills()
             .filter_map(|(_, token)| {
                 let chip = self.mention_chip(token)?;
-                Some((token.to_owned(), crate::components::transcript::mention_pill_style(&chip)))
+                Some((
+                    token.to_owned(),
+                    crate::components::transcript::mention_pill_style(&chip),
+                ))
             })
             .collect()
     }
@@ -1535,7 +1510,11 @@ impl AppState {
             };
             return Some(MentionChip {
                 name,
-                tone: if session_ended(&session.status) { ChipTone::Ended } else { ChipTone::Live },
+                tone: if session_ended(&session.status) {
+                    ChipTone::Ended
+                } else {
+                    ChipTone::Live
+                },
                 harness: Some(session.harness.clone()),
                 agent: true,
             });
@@ -1551,7 +1530,11 @@ impl AppState {
         let process = self.processes.iter().find(|p| p.id == id)?;
         Some(MentionChip {
             name: process.name.clone(),
-            tone: if process.status == "running" { ChipTone::Live } else { ChipTone::Ended },
+            tone: if process.status == "running" {
+                ChipTone::Live
+            } else {
+                ChipTone::Ended
+            },
             harness: None,
             agent: false,
         })
@@ -1560,7 +1543,10 @@ impl AppState {
     /// Message text as a transcript shows it (`MentionPart`): each known process ID and every
     /// launch token becomes its chip's name, the text around it untouched.
     pub fn mention_display(&self, text: &str) -> MentionDisplay {
-        let mut out = MentionDisplay { text: String::with_capacity(text.len()), chips: Vec::new() };
+        let mut out = MentionDisplay {
+            text: String::with_capacity(text.len()),
+            chips: Vec::new(),
+        };
         let mut last = 0;
         for (range, token) in find_mention_tokens(text) {
             let chip = match token {
@@ -1589,10 +1575,7 @@ impl AppState {
             project.is_none_or(|id| sess.project_id == id)
                 && Some(sess.process_id.as_str()) != own
                 && !session_ended(&sess.status)
-        }) || self
-            .processes
-            .iter()
-            .any(|p| project.is_none_or(|id| p.project_id == id))
+        }) || self.processes.iter().any(|p| project.is_none_or(|id| p.project_id == id))
             || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
             || !self
                 .mention_installed_harnesses(self.mention_target_host().as_deref())
@@ -1606,10 +1589,11 @@ impl AppState {
             return false;
         }
         let entries = self.mention_candidates();
-        let no_mods = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        let no_mods =
+            !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Tab && no_mods {
-            let Some(entry) = entries
-                .get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
+            let Some(entry) =
+                entries.get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
             else {
                 return false;
             };
@@ -1753,9 +1737,7 @@ impl AppState {
         else {
             return;
         };
-        self.conversation
-            .optimistic
-            .insert(message_id.to_owned(), None);
+        self.conversation.optimistic.insert(message_id.to_owned(), None);
         let attachments = self
             .conversation
             .sent_attachments
@@ -1807,9 +1789,7 @@ impl AppState {
         let message_id = uuid::new_v4();
         let attachments = Value::Array(Vec::new());
         self.messages.push(sent_row(&message_id, text, &attachments));
-        self.conversation
-            .optimistic
-            .insert(message_id.clone(), None);
+        self.conversation.optimistic.insert(message_id.clone(), None);
         if !self.send_prompt(&message_id, text, attachments) {
             self.conversation.optimistic.remove(&message_id);
         }
@@ -1846,14 +1826,11 @@ impl AppState {
                 self.confirm_delivery(message_id);
             }
             Some(DeliveryOutcome::Dropped) => {
-                ui.optimistic.insert(
-                    message_id.to_owned(),
-                    Some("The agent dropped this prompt".into()),
-                );
+                ui.optimistic
+                    .insert(message_id.to_owned(), Some("The agent dropped this prompt".into()));
             }
             Some(DeliveryOutcome::Uncertain) | None => {
-                ui.optimistic
-                    .insert(message_id.to_owned(), Some("Delivery uncertain".into()));
+                ui.optimistic.insert(message_id.to_owned(), Some("Delivery uncertain".into()));
                 let text = messages
                     .iter()
                     .find(|row| row.id == message_id)
@@ -1908,7 +1885,9 @@ impl AppState {
     pub(super) fn interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
         let Some(key) = self.conversation.pending_interactions.remove(token) else {
             for draft in self.drafts.values_mut() {
-                if draft.ui.pending_interactions.remove(token).is_some() { break; }
+                if draft.ui.pending_interactions.remove(token).is_some() {
+                    break;
+                }
             }
             return;
         };
@@ -1930,36 +1909,44 @@ impl AppState {
 
     pub fn reply_permission(&mut self, request_id: &str, choice: PermissionChoice) {
         // The card leaves the snapshot below; a queued second click must not reply twice.
-        if !self
-            .conversation
-            .permissions()
-            .iter()
-            .any(|p| p.id == request_id)
-        {
+        if !self.conversation.permissions().iter().any(|p| p.id == request_id) {
             return;
         }
-        let message = self.conversation.reject_notes.get(request_id)
-            .map(|note| note.text.trim()).unwrap_or_default().to_owned();
+        let message = self
+            .conversation
+            .reject_notes
+            .get(request_id)
+            .map(|note| note.text.trim())
+            .unwrap_or_default()
+            .to_owned();
         let mut arguments = serde_json::json!({ "request_id": request_id, "reply": choice });
         if choice == PermissionChoice::Reject && !message.is_empty() {
             arguments["message"] = Value::String(message);
         }
-        if !self.send_interaction(request_id, "patterm:agent:permission", arguments) { return; }
+        if !self.send_interaction(request_id, "patterm:agent:permission", arguments) {
+            return;
+        }
         self.conversation.reject_notes.remove(request_id);
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.permissions.retain(|p| p.id != request_id);
         }
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        if self.conn == ConnState::Demo {
+            self.conversation.answered_interaction = true;
+        }
     }
 
     pub fn reply_question(&mut self, request: &QuestionRequest) {
         let answers = self.conversation.question_answers(request);
-        if !self.conversation.questions().iter().any(|item| item.id == request.id) { return; }
+        if !self.conversation.questions().iter().any(|item| item.id == request.id) {
+            return;
+        }
         if !self.send_interaction(
             &request.id,
             "patterm:agent:question",
             serde_json::json!({ "request_id": request.id, "answers": answers }),
-        ) { return; }
+        ) {
+            return;
+        }
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.questions.retain(|q| q.id != request.id);
         }
@@ -1971,17 +1958,23 @@ impl AppState {
         }
         self.conversation.question_step.remove(&request.id);
         self.conversation.question_attempted.remove(&request.id);
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        if self.conn == ConnState::Demo {
+            self.conversation.answered_interaction = true;
+        }
     }
 
     pub fn reply_form(&mut self, form: &FormRequest, action: FormChoice) {
         let answer = self.conversation.form_answer(form);
-        if !self.conversation.forms().iter().any(|item| item.id == form.id) { return; }
+        if !self.conversation.forms().iter().any(|item| item.id == form.id) {
+            return;
+        }
         if !self.send_interaction(
             &form.id,
             "patterm:agent:form",
             serde_json::json!({ "form_id": form.id, "answer": answer, "action": action }),
-        ) { return; }
+        ) {
+            return;
+        }
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.forms.retain(|f| f.id != form.id);
         }
@@ -1990,7 +1983,9 @@ impl AppState {
             self.conversation.answers.remove(&key);
             self.conversation.drafts.remove(&key);
         }
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        if self.conn == ConnState::Demo {
+            self.conversation.answered_interaction = true;
+        }
     }
 
     /// Submit a form, or say which required field is still empty.
@@ -2002,11 +1997,9 @@ impl AppState {
             let key = field_key(&form.id, &field.key);
             match field.kind {
                 FormFieldType::Boolean => false,
-                FormFieldType::Multiselect => self
-                    .conversation
-                    .answers
-                    .get(&key)
-                    .is_none_or(|chosen| chosen.is_empty()),
+                FormFieldType::Multiselect => {
+                    self.conversation.answers.get(&key).is_none_or(|chosen| chosen.is_empty())
+                }
                 _ => {
                     self.conversation.custom_text(&key).is_empty()
                         && self
@@ -2034,7 +2027,9 @@ impl AppState {
         if decision == CloseRequestDecision::KeepOpen && !feedback.is_empty() {
             arguments["feedback"] = Value::String(feedback);
         }
-        if !self.send_interaction("close", "patterm:agent:close-answer", arguments) { return; }
+        if !self.send_interaction("close", "patterm:agent:close-answer", arguments) {
+            return;
+        }
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.close_request = None;
@@ -2155,10 +2150,7 @@ impl AppState {
     pub fn can_start_goal(&self) -> bool {
         self.goals_supported()
             && (self.goal_mode()
-                || self
-                    .conversation
-                    .goal()
-                    .is_none_or(|goal| goal.status == GoalStatus::Complete))
+                || self.conversation.goal().is_none_or(|goal| goal.status == GoalStatus::Complete))
     }
 
     /// `toggleGoalMode`.
@@ -2191,16 +2183,13 @@ impl AppState {
         }
         self.conversation.goal_mode = false;
         self.conversation.goal_mode_session = None;
-        self.composer = self
-            .conversation
-            .goal_stash
-            .take()
-            .unwrap_or_else(|| TextEdit::new(""));
+        self.composer = self.conversation.goal_stash.take().unwrap_or_else(|| TextEdit::new(""));
     }
 
     /// Escape leaves goal mode once no menu wants it (`IntegratedComposer.vue:556`).
     pub fn handle_composer_goal_key(&mut self, ev: &KeyEvent) -> bool {
-        let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        let plain =
+            !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Escape && plain && self.goal_mode() {
             self.leave_goal_mode();
             return true;
@@ -2364,11 +2353,8 @@ impl AppState {
         self.conversation.optimistic.remove(&uncertain.message_id);
         self.messages.retain(|row| row.id != uncertain.message_id);
         let message_id = uuid::new_v4();
-        self.messages
-            .push(sent_row(&message_id, &uncertain.text, &attachments));
-        self.conversation
-            .optimistic
-            .insert(message_id.clone(), None);
+        self.messages.push(sent_row(&message_id, &uncertain.text, &attachments));
+        self.conversation.optimistic.insert(message_id.clone(), None);
         self.conversation
             .sent_attachments
             .insert(message_id.clone(), attachments.clone());
@@ -2379,9 +2365,7 @@ impl AppState {
 
     /// A held prompt whose delivery is unconfirmed: reread the snapshot to see where it is.
     pub fn check_queue_delivery(&mut self, message_id: &str) {
-        self.conversation
-            .responding
-            .insert(format!("queue:{message_id}"));
+        self.conversation.responding.insert(format!("queue:{message_id}"));
         self.refresh_conversation();
         if self.conn != ConnState::Live {
             self.conversation.responding.remove(&format!("queue:{message_id}"));
@@ -2453,11 +2437,7 @@ impl AppState {
             serde_json::json!({ "selector": selector, "value": value }),
         );
         if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(control) = snapshot
-                .controls
-                .selectors
-                .iter_mut()
-                .find(|s| s.id == selector)
+            if let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
             {
                 control.value = value.to_owned();
             }
@@ -2528,7 +2508,11 @@ impl AppState {
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
-        ui.restart_wake = if wake { RestartWake::Requested } else { RestartWake::None };
+        ui.restart_wake = if wake {
+            RestartWake::Requested
+        } else {
+            RestartWake::None
+        };
         ui.reading = true;
         net.send(NetCommand::Rpc {
             id: format!("agent_sub:{}", ui.subscription),
@@ -2558,7 +2542,8 @@ impl AppState {
                 self.conversation_error = Some(
                     "Could not wake this thread. Switch threads and come back to try again.".into(),
                 );
-            } else if self.tab == super::Tab::Conversation && !self.passive_library()
+            } else if self.tab == super::Tab::Conversation
+                && !self.passive_library()
                 && let Some(net) = self.net.clone()
             {
                 self.subscribe_window(net, &conv.process_id, true);
@@ -2611,12 +2596,8 @@ impl AppState {
             older.cursor = conv.snapshot.history_cursor.clone();
         }
         if !older.rows.is_empty() {
-            let ids: HashSet<_> = conv
-                .snapshot
-                .messages
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect();
+            let ids: HashSet<_> =
+                conv.snapshot.messages.iter().map(|row| row.id.as_str()).collect();
             older.rows.retain(|row| !ids.contains(row.id.as_str()));
         }
         self.conversation.snapshot_owner = Some(conv.process_id);
@@ -2646,22 +2627,13 @@ impl AppState {
         for id in &native_client_ids {
             self.conversation.optimistic.remove(id);
             self.conversation.sent_attachments.remove(id);
-            if self
-                .conversation
-                .uncertain
-                .as_ref()
-                .is_some_and(|u| &u.message_id == id)
-            {
+            if self.conversation.uncertain.as_ref().is_some_and(|u| &u.message_id == id) {
                 self.conversation.uncertain = None;
             }
         }
 
-        self.conversation.notifies = conv
-            .snapshot
-            .messages
-            .iter()
-            .filter_map(notify_request)
-            .collect();
+        self.conversation.notifies =
+            conv.snapshot.messages.iter().filter_map(notify_request).collect();
 
         let len = conv.snapshot.messages.len();
         self.messages = conv
@@ -2695,11 +2667,7 @@ impl AppState {
             return;
         }
         if events.resync
-            || self
-                .conversation
-                .epoch
-                .as_ref()
-                .is_some_and(|epoch| *epoch != events.epoch)
+            || self.conversation.epoch.as_ref().is_some_and(|epoch| *epoch != events.epoch)
         {
             self.refresh_conversation();
             return;
@@ -2874,15 +2842,21 @@ impl ConversationUiState {
                         options: vec![
                             QuestionOption {
                                 label: "Composer & cards".into(),
-                                description: Some("Prompt cards, queue shelf and usage meter.".into()),
+                                description: Some(
+                                    "Prompt cards, queue shelf and usage meter.".into(),
+                                ),
                             },
                             QuestionOption {
                                 label: "Transcript".into(),
-                                description: Some("Tool groups, streaming rows and copy buttons.".into()),
+                                description: Some(
+                                    "Tool groups, streaming rows and copy buttons.".into(),
+                                ),
                             },
                             QuestionOption {
                                 label: "Mobile".into(),
-                                description: Some("Phone composer and bottom-sheet pickers.".into()),
+                                description: Some(
+                                    "Phone composer and bottom-sheet pickers.".into(),
+                                ),
                             },
                         ],
                         multiple: true,
@@ -2894,7 +2868,9 @@ impl ConversationUiState {
             forms: vec![FormRequest {
                 id: "form_demo_1".into(),
                 title: "Connect the parity server".into(),
-                detail: Some("The agent found a local MCP server that offers parity fixtures.".into()),
+                detail: Some(
+                    "The agent found a local MCP server that offers parity fixtures.".into(),
+                ),
                 declinable: Some(true),
                 fields: vec![
                     FormField {
@@ -3083,9 +3059,7 @@ impl ConversationUiState {
             snapshot.goal = None;
         }
         // Show the second step: the target is answered, two surfaces are checked.
-        state
-            .answers
-            .insert(answer_key("q_demo_1", "target"), vec!["Desktop".into()]);
+        state.answers.insert(answer_key("q_demo_1", "target"), vec!["Desktop".into()]);
         state.question_step.insert("q_demo_1".into(), 1);
         state.answers.insert(
             answer_key("q_demo_1", "scope"),
@@ -3121,9 +3095,7 @@ impl ConversationUiState {
         state
             .drafts
             .insert("form_demo_1:endpoint".into(), TextEdit::new("http://127.0.0.1:8790"));
-        state
-            .answers
-            .insert("form_demo_1:stream".into(), vec!["true".into()]);
+        state.answers.insert("form_demo_1:stream".into(), vec!["true".into()]);
         state.answers.insert(
             "form_demo_1:channels".into(),
             vec!["snapshots".into(), "events".into()],
@@ -3338,7 +3310,9 @@ pub fn conversation_failure(message: &str) -> (&'static str, &'static str) {
         );
     }
     let lower = message.to_lowercase();
-    if lower.contains("cloudflare") && (lower.contains("403") || lower.contains("attention required")) {
+    if lower.contains("cloudflare")
+        && (lower.contains("403") || lower.contains("attention required"))
+    {
         return (
             "Cloudflare blocked the provider request",
             "The provider did not accept the request. This does not necessarily mean your login expired. You can try your message again, or restart the agent to reconnect. Restarting cannot bypass Cloudflare.",
@@ -3439,10 +3413,7 @@ pub fn rank_commands(commands: &[NativeCommand], query: &str) -> Vec<NativeComma
             return Some(1);
         }
         let index = name.find(&needle)?;
-        let boundary = name[..index]
-            .chars()
-            .last()
-            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        let boundary = name[..index].chars().last().is_some_and(|ch| !ch.is_ascii_alphanumeric());
         Some(if boundary { 2 } else { 3 })
     };
     let mut ranked: Vec<(u8, usize, usize, &NativeCommand)> = commands
@@ -3621,7 +3592,9 @@ impl AppState {
     /// `/resume [query]`: the picker of this harness's resumable conversations in this
     /// project, on the agent's host.
     fn open_resume(&mut self, query: &str) {
-        let Some(session) = self.active_session() else { return };
+        let Some(session) = self.active_session() else {
+            return;
+        };
         let (process_id, project_id, provider) = (
             session.process_id.clone(),
             session.project_id.clone(),
@@ -3634,13 +3607,8 @@ impl AppState {
             .as_deref()
             .filter(|project| host(project) == host(&process_id))
             .map(|_| process_id.clone());
-        let host = history_project
-            .as_deref()
-            .and_then(host)
-            .or_else(|| host(&process_id));
-        let peer_id = host
-            .as_deref()
-            .and_then(|name| self.peers.get(name).cloned());
+        let host = history_project.as_deref().and_then(host).or_else(|| host(&process_id));
+        let peer_id = host.as_deref().and_then(|name| self.peers.get(name).cloned());
         let seq = self.conversation.next_resume_token();
         let mut query = TextEdit::new(query);
         query.set_selection(query.text.len(), query.text.len());
@@ -3743,9 +3711,7 @@ impl AppState {
                 if let Some(picker) = &mut self.conversation.resume {
                     picker.search_due_at = Some(at);
                 }
-                tx.wake_after(std::time::Duration::from_secs_f64(
-                    HISTORY_SEARCH_DEBOUNCE_SECS,
-                ));
+                tx.wake_after(std::time::Duration::from_secs_f64(HISTORY_SEARCH_DEBOUNCE_SECS));
                 return false;
             }
         };
@@ -3771,7 +3737,9 @@ impl AppState {
         let net = self.net.clone();
         let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
         let seq = self.conversation.next_resume_token();
-        let Some(picker) = &mut self.conversation.resume else { return };
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
         picker.seq = seq;
         picker.search_pending = false;
         picker.search_due_at = None;
@@ -3868,12 +3836,15 @@ impl AppState {
 
     /// `move`: Up and Down wrap; nearing the end reads the next page.
     pub fn resume_move(&mut self, delta: isize) {
-        let Some(picker) = &mut self.conversation.resume else { return };
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
         let count = picker.visible().len();
         if count == 0 {
             return;
         }
-        picker.highlighted = (picker.highlighted as isize + delta).rem_euclid(count as isize) as usize;
+        picker.highlighted =
+            (picker.highlighted as isize + delta).rem_euclid(count as isize) as usize;
         if picker.highlighted + 3 >= count {
             self.resume_load_more();
         }
@@ -3963,10 +3934,18 @@ impl AppState {
     }
 
     fn on_resume_reply(&mut self, id: &str, ok: bool, result: Option<Value>, error: String) {
-        let Some(rest) = id.strip_prefix("resume_pick:") else { return };
-        let Some((seq, offset)) = rest.split_once(':') else { return };
-        let Some(seq) = seq.parse::<u64>().ok() else { return };
-        let Some(picker) = self.conversation.resume.as_ref() else { return };
+        let Some(rest) = id.strip_prefix("resume_pick:") else {
+            return;
+        };
+        let Some((seq, offset)) = rest.split_once(':') else {
+            return;
+        };
+        let Some(seq) = seq.parse::<u64>().ok() else {
+            return;
+        };
+        let Some(picker) = self.conversation.resume.as_ref() else {
+            return;
+        };
         // A newer read, or a closed picker, supersedes this one.
         if picker.seq != seq {
             return;
@@ -4059,7 +4038,12 @@ impl AppState {
             "patterm:agent:command",
             serde_json::json!({ "name": name, "text": text }),
         ) {
-            self.conversation.command = Some(CommandSend { token, name, text, raw });
+            self.conversation.command = Some(CommandSend {
+                token,
+                name,
+                text,
+                raw,
+            });
         }
     }
 
@@ -4151,11 +4135,7 @@ impl AppState {
     }
 
     fn on_command_reply(&mut self, token: &str, ok: bool, error: String, uncertain: bool) {
-        let here = self
-            .conversation
-            .command
-            .as_ref()
-            .is_some_and(|command| command.token == token);
+        let here = self.conversation.command.as_ref().is_some_and(|command| command.token == token);
         let (ui, editor) = if here {
             (&mut self.conversation, &mut self.composer)
         } else {
@@ -4226,8 +4206,7 @@ impl AppState {
 
     /// The agent runs on this machine, not a paired host (`host:process`).
     pub fn agent_is_local(&self) -> bool {
-        self.active_agent_process_id()
-            .is_some_and(|process| !process.contains(':'))
+        self.active_agent_process_id().is_some_and(|process| !process.contains(':'))
     }
 
     /// `TextArea::on_key_preview` for the `/` menu: Up/Down, Tab/Enter complete, Escape closes.
@@ -4236,10 +4215,7 @@ impl AppState {
             return false;
         }
         let entries = self.slash_candidates();
-        let active = self
-            .conversation
-            .slash_active
-            .min(entries.len().saturating_sub(1));
+        let active = self.conversation.slash_active.min(entries.len().saturating_sub(1));
         let no_mods =
             !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Tab && no_mods {
@@ -4344,9 +4320,7 @@ impl ComposerAttachment {
     /// Stored for an agent other than the one this composer talks to, such as one on a
     /// paired host: it cannot be sent from here.
     pub fn remote(&self, active_process: Option<&str>) -> bool {
-        self.route
-            .as_deref()
-            .is_some_and(|route| Some(route) != active_process)
+        self.route.as_deref().is_some_and(|route| Some(route) != active_process)
     }
 
     /// The chip's 10px subtitle.
@@ -4358,10 +4332,7 @@ impl ComposerAttachment {
             AttachmentStatus::Uploading => "Uploading…".into(),
             AttachmentStatus::Error(error) => error.clone(),
             AttachmentStatus::Ready => {
-                let size = self
-                    .size
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "Ready".into());
+                let size = self.size.map(format_bytes).unwrap_or_else(|| "Ready".into());
                 if is_video_mime(&self.mime)
                     || self.size.is_some_and(|bytes| bytes > 10 * 1024 * 1024)
                     || self.mime == "application/zip"
@@ -4474,7 +4445,10 @@ pub fn attachment_picker_error(message: &str) -> &'static str {
         "The file picker closed unexpectedly. Try again."
     } else if error.contains("window is hidden") || error.contains("offscreen") {
         "Show the Patterm window, then try again."
-    } else if error.contains("non-local") || error.contains("non local") || error.contains("local filesystem paths") {
+    } else if error.contains("non-local")
+        || error.contains("non local")
+        || error.contains("local filesystem paths")
+    {
         "Choose a local file, then try again."
     } else if error.contains("portal response") {
         "The file picker returned an unexpected response. Try again."
@@ -4521,10 +4495,7 @@ impl AppState {
 
     pub fn composer_files(&self) -> &[ComposerAttachment] {
         match self.upload_owner() {
-            Some(owner) => self
-                .supplemental_files
-                .get(&owner)
-                .map_or(&[], Vec::as_slice),
+            Some(owner) => self.supplemental_files.get(&owner).map_or(&[], Vec::as_slice),
             None => &self.conversation.attachments,
         }
     }
@@ -4618,13 +4589,7 @@ impl AppState {
             for file in web {
                 let mime = Some(file.mime().to_owned());
                 let upload = crate::net::UploadFile::Web(file.clone());
-                self.add_upload(
-                    file.name().to_owned(),
-                    mime,
-                    Some(file.size()),
-                    upload,
-                    None,
-                );
+                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload, None);
             }
             return true;
         }
@@ -4659,13 +4624,13 @@ impl AppState {
             super::Tab::NewConversation => !self.shell.launch_pending,
             super::Tab::Bots => self.bots.selected().is_some_and(|bot| {
                 bot.enabled
-                    && (bot.remote || bot.process_id.is_some() || self.conn == super::types::ConnState::Demo)
+                    && (bot.remote
+                        || bot.process_id.is_some()
+                        || self.conn == super::types::ConnState::Demo)
                     && !self.bot_observing()
             }),
             super::Tab::Conversation => {
-                self.conversation_controlling()
-                    && !self.conversation_ended()
-                    && !self.goal_mode()
+                self.conversation_controlling() && !self.conversation_ended() && !self.goal_mode()
             }
             _ => false,
         }
@@ -4680,9 +4645,7 @@ impl AppState {
         preview_bytes: Option<Vec<u8>>,
     ) {
         let id = uuid::new_v4();
-        let mime = mime
-            .filter(|mime| !mime.is_empty())
-            .unwrap_or_else(|| attachment_mime(&name));
+        let mime = mime.filter(|mime| !mime.is_empty()).unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
         let thumbnail = if too_large {
             None
@@ -4734,8 +4697,7 @@ impl AppState {
             let expected = self.launch_upload_route();
             if route != expected {
                 failure = Some(
-                    "The launch target changed. Remove the attachment and attach it again."
-                        .into(),
+                    "The launch target changed. Remove the attachment and attach it again.".into(),
                 );
             } else {
                 match self.launch_upload_host() {
@@ -4847,11 +4809,7 @@ impl AppState {
     }
 
     pub fn retry_attachment(&mut self, id: &str) {
-        if self
-            .composer_files()
-            .iter()
-            .any(|a| a.id == id && a.file.is_some())
-        {
+        if self.composer_files().iter().any(|a| a.id == id && a.file.is_some()) {
             self.upload_attachment(id);
         }
     }
@@ -4868,11 +4826,7 @@ impl AppState {
             .attachments
             .iter_mut()
             .chain(self.supplemental_files.values_mut().flatten())
-            .chain(
-                self.drafts
-                    .values_mut()
-                    .flat_map(|draft| draft.ui.attachments.iter_mut()),
-            )
+            .chain(self.drafts.values_mut().flat_map(|draft| draft.ui.attachments.iter_mut()))
             .find(|attachment| attachment.id == id)
     }
 
@@ -4896,30 +4850,20 @@ impl AppState {
             .attachments
             .iter_mut()
             .chain(self.supplemental_files.values_mut().flatten())
-            .chain(
-                self.drafts
-                    .values_mut()
-                    .flat_map(|d| d.ui.attachments.iter_mut()),
-            )
-            .find(|a| {
-                a.id == attachment_id && token.is_none_or(|token| a.upload_token == token)
-            })
+            .chain(self.drafts.values_mut().flat_map(|d| d.ui.attachments.iter_mut()))
+            .find(|a| a.id == attachment_id && token.is_none_or(|token| a.upload_token == token))
         else {
             return;
         };
-        let path = result
-            .as_ref()
-            .and_then(|v| v.get("path"))
-            .and_then(Value::as_str);
+        let path = result.as_ref().and_then(|v| v.get("path")).and_then(Value::as_str);
         match (ok, path) {
             (true, Some(path)) => {
                 attachment.path = Some(path.to_owned());
                 attachment.status = AttachmentStatus::Ready;
             }
             _ => {
-                attachment.status = AttachmentStatus::Error(
-                    error.unwrap_or_else(|| "The upload failed".into()),
-                );
+                attachment.status =
+                    AttachmentStatus::Error(error.unwrap_or_else(|| "The upload failed".into()));
             }
         }
     }
@@ -4934,21 +4878,18 @@ impl AppState {
             let route = self.launch_upload_route();
             if attachments.iter().any(|a| a.route != route) {
                 return Some(
-                    "Attachments belong to another machine. Remove them and attach again."
-                        .into(),
+                    "Attachments belong to another machine. Remove them and attach again.".into(),
                 );
             }
         }
         let active = self.upload_route();
-        if attachments
-            .iter()
-            .any(|a| a.status == AttachmentStatus::Uploading)
-        {
+        if attachments.iter().any(|a| a.status == AttachmentStatus::Uploading) {
             return Some("Wait for attachments to finish uploading".into());
         }
-        if attachments.iter().any(|a| {
-            matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref())
-        }) {
+        if attachments
+            .iter()
+            .any(|a| matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref()))
+        {
             return Some("Remove failed attachments first".into());
         }
         None
@@ -4991,11 +4932,7 @@ pub fn reasoning_levels(selector: &ControlSelector) -> Vec<&ControlOption> {
     if !REASONING_SELECTOR_IDS.contains(&selector.id.as_str()) {
         return Vec::new();
     }
-    selector
-        .options
-        .iter()
-        .filter(|option| option.value != DEFAULT_LEVEL)
-        .collect()
+    selector.options.iter().filter(|option| option.value != DEFAULT_LEVEL).collect()
 }
 
 pub fn has_default_level(selector: &ControlSelector) -> bool {
@@ -5076,12 +5013,8 @@ impl AppState {
 
     /// A reasoning slider moved to `index`; `done` commits the level.
     pub fn drawer_set_level(&mut self, selector_id: &str, index: usize, done: bool) {
-        let Some(selector) = self
-            .conversation
-            .selectors()
-            .iter()
-            .find(|s| s.id == selector_id)
-            .cloned()
+        let Some(selector) =
+            self.conversation.selectors().iter().find(|s| s.id == selector_id).cloned()
         else {
             return;
         };
@@ -5093,10 +5026,7 @@ impl AppState {
                 self.drawer_choose(selector_id, &value);
             }
         } else {
-            self.conversation
-                .drawer
-                .dragging
-                .insert(selector_id.to_owned(), index);
+            self.conversation.drawer.dragging.insert(selector_id.to_owned(), index);
         }
     }
 
@@ -5184,17 +5114,13 @@ impl ConversationUiState {
 
 impl AppState {
     pub fn question_go(&mut self, request_id: &str, step: usize) {
-        self.conversation
-            .question_step
-            .insert(request_id.to_owned(), step);
+        self.conversation.question_step.insert(request_id.to_owned(), step);
     }
 
     /// Send, or show the first unanswered question instead.
     pub fn question_send(&mut self, request: &QuestionRequest) {
-        let unanswered = request
-            .questions
-            .iter()
-            .position(|q| !self.conversation.ready(request, q));
+        let unanswered =
+            request.questions.iter().position(|q| !self.conversation.ready(request, q));
         match unanswered {
             None => {
                 self.conversation.question_attempted.remove(&request.id);
@@ -5202,9 +5128,7 @@ impl AppState {
             }
             Some(index) => {
                 self.question_go(&request.id, index);
-                self.conversation
-                    .question_attempted
-                    .insert(request.id.clone());
+                self.conversation.question_attempted.insert(request.id.clone());
             }
         }
     }
@@ -5240,27 +5164,21 @@ impl NotifyRequest {
     /// `HH:MM` from an RFC 3339 timestamp.
     pub fn time_label(&self) -> Option<String> {
         let at = self.created_at.as_deref()?;
-        at.get(11..16)
-            .filter(|t| t.as_bytes().get(2) == Some(&b':'))
-            .map(str::to_owned)
+        at.get(11..16).filter(|t| t.as_bytes().get(2) == Some(&b':')).map(str::to_owned)
     }
 }
 
 /// The `notify_user` request a tool message carries, if it is one.
 pub fn notify_request(message: &Message) -> Option<NotifyRequest> {
     let tool = message.tool.as_ref()?;
-    let is_notify = tool.name.ends_with("notify_user")
-        || tool.tool.as_deref() == Some("notify_user");
+    let is_notify =
+        tool.name.ends_with("notify_user") || tool.tool.as_deref() == Some("notify_user");
     if !is_notify {
         return None;
     }
     let input = tool.input.as_ref().map(unwrap_tool_args);
-    let field = |key: &str| {
-        input
-            .and_then(|args| args.get(key))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+    let field =
+        |key: &str| input.and_then(|args| args.get(key)).and_then(Value::as_str).map(str::to_owned);
     let routed = tool
         .result
         .as_ref()
@@ -5291,9 +5209,7 @@ fn output_status(result: &Value) -> Option<String> {
             if let Some(status) = map.get("status").and_then(Value::as_str) {
                 return Some(status.to_owned());
             }
-            map.get("content")
-                .or_else(|| map.get("output"))
-                .and_then(output_status)
+            map.get("content").or_else(|| map.get("output")).and_then(output_status)
         }
         Value::Array(items) => items.iter().find_map(|item| {
             item.get("text").and_then(output_status).or_else(|| output_status(item))
@@ -5320,9 +5236,7 @@ impl ConversationUiState {
 
     /// Requests the owner has not acknowledged yet.
     pub fn visible_notifies(&self) -> impl Iterator<Item = &NotifyRequest> {
-        self.notifies
-            .iter()
-            .filter(|n| !self.notify_dismissed.contains(&n.id))
+        self.notifies.iter().filter(|n| !self.notify_dismissed.contains(&n.id))
     }
 
     pub fn dismiss_notify(&mut self, id: &str) {
@@ -5338,8 +5252,12 @@ mod interaction_tests {
     fn denial_feedback_and_pending_replies_are_scoped() {
         let mut app = AppState::demo();
         app.conversation = ConversationUiState::demo_prompts();
-        app.conversation.reject_notes.insert("other".into(), TextEdit::new("other note"));
-        app.conversation.pending_interactions.insert("token".into(), "perm_demo_1".into());
+        app.conversation
+            .reject_notes
+            .insert("other".into(), TextEdit::new("other note"));
+        app.conversation
+            .pending_interactions
+            .insert("token".into(), "perm_demo_1".into());
         app.reply_permission("perm_demo_1", PermissionChoice::Reject);
         assert!(app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
         app.interaction_reply("token", true, None);
@@ -5403,17 +5321,10 @@ mod upload_tests {
         let b = app.sessions.iter().find(|s| s.id != a).unwrap().id.clone();
         app.conversation.attachments.push(chip("private.txt", None));
         app.demo_failed_send();
-        app.conversation
-            .optimistic
-            .insert("m_demo_failed".into(), None);
+        app.conversation.optimistic.insert("m_demo_failed".into(), None);
         app.select_session(&b);
         assert!(app.composer_files().is_empty());
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/private"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/private"})), None);
         app.mark_delivery_interrupted();
         assert!(app.conversation.optimistic.is_empty());
         app.select_session(&a);
@@ -5425,20 +5336,11 @@ mod upload_tests {
                 .contains("Delivery unknown")
         );
         app.select_session(&b);
-        app.on_agent_send_reply(
-            "m_demo_failed",
-            Some(&serde_json::json!({"delivery":"accepted"})),
-        );
+        app.on_agent_send_reply("m_demo_failed", Some(&serde_json::json!({"delivery":"accepted"})));
         assert!(app.conversation.optimistic.is_empty());
         app.select_session(&a);
         assert!(app.conversation.optimistic.is_empty());
-        assert_eq!(
-            app.messages
-                .iter()
-                .filter(|row| row.id == "m_demo_failed")
-                .count(),
-            1
-        );
+        assert_eq!(app.messages.iter().filter(|row| row.id == "m_demo_failed").count(), 1);
     }
 
     #[test]
@@ -5501,7 +5403,10 @@ mod upload_tests {
         });
         assert!(app.conversation.sending());
         app.send_chat_message();
-        assert_eq!(app.composer.text, "/compact now", "a pending command blocks the next send");
+        assert_eq!(
+            app.composer.text, "/compact now",
+            "a pending command blocks the next send"
+        );
         app.on_agent_workflow_reply("agent_command:t1", true, None, None);
         assert!(app.conversation.command.is_none());
         assert_eq!(app.composer.text, "");
@@ -5515,7 +5420,12 @@ mod upload_tests {
             text: String::new(),
             raw: "/compact".into(),
         });
-        app.on_agent_workflow_reply("agent_command:t2", false, None, Some("OpenCode server version mismatch: 1 != 2".into()));
+        app.on_agent_workflow_reply(
+            "agent_command:t2",
+            false,
+            None,
+            Some("OpenCode server version mismatch: 1 != 2".into()),
+        );
         assert_eq!(app.composer.text, "/compact");
         assert!(app.conversation.restart_needs_server);
         assert!(app.conversation.recovery_error.is_some());
@@ -5554,13 +5464,19 @@ mod upload_tests {
                 None,
                 error.map(str::to_owned),
             );
-            assert!(app.conversation.uncertain.is_some(), "{error:?} leaves delivery unknown");
+            assert!(
+                app.conversation.uncertain.is_some(),
+                "{error:?} leaves delivery unknown"
+            );
             assert!(app.conversation.recovery_error.is_none());
         }
         // A definitive refusal leaves nothing pending: the draft stays to edit and send.
         for (token, error) in [
             ("t3f", "workstation is not connected."),
-            ("t3g", "The agent is running a compaction turn and cannot take this yet; try again when it ends."),
+            (
+                "t3g",
+                "The agent is running a compaction turn and cannot take this yet; try again when it ends.",
+            ),
         ] {
             app.conversation.uncertain = None;
             app.conversation.recovery_error = None;
@@ -5571,7 +5487,12 @@ mod upload_tests {
                 text: String::new(),
                 raw: "/compact".into(),
             });
-            app.on_agent_workflow_reply(&format!("agent_command:{token}"), false, None, Some(error.into()));
+            app.on_agent_workflow_reply(
+                &format!("agent_command:{token}"),
+                false,
+                None,
+                Some(error.into()),
+            );
             assert!(app.conversation.uncertain.is_none(), "{error} is a refusal");
             assert!(!app.conversation.sending(), "{error} frees Send");
             assert_eq!(app.conversation.recovery_error.as_deref(), Some(error));
@@ -5629,7 +5550,10 @@ mod upload_tests {
         assert_eq!(picker.query.text, "parity");
         assert_eq!(picker.provider, session.harness);
         assert_eq!(picker.history_project.as_deref(), Some(session.project_id.as_str()));
-        assert_eq!(picker.replace_process_id.as_deref(), Some(session.process_id.as_str()));
+        assert_eq!(
+            picker.replace_process_id.as_deref(),
+            Some(session.process_id.as_str())
+        );
         assert_eq!(picker.error.as_deref(), Some(RESUME_OFFLINE_ERROR));
         let segments = match_segments("before \u{2}match\u{3} after");
         assert_eq!(
@@ -5669,7 +5593,10 @@ mod upload_tests {
             Some(page(&app_provider, &[("stale", None)])),
             None,
         );
-        assert!(app.conversation.resume.as_ref().unwrap().results.is_empty(), "stale read dropped");
+        assert!(
+            app.conversation.resume.as_ref().unwrap().results.is_empty(),
+            "stale read dropped"
+        );
         app.on_agent_workflow_reply(
             &format!("resume_pick:{}:search", seq + 1),
             true,
@@ -5723,10 +5650,7 @@ mod upload_tests {
             None,
         );
         let picker = app.conversation.resume.as_ref().unwrap();
-        assert!(
-            picker.results.is_empty(),
-            "a replaced paired host's read is dropped"
-        );
+        assert!(picker.results.is_empty(), "a replaced paired host's read is dropped");
         assert_eq!(picker.error.as_deref(), Some(RESUME_HOST_CHANGED));
         app.close_resume();
         app.peers.clear();
@@ -5757,10 +5681,7 @@ mod upload_tests {
         );
         assert_eq!(live.conversation.resume.as_ref().unwrap().seq, first_seq);
         assert!(!live.resume_picker_poll(0.17, &mut tx));
-        assert!(
-            live.resume_picker_poll(0.19, &mut tx),
-            "the due search sends"
-        );
+        assert!(live.resume_picker_poll(0.19, &mut tx), "the due search sends");
         let picker = live.conversation.resume.as_ref().unwrap();
         assert!(picker.loading && !picker.search_pending);
         assert_ne!(picker.seq, first_seq);
@@ -5771,14 +5692,7 @@ mod upload_tests {
             Some(page(&live_provider, &[("stale_debounce", None)])),
             None,
         );
-        assert!(
-            live.conversation
-                .resume
-                .as_ref()
-                .unwrap()
-                .results
-                .is_empty()
-        );
+        assert!(live.conversation.resume.as_ref().unwrap().results.is_empty());
         let seq = live.conversation.resume.as_ref().unwrap().seq;
         live.on_agent_workflow_reply(
             &format!("resume_pick:{seq}:search"),
@@ -5839,20 +5753,10 @@ mod upload_tests {
         );
 
         live.resume_pick("conv_fresh");
-        let first_token = live
-            .conversation
-            .resume
-            .as_ref()
-            .unwrap()
-            .activation
-            .expect("activation");
-        let first_request = live
-            .resume
-            .in_flight
-            .last()
-            .expect("shared resume request")
-            .request_id
-            .clone();
+        let first_token =
+            live.conversation.resume.as_ref().unwrap().activation.expect("activation");
+        let first_request =
+            live.resume.in_flight.last().expect("shared resume request").request_id.clone();
         assert!(first_request.starts_with("resume_shared:go:"));
         assert!(live.conversation.resume.as_ref().unwrap().busy);
         live.close_resume();
@@ -5879,13 +5783,7 @@ mod upload_tests {
             .unwrap()
             .activation
             .expect("second activation");
-        let next_request = live
-            .resume
-            .in_flight
-            .last()
-            .expect("second request")
-            .request_id
-            .clone();
+        let next_request = live.resume.in_flight.last().expect("second request").request_id.clone();
         assert_ne!(next_token, first_token);
         live.resume_on_reply(
             &first_request,
@@ -5893,11 +5791,7 @@ mod upload_tests {
             Some(serde_json::json!({ "session_id": "stale_sess" })),
             None,
         );
-        let picker = live
-            .conversation
-            .resume
-            .as_ref()
-            .expect("newer dialog stays open");
+        let picker = live.conversation.resume.as_ref().expect("newer dialog stays open");
         assert_eq!(
             picker.activation,
             Some(next_token),
@@ -5918,13 +5812,8 @@ mod upload_tests {
         }
         live.peers.insert("work".into(), "peer_a".into());
         live.resume_pick("work:conv_peer");
-        let peer_request = live
-            .resume
-            .in_flight
-            .last()
-            .expect("peer resume request")
-            .request_id
-            .clone();
+        let peer_request =
+            live.resume.in_flight.last().expect("peer resume request").request_id.clone();
         live.close_resume();
         live.peers.insert("work".into(), "peer_b".into());
         live.resume_on_reply(
@@ -5943,13 +5832,8 @@ mod upload_tests {
         live.close_resume();
         live.run_patterm_command("resume", "");
         live.resume_pick("conv_closed");
-        let closed_request = live
-            .resume
-            .in_flight
-            .last()
-            .expect("closed activation")
-            .request_id
-            .clone();
+        let closed_request =
+            live.resume.in_flight.last().expect("closed activation").request_id.clone();
         live.close_resume();
         live.resume_on_reply(
             &closed_request,
@@ -5969,13 +5853,8 @@ mod upload_tests {
 
         live.run_patterm_command("resume", "");
         live.resume_pick("conv_background");
-        let background_request = live
-            .resume
-            .in_flight
-            .last()
-            .expect("background request")
-            .request_id
-            .clone();
+        let background_request =
+            live.resume.in_flight.last().expect("background request").request_id.clone();
         let original = live.active_session().unwrap().clone();
         let mut other = original.clone();
         other.id = "other_session".into();
@@ -6008,22 +5887,11 @@ mod upload_tests {
     fn correctness_files_and_launch_replies_stay_with_their_recipient() {
         let mut app = AppState::demo();
         let first = app.selected_project_id.clone().unwrap();
-        let second = app
-            .projects
-            .iter()
-            .find(|p| p.id != first)
-            .unwrap()
-            .id
-            .clone();
+        let second = app.projects.iter().find(|p| p.id != first).unwrap().id.clone();
         app.open_new_conversation();
         app.shell.launch_prompt = rune::TextEdit::new("one");
         app.composer_files_mut().push(chip("launch.txt", None));
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/one"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/one"})), None);
         assert_eq!(app.ready_files()[0].path, "/stored/one");
         app.shell.launch_origin = Some((first.clone(), "one".into(), vec!["a".into()]));
         app.select_project(&second);
@@ -6039,12 +5907,7 @@ mod upload_tests {
         app.composer_files_mut().push(chip("bot.txt", None));
         app.select_bot("catwalk");
         assert!(app.composer_files().is_empty());
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/bot"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/bot"})), None);
         app.select_bot("assistant");
         assert_eq!(app.ready_files()[0].path, "/stored/bot");
     }
@@ -6055,21 +5918,9 @@ mod upload_tests {
 
         let mut app = AppState::demo();
         let first = app.selected_project_id.clone().unwrap();
-        let second = app
-            .projects
-            .iter()
-            .find(|p| p.id != first)
-            .unwrap()
-            .id
-            .clone();
+        let second = app.projects.iter().find(|p| p.id != first).unwrap().id.clone();
         let first_session = app.selected_session_id.clone().unwrap();
-        let other_session = app
-            .sessions
-            .iter()
-            .find(|s| s.id != first_session)
-            .unwrap()
-            .id
-            .clone();
+        let other_session = app.sessions.iter().find(|s| s.id != first_session).unwrap().id.clone();
         let picked = || FileHandle::from_bytes("notes.txt", b"one".to_vec());
 
         // A result attaches to the thread that opened the picker.
@@ -6077,7 +5928,11 @@ mod upload_tests {
         app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
         assert_eq!(app.composer_files().len(), 1);
         app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
-        assert_eq!(app.composer_files().len(), 2, "separate picks are not silently blocked");
+        assert_eq!(
+            app.composer_files().len(),
+            2,
+            "separate picks are not silently blocked"
+        );
 
         // Cancellation is silent.
         app.shell.feedback = None;
@@ -6088,7 +5943,9 @@ mod upload_tests {
         // Picker failures show a safe, actionable notice, never raw provider details.
         app.finish_attachment_picker(
             &scope,
-            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+            Err(FileDialogError(
+                "no XDG desktop portal FileChooser is available".into(),
+            )),
         );
         assert!(matches!(
             &app.shell.feedback,
@@ -6126,7 +5983,9 @@ mod upload_tests {
         app.finish_attachment_picker(&stale, Ok(Some(vec![picked()])));
         app.finish_attachment_picker(
             &stale,
-            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+            Err(FileDialogError(
+                "no XDG desktop portal FileChooser is available".into(),
+            )),
         );
         assert!(app.composer_files().is_empty());
         assert!(app.shell.feedback.is_none(), "stale picker errors do not surface");
@@ -6136,33 +5995,45 @@ mod upload_tests {
 
         // Changing the session's agent route invalidates an open picker too.
         let route_scope = app.attachment_picker_scope();
-        app.sessions
-            .iter_mut()
-            .find(|s| s.id == first_session)
-            .unwrap()
-            .process_id = "agent_restarted".into();
-        app.finish_attachment_picker(&route_scope, Ok(Some(vec![FileHandle::from_bytes("route.txt", b"x".to_vec())])));
+        app.sessions.iter_mut().find(|s| s.id == first_session).unwrap().process_id =
+            "agent_restarted".into();
+        app.finish_attachment_picker(
+            &route_scope,
+            Ok(Some(vec![FileHandle::from_bytes("route.txt", b"x".to_vec())])),
+        );
         assert_eq!(app.composer_files().len(), 2);
 
         // New conversation: a project change while the picker is open drops the result.
         app.open_new_conversation();
         let project_scope = app.attachment_picker_scope();
         app.select_project(&second);
-        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("launch.txt", b"x".to_vec())])));
+        app.finish_attachment_picker(
+            &project_scope,
+            Ok(Some(vec![FileHandle::from_bytes("launch.txt", b"x".to_vec())])),
+        );
         assert!(app.composer_files().is_empty());
         app.select_project(&first);
         assert!(app.composer_files().is_empty());
         let project_scope = app.attachment_picker_scope();
         app.shell.launch_pending = true;
-        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("late.txt", b"x".to_vec())])));
-        assert!(app.composer_files().is_empty(), "launched composer ignores late picks");
+        app.finish_attachment_picker(
+            &project_scope,
+            Ok(Some(vec![FileHandle::from_bytes("late.txt", b"x".to_vec())])),
+        );
+        assert!(
+            app.composer_files().is_empty(),
+            "launched composer ignores late picks"
+        );
         app.shell.launch_pending = false;
 
         // Bots: switching bots while the picker is open drops the result.
         app.select_bot("assistant");
         let bot_scope = app.attachment_picker_scope();
         app.select_bot("catwalk");
-        app.finish_attachment_picker(&bot_scope, Ok(Some(vec![FileHandle::from_bytes("bot.txt", b"x".to_vec())])));
+        app.finish_attachment_picker(
+            &bot_scope,
+            Ok(Some(vec![FileHandle::from_bytes("bot.txt", b"x".to_vec())])),
+        );
         assert!(app.composer_files().is_empty());
         app.select_bot("assistant");
         assert!(app.composer_files().is_empty());
@@ -6171,12 +6042,7 @@ mod upload_tests {
         assert!(app.bot_observing(), "bot without control observes");
         assert!(!app.composer_takes_attachments(), "observing bot refuses attachments");
         app.conn = ConnState::Demo;
-        app.bots
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "assistant")
-            .unwrap()
-            .enabled = false;
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().enabled = false;
         assert!(!app.composer_takes_attachments(), "disabled bot refuses attachments");
 
         // Sign-out and disconnects invalidate an open picker even after reconnecting.
@@ -6184,7 +6050,9 @@ mod upload_tests {
         let mut tx = rune::Tx::default();
         let stale = linked.attachment_picker_scope();
         linked.on_net_event(
-            crate::net::NetEvent::Disconnected { reason: "lost".into() },
+            crate::net::NetEvent::Disconnected {
+                reason: "lost".into(),
+            },
             &mut tx,
         );
         assert_ne!(linked.attachment_picker_epoch, stale.epoch);
@@ -6194,14 +6062,22 @@ mod upload_tests {
             &stale,
             Ok(Some(vec![FileHandle::from_bytes("stale.txt", b"x".to_vec())])),
         );
-        assert!(linked.composer_files().is_empty(), "reconnected draft ignores old picker");
+        assert!(
+            linked.composer_files().is_empty(),
+            "reconnected draft ignores old picker"
+        );
         let stale = linked.attachment_picker_scope();
         linked.on_net_event(
-            crate::net::NetEvent::AuthRequired { detail: "Sign in again".into() },
+            crate::net::NetEvent::AuthRequired {
+                detail: "Sign in again".into(),
+            },
             &mut tx,
         );
         assert_ne!(linked.attachment_picker_epoch, stale.epoch);
-        assert_eq!(attachment_picker_error("timed out"), "The file picker timed out. Try again.");
+        assert_eq!(
+            attachment_picker_error("timed out"),
+            "The file picker timed out. Try again."
+        );
         assert_eq!(
             attachment_picker_error("not supported"),
             "File picker isn't available in this build. Update Patterm, then try again."

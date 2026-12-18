@@ -220,8 +220,10 @@ For Rust changes, run the checks CI runs. The server crates and the Rune client
 (`ui/`) are separate workspaces:
 
 ```sh
+cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo fmt --all --manifest-path ui/Cargo.toml -- --check
 cargo clippy --locked --all-targets --manifest-path ui/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path ui/Cargo.toml
 ```

@@ -14,7 +14,11 @@ pub const STEP: f32 = 20.0;
 /// The widest sidebar this window docks: it narrows to keep 720 pt of workspace (480 pt
 /// on a touch tablet), but never below the minimum.
 pub fn fit_width(window_w: f32) -> f32 {
-    let workspace = if cfg!(target_os = "android") { 480.0 } else { 720.0 };
+    let workspace = if cfg!(target_os = "android") {
+        480.0
+    } else {
+        720.0
+    };
     (window_w - workspace).max(sz::SIDEBAR_MIN_W)
 }
 
@@ -42,7 +46,8 @@ impl AppState {
     /// Avoid disk writes on every drag frame or in demos and snapshots.
     pub(crate) fn remember_sidebar_width(&self) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        if self.net.is_some() && !self.shell.sidebar_resizing
+        if self.net.is_some()
+            && !self.shell.sidebar_resizing
             && let Some(path) = super::preference_path("sidebar-width")
             && let Some(parent) = path.parent()
             && std::fs::create_dir_all(parent).is_ok()

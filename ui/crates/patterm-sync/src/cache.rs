@@ -187,9 +187,7 @@ pub fn unqualify<'a>(id: &'a str, name: &str) -> Option<&'a str> {
         id
     } else {
         // Some records keep the peer's id as it is.
-        id.strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .unwrap_or(id)
+        id.strip_prefix(name).and_then(|rest| rest.strip_prefix(':')).unwrap_or(id)
     };
     local(raw).then_some(raw)
 }
@@ -352,8 +350,7 @@ impl Ledger {
 
     /// The socket that carried the sends in flight is gone, with its queue.
     pub fn lost(&mut self) {
-        self.pending
-            .retain(|p| p.attempts < Self::ATTEMPTS || p.sent.is_none());
+        self.pending.retain(|p| p.attempts < Self::ATTEMPTS || p.sent.is_none());
         for p in &mut self.pending {
             p.sent = None;
         }

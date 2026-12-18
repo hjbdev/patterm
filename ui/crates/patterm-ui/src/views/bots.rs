@@ -152,11 +152,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
 
 /// The bot list as rows, ready to drop into any column or bottom sheet.
 pub fn bot_picker_list(s: &AppState) -> Vec<El> {
-    s.bots
-        .bots
-        .iter()
-        .map(|bot| bot_picker_row(s, bot))
-        .collect()
+    s.bots.bots.iter().map(|bot| bot_picker_row(s, bot)).collect()
 }
 
 fn picker_pane(s: &AppState, mobile: bool) -> El {
@@ -179,12 +175,12 @@ fn picker_pane(s: &AppState, mobile: bool) -> El {
                 .color(c.text_muted)
                 .wrap(),
             )
-            .children(s.bots.error.as_ref().map(|error| {
-                text(error.clone())
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap()
-            }))
+            .children(
+                s.bots
+                    .error
+                    .as_ref()
+                    .map(|error| text(error.clone()).font(ty::caption()).color(c.danger).wrap()),
+            )
     } else {
         col()
             .key("bots-picker-scroll")
@@ -210,13 +206,7 @@ fn picker_pane(s: &AppState, mobile: bool) -> El {
         .px(if mobile { 12.0 } else { 16.0 })
         .py(12.0)
         .gap(8.0)
-        .child(
-            text("Bots")
-                .font(ty::compact())
-                .color(c.text_muted)
-                .px(8.0)
-                .single_line(),
-        )
+        .child(text("Bots").font(ty::compact()).color(c.text_muted).px(8.0).single_line())
         .child(body)
 }
 
@@ -399,18 +389,12 @@ fn emoji_avatar(emoji: &str, size: f32) -> El {
 /// The bot has no avatar settings yet (a stub from its session): a quiet monogram disc.
 fn monogram_avatar(bot: &BotItem, size: f32) -> El {
     let c = ds::c();
-    col()
-        .w(size)
-        .h(size)
-        .radius(r::FULL)
-        .center()
-        .fill(c.muted)
-        .child(
-            text(bot.initial.clone())
-                .font(TextStyle::new((size * 0.42).round(), 600.0).lh(size * 0.5))
-                .color(c.text_soft)
-                .single_line(),
-        )
+    col().w(size).h(size).radius(r::FULL).center().fill(c.muted).child(
+        text(bot.initial.clone())
+            .font(TextStyle::new((size * 0.42).round(), 600.0).lh(size * 0.5))
+            .color(c.text_soft)
+            .single_line(),
+    )
 }
 
 /// `BotAvatar.vue`'s picture: a decoded data URL covering the round avatar.
@@ -427,10 +411,7 @@ fn picture_avatar(img: &rune::Image, size: f32) -> El {
 /// every 22–28 pt avatar shares a crisp cache entry and mips down.
 fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
     let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
-    el().w(size)
-        .h(size)
-        .pixels_fit(img.pixels(), SurfaceFit::Fit)
-        .a11y_hidden()
+    el().w(size).h(size).pixels_fit(img.pixels(), SurfaceFit::Fit).a11y_hidden()
 }
 
 // ---------------------------------------------------------------------------
@@ -481,8 +462,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
     if !live {
         pane = pane.child(stopped_bar(s, bot));
     }
-    pane.child(feed(s, k, bot, mobile))
-        .child(composer(s, bot, mobile, live))
+    pane.child(feed(s, k, bot, mobile)).child(composer(s, bot, mobile, live))
 }
 
 /// `BotPage.vue` header: `pb-3 pt-4`, a `max-w-[50rem] gap-3 px-4` row with the 28px avatar,
@@ -493,16 +473,9 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
 
     let mut line = row().key("bot-header-row").w_full().min_w(0.0).center_y();
     line = if mobile {
-        line.h(48.0)
-            .gap(6.0)
-            .pl(12.0)
-            .pr(6.0)
-            .child(back_to_picker())
+        line.h(48.0).gap(6.0).pl(12.0).pr(6.0).child(back_to_picker())
     } else {
-        line.max_w(sz::CONVERSATION_MAX_W)
-            .self_center()
-            .gap(12.0)
-            .px(16.0)
+        line.max_w(sz::CONVERSATION_MAX_W).self_center().gap(12.0).px(16.0)
     };
     line = line
         .child(bot_avatar(s, bot, HEADER_AVATAR, responding))
@@ -523,10 +496,7 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
                                 .truncate(),
                         )
                         .children(bot.host.as_ref().map(|host| {
-                            text(host.clone())
-                                .font(ty::ui_row())
-                                .color(c.text_muted)
-                                .single_line()
+                            text(host.clone()).font(ty::ui_row()).color(c.text_muted).single_line()
                         })),
                 )
                 .child(
@@ -569,12 +539,7 @@ fn waiting_helper_chip() -> El {
             tx.instant();
             st.open_bot_waiting_helper();
         })
-        .child(
-            text("Open waiting helper")
-                .font(ty::compact())
-                .color(c.warning)
-                .single_line(),
-        )
+        .child(text("Open waiting helper").font(ty::compact()).color(c.warning).single_line())
 }
 
 /// The header's `AudioLines`/`MessageSquare` icon button (`h-8 w-8 rounded-tab`).
@@ -602,14 +567,12 @@ fn voice_button(s: &AppState, bot: &BotItem) -> Option<El> {
         .opacity(if enabled { 1.0 } else { 0.5 })
         .child(icon(if open { &MESSAGE_SQUARE } else { &AUDIO_LINES }, 16.0).color(c.text_soft));
     if enabled {
-        button =
-            button
-                .hover_fill(c.muted)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    st.toggle_bot_voice();
-                });
+        button = button.hover_fill(c.muted).press_scale(0.95).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.toggle_bot_voice();
+            },
+        );
     }
     Some(button)
 }
@@ -643,12 +606,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
             st.retry_bot_voice();
         })
         .child(icon(&icons::ROTATE_CW, 14.0).color(c.primary))
-        .child(
-            text("Try again")
-                .font(ty::compact())
-                .color(c.primary)
-                .single_line(),
-        );
+        .child(text("Try again").font(ty::compact()).color(c.primary).single_line());
 
     let mut status = col()
         .key("bot-voice-stage")
@@ -660,13 +618,15 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .px(24.0)
         .pb(16.0)
         .gap(8.0)
-        .child(col().key("bot-voice-status").child(
-            motion::reveal(text(phase.label()).key(format!("voice-{}", phase.label())), 0.0)
-                .role("status")
-                .font(ty::body())
-                .color(c.primary)
-                .single_line(),
-        ))
+        .child(
+            col().key("bot-voice-status").child(
+                motion::reveal(text(phase.label()).key(format!("voice-{}", phase.label())), 0.0)
+                    .role("status")
+                    .font(ty::body())
+                    .color(c.primary)
+                    .single_line(),
+            ),
+        )
         .child(
             text(phase.hint())
                 .key("bot-voice-hint")
@@ -722,13 +682,12 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
                 .single_line(),
         );
     if connected {
-        mute =
-            mute.hover_fill(c.chip_hover)
-                .press_scale(0.97)
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    st.toggle_bot_voice_mute();
-                });
+        mute = mute.hover_fill(c.chip_hover).press_scale(0.97).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.toggle_bot_voice_mute();
+            },
+        );
     }
 
     let end = row()
@@ -750,12 +709,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
             st.end_bot_voice();
         })
         .child(icon(&PHONE_OFF, 16.0).color(c.primary))
-        .child(
-            text("End voice")
-                .font(ty::compact())
-                .color(c.primary)
-                .single_line(),
-        );
+        .child(text("End voice").font(ty::compact()).color(c.primary).single_line());
 
     col()
         .key("bot-voice-pane")
@@ -802,13 +756,7 @@ fn back_to_picker() -> El {
 }
 
 /// The `⋯` (`h-8 w-8 rounded-tab`) bot actions menu (`DropdownMenuContent w-48`).
-fn actions_menu(
-    s: &AppState,
-    k: &Kit,
-    bot: &BotItem,
-    mobile: bool,
-    layer: &mut Vec<El>,
-) -> El {
+fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let open = s.bots.menu_open;
     let busy = s.bots.busy;
@@ -854,16 +802,14 @@ fn actions_menu(
                     .min_w(0.0)
                     .single_line(),
             );
-        if mobile { row.press_fill(c.row_active) } else { row }
+        if mobile {
+            row.press_fill(c.row_active)
+        } else {
+            row
+        }
     };
-    let separator = |key: &'static str| {
-        el().key(key)
-            .w_full()
-            .h(1.0)
-            .my(4.0)
-            .fill(c.border)
-            .a11y_hidden()
-    };
+    let separator =
+        |key: &'static str| el().key(key).w_full().h(1.0).my(4.0).fill(c.border).a11y_hidden();
 
     let (focus_allowed, focus_on) = s.bots.focus.get(&bot.id).copied().unwrap_or_default();
     let mut items: Vec<El> = Vec::new();
@@ -904,14 +850,12 @@ fn actions_menu(
     items.push(fresh);
     items.push(separator("bot-menu-sep"));
     items.push(work_log);
-    items.push(
-        item("bot-menu-context", "Session context".into(), true).on_press(
-            |st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.open_bot_context();
-            },
-        ),
-    );
+    items.push(item("bot-menu-context", "Session context".into(), true).on_press(
+        |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.open_bot_context();
+        },
+    ));
     // A paired host's bot is set up and pinned on that host.
     if bot.host.is_none() {
         items.push(
@@ -930,14 +874,12 @@ fn actions_menu(
                 st.toggle_selected_bot_pinned();
             }),
         );
-        items.push(
-            item("bot-menu-settings", "Bot settings".into(), true).on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    st.open_bot_settings();
-                },
-            ),
-        );
+        items.push(item("bot-menu-settings", "Bot settings".into(), true).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.open_bot_settings();
+            },
+        ));
     }
 
     if mobile {
@@ -952,26 +894,19 @@ fn actions_menu(
         }
         return trigger;
     }
-    let body = col()
-        .key("bot-menu-body")
-        .w_full()
-        .gap(1.0)
-        .children(items);
-    crate::components::overlay::popover(
-        "bot-menu",
-        trigger,
-        open,
-        |st: &mut AppState| st.bots.menu_open = false,
-    )
-        .placement(Placement::BottomEnd)
-        .gutter(4.0)
-        .width(192.0)
-        .padding(4.0)
-        .surface_fill(c.popover)
-        .backdrop_blur(0.0)
-        .label("Bot actions")
-        .child(body)
-        .build(k, layer)
+    let body = col().key("bot-menu-body").w_full().gap(1.0).children(items);
+    crate::components::overlay::popover("bot-menu", trigger, open, |st: &mut AppState| {
+        st.bots.menu_open = false
+    })
+    .placement(Placement::BottomEnd)
+    .gutter(4.0)
+    .width(192.0)
+    .padding(4.0)
+    .surface_fill(c.popover)
+    .backdrop_blur(0.0)
+    .label("Bot actions")
+    .child(body)
+    .build(k, layer)
 }
 
 /// `{name} has stopped.` with an outline `Start again` (`h-6 px-2 text-xs`), under the header.
@@ -991,19 +926,12 @@ fn stopped_bar(s: &AppState, bot: &BotItem) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted)
         .opacity(if busy { 0.5 } else { 1.0 })
-        .child(
-            text("Start again")
-                .font(ty::compact())
-                .color(c.primary)
-                .single_line(),
-        );
+        .child(text("Start again").font(ty::compact()).color(c.primary).single_line());
     if !busy {
-        button = button
-            .press_scale(0.96)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.restart_bot(false);
-            });
+        button = button.press_scale(0.96).on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.restart_bot(false);
+        });
     }
     row()
         .key("bot-stopped")
@@ -1066,12 +994,7 @@ fn start_state(s: &AppState, bot: &BotItem) -> El {
                     tx.instant();
                     st.restart_bot(false);
                 })
-                .child(
-                    text("Start again")
-                        .font(ty::compact())
-                        .color(c.primary_fg)
-                        .single_line(),
-                )
+                .child(text("Start again").font(ty::compact()).color(c.primary_fg).single_line())
         }))
 }
 
@@ -1119,9 +1042,7 @@ fn feed_rows(messages: &[BotMessage], offset: fn(i64) -> i64, now: i64) -> Vec<F
             && role != BotMessageRole::Event
             && previous.is_some_and(|p| p.0 == role)
             && gap.is_none_or(|g| g < RUN_GAP_SECS);
-        let stamp = stamped
-            .then(|| at.map(|t| stamp_label(t, offset, now, new_day)))
-            .flatten();
+        let stamp = stamped.then(|| at.map(|t| stamp_label(t, offset, now, new_day))).flatten();
         if joins_above {
             if let Some(last) = rows.last_mut() {
                 last.ends_run = false;
@@ -1198,18 +1119,15 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     if rows.is_empty() && presence.is_none() {
         column = column.child(empty_feed(s, bot));
     } else {
-        column = column.children(
-            rows.iter()
-                .map(|row| {
-                    let message = &messages[row.index];
-                    let el = feed_row(message, row, &md_style, mobile);
-                    if s.bots.arrival.as_deref() == Some(message.key()) {
-                        motion::reveal(el, 5.0)
-                    } else {
-                        el
-                    }
-                }),
-        );
+        column = column.children(rows.iter().map(|row| {
+            let message = &messages[row.index];
+            let el = feed_row(message, row, &md_style, mobile);
+            if s.bots.arrival.as_deref() == Some(message.key()) {
+                motion::reveal(el, 5.0)
+            } else {
+                el
+            }
+        }));
     }
     // Requests arrive as the bot's own message, where the conversation is; only a live chat
     // shows them (`shownPermissions`, `shownQuestions`, `shownForms`).
@@ -1217,10 +1135,10 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         column = column.children(request_cards(s, k, mobile));
     }
     if let Some(presence) = presence {
-        column = column.child(motion::reveal(typing_indicator(
-            presence.emoji.as_deref(),
-            presence.label.as_deref(),
-        ), 3.0));
+        column = column.child(motion::reveal(
+            typing_indicator(presence.emoji.as_deref(), presence.label.as_deref()),
+            3.0,
+        ));
     }
 
     col()
@@ -1232,13 +1150,7 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         .scroll(ScrollSpec::stick_bottom())
         // An earlier page lands above the row in view without moving it.
         .scroll_anchor()
-        .child(
-            col()
-                .w_full()
-                .px(if mobile { 12.0 } else { 16.0 })
-                .py(16.0)
-                .child(column),
-        )
+        .child(col().w_full().px(if mobile { 12.0 } else { 16.0 }).py(16.0).child(column))
 }
 
 /// `Load older messages`: a ghost `h-7 text-xs` button centred over the first row.
@@ -1261,12 +1173,10 @@ fn load_older_button(loading: bool) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(if loading { Color::TRANSPARENT } else { c.muted })
         .opacity(if loading { 0.6 } else { 1.0 })
-        .children(loading.then(|| {
-            Loader::new()
-                .size(12.0)
-                .color(c.text_muted)
-                .build(theme::patterm_kit())
-        }))
+        .children(
+            loading
+                .then(|| Loader::new().size(12.0).color(c.text_muted).build(theme::patterm_kit())),
+        )
         .child(
             text(if loading {
                 "Loading older messages…"
@@ -1278,12 +1188,10 @@ fn load_older_button(loading: bool) -> El {
             .single_line(),
         );
     if !loading {
-        button = button
-            .press_scale(0.96)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.load_older_bot_messages();
-            });
+        button = button.press_scale(0.96).on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.load_older_bot_messages();
+        });
     }
     row()
         .key("bot-load-older-wrap")
@@ -1304,17 +1212,8 @@ fn empty_feed(s: &AppState, bot: &BotItem) -> El {
             .py(48.0)
             .gap(8.0)
             .center()
-            .child(
-                Loader::new()
-                    .size(14.0)
-                    .color(c.text_muted)
-                    .build(theme::patterm_kit()),
-            )
-            .child(
-                text("Loading chat…")
-                    .font(ty::caption())
-                    .color(c.text_muted),
-            );
+            .child(Loader::new().size(14.0).color(c.text_muted).build(theme::patterm_kit()))
+            .child(text("Loading chat…").font(ty::caption()).color(c.text_muted));
     }
     col()
         .key("bot-empty")
@@ -1353,29 +1252,24 @@ fn voice_pill(m: &BotMessage) -> El {
     } else {
         icon(&PHONE, 14.0).color(c.text_muted).a11y_hidden()
     };
-    row()
-        .key(format!("bot-voice-{}", m.key()))
-        .w_full()
-        .my(4.0)
-        .center()
-        .child(
-            row()
-                .role("status")
-                .label(m.message.text.clone())
-                .px(12.0)
-                .py(4.0)
-                .gap(8.0)
-                .radius(r::FULL)
-                .center_y()
-                .fill(c.muted.alpha(0.40))
-                .child(mark)
-                .child(
-                    text(m.message.text.clone())
-                        .font(ty::caption())
-                        .color(c.primary.alpha(0.90))
-                        .single_line(),
-                ),
-        )
+    row().key(format!("bot-voice-{}", m.key())).w_full().my(4.0).center().child(
+        row()
+            .role("status")
+            .label(m.message.text.clone())
+            .px(12.0)
+            .py(4.0)
+            .gap(8.0)
+            .radius(r::FULL)
+            .center_y()
+            .fill(c.muted.alpha(0.40))
+            .child(mark)
+            .child(
+                text(m.message.text.clone())
+                    .font(ty::caption())
+                    .color(c.primary.alpha(0.90))
+                    .single_line(),
+            ),
+    )
 }
 
 /// `Discord` under the last bubble of a run that came through Discord.
@@ -1475,12 +1369,7 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
                 .pt(16.0)
                 .pb(12.0)
                 .center()
-                .child(
-                    text(label)
-                        .font(stamp_text())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
+                .child(text(label).font(stamp_text()).color(c.text_muted).single_line())
         }))
         .child(side)
 }
@@ -1535,10 +1424,7 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
                 .center_y()
                 .child(
                     text(
-                        if m.error
-                            .as_deref()
-                            .is_some_and(|e| e.starts_with("Connection lost"))
-                        {
+                        if m.error.as_deref().is_some_and(|e| e.starts_with("Connection lost")) {
                             "Unconfirmed"
                         } else {
                             "Not sent"
@@ -1589,22 +1475,14 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
         None
     };
 
-    col()
-        .w_full()
-        .min_w(0.0)
-        .items_end()
-        .child(bubble)
-        .children(delivery)
+    col().w_full().min_w(0.0).items_end().child(bubble).children(delivery)
 }
 
 /// `bot-chat-dots`: three 6px dots in a `h-9` bot bubble, then the presence's emoji and label
 /// (`Thinking` without one) in 11px.
 fn typing_indicator(emoji: Option<&str>, label: Option<&str>) -> El {
     let c = ds::c();
-    let label = label
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .unwrap_or("Thinking");
+    let label = label.map(str::trim).filter(|l| !l.is_empty()).unwrap_or("Thinking");
     let line = match emoji.map(str::trim).filter(|e| !e.is_empty()) {
         Some(emoji) => format!("{emoji} {label}"),
         None => label.to_owned(),
@@ -1727,12 +1605,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
                     tx.instant();
                     st.close_bot_work_log();
                 })
-                .child(
-                    text("Close")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                ),
+                .child(text("Close").font(ty::caption()).color(c.text_muted).single_line()),
         );
 
     let body = col()
@@ -1763,12 +1636,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         .role("dialog")
         .label("Work log")
         .focusable(true)
-        .pin(
-            if mobile { Some(0.0) } else { None },
-            Some(0.0),
-            Some(0.0),
-            Some(0.0),
-        )
+        .pin(if mobile { Some(0.0) } else { None }, Some(0.0), Some(0.0), Some(0.0))
         .min_h(0.0)
         .fill(c.surface)
         .border_sides([0.0, 0.0, 0.0, 1.0], c.border_subtle)
@@ -2003,12 +1871,7 @@ fn control_banner(bot: &BotItem) -> El {
                     tx.instant();
                     st.take_bot_control();
                 })
-                .child(
-                    text("Take control")
-                        .font(ty::caption())
-                        .color(c.primary)
-                        .single_line(),
-                ),
+                .child(text("Take control").font(ty::caption()).color(c.primary).single_line()),
         )
 }
 
@@ -2019,10 +1882,16 @@ fn request_cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     };
     let mut out = Vec::new();
     if let Some(permission) = control.permission() {
-        out.push(motion::reveal(permission_card(s, k, control, permission, mobile), 5.0));
+        out.push(motion::reveal(
+            permission_card(s, k, control, permission, mobile),
+            5.0,
+        ));
     }
     for request in control.questions() {
-        out.push(motion::reveal(question_card(s, k, control, request, None, mobile), 5.0));
+        out.push(motion::reveal(
+            question_card(s, k, control, request, None, mobile),
+            5.0,
+        ));
     }
     for (form, request) in control.choice_forms() {
         out.push(motion::reveal(
@@ -2085,12 +1954,7 @@ fn card_button(
         .radius(r::MD)
         .center()
         .fill(fill)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                .color(fg)
-                .single_line(),
-        );
+        .child(text(label).font(TextStyle::new(12.0, 500.0).lh(16.0)).color(fg).single_line());
     if mobile {
         b = b.grow(1.0).flex_basis(0.0);
     }
@@ -2143,12 +2007,8 @@ fn permission_card(
     let id = permission.id.clone();
     let count = control.requests.permissions().len();
     let disabled = !s.bot_controlling() || control.is_responding(&id);
-    let resources: Vec<&str> = permission
-        .resources
-        .iter()
-        .map(String::as_str)
-        .filter(|r| *r != "{}")
-        .collect();
+    let resources: Vec<&str> =
+        permission.resources.iter().map(String::as_str).filter(|r| *r != "{}").collect();
     let automation = permission.tool_kind.as_deref() == Some("automation_create");
     let mut card = request_bubble(format!("bot-permission-{id}"), mobile)
         .role("region")
@@ -2191,32 +2051,36 @@ fn permission_card(
     }
     if automation {
         if !resources.is_empty() {
-            card = card.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .mt(10.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .children(resources.iter().map(|cap| {
-                        text((*cap).to_owned())
-                            .px(8.0)
-                            .py(2.0)
-                            .radius(r::MD)
-                            .border(1.0, c.border)
-                            .fill(c.surface.alpha(0.60))
-                            .font(ty::mono_xs())
-                            .color(c.primary)
-                            .single_line()
-                    })),
-            );
+            card = card.child(row().w_full().min_w(0.0).mt(10.0).gap(6.0).flex_wrap().children(
+                resources.iter().map(|cap| {
+                    text((*cap).to_owned())
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(r::MD)
+                        .border(1.0, c.border)
+                        .fill(c.surface.alpha(0.60))
+                        .font(ty::mono_xs())
+                        .color(c.primary)
+                        .single_line()
+                }),
+            ));
         }
         if let Some(command) = permission.command.as_ref() {
-            card = card.child(request_block(format!("bot-permission-script-{id}"), command.clone(), true, 192.0));
+            card = card.child(request_block(
+                format!("bot-permission-script-{id}"),
+                command.clone(),
+                true,
+                192.0,
+            ));
         }
     } else {
         if let Some(command) = permission.command.as_ref() {
-            card = card.child(request_block(format!("bot-permission-command-{id}"), command.clone(), true, 160.0));
+            card = card.child(request_block(
+                format!("bot-permission-command-{id}"),
+                command.clone(),
+                true,
+                160.0,
+            ));
         }
         if let Some(cwd) = permission.cwd.as_ref() {
             card = card.child(
@@ -2230,10 +2094,20 @@ fn permission_card(
             );
         }
         if let Some(plan) = permission.plan.as_ref() {
-            card = card.child(request_block(format!("bot-permission-plan-{id}"), plan.clone(), false, 192.0));
+            card = card.child(request_block(
+                format!("bot-permission-plan-{id}"),
+                plan.clone(),
+                false,
+                192.0,
+            ));
         }
         if let Some(patch) = permission.patch.as_ref() {
-            card = card.child(request_block(format!("bot-permission-patch-{id}"), patch.clone(), true, 192.0));
+            card = card.child(request_block(
+                format!("bot-permission-patch-{id}"),
+                patch.clone(),
+                true,
+                192.0,
+            ));
         }
         if !resources.is_empty()
             && permission.command.is_none()
@@ -2249,12 +2123,7 @@ fn permission_card(
         }
     }
     if permission.feedback == Some(true) {
-        let note = control
-            .requests
-            .reject_notes
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
+        let note = control.requests.reject_notes.get(&id).cloned().unwrap_or_default();
         let edit = id.clone();
         card = card.child(
             row()
@@ -2274,12 +2143,7 @@ fn permission_card(
                         .height(28.0)
                         .text_style(ty::caption())
                         .on_edit(move |st: &mut AppState| {
-                            st.bots
-                                .control
-                                .requests
-                                .reject_notes
-                                .entry(edit.clone())
-                                .or_default()
+                            st.bots.control.requests.reject_notes.entry(edit.clone()).or_default()
                         })
                         .build(k)
                         .grow(1.0),
@@ -2311,10 +2175,7 @@ fn permission_card(
     if permission.always != Some(false) {
         actions = actions.child(card_button(
             format!("bot-permission-always-{id}"),
-            permission
-                .always_label
-                .clone()
-                .unwrap_or_else(|| "Always allow".into()),
+            permission.always_label.clone().unwrap_or_else(|| "Always allow".into()),
             Tone::Secondary,
             disabled,
             mobile,
@@ -2323,10 +2184,7 @@ fn permission_card(
     }
     actions = actions.child(card_button(
         format!("bot-permission-once-{id}"),
-        permission
-            .once_label
-            .clone()
-            .unwrap_or_else(|| "Allow once".into()),
+        permission.once_label.clone().unwrap_or_else(|| "Allow once".into()),
         Tone::Primary,
         disabled,
         mobile,
@@ -2352,15 +2210,13 @@ fn question_card(
     let total = request.questions.len();
     let step = ui.question_step(request);
     let disabled = !s.bot_controlling() || control.is_responding(&id);
-    let mut card = request_bubble(format!("bot-question-{id}"), mobile)
-        .role("region")
-        .label(
-            request
-                .questions
-                .first()
-                .map(|q| q.question.clone())
-                .unwrap_or_else(|| "Question".into()),
-        );
+    let mut card = request_bubble(format!("bot-question-{id}"), mobile).role("region").label(
+        request
+            .questions
+            .first()
+            .map(|q| q.question.clone())
+            .unwrap_or_else(|| "Question".into()),
+    );
     if let Some(note) = form.and_then(|f| f.detail.clone()).filter(|d| !d.is_empty()) {
         card = card.child(
             text(note)
@@ -2410,7 +2266,11 @@ fn question_card(
                         .gap(6.0)
                         .radius(r::MD)
                         .center_y()
-                        .fill(if current { c.muted.alpha(0.60) } else { Color::TRANSPARENT })
+                        .fill(if current {
+                            c.muted.alpha(0.60)
+                        } else {
+                            Color::TRANSPARENT
+                        })
                         .hover_fill(c.muted.alpha(0.40))
                         .on_press(move |st: &mut AppState| st.bot_question_go(&go, index))
                         .children(answered.then(|| {
@@ -2432,10 +2292,7 @@ fn question_card(
     }
 
     let last = step + 1 >= total;
-    let unanswered = request
-        .questions
-        .get(step)
-        .is_some_and(|q| !ui.ready(request, q));
+    let unanswered = request.questions.get(step).is_some_and(|q| !ui.ready(request, q));
     let mut footer = row()
         .key(format!("bot-question-footer-{id}"))
         .w_full()
@@ -2505,7 +2362,11 @@ fn question_card(
         let send = request.clone();
         footer = footer.child(card_button(
             format!("bot-question-send-{id}"),
-            if total > 1 { "Send answers" } else { "Send answer" },
+            if total > 1 {
+                "Send answers"
+            } else {
+                "Send answer"
+            },
             Tone::Primary,
             disabled,
             mobile,
@@ -2543,7 +2404,11 @@ fn question_body(
             .key(format!("bot-question-text-{}-{}", request.id, question.key))
             .w_full()
             .min_w(0.0)
-            .font(if mobile { ty::question_mobile() } else { TextStyle::new(14.0, 500.0).lh(20.0) })
+            .font(if mobile {
+                ty::question_mobile()
+            } else {
+                TextStyle::new(14.0, 500.0).lh(20.0)
+            })
             .color(c.primary)
             .wrap(),
     );
@@ -2578,10 +2443,7 @@ fn question_body(
                 mobile,
                 &option.label,
                 move |st: &mut AppState| {
-                    st.bots
-                        .control
-                        .requests
-                        .choose_question_option(&choose, &label, multiple);
+                    st.bots.control.requests.choose_question_option(&choose, &label, multiple);
                 },
             )
             .child(
@@ -2590,7 +2452,11 @@ fn question_body(
                     .min_w(0.0)
                     .child(
                         text(option.label.clone())
-                            .font(if mobile { ty::option_mobile() } else { ty::ui_row() })
+                            .font(if mobile {
+                                ty::option_mobile()
+                            } else {
+                                ty::ui_row()
+                            })
                             .color(c.primary)
                             .wrap(),
                     )
@@ -2623,7 +2489,11 @@ fn question_body(
             })
             .width(None)
             .height(if no_options { 32.0 } else { 18.0 })
-            .text_style(if no_options { ty::ui_row() } else { ty::caption() });
+            .text_style(if no_options {
+                ty::ui_row()
+            } else {
+                ty::caption()
+            });
         let input = if disabled {
             input.build(k).grow(1.0).opacity(0.5)
         } else {
@@ -2664,10 +2534,7 @@ fn question_body(
                     mobile,
                     "Something else",
                     move |st: &mut AppState| {
-                        st.bots
-                            .control
-                            .requests
-                            .toggle_question_other(&toggle, multiple);
+                        st.bots.control.requests.toggle_question_other(&toggle, multiple);
                     },
                 )
                 .child(
@@ -2675,10 +2542,18 @@ fn question_body(
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            text(if mobile { "Something else…" } else { "Something else" })
-                                .font(if mobile { ty::option_mobile() } else { ty::ui_row() })
-                                .color(c.primary)
-                                .single_line(),
+                            text(if mobile {
+                                "Something else…"
+                            } else {
+                                "Something else"
+                            })
+                            .font(if mobile {
+                                ty::option_mobile()
+                            } else {
+                                ty::ui_row()
+                            })
+                            .color(c.primary)
+                            .single_line(),
                         )
                         .child(input),
                 ),
@@ -2714,7 +2589,11 @@ fn option_row(
         .gap(12.0)
         .radius(if mobile { r::XL } else { r::LG })
         .items_start()
-        .fill(if chosen { c.muted.alpha(0.40) } else { Color::TRANSPARENT })
+        .fill(if chosen {
+            c.muted.alpha(0.40)
+        } else {
+            Color::TRANSPARENT
+        })
         .child(choice_mark(multiple, chosen));
     if disabled {
         return row.disabled(true).opacity(0.6);
@@ -2733,9 +2612,7 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
         .center()
         .a11y_hidden();
     match (multiple, chosen) {
-        (true, true) => mark
-            .fill(c.primary)
-            .child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
+        (true, true) => mark.fill(c.primary).child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
         (false, true) => mark
             .fill(c.primary)
             .child(el().w(6.0).h(6.0).radius(r::FULL).fill(c.primary_fg)),
@@ -2772,9 +2649,7 @@ mod tests {
     }
 
     fn live_key(rt: &Runtime<AppState>, key: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn click(rt: &mut Runtime<AppState>, key: &str) {
@@ -2795,12 +2670,7 @@ mod tests {
         let mut state = AppState::demo();
         state.tab = Tab::Bots;
         state.bots.selected_bot_id = Some("assistant".into());
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
     }
@@ -2868,10 +2738,7 @@ mod tests {
             !live_key(&rt, "bot-channel-bot-a2"),
             "Patterm messages carry no label"
         );
-        assert!(
-            live_key(&rt, "bot-retry-demo-failed-1"),
-            "failed send keeps Retry"
-        );
+        assert!(live_key(&rt, "bot-retry-demo-failed-1"), "failed send keeps Retry");
         assert!(live_key(&rt, "bot-working"), "presence shows the dots");
         assert!(!live_key(&rt, "bot-load-older"), "nothing older to load");
         assert!(
@@ -2907,10 +2774,7 @@ mod tests {
     #[test]
     fn voice_button_opens_the_call_pane_and_end_returns_to_chat() {
         let mut rt = bots_rt();
-        assert!(
-            !live_key(&rt, "bot-voice-toggle"),
-            "no relay availability yet"
-        );
+        assert!(!live_key(&rt, "bot-voice-toggle"), "no relay availability yet");
         rt.update(|s, _| {
             s.conn = ConnState::Live;
             s.bots.voice_available.insert("assistant".into(), true);
@@ -3054,9 +2918,7 @@ mod tests {
         // user at this window size must.
         fn tap_in_view(rt: &mut Runtime<AppState>, key: &str, size: &str) {
             let find = |rt: &Runtime<AppState>, key: &str| {
-                rt.elements()
-                    .into_iter()
-                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
             };
             // `rect` is where it's drawn in the window, scroll included; `target` is the
             // unscrolled layout box, which a wheel never moves.
@@ -3097,7 +2959,10 @@ mod tests {
 
         // Every card is reachable and answerable at a desktop window and a 390×844 phone,
         // with the demo chat's history above them.
-        for (size, (w, h), mobile) in [("desktop", (1280.0, 800.0), false), ("phone", (390.0, 844.0), true)] {
+        for (size, (w, h), mobile) in [
+            ("desktop", (1280.0, 800.0), false),
+            ("phone", (390.0, 844.0), true),
+        ] {
             let mut state = AppState::demo();
             state.tab = Tab::Bots;
             state.bots.selected_bot_id = Some("assistant".into());
@@ -3111,9 +2976,15 @@ mod tests {
             settle(&mut rt);
             assert!(live_key(&rt, "bot-permission-perm"), "{size}");
             assert!(live_key(&rt, "bot-permission-once-perm"), "{size}");
-            assert!(!live_key(&rt, "bot-permission-always-perm"), "{size}: no rule offered");
+            assert!(
+                !live_key(&rt, "bot-permission-always-perm"),
+                "{size}: no rule offered"
+            );
             assert!(live_key(&rt, "bot-question-q1"), "{size}");
-            assert!(live_key(&rt, "bot-question-choice"), "{size}: a choice form reads as a question");
+            assert!(
+                live_key(&rt, "bot-question-choice"),
+                "{size}: a choice form reads as a question"
+            );
             assert!(!live_key(&rt, "bot-question-typed"), "{size}: a typed form stays out");
             assert!(!live_key(&rt, "bot-control-banner"), "{size}");
 

@@ -25,19 +25,12 @@ static PROBLEM: OnceLock<String> = OnceLock::new();
 /// The server chosen by [`prepare`]. Demo and snapshot runs never choose one, so they show the
 /// local server without reading the person's settings.
 pub(crate) fn server_url() -> String {
-    SERVER
-        .get()
-        .cloned()
-        .unwrap_or_else(|| LOCAL_SERVER.to_owned())
+    SERVER.get().cloned().unwrap_or_else(|| LOCAL_SERVER.to_owned())
 }
 
 /// Handles flags that only print. Returns true when the process should exit.
 pub(crate) fn print_info() -> bool {
-    match std::env::args_os()
-        .nth(1)
-        .as_ref()
-        .and_then(|arg| arg.to_str())
-    {
+    match std::env::args_os().nth(1).as_ref().and_then(|arg| arg.to_str()) {
         Some("--version" | "-V") => {
             println!("{}", installed_version().as_deref().unwrap_or("unknown"));
         }
@@ -56,10 +49,7 @@ pub(crate) fn print_info() -> bool {
 fn installed_version() -> Option<String> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let build = std::fs::read_to_string(exe.ancestors().nth(3)?.join("BUILD")).ok()?;
-    build
-        .lines()
-        .find_map(|line| line.strip_prefix("version="))
-        .map(str::to_owned)
+    build.lines().find_map(|line| line.strip_prefix("version=")).map(str::to_owned)
 }
 
 /// Chooses the server and claims the single window. Returns false when a running Patterm was
@@ -173,16 +163,8 @@ fn problem_view(_: &(), cx: &mut Cx<()>) -> El {
         .center()
         .gap(12.0)
         .padding(24.0)
-        .child(
-            text("Patterm can’t open your server")
-                .font(ty::dialog_title())
-                .color(c.primary),
-        )
-        .child(
-            text(PROBLEM.get().cloned().unwrap_or_default())
-                .color(c.primary)
-                .wrap(),
-        )
+        .child(text("Patterm can’t open your server").font(ty::dialog_title()).color(c.primary))
+        .child(text(PROBLEM.get().cloned().unwrap_or_default()).color(c.primary).wrap())
         .child(
             text("Nothing was connected. Fix the setting, then open Patterm again.")
                 .color(c.text_muted)

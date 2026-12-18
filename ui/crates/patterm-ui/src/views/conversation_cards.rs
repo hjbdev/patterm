@@ -38,7 +38,10 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
     }
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
-        out.push(crate::motion::reveal(permission_card(s, k, first_perm, perms.len(), mobile), 5.0));
+        out.push(crate::motion::reveal(
+            permission_card(s, k, first_perm, perms.len(), mobile),
+            5.0,
+        ));
     }
     for request in s.conversation.questions() {
         out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
@@ -129,12 +132,7 @@ pub(crate) fn button(
         .radius(r::MD)
         .center()
         .fill(fill)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                .color(fg)
-                .single_line(),
-        );
+        .child(text(label).font(TextStyle::new(12.0, 500.0).lh(16.0)).color(fg).single_line());
     if tone == Tone::Outline {
         b = b.border(1.0, c.border);
     }
@@ -289,7 +287,11 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
         if local {
             actions = actions.child(button(
                 "conv-recovery-server-restart",
-                if restarting { "Recovering…" } else { "Restart server and resume" },
+                if restarting {
+                    "Recovering…"
+                } else {
+                    "Restart server and resume"
+                },
                 Tone::Primary,
                 32.0,
                 restarting,
@@ -314,16 +316,14 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
         } else {
             "Restart agent"
         };
-        block = block.child(
-            row().mt(12.0).gap(8.0).flex_wrap().child(button(
-                "conv-recovery-resume",
-                label,
-                Tone::Outline,
-                32.0,
-                restarting,
-                |st: &mut AppState| st.restart_agent(),
-            )),
-        );
+        block = block.child(row().mt(12.0).gap(8.0).flex_wrap().child(button(
+            "conv-recovery-resume",
+            label,
+            Tone::Outline,
+            32.0,
+            restarting,
+            |st: &mut AppState| st.restart_agent(),
+        )));
     }
     if let Some(error) = error {
         let open = s.conversation.recovery_details_open;
@@ -341,8 +341,15 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
                     st.conversation.recovery_details_open = !st.conversation.recovery_details_open;
                 })
                 .child(
-                    icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0)
-                        .color(c.text_muted),
+                    icon(
+                        if open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(c.text_muted),
                 )
                 .child(text("Details").font(ty::caption()).color(c.text_muted).single_line()),
         );
@@ -394,20 +401,22 @@ fn patch_block(id: &str, patch: &str) -> El {
         .radius(r::LG)
         .fill(c.muted.alpha(0.40))
         .scroll(ScrollSpec::default())
-        .child(
-            col().w_full().min_w(0.0).px(12.0).py(8.0).children(
-                patch.split('\n').enumerate().map(|(index, line)| {
-                    text(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
-                        .key(format!("perm-patch-line-{index}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .font(ty::mono_xs())
-                        .color(patch_line_color(line))
-                        .wrap()
-                        .selectable(true)
-                }),
-            ),
-        )
+        .child(col().w_full().min_w(0.0).px(12.0).py(8.0).children(
+            patch.split('\n').enumerate().map(|(index, line)| {
+                text(if line.is_empty() {
+                    " ".to_owned()
+                } else {
+                    line.to_owned()
+                })
+                .key(format!("perm-patch-line-{index}"))
+                .w_full()
+                .min_w(0.0)
+                .font(ty::mono_xs())
+                .color(patch_line_color(line))
+                .wrap()
+                .selectable(true)
+            }),
+        ))
 }
 
 /// A tool called without input has nothing worth showing.
@@ -591,7 +600,9 @@ fn permission_card(
                 placeholder,
                 &format!("Feedback if you deny {}", permission.action),
                 k,
-                move |st: &mut AppState| st.conversation.reject_notes.entry(id.clone()).or_default(),
+                move |st: &mut AppState| {
+                    st.conversation.reject_notes.entry(id.clone()).or_default()
+                },
                 None,
             )
             .key(format!("perm-feedback-{}", permission.id))
@@ -600,18 +611,9 @@ fn permission_card(
     }
 
     let always_allowed = permission.always != Some(false);
-    let once_label = permission
-        .once_label
-        .clone()
-        .unwrap_or_else(|| "Allow once".into());
-    let always_label = permission
-        .always_label
-        .clone()
-        .unwrap_or_else(|| "Always allow".into());
-    let reject_label = permission
-        .reject_label
-        .clone()
-        .unwrap_or_else(|| "Deny".into());
+    let once_label = permission.once_label.clone().unwrap_or_else(|| "Allow once".into());
+    let always_label = permission.always_label.clone().unwrap_or_else(|| "Always allow".into());
+    let reject_label = permission.reject_label.clone().unwrap_or_else(|| "Deny".into());
 
     // Vue `:83-87`: `justify-end gap-2`, so a desktop groups ghost `Deny` · secondary
     // `Always allow` · primary `Allow once` on the right (`h-7`). A phone stacks them full
@@ -806,7 +808,11 @@ fn permission_ask(permission: &Permission) -> String {
             format!("Allow {}?", parts.join(" "))
         }
     };
-    if subagent { format!("Subagent: {ask}") } else { ask }
+    if subagent {
+        format!("Subagent: {ask}")
+    } else {
+        ask
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +867,11 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                         .gap(6.0)
                         .radius(r::MD)
                         .center_y()
-                        .fill(if current { c.muted.alpha(0.60) } else { rune::Color::TRANSPARENT })
+                        .fill(if current {
+                            c.muted.alpha(0.60)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
                         .hover_fill(c.muted.alpha(0.40))
                         .on_press(move |st: &mut AppState| st.question_go(&id, index))
                         .children(answered.then(|| {
@@ -887,12 +897,15 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
     // Footer: the validation note, then Back, Next or Send.
     let last = step + 1 >= total;
     let attempted = s.conversation.question_attempted.contains(&request.id);
-    let unanswered = request
-        .questions
-        .get(step)
-        .is_some_and(|q| !s.conversation.ready(request, q));
+    let unanswered = request.questions.get(step).is_some_and(|q| !s.conversation.ready(request, q));
     // `flex-1` is `flex: 1 1 0%`: the buttons share the row whatever their labels' widths.
-    let grow = |el: El| if mobile { el.grow(1.0).flex_basis(0.0) } else { el };
+    let grow = |el: El| {
+        if mobile {
+            el.grow(1.0).flex_basis(0.0)
+        } else {
+            el
+        }
+    };
     let mut footer = row()
         .key(format!("question-footer-{}", request.id))
         .w_full()
@@ -935,7 +948,11 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
         });
     } else {
         let copy = request.clone();
-        let label = if total > 1 { "Send answers" } else { "Send answer" };
+        let label = if total > 1 {
+            "Send answers"
+        } else {
+            "Send answer"
+        };
         let send = move |st: &mut AppState| st.question_send(&copy);
         let key = format!("question-send-{}", request.id);
         footer = footer.child(if mobile {
@@ -1023,8 +1040,7 @@ fn question_block(
                 mobile,
                 &option.label,
                 move |st: &mut AppState| {
-                    st.conversation
-                        .choose_question_option(&toggle_key, &label, multiple);
+                    st.conversation.choose_question_option(&toggle_key, &label, multiple);
                 },
             )
             .child(
@@ -1037,9 +1053,12 @@ fn question_block(
                             .color(c.primary)
                             .wrap(),
                     )
-                    .children(option.description.clone().map(|d| {
-                        text(d).font(ty::caption()).color(c.text_muted).wrap()
-                    })),
+                    .children(
+                        option
+                            .description
+                            .clone()
+                            .map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()),
+                    ),
             ),
         );
     }
@@ -1061,7 +1080,11 @@ fn question_block(
             .label(format!("Your own answer to {}", question.question))
             .width(None)
             .height(if no_options { 32.0 } else { 18.0 })
-            .text_style(if no_options { ty::ui_row() } else { ty::caption() })
+            .text_style(if no_options {
+                ty::ui_row()
+            } else {
+                ty::caption()
+            })
             .on_edit(move |st: &mut AppState| {
                 st.conversation.drafts.entry(edit_key.clone()).or_default()
             })
@@ -1150,7 +1173,11 @@ fn option_row(
         .gap(12.0)
         .radius(if mobile { r::XL } else { r::LG })
         .items_start()
-        .fill(if chosen { c.muted.alpha(0.40) } else { rune::Color::TRANSPARENT })
+        .fill(if chosen {
+            c.muted.alpha(0.40)
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .hover_fill(c.muted.alpha(0.40))
         .on_press(on_press)
         .child(choice_mark(multiple, chosen))
@@ -1168,9 +1195,7 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
         .center()
         .a11y_hidden();
     match (multiple, chosen) {
-        (true, true) => mark
-            .fill(c.primary)
-            .child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
+        (true, true) => mark.fill(c.primary).child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
         (false, true) => mark
             .fill(c.primary)
             .child(el().w(6.0).h(6.0).radius(r::FULL).fill(c.primary_fg)),
@@ -1189,20 +1214,14 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
     let c = theme::c();
     let md_style = theme::patterm_markdown_style(k);
     let id = request.id.clone();
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .mb(6.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(request.title.clone())
-                .font(ty::ui_control())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        );
+    let mut header = row().w_full().min_w(0.0).mb(6.0).gap(8.0).center_y().child(
+        text(request.title.clone())
+            .font(ty::ui_control())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
     if request.urgent {
         header = header.child(
             row()
@@ -1212,21 +1231,11 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
                 .radius(r::FULL)
                 .center()
                 .fill(c.warning.alpha(0.12))
-                .child(
-                    text("Urgent")
-                        .font(ty::caption())
-                        .color(c.warning)
-                        .single_line(),
-                ),
+                .child(text("Urgent").font(ty::caption()).color(c.warning).single_line()),
         );
     }
     if let Some(time) = request.time_label() {
-        header = header.child(
-            text(time)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        header = header.child(text(time).font(ty::caption()).color(c.text_muted).single_line());
     }
     header = header.child(
         crate::components::icon_button(
@@ -1249,7 +1258,11 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         .fill(c.surface)
         .border(
             1.0,
-            if request.urgent { c.warning.alpha(0.40) } else { c.border },
+            if request.urgent {
+                c.warning.alpha(0.40)
+            } else {
+                c.border
+            },
         );
     if !request.message.is_empty() {
         panel = panel.child(
@@ -1290,13 +1303,7 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
 // Forms (`IntegratedConversation.vue:103-202`)
 // ---------------------------------------------------------------------------
 
-fn form_card(
-    s: &AppState,
-    k: &Kit,
-    form: &FormRequest,
-    mobile: bool,
-    layer: &mut Vec<El>,
-) -> El {
+fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let busy = s.conversation.is_responding(&form.id) || s.conversation.observing;
     let mut body: Vec<El> = vec![
@@ -1382,32 +1389,27 @@ fn form_field(
     let c = theme::c();
     let key = field_key(&form.id, &field.key);
     let title = field.title.clone().unwrap_or_else(|| field.key.clone());
-    let mut out = col()
-        .key(format!("form-field-{key}"))
-        .w_full()
-        .min_w(0.0)
-        .mt(12.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    text(title.clone())
-                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                        .color(c.primary)
-                        .min_w(0.0)
-                        .shrink()
-                        .wrap(),
-                )
-                .children(field.required.then(|| {
-                    text(" *")
-                        .key(format!("form-required-{key}"))
-                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                        .color(c.danger)
-                        .a11y_hidden()
-                        .single_line()
-                })),
-        );
+    let mut out = col().key(format!("form-field-{key}")).w_full().min_w(0.0).mt(12.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .child(
+                text(title.clone())
+                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                    .color(c.primary)
+                    .min_w(0.0)
+                    .shrink()
+                    .wrap(),
+            )
+            .children(field.required.then(|| {
+                text(" *")
+                    .key(format!("form-required-{key}"))
+                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                    .color(c.danger)
+                    .a11y_hidden()
+                    .single_line()
+            })),
+    );
     if let Some(description) = field.description.as_ref().filter(|d| !d.is_empty()) {
         out = out.child(caption(format!("form-desc-{key}"), description.clone()).mt(2.0));
     }
@@ -1521,15 +1523,9 @@ fn form_field(
 /// A 14px checkbox square (`Checkbox.vue` at the form's `text-xs` size).
 fn small_check(chosen: bool) -> El {
     let c = theme::c();
-    let mark = col()
-        .w(14.0)
-        .h(14.0)
-        .radius(r::BASE)
-        .center()
-        .a11y_hidden();
+    let mark = col().w(14.0).h(14.0).radius(r::BASE).center().a11y_hidden();
     if chosen {
-        mark.fill(c.primary)
-            .child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
+        mark.fill(c.primary).child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
     } else {
         mark.border(1.0, c.checkbox_border)
     }
@@ -1575,16 +1571,16 @@ fn form_select(
                 st.conversation.form_select_open = (!open).then(|| toggle.clone());
             })
             .child(
-                text(
-                    chosen
-                        .map(|o| o.label.clone())
-                        .unwrap_or_else(|| "Select an answer".into()),
-                )
-                .font(TextStyle::new(14.0, 400.0).lh(20.0))
-                .color(if chosen.is_some() { c.primary } else { c.text_muted })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+                text(chosen.map(|o| o.label.clone()).unwrap_or_else(|| "Select an answer".into()))
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .color(if chosen.is_some() {
+                        c.primary
+                    } else {
+                        c.text_muted
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
             .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60))),
     );
@@ -1682,17 +1678,14 @@ fn close_card(s: &AppState, k: &Kit) -> Option<El> {
             child.parent_id.as_deref() == Some(session.id.as_str()) && !session_ended(&child.status)
         })
         .count();
-    let mut card = shell("close-request-card")
-        .role("region")
-        .label("Close request")
-        .child(
-            text("Ready to close")
-                .key("close-title")
-                .w_full()
-                .font(TextStyle::new(14.0, 500.0).lh(20.0))
-                .color(c.primary)
-                .single_line(),
-        );
+    let mut card = shell("close-request-card").role("region").label("Close request").child(
+        text("Ready to close")
+            .key("close-title")
+            .w_full()
+            .font(TextStyle::new(14.0, 500.0).lh(20.0))
+            .color(c.primary)
+            .single_line(),
+    );
     if !request.summary.trim().is_empty() {
         card = card.child(
             col()
@@ -1775,7 +1768,11 @@ fn snooze_card(s: &AppState) -> Option<El> {
         row()
             .key("snooze-card")
             .role("region")
-            .label(if snoozed { "Snoozed" } else { "Snooze reminder" })
+            .label(if snoozed {
+                "Snoozed"
+            } else {
+                "Snooze reminder"
+            })
             .w_full()
             .min_w(0.0)
             .px(16.0)
@@ -1823,9 +1820,14 @@ fn snooze_card(s: &AppState) -> Option<El> {
                     })),
             )
             .child(if snoozed {
-                button("snooze-wake", "Wake", Tone::Ghost, 28.0, false, |st: &mut AppState| {
-                    st.wake_agent()
-                })
+                button(
+                    "snooze-wake",
+                    "Wake",
+                    Tone::Ghost,
+                    28.0,
+                    false,
+                    |st: &mut AppState| st.wake_agent(),
+                )
             } else {
                 button(
                     "snooze-dismiss",
@@ -1895,7 +1897,11 @@ fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
         text(queue_label(entry))
             .key(format!("queue-label-{}", entry.id))
             .font(ty::caption())
-            .color(if entry.error.is_some() { c.danger } else { c.text_muted })
+            .color(if entry.error.is_some() {
+                c.danger
+            } else {
+                c.text_muted
+            })
     };
     let summary = || {
         text(queue_summary(&entry.text))
@@ -2225,7 +2231,12 @@ const TASK_ROW_H: f32 = 28.0;
 
 // Rune truncates to the available width but still honours explicit line breaks.
 pub(crate) fn task_preview(value: &str) -> String {
-    value.replace(['\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}'], " ")
+    value.replace(
+        [
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ],
+        " ",
+    )
 }
 
 fn task_row(s: &AppState, task: &Task) -> El {
@@ -2306,8 +2317,8 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .child(open);
     if task.stoppable {
         let id = task.id.clone();
-        let busy = s.conversation.is_responding(&format!("task:{}", task.id))
-            || s.conversation.observing;
+        let busy =
+            s.conversation.is_responding(&format!("task:{}", task.id)) || s.conversation.observing;
         line.child(
             button(
                 format!("task-stop-{}", task.id),
@@ -2362,10 +2373,7 @@ pub fn usage_rows(usage: &patterm_protocol::conversation::Usage) -> Vec<(String,
         rows.push(("Cost".into(), format_cost(cost)));
     }
     for limit in &usage.limits {
-        rows.push((
-            limit.label.clone(),
-            format!("{}% used", limit.used_percent.round()),
-        ));
+        rows.push((limit.label.clone(), format!("{}% used", limit.used_percent.round())));
     }
     rows
 }
@@ -2434,7 +2442,6 @@ pub fn usage_tone(percent: Option<u32>) -> rune::Color {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
@@ -2451,9 +2458,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn step(rt: &Runtime<AppState>) -> usize {
@@ -2563,11 +2568,23 @@ mod tests {
         let deny = rect(&rt, &format!("perm-reject-{P}"));
         let always = rect(&rt, &format!("perm-always-{P}"));
         let once = rect(&rt, &format!("perm-once-{P}"));
-        assert!(deny[0] > card_x + card_w * 0.35, "Deny sits with the others: {deny:?}");
-        assert!(deny[0] < always[0] && always[0] < once[0], "Deny · Always allow · Allow once");
+        assert!(
+            deny[0] > card_x + card_w * 0.35,
+            "Deny sits with the others: {deny:?}"
+        );
+        assert!(
+            deny[0] < always[0] && always[0] < once[0],
+            "Deny · Always allow · Allow once"
+        );
         assert!((deny[1] - once[1]).abs() < 1.0, "one row");
-        assert!(live(&rt, "conv-composer-card"), "desktop keeps the composer below the card");
-        assert!(!live(&rt, "perm-eyebrow"), "a single request has no eyebrow on desktop");
+        assert!(
+            live(&rt, "conv-composer-card"),
+            "desktop keeps the composer below the card"
+        );
+        assert!(
+            !live(&rt, "perm-eyebrow"),
+            "a single request has no eyebrow on desktop"
+        );
     }
 
     #[test]
@@ -2579,12 +2596,21 @@ mod tests {
         let deny = rect(&rt, &format!("perm-reject-{P}"));
         for (name, b) in [("once", once), ("always", always), ("deny", deny)] {
             assert!(b[3] >= 44.0, "{name} is a 48px touch target: {b:?}");
-            assert!(b[2] >= card[2] - 2.0 * 16.0 - 1.0, "{name} spans the card: {b:?} in {card:?}");
+            assert!(
+                b[2] >= card[2] - 2.0 * 16.0 - 1.0,
+                "{name} spans the card: {b:?} in {card:?}"
+            );
             assert!(b[0] + b[2] <= 390.0, "{name} stays on screen");
         }
-        assert!(once[1] < always[1] && always[1] < deny[1], "Allow once on top, Deny at the bottom");
+        assert!(
+            once[1] < always[1] && always[1] < deny[1],
+            "Allow once on top, Deny at the bottom"
+        );
         assert!(live(&rt, "perm-eyebrow"), "the muted Permission eyebrow");
-        assert!(!live(&rt, "conv-composer-card"), "the docked card takes the composer's place");
+        assert!(
+            !live(&rt, "conv-composer-card"),
+            "the docked card takes the composer's place"
+        );
 
         // The full working directory, not a shortened tail.
         let cwd = rt
@@ -2619,7 +2645,10 @@ mod tests {
     fn multiline_shell_commands_stay_inside_task_rows() {
         let long = "x".repeat(400);
         let commands = [
-            format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43)),
+            format!(
+                "bash -c 'echo first\r\n{}echo last'",
+                "echo another line\n".repeat(43)
+            ),
             // One unbreakable token, and the rarer line and paragraph separators.
             format!("{long}/{long}"),
             format!("printf 'a\tb'\u{2028}sleep 1\u{0085}done\u{000b}{long}"),
@@ -2670,11 +2699,20 @@ mod tests {
         let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
         let shelf = rect(&rt, "conv-task-shelf");
         let card = rect(&rt, "conv-composer-card");
-        assert!((shelf[1] + shelf[3] - card[1]).abs() < 0.5, "no gap: {shelf:?} over {card:?}");
+        assert!(
+            (shelf[1] + shelf[3] - card[1]).abs() < 0.5,
+            "no gap: {shelf:?} over {card:?}"
+        );
         let inner = rect(&rt, "conv-task-shelf-box");
-        assert!((inner[0] - card[0] - 12.0).abs() < 0.5, "mx-3 inset: {inner:?} in {card:?}");
+        assert!(
+            (inner[0] - card[0] - 12.0).abs() < 0.5,
+            "mx-3 inset: {inner:?} in {card:?}"
+        );
         assert!(!live(&rt, "conv-tasks-list"));
-        assert!(live(&rt, "conv-tasks-latest"), "the collapsed shelf previews live work");
+        assert!(
+            live(&rt, "conv-tasks-latest"),
+            "the collapsed shelf previews live work"
+        );
         let count = rt
             .elements()
             .into_iter()
@@ -2688,7 +2726,10 @@ mod tests {
         assert!(rt.state.conversation.task_shelf_open);
         let list = rect(&rt, "conv-tasks-list");
         let trigger = rect(&rt, "conv-tasks-hdr");
-        assert!(list[1] + list[3] <= trigger[1] + 0.5, "the list sits above the trigger");
+        assert!(
+            list[1] + list[3] <= trigger[1] + 0.5,
+            "the list sits above the trigger"
+        );
         assert!((trigger[3] - 32.0).abs() < 0.5, "h-8 trigger");
         let latest_open = rt
             .elements()
@@ -2720,7 +2761,11 @@ mod tests {
         let mut conversation = ConversationUiState::demo_interactive();
         conversation.notifies = ConversationUiState::demo_notifies();
         let rt = open(conversation, (1280.0, 2600.0));
-        for gone in ["conv-goal-card", "conv-usage-details", "notify-card-notify_demo_1"] {
+        for gone in [
+            "conv-goal-card",
+            "conv-usage-details",
+            "notify-card-notify_demo_1",
+        ] {
             assert!(!live(&rt, gone), "{gone} no longer sits above the composer");
         }
         let y = |key: &str| rect(&rt, key)[1];
@@ -2728,14 +2773,20 @@ mod tests {
         let question = y(&format!("question-card-{Q}"));
         let form = y("form-card-form_demo_1");
         let queue = y("conv-queue");
-        assert!(perm < question && question < form && form < queue, "permission → question → form → queue");
+        assert!(
+            perm < question && question < form && form < queue,
+            "permission → question → form → queue"
+        );
         assert!(queue < y("conv-composer-card"));
     }
 
     #[test]
     fn queue_lists_only_held_and_unconfirmed_prompts() {
         let rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
-        assert!(!live(&rt, "queue-row-queued_demo_1"), "a plain queued prompt stays out");
+        assert!(
+            !live(&rt, "queue-row-queued_demo_1"),
+            "a plain queued prompt stays out"
+        );
         assert!(live(&rt, "queue-row-queued_demo_2") && live(&rt, "queue-row-queued_demo_3"));
         let label = |key: &str| {
             rt.elements()
@@ -2754,7 +2805,10 @@ mod tests {
     fn queued_timer_prompt_is_one_aligned_line_with_accessible_actions() {
         let original = "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met]\nSecond line\nThird line";
         let summary = super::queue_summary(original);
-        assert_eq!(summary, "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met] Second line Third line");
+        assert_eq!(
+            summary,
+            "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met] Second line Third line"
+        );
         assert!(!summary.contains(['\n', '\r']));
         for (width, mobile) in [(648.0, false), (390.0, true)] {
             let mut conversation = ConversationUiState::demo_shell();
@@ -2812,10 +2866,21 @@ mod tests {
                 "status and summary are aligned at {width}"
             );
             if mobile {
-                assert!(check.target[3] >= 44.0, "Check delivery is a touch target: {:?}", check.target);
-                assert!(dismiss.target[3] >= 44.0, "Dismiss is a touch target: {:?}", dismiss.target);
+                assert!(
+                    check.target[3] >= 44.0,
+                    "Check delivery is a touch target: {:?}",
+                    check.target
+                );
+                assert!(
+                    dismiss.target[3] >= 44.0,
+                    "Dismiss is a touch target: {:?}",
+                    dismiss.target
+                );
                 assert!(check.target[0] >= 0.0 && check.target[0] + check.target[2] <= width + 0.5);
-                assert!(dismiss.target[0] >= 0.0 && dismiss.target[0] + dismiss.target[2] <= width + 0.5);
+                assert!(
+                    dismiss.target[0] >= 0.0
+                        && dismiss.target[0] + dismiss.target[2] <= width + 0.5
+                );
                 assert!(
                     text.target[1] + text.target[3] <= check.target[1] + 0.5,
                     "actions sit below the single-line summary"
@@ -2878,7 +2943,10 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
         settle(&mut rt);
         assert!(live(&rt, "conv-recovery"));
-        assert!(!live(&rt, "conv-queue") && !live(&rt, "conv-task-shelf"), "ended hides live work");
+        assert!(
+            !live(&rt, "conv-queue") && !live(&rt, "conv-task-shelf"),
+            "ended hides live work"
+        );
         assert!(!live(&rt, "conv-send-btn") || rt.state.conversation_ended());
         rt.click("conv-recovery-resume");
         settle(&mut rt);
@@ -2924,12 +2992,12 @@ mod tests {
 
     #[test]
     fn permission_ask_reads_as_a_question() {
-        let mut permission = ConversationUiState::demo_interactive()
-            .snapshot
-            .unwrap()
-            .permissions
-            .remove(0);
-        assert_eq!(super::permission_ask(&permission), "Run mbx test --manifest-path ui/Cargo.toml?");
+        let mut permission =
+            ConversationUiState::demo_interactive().snapshot.unwrap().permissions.remove(0);
+        assert_eq!(
+            super::permission_ask(&permission),
+            "Run mbx test --manifest-path ui/Cargo.toml?"
+        );
         permission.command = None;
         permission.detail = None;
         permission.action = "Edit".into();
@@ -2953,10 +3021,16 @@ mod tests {
             let drawer = rect(&rt, "task-drawer");
             let body = rect(&rt, "conv-body");
             for i in 0..4 {
-                assert!((drawer[i] - body[i]).abs() < 0.5, "{size:?}: {drawer:?} covers {body:?}");
+                assert!(
+                    (drawer[i] - body[i]).abs() < 0.5,
+                    "{size:?}: {drawer:?} covers {body:?}"
+                );
             }
             assert!(drawer[2] > 560.0 || size.0 < 560.0, "full width: {drawer:?}");
-            assert!(rect(&rt, "conv-header")[1] < drawer[1], "the context header stays above");
+            assert!(
+                rect(&rt, "conv-header")[1] < drawer[1],
+                "the context header stays above"
+            );
             let header = rect(&rt, "task-drawer-header");
             assert!((header[3] - 44.0).abs() < 1.5, "h-11 header: {header:?}");
             let output = rect(&rt, "task-drawer-body");
@@ -2974,7 +3048,10 @@ mod tests {
             rt.pointer_down(x + w / 2.0, y + h / 2.0);
             rt.pointer_up(x + w / 2.0, y + h / 2.0);
             settle(&mut rt);
-            assert!(rt.state.conversation.task_shelf_open, "{size:?}: covered controls stay put");
+            assert!(
+                rt.state.conversation.task_shelf_open,
+                "{size:?}: covered controls stay put"
+            );
 
             rt.click("task-drawer-back");
             settle(&mut rt);
@@ -2991,12 +3068,18 @@ mod tests {
             assert_eq!(row.role, "button", "{size:?}");
             assert!(!row.inert, "{size:?}: the composer is no longer inert");
             assert!(
-                rt.elements().into_iter().any(|e| e.key.as_deref() == Some("conv-tasks-list") && !e.exiting && !e.inert),
+                rt.elements()
+                    .into_iter()
+                    .any(|e| e.key.as_deref() == Some("conv-tasks-list") && !e.exiting && !e.inert),
                 "{size:?}: the list is back in the tree"
             );
             rt.click("task-task_demo_3");
             settle(&mut rt);
-            assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_3"), "{size:?}");
+            assert_eq!(
+                rt.state.conversation.task_open.as_deref(),
+                Some("task_demo_3"),
+                "{size:?}"
+            );
             rt.click("task-drawer-back");
             settle(&mut rt);
         }
@@ -3041,14 +3124,22 @@ mod tests {
             );
         });
         settle(&mut rt);
-        for key in ["task-wf-title", "task-wf-phase-1", "task-wf-phase-unphased", "task-wf-output"] {
+        for key in [
+            "task-wf-title",
+            "task-wf-phase-1",
+            "task-wf-phase-unphased",
+            "task-wf-output",
+        ] {
             assert!(live(&rt, key), "{key}");
         }
 
         rt.click("task-wf-agent-a");
         settle(&mut rt);
         assert_eq!(rt.state.conversation.task_drawer.stack.len(), 1);
-        assert!(rt.state.conversation.task_drawer.format.is_none(), "the leaf reads afresh");
+        assert!(
+            rt.state.conversation.task_drawer.format.is_none(),
+            "the leaf reads afresh"
+        );
         assert!(live(&rt, "task-crumb-0") && !live(&rt, "task-drawer-stop"));
         let title = rt
             .elements()
@@ -3057,7 +3148,9 @@ mod tests {
             .and_then(|e| e.text);
         assert_eq!(title.as_deref(), Some("Reviewer"));
         // A reply for the root, still in flight when the reader drilled, never lands.
-        rt.update(|s, _| s.task_output_reply("wf", Some(serde_json::json!({"format": "missing"})), None));
+        rt.update(|s, _| {
+            s.task_output_reply("wf", Some(serde_json::json!({"format": "missing"})), None)
+        });
         assert!(rt.state.conversation.task_drawer.format.is_none());
 
         rt.click("task-crumb-0");
@@ -3078,15 +3171,19 @@ mod tests {
             s.conversation.task_drawer.read = Some("t1".into());
             s.task_output_reply(
                 "t1",
-                Some(serde_json::json!({ "format": "messages", "version": "v1", "cursor": "2",
-                    "messages": [row("m3"), row("m4")] })),
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v1", "cursor": "2",
+                    "messages": [row("m3"), row("m4")] }),
+                ),
                 None,
             );
             s.conversation.task_drawer.read = Some("t2".into());
             s.task_output_reply(
                 "t2",
-                Some(serde_json::json!({ "format": "messages", "version": "v2", "cursor": "3",
-                    "messages": [row("m4"), row("m5")] })),
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v2", "cursor": "3",
+                    "messages": [row("m4"), row("m5")] }),
+                ),
                 None,
             );
             s.conversation.task_drawer.older = Some("o1".into());
@@ -3100,7 +3197,11 @@ mod tests {
         settle(&mut rt);
         let drawer = &rt.state.conversation.task_drawer;
         let ids: Vec<_> = drawer.rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["m1", "m3", "m4", "m5"], "refreshes keep shown rows, older pages prepend");
+        assert_eq!(
+            ids,
+            ["m1", "m3", "m4", "m5"],
+            "refreshes keep shown rows, older pages prepend"
+        );
         assert!(drawer.older_cursor.is_none() && !live(&rt, "task-out-earlier"));
         assert!(live(&rt, "task-drawer-transcript"));
 
@@ -3127,7 +3228,11 @@ mod tests {
                 None,
             );
             s.conversation.task_drawer.read = Some("x2".into());
-            s.task_output_reply("x2", Some(serde_json::json!({ "format": "unchanged", "version": "x" })), None);
+            s.task_output_reply(
+                "x2",
+                Some(serde_json::json!({ "format": "unchanged", "version": "x" })),
+                None,
+            );
         });
         settle(&mut rt);
         assert_eq!(rt.state.conversation.task_drawer.text, "ok");
@@ -3137,12 +3242,17 @@ mod tests {
     #[test]
     fn task_drawer_rereads_once_when_the_task_settles_during_a_read() {
         let text = |body: &str, version: &str| {
-            Some(serde_json::json!({ "format": "text", "version": version, "text": body, "truncated": false }))
+            Some(
+                serde_json::json!({ "format": "text", "version": version, "text": body, "truncated": false }),
+            )
         };
         let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
         rt.update(|s, _| {
             // Port 9 discards: nothing live answers, replies are fed by hand.
-            s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
             s.conn = crate::state::types::ConnState::Live;
             s.open_task("task_demo_1");
         });
@@ -3159,15 +3269,28 @@ mod tests {
                 snapshot.tasks[0].status = patterm_protocol::conversation::TaskStatus::Completed;
             }
             s.task_drawer_poll(2.1, tx);
-            assert_eq!(s.conversation.task_drawer.read.as_deref(), Some(poll.as_str()), "no second read races the first");
+            assert_eq!(
+                s.conversation.task_drawer.read.as_deref(),
+                Some(poll.as_str()),
+                "no second read races the first"
+            );
             s.task_output_reply(&poll, text("running", "v1"), None);
             s.task_drawer_poll(2.2, tx);
         });
-        let settle = rt.state.conversation.task_drawer.read.clone().expect("one final read on settle");
+        let settle = rt
+            .state
+            .conversation
+            .task_drawer
+            .read
+            .clone()
+            .expect("one final read on settle");
         rt.update(|s, tx| {
             s.task_output_reply(&settle, text("running\ndone", "v2"), None);
             s.task_drawer_poll(9.0, tx);
-            assert!(s.conversation.task_drawer.read.is_none(), "a settled task stops polling");
+            assert!(
+                s.conversation.task_drawer.read.is_none(),
+                "a settled task stops polling"
+            );
         });
         assert_eq!(rt.state.conversation.task_drawer.text, "running\ndone");
     }
@@ -3203,11 +3326,22 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("child_1"));
         assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
-        assert_eq!(rt.state.tab, Tab::Conversation, "opening a child navigates to the conversation");
-        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail, "and into its mobile detail");
+        assert_eq!(
+            rt.state.tab,
+            Tab::Conversation,
+            "opening a child navigates to the conversation"
+        );
+        assert_eq!(
+            rt.state.mobile_screen,
+            MobileScreen::Detail,
+            "and into its mobile detail"
+        );
         assert!(!rt.state.drawer_open, "closing the phone library");
         assert_eq!(rt.state.composer.text, "parent draft");
-        assert_eq!(rt.state.task_drawer_root().map(|t| t.label.as_str()), Some("Audit composer"));
+        assert_eq!(
+            rt.state.task_drawer_root().map(|t| t.label.as_str()),
+            Some("Audit composer")
+        );
         assert!(live(&rt, "task-drawer"));
         // The parent conversation keeps its own task shelf; only the child is open above it.
         assert_eq!(rt.state.conversation.tasks().len(), 3);
@@ -3219,15 +3353,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key}"))
         };
         assert_eq!(find("task-drawer-kind").text.as_deref(), Some("Native agent"));
-        assert_eq!(find("task-drawer-back").label.as_deref(), Some("Back to parent conversation"));
+        assert_eq!(
+            find("task-drawer-back").label.as_deref(),
+            Some("Back to parent conversation")
+        );
         assert!(elements.iter().any(|e| e.text.as_deref() == Some("Read-only") && !e.exiting));
         assert_eq!(find("task-drawer-stop").label.as_deref(), Some("Interrupt"));
-        assert!(find("conv-composer-card").inert, "the parent composer cannot take input");
+        assert!(
+            find("conv-composer-card").inert,
+            "the parent composer cannot take input"
+        );
 
         rt.click("task-drawer-stop");
         settle(&mut rt);
         assert_eq!(
-            rt.state.sessions.iter().find(|x| x.id == "sess_rune_spike").unwrap().native_agents[0].status,
+            rt.state
+                .sessions
+                .iter()
+                .find(|x| x.id == "sess_rune_spike")
+                .unwrap()
+                .native_agents[0]
+                .status,
             TaskStatus::Stopped
         );
         assert_eq!(
@@ -3273,8 +3419,14 @@ mod tests {
         });
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("fresh_child"));
-        assert_eq!(rt.state.task_drawer_root().map(|t| t.label.as_str()), Some("Fresh child"));
-        assert!(!rt.state.native_agent_can_interrupt("fresh_child"), "interrupt waits for the owner's listing");
+        assert_eq!(
+            rt.state.task_drawer_root().map(|t| t.label.as_str()),
+            Some("Fresh child")
+        );
+        assert!(
+            !rt.state.native_agent_can_interrupt("fresh_child"),
+            "interrupt waits for the owner's listing"
+        );
         assert!(live(&rt, "task-drawer") && !live(&rt, "task-drawer-unreadable"));
     }
 
@@ -3366,22 +3518,37 @@ mod tests {
                     stops_all: false,
                 });
             }
-            s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
             s.conn = crate::state::types::ConnState::Live;
             s.open_native_agent("sess_rune_spike", "child_3");
         });
-        let first = rt.state.conversation.task_drawer.read.clone().expect("opening reads the child");
+        let first =
+            rt.state.conversation.task_drawer.read.clone().expect("opening reads the child");
         rt.update(|s, _| {
             s.task_output_reply(
                 &first,
-                Some(serde_json::json!({ "format": "messages", "version": "v1", "cursor": "older",
-                    "messages": [row("m2")] })),
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v1", "cursor": "older",
+                    "messages": [row("m2")] }),
+                ),
                 None,
             );
         });
-        assert_eq!(rt.state.conversation.task_drawer.older_cursor.as_deref(), Some("older"));
+        assert_eq!(
+            rt.state.conversation.task_drawer.older_cursor.as_deref(),
+            Some("older")
+        );
         rt.update(|s, _| s.task_drawer_load_older());
-        let older = rt.state.conversation.task_drawer.older.clone().expect("loads the previous page");
+        let older = rt
+            .state
+            .conversation
+            .task_drawer
+            .older
+            .clone()
+            .expect("loads the previous page");
         rt.update(|s, _| {
             s.task_output_reply(
                 &older,
@@ -3389,7 +3556,8 @@ mod tests {
                 None,
             );
         });
-        let ids: Vec<_> = rt.state.conversation.task_drawer.rows.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<_> =
+            rt.state.conversation.task_drawer.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["m1", "m2"]);
         rt.update(|s, _| {
             if let Some(session) = s.sessions.iter_mut().find(|id| id.id == "sess_rune_spike") {
@@ -3413,10 +3581,16 @@ mod tests {
         let mut rt = open(conversation, (1280.0, 1800.0));
         rt.click("conv-tasks-hdr");
         settle(&mut rt);
-        assert!(live(&rt, "task-detail-task_demo_1"), "the inline detail stays visible");
+        assert!(
+            live(&rt, "task-detail-task_demo_1"),
+            "the inline detail stays visible"
+        );
         rt.click("task-label-task_demo_2");
         settle(&mut rt);
-        assert!(rt.state.conversation.task_open.is_none(), "rows are not buttons (Vue `canOpen`)");
+        assert!(
+            rt.state.conversation.task_open.is_none(),
+            "rows are not buttons (Vue `canOpen`)"
+        );
         // Opened anyway, it shows the task's own detail and starts no read or poll.
         rt.update(|s, _| {
             s.conn = crate::state::types::ConnState::Live;
@@ -3446,7 +3620,12 @@ mod tests {
         assert_eq!(open.role, "button");
         assert_eq!(open.label.as_deref(), Some("Open Review composer parity"));
         assert_eq!(stop.label.as_deref(), Some("Stop Review composer parity"));
-        assert!(!stop.path.starts_with(&format!("{}/", open.path)), "{} inside {}", stop.path, open.path);
+        assert!(
+            !stop.path.starts_with(&format!("{}/", open.path)),
+            "{} inside {}",
+            stop.path,
+            open.path
+        );
         for id in ["task_demo_1", "task_demo_2", "task_demo_3"] {
             let row = rect(&rt, &format!("task-{id}"));
             assert!((row[3] - super::TASK_ROW_H).abs() < 0.5, "{id}: {row:?}");
@@ -3457,8 +3636,14 @@ mod tests {
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
         settle(&mut rt);
-        assert!(rt.state.conversation.task_open.is_none(), "Stop does not open its task");
-        assert_eq!(rt.state.conversation.tasks()[0].status, patterm_protocol::conversation::TaskStatus::Stopped);
+        assert!(
+            rt.state.conversation.task_open.is_none(),
+            "Stop does not open its task"
+        );
+        assert_eq!(
+            rt.state.conversation.tasks()[0].status,
+            patterm_protocol::conversation::TaskStatus::Stopped
+        );
         // Without a Stop, a tap on the chevron glyph opens the task.
         let [x, y, w, h] = rect(&rt, "task-chev-task_demo_3");
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
@@ -3493,7 +3678,13 @@ mod tests {
         let send = rect(&rt, &format!("question-send-{Q}"));
         assert!((back[3] - super::PHONE_BUTTON_H).abs() < 0.5);
         assert!((send[3] - super::PHONE_BUTTON_H).abs() < 0.5);
-        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row: {back:?} {send:?}");
-        assert!((back[2] + 8.0 + send[2] - next[2]).abs() < 0.5, "and fill the row Next filled: {back:?} {send:?} {next:?}");
+        assert!(
+            (back[2] - send[2]).abs() < 0.5,
+            "Back and Send split the row: {back:?} {send:?}"
+        );
+        assert!(
+            (back[2] + 8.0 + send[2] - next[2]).abs() < 0.5,
+            "and fill the row Next filled: {back:?} {send:?} {next:?}"
+        );
     }
 }

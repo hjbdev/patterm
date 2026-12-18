@@ -13,10 +13,7 @@ use crate::ds::{self, r, sz, ty};
 /// Consistent muted form-field label (`12px / 500`).
 pub fn field_label(label: impl Into<String>) -> El {
     let c = ds::c();
-    text(label.into())
-        .font(ty::compact())
-        .color(c.text_muted)
-        .single_line()
+    text(label.into()).font(ty::compact()).color(c.text_muted).single_line()
 }
 
 /// Primary call-to-action button (`h-9` 36px, `#FAFAFA` fill, `#18181B` text, `r=10.8`).
@@ -209,14 +206,7 @@ pub fn compact_danger_button<S: 'static>(
     on_press: impl Fn(&mut S) + 'static,
     _k: &Kit,
 ) -> El {
-    destructive_button_inner(
-        label.into(),
-        sz::BTN_SM,
-        12.0,
-        ty::compact(),
-        disabled,
-        on_press,
-    )
+    destructive_button_inner(label.into(), sz::BTN_SM, 12.0, ty::compact(), disabled, on_press)
 }
 
 fn destructive_button_inner<S: 'static>(
@@ -240,10 +230,7 @@ fn destructive_button_inner<S: 'static>(
         .opacity(if disabled { 0.5 } else { 1.0 })
         .child(text(label).font(font).color(c.surface).single_line());
     if !disabled {
-        btn = btn
-            .hover_brightness(0.92)
-            .press_scale(0.97)
-            .on_press(on_press);
+        btn = btn.hover_brightness(0.92).press_scale(0.97).on_press(on_press);
     }
     btn
 }
@@ -271,10 +258,7 @@ pub fn switch<S: 'static>(
     on_toggle: impl Fn(&mut S) + 'static,
     k: &Kit,
 ) -> El {
-    let mut sw = Switch::new(checked)
-        .flat()
-        .label(label)
-        .on_toggle(on_toggle);
+    let mut sw = Switch::new(checked).flat().label(label).on_toggle(on_toggle);
     if let Some(desc) = description {
         sw = sw.description(desc);
     }
@@ -392,7 +376,9 @@ pub fn segmented_disabled<L: AsRef<str>>(
     k: &Kit,
 ) -> El {
     (0..labels.len())
-        .fold(SegmentedControl::new(labels, selected), |ctrl, i| ctrl.segment_state(i, State::Disabled))
+        .fold(SegmentedControl::new(labels, selected), |ctrl, i| {
+            ctrl.segment_state(i, State::Disabled)
+        })
         .label(accessible_label)
         .fit()
         .build(k)

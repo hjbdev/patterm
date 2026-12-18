@@ -322,10 +322,7 @@ impl BotsUi {
 
     pub fn demo() -> Self {
         let mut ui = Self::live();
-        ui.voices = BotVoiceName::ALL
-            .into_iter()
-            .map(|v| v.as_str().to_owned())
-            .collect();
+        ui.voices = BotVoiceName::ALL.into_iter().map(|v| v.as_str().to_owned()).collect();
         ui
     }
 
@@ -400,9 +397,7 @@ struct BotsResponse {
 }
 
 fn parse_bot_list(list: Vec<Value>) -> Vec<Bot> {
-    list.into_iter()
-        .filter_map(|v| serde_json::from_value::<Bot>(v).ok())
-        .collect()
+    list.into_iter().filter_map(|v| serde_json::from_value::<Bot>(v).ok()).collect()
 }
 
 fn parse_bots_response(value: &Value) -> Option<BotsResponse> {
@@ -418,10 +413,7 @@ fn parse_discord_status(value: &Value) -> Option<DiscordBotStatus> {
 }
 
 fn voices_from(items: Vec<Value>) -> Vec<String> {
-    items
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect()
+    items.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()
 }
 
 fn parse_optional_name(value: Option<Value>) -> Option<String> {
@@ -498,12 +490,7 @@ pub fn reasoning_for(
     } else {
         model_choice
     };
-    if let Some(entry) = s
-        .settings
-        .models_for(harness)
-        .iter()
-        .find(|entry| entry.id == chosen)
-    {
+    if let Some(entry) = s.settings.models_for(harness).iter().find(|entry| entry.id == chosen) {
         return entry.reasoning.clone();
     }
     if harness == HarnessId::Claude {
@@ -516,12 +503,7 @@ pub fn reasoning_for(
 }
 
 pub fn reasoning_options(s: &AppState, draft: &ModelDraft) -> Vec<String> {
-    let levels = reasoning_for(
-        s,
-        draft.harness,
-        &draft.model_choice,
-        &draft.custom_model.text,
-    );
+    let levels = reasoning_for(s, draft.harness, &draft.model_choice, &draft.custom_model.text);
     let mut options = Vec::new();
     options.push(String::new());
     for level in &levels {
@@ -583,12 +565,10 @@ pub fn model_label(s: &AppState, harness: HarnessId, model_choice: &str, custom:
 }
 
 fn fields_from_bot(s: &AppState, bot: &Bot) -> ModelDraft {
-    let known = bot.model.as_deref().is_some_and(|id| {
-        s.settings
-            .models_for(bot.harness)
-            .iter()
-            .any(|m| m.id == id)
-    });
+    let known = bot
+        .model
+        .as_deref()
+        .is_some_and(|id| s.settings.models_for(bot.harness).iter().any(|m| m.id == id));
     let (model_choice, custom) = match bot.model.as_deref() {
         None => (DEFAULT_MODEL.to_owned(), String::new()),
         Some(id) if known => (id.to_owned(), String::new()),
@@ -1001,11 +981,7 @@ impl AppState {
     }
 
     fn settings_bots_validate_editor(&mut self) {
-        if let Some(id) = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .map(|ed| ed.bot_id.clone())
+        if let Some(id) = self.settings.bot_editor.as_ref().map(|ed| ed.bot_id.clone())
             && !self.settings.bots.iter().any(|b| b.id == id)
         {
             self.settings.bot_editor = None;
@@ -1070,10 +1046,7 @@ impl AppState {
         }
         if let Some(net) = &self.net {
             net.send(NetCommand::Rpc {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:{}:unsub", flow.token)),
+                id: self.settings.host.fence(&format!("settings:{}:unsub", flow.token)),
                 tool: "patterm:terminal:subscribe".into(),
                 arguments: json!({ "process_id": flow.process_id, "subscribed": false }),
             });
@@ -1165,13 +1138,7 @@ impl AppState {
             .presets
             .default_preset_id_by_harness
             .get(harness)
-            .and_then(|id| {
-                self.settings
-                    .presets
-                    .presets
-                    .iter()
-                    .find(|preset| preset.id == id)
-            });
+            .and_then(|id| self.settings.presets.presets.iter().find(|preset| preset.id == id));
         let (model, reasoning, service_tier) = match default_preset {
             Some(preset) => {
                 let draft = ModelDraft {
@@ -1345,12 +1312,7 @@ impl AppState {
     }
 
     pub(crate) fn settings_bots_on_catalog_loaded(&mut self) {
-        let Some(bot_id) = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .map(|ed| ed.bot_id.clone())
-        else {
+        let Some(bot_id) = self.settings.bot_editor.as_ref().map(|ed| ed.bot_id.clone()) else {
             return;
         };
         let Some(bot) = self.settings.bots.iter().find(|b| b.id == bot_id).cloned() else {
@@ -1413,25 +1375,14 @@ impl AppState {
         }
         self.settings.bots.retain(|bot| bot.id != id);
         self.settings.bots_ui.restarts.remove(id);
-        if self
-            .settings
-            .bot_editor
-            .as_ref()
-            .is_some_and(|ed| ed.bot_id == id)
-        {
+        if self.settings.bot_editor.as_ref().is_some_and(|ed| ed.bot_id == id) {
             self.settings_close_bot_editor();
         }
         self.settings_bots_queue_save(None);
     }
 
     pub fn settings_bot_dismiss_restart(&mut self, id: &str) {
-        if self
-            .settings
-            .bots_ui
-            .restarts
-            .get(id)
-            .is_some_and(|offer| offer.busy)
-        {
+        if self.settings.bots_ui.restarts.get(id).is_some_and(|offer| offer.busy) {
             return;
         }
         self.settings.bots_ui.restarts.remove(id);
@@ -1715,18 +1666,12 @@ impl AppState {
             }
             return;
         };
-        let file = if file
-            .mime()
-            .is_some_and(|known| known.eq_ignore_ascii_case(mime))
-        {
+        let file = if file.mime().is_some_and(|known| known.eq_ignore_ascii_case(mime)) {
             file
         } else {
             file.with_mime(mime)
         };
-        if file
-            .size()
-            .is_some_and(|size| size > MAX_PICTURE_SOURCE_BYTES)
-        {
+        if file.size().is_some_and(|size| size > MAX_PICTURE_SOURCE_BYTES) {
             if let Some(ed) = self.settings.bot_editor.as_mut() {
                 ed.avatar_error = Some("That picture could not be read.".into());
             }
@@ -1812,12 +1757,10 @@ impl AppState {
         else {
             return;
         };
-        let known = preset.model.as_deref().is_some_and(|id| {
-            self.settings
-                .models_for(preset.harness)
-                .iter()
-                .any(|m| m.id == id)
-        });
+        let known = preset
+            .model
+            .as_deref()
+            .is_some_and(|id| self.settings.models_for(preset.harness).iter().any(|m| m.id == id));
         let (model_choice, custom) = match preset.model.as_deref() {
             None => (DEFAULT_MODEL.to_owned(), String::new()),
             Some(id) if known => (id.to_owned(), String::new()),
@@ -1918,11 +1861,7 @@ impl AppState {
     }
 
     pub fn settings_bot_project_choices(&self) -> Vec<BotProject> {
-        let host = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .and_then(|ed| ed.pin.host.as_deref());
+        let host = self.settings.bot_editor.as_ref().and_then(|ed| ed.pin.host.as_deref());
         match host {
             Some(_) => {
                 if self
@@ -1964,10 +1903,7 @@ impl AppState {
         self.settings.bots_ui.projects_seq = seq;
         if let Some(net) = &self.net {
             net.send(NetCommand::HttpGet {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:bots_projects:{seq}")),
+                id: self.settings.host.fence(&format!("settings:bots_projects:{seq}")),
                 path,
             });
         }
@@ -2002,12 +1938,7 @@ impl AppState {
     }
 
     fn settings_bot_field(&mut self, apply: impl FnOnce(&mut Bot)) {
-        let Some(bot_id) = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .map(|ed| ed.bot_id.clone())
-        else {
+        let Some(bot_id) = self.settings.bot_editor.as_ref().map(|ed| ed.bot_id.clone()) else {
             return;
         };
         let _ = self.settings_bots_mutate(&bot_id, apply);
@@ -2021,10 +1952,7 @@ impl AppState {
         let voice = if value == "default" {
             None
         } else {
-            match BotVoiceName::ALL
-                .into_iter()
-                .find(|voice| voice.as_str() == value)
-            {
+            match BotVoiceName::ALL.into_iter().find(|voice| voice.as_str() == value) {
                 Some(voice) => Some(voice),
                 None => return,
             }
@@ -2043,19 +1971,11 @@ impl AppState {
     // ── Discord ────────────────────────────────────────────────────────────
 
     pub fn settings_bot_set_discord_enabled(&mut self, on: bool) {
-        let Some(bot_id) = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .map(|ed| ed.bot_id.clone())
-        else {
+        let Some(bot_id) = self.settings.bot_editor.as_ref().map(|ed| ed.bot_id.clone()) else {
             return;
         };
         if self.settings_bots_mutate(&bot_id, |bot| bot.discord.enabled = on) {
-            self.settings
-                .bots_ui
-                .refresh_discord_after_save
-                .insert(bot_id);
+            self.settings.bots_ui.refresh_discord_after_save.insert(bot_id);
         }
     }
 
@@ -2147,12 +2067,7 @@ impl AppState {
         pin: HostPin,
     ) {
         if self.conn == ConnState::Demo && pin.host.is_none() {
-            if let Some(ed) = self
-                .settings
-                .bot_editor
-                .as_mut()
-                .filter(|ed| ed.bot_id == bot_id)
-            {
+            if let Some(ed) = self.settings.bot_editor.as_mut().filter(|ed| ed.bot_id == bot_id) {
                 ed.discord_token_busy = false;
                 ed.token = TextEdit::new("");
                 ed.discord_error = None;
@@ -2209,10 +2124,7 @@ impl AppState {
             pin: pin.clone(),
         });
         net.send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:bot_discord_token:{seq}")),
+            id: self.settings.host.fence(&format!("settings:bot_discord_token:{seq}")),
             path,
             body: Some(json!({ "token": token })),
         });
@@ -2248,31 +2160,21 @@ impl AppState {
         });
         if let Some(net) = &self.net {
             net.send(NetCommand::HttpGet {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:bot_discord:{seq}")),
+                id: self.settings.host.fence(&format!("settings:bot_discord:{seq}")),
                 path: self.settings.host.path(&path),
             });
         }
     }
 
     fn settings_bots_after_discord_status(&mut self, status: DiscordBotStatus) {
-        let bot_id = self
-            .settings
-            .bot_editor
-            .as_ref()
-            .map(|ed| ed.bot_id.clone());
+        let bot_id = self.settings.bot_editor.as_ref().map(|ed| ed.bot_id.clone());
         if let Some(ed) = self.settings.bot_editor.as_mut() {
             ed.discord_status_loading = false;
             ed.discord_status = Some(status.clone());
         }
         let retry = status.state == DiscordState::Connecting
             || (status.state == DiscordState::Error
-                && status
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.ends_with("retrying")));
+                && status.error.as_deref().is_some_and(|e| e.ends_with("retrying")));
         if retry {
             self.settings.bots_ui.discord_poll_bot = bot_id;
             self.settings.bots_ui.discord_poll_at = Some(f64::NAN);
@@ -2362,10 +2264,7 @@ impl AppState {
         );
         if let Some(net) = &self.net {
             net.send(NetCommand::HttpGet {
-                id: self
-                    .settings
-                    .host
-                    .fence(&format!("settings:bot_state:{seq}")),
+                id: self.settings.host.fence(&format!("settings:bot_state:{seq}")),
                 path: self.settings.host.path(&path),
             });
         } else {
@@ -2396,12 +2295,8 @@ impl AppState {
         if !final_save {
             return;
         }
-        let refresh: Vec<String> = self
-            .settings
-            .bots_ui
-            .refresh_discord_after_save
-            .drain()
-            .collect();
+        let refresh: Vec<String> =
+            self.settings.bots_ui.refresh_discord_after_save.drain().collect();
         if !refresh.is_empty()
             && self.settings.bot_editor.as_ref().is_some_and(|ed| {
                 refresh.iter().any(|id| id == &ed.bot_id) && ed.pin.host.is_none()
@@ -2422,19 +2317,15 @@ impl AppState {
         let Some(state) = result.as_ref().and_then(parse_bot_state) else {
             return;
         };
-        let Some(process_id) = state
-            .process_id
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| {
-                if let Some(host) = probe.pin.host.as_deref()
-                    && !id.contains(':')
-                {
-                    format!("{host}:{id}")
-                } else {
-                    id
-                }
-            })
-        else {
+        let Some(process_id) = state.process_id.filter(|id| !id.trim().is_empty()).map(|id| {
+            if let Some(host) = probe.pin.host.as_deref()
+                && !id.contains(':')
+            {
+                format!("{host}:{id}")
+            } else {
+                id
+            }
+        }) else {
             return;
         };
         let combined = if self
@@ -2748,13 +2639,7 @@ impl AppState {
             let Ok(seq) = rest.parse::<u64>() else {
                 return true;
             };
-            if self
-                .settings
-                .bots_ui
-                .picture_req
-                .as_ref()
-                .is_none_or(|req| req.seq != seq)
-            {
+            if self.settings.bots_ui.picture_req.as_ref().is_none_or(|req| req.seq != seq) {
                 return true;
             }
             let Some(req) = self.settings.bots_ui.picture_req.take() else {
@@ -2803,11 +2688,7 @@ impl AppState {
             }
             if ok
                 && let Some(status) = result.and_then(parse_discord_status)
-                && self
-                    .settings
-                    .bot_editor
-                    .as_ref()
-                    .is_some_and(|ed| ed.bot_id == req.bot_id)
+                && self.settings.bot_editor.as_ref().is_some_and(|ed| ed.bot_id == req.bot_id)
             {
                 self.settings_bots_after_discord_status(status);
             } else {
@@ -2839,11 +2720,7 @@ impl AppState {
             }
             if ok {
                 if let Some(status) = result.and_then(parse_discord_status)
-                    && self
-                        .settings
-                        .bot_editor
-                        .as_ref()
-                        .is_some_and(|ed| ed.bot_id == req.bot_id)
+                    && self.settings.bot_editor.as_ref().is_some_and(|ed| ed.bot_id == req.bot_id)
                 {
                     if let Some(ed) = self.settings.bot_editor.as_mut() {
                         ed.discord_status = Some(status.clone());
@@ -3006,9 +2883,7 @@ fn valid_picture_url(url: &str) -> bool {
     let padding = payload.len() - unpadded.len();
     !unpadded.is_empty()
         && padding <= 2
-        && unpadded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && unpadded.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// Used by view formulas: Vue's `purviewLabel` for the editor summary is the
@@ -3125,11 +3000,7 @@ mod tests {
             })),
             None,
         );
-        let offer = s
-            .settings
-            .bots_ui
-            .restart("bot_scout")
-            .expect("paired bot restart offer");
+        let offer = s.settings.bots_ui.restart("bot_scout").expect("paired bot restart offer");
         assert_eq!(offer.process_id, "mac-studio:process_scout");
         assert_eq!(offer.need, RestartNeed::Settings);
         assert_eq!(offer.pin.host.as_deref(), Some("mac-studio"));

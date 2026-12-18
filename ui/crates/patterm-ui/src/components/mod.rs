@@ -19,9 +19,7 @@ pub use notifications::{
     tray_items, tray_items_prefixed, tray_list as notification_list,
     tray_sentinel as notification_sentinel,
 };
-pub use overlay::{
-    bottom_sheet, bottom_sheet_passive, bottom_sheet_with_body, popover_card,
-};
+pub use overlay::{bottom_sheet, bottom_sheet_passive, bottom_sheet_with_body, popover_card};
 pub use rows::{empty_state, section_label, session_subtitle};
 pub use select::{
     SEARCH_SELECT_MAX_H, choice_sheet, host_picker, host_picker_mobile, inline_select,

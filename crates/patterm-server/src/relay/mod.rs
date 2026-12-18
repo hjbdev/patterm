@@ -432,7 +432,9 @@ async fn forward_bot_event(
         return Ok(());
     };
     app.sockets
-        .broadcast(&patterm_protocol::socket::ServerEvent::AssistantEvent(event));
+        .broadcast(&patterm_protocol::socket::ServerEvent::AssistantEvent(
+            event,
+        ));
     Ok(())
 }
 

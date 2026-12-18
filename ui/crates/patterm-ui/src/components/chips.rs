@@ -24,16 +24,12 @@ pub fn status_dot(activity: &str) -> El {
             .looping(LoopSpec::rotation(1.1)),
         "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
         "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
-        "closing" => row()
-            .w(14.0)
-            .h(14.0)
-            .center()
-            .child(
-                text("✓")
-                    .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
-                    .color(p.primary.alpha(0.75))
-                    .single_line(),
-            ),
+        "closing" => row().w(14.0).h(14.0).center().child(
+            text("✓")
+                .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
+                .color(p.primary.alpha(0.75))
+                .single_line(),
+        ),
         "dead" => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
         _ => el()
             .w(IDLE_RING_D)
@@ -115,7 +111,11 @@ pub fn context_chip_state<S: 'static>(
         .child(
             text(label)
                 .font(ty::tool_row())
-                .color(if open || pinned { p.primary } else { p.text_soft })
+                .color(if open || pinned {
+                    p.primary
+                } else {
+                    p.text_soft
+                })
                 .max_w(192.0)
                 .truncate(),
         )
@@ -138,7 +138,11 @@ pub fn seg_button<S: 'static>(
         .px(8.0)
         .radius(r::SEG)
         .center()
-        .fill(if active { c.row_active } else { Color::TRANSPARENT })
+        .fill(if active {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.98)
@@ -191,11 +195,7 @@ pub fn icon_button<S: 'static>(
         .press_fill(c.chip_active)
         .press_scale(0.95)
         .on_press(on_press)
-        .child(
-            icon(glyph, glyph_size)
-                .color(c.text_muted)
-                .group_color(c.primary),
-        )
+        .child(icon(glyph, glyph_size).color(c.text_muted).group_color(c.primary))
 }
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.

@@ -44,10 +44,7 @@ pub struct Item {
 
 impl Item {
     pub fn label(&self) -> &str {
-        self.name
-            .as_deref()
-            .or(self.conversation_title.as_deref())
-            .unwrap_or("Image")
+        self.name.as_deref().or(self.conversation_title.as_deref()).unwrap_or("Image")
     }
 }
 

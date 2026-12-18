@@ -8,14 +8,13 @@ use rune_kit::Kit;
 
 use crate::components;
 use crate::ds::{self, r, ty};
+use crate::state::hosts::HostList;
 use crate::state::routines::harness_label;
 use crate::state::usage::{
-    QuotaGroup, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series,
-    chart_ticks, compact_tokens, daily_columns, day_label, format_metric, format_tick, format_usd,
-    pace_label, processed_tokens, quota_groups, remaining_percent, series_color,
-    until_label,
+    QuotaGroup, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series, chart_ticks,
+    compact_tokens, daily_columns, day_label, format_metric, format_tick, format_usd, pace_label,
+    processed_tokens, quota_groups, remaining_percent, series_color, until_label,
 };
-use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 
 /// `max-w-[44rem]`: 704px including the column's `px-4`, so 672px of content.
@@ -97,13 +96,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .radius(r::LG)
                 .fill(c.danger.alpha(0.10))
                 .border(1.0, c.danger.alpha(0.30))
-                .child(
-                    text(err.clone())
-                        .font(ty::caption())
-                        .color(c.danger)
-                        .min_w(0.0)
-                        .wrap(),
-                ),
+                .child(text(err.clone()).font(ty::caption()).color(c.danger).min_w(0.0).wrap()),
         );
     }
     match &s.usage.summary {
@@ -179,18 +172,9 @@ fn mobile_header(picker: Option<El>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(1.0)
+                .child(text("Usage").font(ty::compact_125()).color(c.primary).single_line())
                 .child(
-                    text("Usage")
-                        .font(ty::compact_125())
-                        .color(c.primary)
-                        .single_line(),
-                )
-                .child(
-                    text(SUBTITLE)
-                        .font(ty::meta_11())
-                        .color(c.text_muted)
-                        .min_w(0.0)
-                        .truncate(),
+                    text(SUBTITLE).font(ty::meta_11()).color(c.text_muted).min_w(0.0).truncate(),
                 ),
         )
         .children(picker)
@@ -204,11 +188,7 @@ fn caption(label: &str) -> El {
 }
 
 fn footnote(body: String, color: Color) -> El {
-    text(body)
-        .font(ty::meta_11())
-        .color(color)
-        .min_w(0.0)
-        .wrap()
+    text(body).font(ty::meta_11()).color(color).min_w(0.0).wrap()
 }
 
 /// A rounded pill button (`RANGES` and `METRICS` in `UsagePage.vue`). Transparent at rest
@@ -318,11 +298,7 @@ fn plan_value(plan: &UsagePlanValue, mobile: bool) -> Option<El> {
     let c = ds::c();
     let per_point = plan.value_per_point_usd?;
     let mut cells = vec![
-        stat_cell(
-            "API value per 1%",
-            format_usd(per_point),
-            ty::ui_control(),
-        ),
+        stat_cell("API value per 1%", format_usd(per_point), ty::ui_control()),
         stat_cell(
             "API value per week",
             format_usd(plan.weekly_capacity_usd.unwrap_or(0.0)),
@@ -330,11 +306,7 @@ fn plan_value(plan: &UsagePlanValue, mobile: bool) -> Option<El> {
         ),
     ];
     if let Some(v) = plan.value_per_unit {
-        cells.push(stat_cell(
-            "Value for money",
-            format!("{v:.1}×"),
-            ty::ui_control(),
-        ));
+        cells.push(stat_cell("Value for money", format!("{v:.1}×"), ty::ui_control()));
     }
     if let Some(unused) = &plan.unused_at_last_reset {
         let mut text = format!("{}%", unused.percent.round() as i64);
@@ -344,12 +316,12 @@ fn plan_value(plan: &UsagePlanValue, mobile: bool) -> Option<El> {
         }
         cells.push(stat_cell("Unused at last reset", text, ty::ui_control()));
     }
-    let mut section = col()
-        .key("usage-plan-value")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(grid(cells, if mobile { 2 } else { 4 }, 16.0, 12.0));
+    let mut section = col().key("usage-plan-value").w_full().min_w(0.0).gap(8.0).child(grid(
+        cells,
+        if mobile { 2 } else { 4 },
+        16.0,
+        12.0,
+    ));
     if plan.monthly_price.is_none() {
         section = section.child(footnote(
             "Add the plan's price in Settings › Usage to compare it with what you pay.".into(),
@@ -368,12 +340,7 @@ fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
             .map(|price| format!("{} a month", money(price, &p.currency)))
     });
     let tiles: Vec<El> = g.windows.iter().map(|l| quota_tile(l, now)).collect();
-    let tiles = grid(
-        tiles,
-        if mobile || g.windows.len() == 1 { 1 } else { 2 },
-        8.0,
-        8.0,
-    );
+    let tiles = grid(tiles, if mobile || g.windows.len() == 1 { 1 } else { 2 }, 8.0, 8.0);
     col()
         .key(format!("quota-card-{}", g.harness))
         .w_full()
@@ -457,12 +424,7 @@ fn quota_tile(l: &UsageLimit, now: i64) -> El {
         .child(head);
     if l.expired {
         return tile
-            .child(
-                text("Reset")
-                    .font(remaining_font())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            .child(text("Reset").font(remaining_font()).color(c.text_muted).single_line())
             .child(footnote(
                 format!(
                     "The window ended after it was last seen {}.",
@@ -498,13 +460,7 @@ fn quota_tile(l: &UsageLimit, now: i64) -> El {
                     .font_features([(*b"tnum", 1)])
                     .single_line(),
             )
-            .child(
-                text("left")
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .single_line()
-                    .pb(5.0),
-            ),
+            .child(text("left").font(ty::caption()).color(c.text_muted).single_line().pb(5.0)),
     )
     .child(bar)
     .child(
@@ -547,12 +503,7 @@ fn stat_cell(label: &str, value: String, font: TextStyle) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text(label.to_owned())
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line(),
-        )
+        .child(text(label.to_owned()).font(ty::meta_11()).color(c.text_muted).single_line())
         .child(
             text(value)
                 .font(font)
@@ -582,23 +533,18 @@ fn range_pills(s: &AppState) -> El {
 
 fn tokens_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
     let c = ds::c();
-    let mut section = col()
-        .key("usage-tokens")
-        .label("Token usage")
-        .w_full()
-        .min_w(0.0)
-        .child(
-            row()
-                .key("usage-tokens-head")
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .pb(12.0)
-                .center_y()
-                .child(caption("Tokens"))
-                .child(spacer())
-                .child(range_pills(s)),
-        );
+    let mut section = col().key("usage-tokens").label("Token usage").w_full().min_w(0.0).child(
+        row()
+            .key("usage-tokens-head")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .pb(12.0)
+            .center_y()
+            .child(caption("Tokens"))
+            .child(spacer())
+            .child(range_pills(s)),
+    );
     if !summary.history_available {
         section = section.child(
             text(
@@ -794,12 +740,7 @@ fn chart(s: &AppState, summary: &UsageSummary) -> El {
     });
 
     // Gridlines at every tick, pinned behind the bars.
-    let mut plot = row()
-        .key("usage-plot")
-        .grow(1.0)
-        .min_w(0.0)
-        .h(PLOT_H)
-        .gap(gap);
+    let mut plot = row().key("usage-plot").grow(1.0).min_w(0.0).h(PLOT_H).gap(gap);
     for t in &ticks {
         let y = PLOT_H - (*t / scale) as f32 * PLOT_H;
         plot = plot.child(
@@ -887,11 +828,7 @@ fn chart(s: &AppState, summary: &UsageSummary) -> El {
             )
             .children(day.segments.iter().rev().map(|(h, v)| {
                 figure(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(swatch(h))
-                        .child(caption(harness_label(h))),
+                    row().gap(6.0).center_y().child(swatch(h)).child(caption(harness_label(h))),
                     format_metric(*v, metric),
                 )
             }))
@@ -963,39 +900,24 @@ fn list_section(key: &str, title: &str, rows: impl IntoIterator<Item = El>) -> E
         .gap(8.0)
         .child(caption(title))
         // `ul.-mx-2`: rows bleed 8px either side so their text aligns with the caption.
-        .child(
-            col()
-                .key(format!("{key}-list"))
-                .min_w(0.0)
-                .mx(-8.0)
-                .children(rows),
-        )
+        .child(col().key(format!("{key}-list")).min_w(0.0).mx(-8.0).children(rows))
 }
 
 fn share_bar(frac: f64) -> El {
     let c = ds::c();
-    row()
-        .w(96.0)
-        .h(4.0)
-        .radius(r::FULL)
-        .clip_soft(0.0)
-        .fill(c.chip_bg)
-        .child(
-            el().w_frac(frac.clamp(0.0, 1.0) as f32)
-                .h_full()
-                .radius(r::FULL)
-                .fill(c.primary.alpha(0.4)),
-        )
+    row().w(96.0).h(4.0).radius(r::FULL).clip_soft(0.0).fill(c.chip_bg).child(
+        el().w_frac(frac.clamp(0.0, 1.0) as f32)
+            .h_full()
+            .radius(r::FULL)
+            .fill(c.primary.alpha(0.4)),
+    )
 }
 
 fn num(value: String, width: f32, color: Color, font: TextStyle) -> El {
-    row().w(width).justify_end().child(
-        text(value)
-            .font(font)
-            .color(color)
-            .font_features([(*b"tnum", 1)])
-            .single_line(),
-    )
+    row()
+        .w(width)
+        .justify_end()
+        .child(text(value).font(font).color(color).font_features([(*b"tnum", 1)]).single_line())
 }
 
 /// One list row: name (with muted detail), share bar on desktop, then two figures.
@@ -1039,12 +961,11 @@ fn named(primary: String, detail: Option<String>, muted: bool) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .children(detail.map(|d| {
-            text(format!("· {d}"))
-                .font(ty::ui_row())
-                .color(c.text_muted)
-                .single_line()
-        }))
+        .children(
+            detail.map(|d| {
+                text(format!("· {d}")).font(ty::ui_row()).color(c.text_muted).single_line()
+            }),
+        )
 }
 
 fn cost_cell(t: &UsageTokens) -> String {
@@ -1098,9 +1019,7 @@ fn project_section(summary: &UsageSummary, mobile: bool) -> Option<El> {
         list_row(
             format!("usage-project-{i}"),
             named(
-                p.name
-                    .clone()
-                    .unwrap_or_else(|| "Outside Patterm projects".into()),
+                p.name.clone().unwrap_or_else(|| "Outside Patterm projects".into()),
                 None,
                 p.name.is_none(),
             ),
@@ -1139,43 +1058,28 @@ fn skills_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> Option<
         );
     }
     let now = s.usage.now();
-    let largest = summary
-        .skills
-        .iter()
-        .map(skill_uses)
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let largest = summary.skills.iter().map(skill_uses).max().unwrap_or(1).max(1);
     let visible = if s.usage.all_skills {
         summary.skills.len()
     } else {
         SKILL_LIMIT
     };
-    let rows = summary
-        .skills
-        .iter()
-        .take(visible)
-        .enumerate()
-        .map(|(i, skill)| {
-            let providers: Vec<&str> = skill.providers.iter().map(|p| harness_label(p)).collect();
-            list_row(
-                format!("usage-skill-{i}"),
-                named(skill.name.clone(), Some(providers.join(", ")), false),
-                skill_uses(skill) as f64 / largest as f64,
-                (group_thousands(skill_uses(skill)), 56.0),
-                (
-                    skill
-                        .last_used_at
-                        .as_deref()
-                        .map(|at| ago_label(at, now))
-                        .unwrap_or_default(),
-                    if mobile { 64.0 } else { 96.0 },
-                    // `text-[11px] text-muted-foreground/80`
-                    ty::meta_11(),
-                ),
-                mobile,
-            )
-        });
+    let rows = summary.skills.iter().take(visible).enumerate().map(|(i, skill)| {
+        let providers: Vec<&str> = skill.providers.iter().map(|p| harness_label(p)).collect();
+        list_row(
+            format!("usage-skill-{i}"),
+            named(skill.name.clone(), Some(providers.join(", ")), false),
+            skill_uses(skill) as f64 / largest as f64,
+            (group_thousands(skill_uses(skill)), 56.0),
+            (
+                skill.last_used_at.as_deref().map(|at| ago_label(at, now)).unwrap_or_default(),
+                if mobile { 64.0 } else { 96.0 },
+                // `text-[11px] text-muted-foreground/80`
+                ty::meta_11(),
+            ),
+            mobile,
+        )
+    });
     let mut section = list_section("usage-skills", "Skills", rows);
     if summary.skills.len() > SKILL_LIMIT {
         let label = if s.usage.all_skills {
@@ -1219,9 +1123,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        live_keys(rt)
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+        live_keys(rt).into_iter().find(|e| e.key.as_deref() == Some(key))
     }
 
     fn text_of(rt: &Runtime<AppState>, key: &str) -> Option<String> {
@@ -1247,9 +1149,7 @@ mod tests {
             summary.limits[0].exhausts_at = None;
         });
         settle(&mut rt);
-        let label = rt.state.usage.summary.as_ref().unwrap().limits[0]
-            .label
-            .clone();
+        let label = rt.state.usage.summary.as_ref().unwrap().limits[0].label.clone();
         assert_eq!(
             text_of(&rt, &format!("quota-left-claude-{label}")).as_deref(),
             Some("52%")
@@ -1287,11 +1187,7 @@ mod tests {
             assert_eq!(rt.state.usage.summary.as_ref().unwrap().days, period.days());
             let count = live_keys(&rt)
                 .iter()
-                .filter(|e| {
-                    e.key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with("usage-bar-"))
-                })
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("usage-bar-")))
                 .count();
             assert_eq!(count, bars, "{} shows {bars} bars", period.label());
             assert_eq!(find(&rt, "usage-chart").is_some(), period.days() > 1);
@@ -1318,28 +1214,19 @@ mod tests {
             ] {
                 let el = find(&rt, key).unwrap_or_else(|| panic!("{key} missing at {vw}"));
                 let [x, _, w, _] = el.target;
-                assert!(
-                    x >= -0.5 && x + w <= vw + 0.5,
-                    "{key} overflows {vw}: x={x} w={w}"
-                );
+                assert!(x >= -0.5 && x + w <= vw + 0.5, "{key} overflows {vw}: x={x} w={w}");
             }
             // Desktop puts the title and subtitle in the standalone shell's 44px header;
             // phones keep their own back-button header.
             assert!(find(&rt, "usage-header").is_some(), "usage header at {vw}");
-            assert!(
-                find(&rt, "usage-refresh").is_none(),
-                "no invented refresh button"
-            );
+            assert!(find(&rt, "usage-refresh").is_none(), "no invented refresh button");
             if vw >= 600.0 {
                 let sub = find(&rt, "standalone-subtitle").expect("subtitle in the shell header");
                 assert_eq!(sub.text.as_deref(), Some(SUBTITLE));
                 let shell = find(&rt, "standalone-header").unwrap();
                 assert!(sub.target[1] + sub.target[3] <= shell.target[1] + shell.target[3] + 0.5);
                 assert_eq!(
-                    live_keys(&rt)
-                        .iter()
-                        .filter(|e| e.text.as_deref() == Some(SUBTITLE))
-                        .count(),
+                    live_keys(&rt).iter().filter(|e| e.text.as_deref() == Some(SUBTITLE)).count(),
                     1,
                     "subtitle shows once"
                 );
@@ -1355,20 +1242,13 @@ mod tests {
         let content = find(&rt, "usage-content").unwrap();
         assert!((content.target[2] - CONTENT_MAX_W).abs() < 0.5);
         let summary = find(&rt, "usage-summary").unwrap();
-        assert!(
-            (summary.target[2] - 672.0).abs() < 0.5,
-            "{:?}",
-            summary.target
-        );
+        assert!((summary.target[2] - 672.0).abs() < 0.5, "{:?}", summary.target);
 
         // The chart is 180px with a legend for each harness and no invented readout.
         let plot = find(&rt, "usage-plot-wrap").unwrap();
         assert!((plot.target[3] - CHART_H).abs() < 0.5);
         for h in ["claude", "codex", "opencode"] {
-            assert!(
-                find(&rt, &format!("usage-legend-{h}")).is_some(),
-                "{h} legend"
-            );
+            assert!(find(&rt, &format!("usage-legend-{h}")).is_some(), "{h} legend");
         }
         assert!(find(&rt, "usage-readout").is_none());
         assert!(
@@ -1458,9 +1338,8 @@ mod tests {
             settle(&mut rt);
             let shown = texts(&rt);
             assert!(
-                shown
-                    .iter()
-                    .any(|t| t == "Add the plan's price in Settings › Usage to compare it with what you pay."),
+                shown.iter().any(|t| t
+                    == "Add the plan's price in Settings › Usage to compare it with what you pay."),
                 "{shown:?}"
             );
             assert!(!shown.iter().any(|t| t.contains("a month")));

@@ -96,48 +96,37 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
             .map_or(url.as_str(), |(_, rest)| rest)
             .trim_end_matches('/')
             .to_owned();
-        button(
-            "browser-card-page",
-            format!("Open {address} in the agent's browser"),
-        )
-        .on_press(|st: &mut AppState, tx: &mut Tx| {
+        button("browser-card-page", format!("Open {address} in the agent's browser"))
+            .on_press(|st: &mut AppState, tx: &mut Tx| {
+                tx.instant();
+                st.open_server_card_page();
+            })
+            .child(icon(&GLOBE, 16.0).color(c.text_muted))
+            .child(
+                text(address)
+                    .font(ty::mono_sm())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    });
+    let owner = card.owner_session.clone();
+    let started_by = button("browser-card-owner", format!("Started by {}", card.owner_label))
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
             tx.instant();
-            st.open_server_card_page();
+            st.select_session(&owner);
         })
-        .child(icon(&GLOBE, 16.0).color(c.text_muted))
+        .child(text("Started by").font(ty::body()).color(c.text_muted).single_line())
         .child(
-            text(address)
-                .font(ty::mono_sm())
+            text(card.owner_label.clone())
+                .font(ty::body())
                 .color(c.primary)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         )
-    });
-    let owner = card.owner_session.clone();
-    let started_by = button(
-        "browser-card-owner",
-        format!("Started by {}", card.owner_label),
-    )
-    .on_press(move |st: &mut AppState, tx: &mut Tx| {
-        tx.instant();
-        st.select_session(&owner);
-    })
-    .child(
-        text("Started by")
-            .font(ty::body())
-            .color(c.text_muted)
-            .single_line(),
-    )
-    .child(
-        text(card.owner_label.clone())
-            .font(ty::body())
-            .color(c.primary)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    )
-    .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_muted));
+        .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_muted));
     Some(
         col()
             .key("browser-card")
@@ -237,27 +226,19 @@ pub fn peek(
         });
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
-        let button = action(
-            "browser-open-external",
-            &EXTERNAL_LINK,
-            "Open in your browser",
-        );
-        header = header.child(
-            components::overlay::link_hold(button, &url, mobile).on_press(
-                move |_: &mut AppState, tx: &mut Tx| {
-                    let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
-                },
-            ),
-        );
-    }
-    header = header.child(
-        action("browser-close", &icons::CLOSE, "Close peek").on_press(
-            |st: &mut AppState, tx: &mut Tx| {
-                tx.animated();
-                st.close_browser_peek();
+        let button = action("browser-open-external", &EXTERNAL_LINK, "Open in your browser");
+        header = header.child(components::overlay::link_hold(button, &url, mobile).on_press(
+            move |_: &mut AppState, tx: &mut Tx| {
+                let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
             },
-        ),
-    );
+        ));
+    }
+    header = header.child(action("browser-close", &icons::CLOSE, "Close peek").on_press(
+        |st: &mut AppState, tx: &mut Tx| {
+            tx.animated();
+            st.close_browser_peek();
+        },
+    ));
 
     let help = state.and_then(|s| s.help.as_ref()).map(|help| {
         let decline = Button::new("Decline")
@@ -300,68 +281,64 @@ pub fn peek(
 
     let [sw, sh] = browser.stage;
     let [fw, fh] = browser.frame_size;
-    let frame = browser
-        .frame
-        .as_ref()
-        .filter(|_| sw > 0.0 && sh > 0.0)
-        .map(|image| {
-            let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
-            el().key("browser-frame")
-                .role("img")
-                .label("The agent's browser")
-                .focusable(true)
-                .focus_on_press()
-                .self_center()
-                .w((fw as f32 * scale).floor().max(1.0))
-                .h((fh as f32 * scale).floor().max(1.0))
-                .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-                    pointer_drag(st, drag, tx)
-                })
-                .on_pointer_move_local(|st: &mut AppState, ev: rune::PointerEvent, _tx: &mut Tx| {
-                    // Touches scroll or tap through the drag handler; only a hovering mouse moves.
-                    if !ev.pressing && !ev.touch() {
-                        let (x, y) = st.browser_point(ev.x, ev.y, ev.w, ev.h);
-                        st.browser_input(
-                            mouse(MouseEventType::Moved, x, y, MouseButton::None, None),
-                            true,
-                        );
-                    }
-                })
-                .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                    let [w, h] = st.browser.stage;
-                    let (x, y) = st.browser_point(ev.x, ev.y, w, h);
-                    // Rune reports content motion; CDP takes the page's scroll delta.
-                    let mut input = mouse(MouseEventType::Wheel, x, y, MouseButton::None, None);
-                    if let BrowserInput::Mouse {
-                        delta_x,
-                        delta_y,
-                        modifiers,
-                        ..
-                    } = &mut input
-                    {
-                        *delta_x = Some(f64::from(-ev.dx).clamp(-10_000.0, 10_000.0));
-                        *delta_y = Some(f64::from(-ev.dy).clamp(-10_000.0, 10_000.0));
-                        *modifiers = Some(modifier_bits(&ev.mods));
-                    }
-                    st.browser_input(input, true)
-                })
-                .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
-                    // Paste arrives as its own event, carrying the clipboard's text.
-                    if ev.is_command('v') {
-                        return false;
-                    }
-                    let events = key_events(ev);
-                    if events.is_empty() {
-                        return false;
-                    }
-                    for input in events {
-                        st.browser_input(input, false);
-                    }
-                    true
-                })
-                .on_paste(|st: &mut AppState, pasted: &str, _tx: &mut Tx| st.browser_paste(pasted))
-        });
+    let frame = browser.frame.as_ref().filter(|_| sw > 0.0 && sh > 0.0).map(|image| {
+        let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
+        el().key("browser-frame")
+            .role("img")
+            .label("The agent's browser")
+            .focusable(true)
+            .focus_on_press()
+            .self_center()
+            .w((fw as f32 * scale).floor().max(1.0))
+            .h((fh as f32 * scale).floor().max(1.0))
+            .pixels_fit(image.pixels(), SurfaceFit::Fit)
+            .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                pointer_drag(st, drag, tx)
+            })
+            .on_pointer_move_local(|st: &mut AppState, ev: rune::PointerEvent, _tx: &mut Tx| {
+                // Touches scroll or tap through the drag handler; only a hovering mouse moves.
+                if !ev.pressing && !ev.touch() {
+                    let (x, y) = st.browser_point(ev.x, ev.y, ev.w, ev.h);
+                    st.browser_input(
+                        mouse(MouseEventType::Moved, x, y, MouseButton::None, None),
+                        true,
+                    );
+                }
+            })
+            .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                let [w, h] = st.browser.stage;
+                let (x, y) = st.browser_point(ev.x, ev.y, w, h);
+                // Rune reports content motion; CDP takes the page's scroll delta.
+                let mut input = mouse(MouseEventType::Wheel, x, y, MouseButton::None, None);
+                if let BrowserInput::Mouse {
+                    delta_x,
+                    delta_y,
+                    modifiers,
+                    ..
+                } = &mut input
+                {
+                    *delta_x = Some(f64::from(-ev.dx).clamp(-10_000.0, 10_000.0));
+                    *delta_y = Some(f64::from(-ev.dy).clamp(-10_000.0, 10_000.0));
+                    *modifiers = Some(modifier_bits(&ev.mods));
+                }
+                st.browser_input(input, true)
+            })
+            .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
+                // Paste arrives as its own event, carrying the clipboard's text.
+                if ev.is_command('v') {
+                    return false;
+                }
+                let events = key_events(ev);
+                if events.is_empty() {
+                    return false;
+                }
+                for input in events {
+                    st.browser_input(input, false);
+                }
+                true
+            })
+            .on_paste(|st: &mut AppState, pasted: &str, _tx: &mut Tx| st.browser_paste(pasted))
+    });
     let showing = frame.is_some();
     let stage = col()
         .key("browser-stage")
@@ -373,10 +350,7 @@ pub fn peek(
         })
         .children(frame)
         .children((!showing).then(|| {
-            let line = browser
-                .frame_error
-                .clone()
-                .unwrap_or_else(|| placeholder(state));
+            let line = browser.frame_error.clone().unwrap_or_else(|| placeholder(state));
             col()
                 .key("browser-placeholder")
                 .w_full()
@@ -528,10 +502,7 @@ fn pointer_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx) {
             );
         }
         Phase::Move => {
-            st.browser_input(
-                mouse(MouseEventType::Moved, x, y, MouseButton::Left, None),
-                true,
-            );
+            st.browser_input(mouse(MouseEventType::Moved, x, y, MouseButton::Left, None), true);
             tx.instant();
         }
         Phase::Up => {
@@ -575,8 +546,7 @@ pub(crate) fn key_events(ev: &KeyEvent) -> Vec<BrowserInput> {
         }
         Key::Command(ch) => (
             ch.to_string(),
-            ch.is_ascii_alphanumeric()
-                .then(|| ch.to_ascii_uppercase() as u8),
+            ch.is_ascii_alphanumeric().then(|| ch.to_ascii_uppercase() as u8),
             None,
         ),
         Key::Enter => ("Enter".into(), Some(13), Some("\r".into())),

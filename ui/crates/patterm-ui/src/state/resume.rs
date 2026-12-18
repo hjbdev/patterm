@@ -192,12 +192,7 @@ fn resume_row(
 
 impl AppState {
     fn resume_conversation_valid(&self, source: &ResumeSource, c: &HistoryEntry) -> bool {
-        self.resume_entry_ready(
-            c,
-            self.selected_project_id.as_deref(),
-            Some(&source.project),
-            None,
-        )
+        self.resume_entry_ready(c, self.selected_project_id.as_deref(), Some(&source.project), None)
     }
 
     fn resume_next_palette_id(&self) -> String {
@@ -295,9 +290,8 @@ impl AppState {
         self.resume.palette.active = true;
         self.resume.palette.visible_project = visible;
         self.resume.palette.sources = sources;
-        self.resume.palette.source_states = (0..state_count)
-            .map(|_| SourcePaletteState::default())
-            .collect();
+        self.resume.palette.source_states =
+            (0..state_count).map(|_| SourcePaletteState::default()).collect();
         self.resume.palette.epoch = epoch;
         self.resume.palette.host_filter = host_filter;
         self.resume.palette.watched_text = query.clone();
@@ -390,9 +384,7 @@ impl AppState {
         );
         net.send(NetCommand::HttpGet {
             id,
-            path: HistoryRead::list(PAGE, offset)
-                .resumable()
-                .list_path(&source.project),
+            path: HistoryRead::list(PAGE, offset).resumable().list_path(&source.project),
         });
     }
 
@@ -485,12 +477,7 @@ impl AppState {
             return None;
         }
         let mut messages = Vec::new();
-        if let Some(error) = p
-            .submit_error
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
+        if let Some(error) = p.submit_error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
             messages.push(error.to_owned());
         }
         let desired = self.nav.palette.query.text.trim();
@@ -645,11 +632,7 @@ impl AppState {
             };
             let error = if searching {
                 state.search_error.as_ref().or_else(|| {
-                    state
-                        .search_query
-                        .is_none()
-                        .then_some(state.recents_error.as_ref())
-                        .flatten()
+                    state.search_query.is_none().then_some(state.recents_error.as_ref()).flatten()
                 })
             } else {
                 state.recents_error.as_ref()
@@ -670,9 +653,7 @@ impl AppState {
         if desired.is_empty()
             && live
             && visible.iter().any(|index| {
-                p.source_states
-                    .get(*index)
-                    .is_some_and(|state| state.recents_has_more)
+                p.source_states.get(*index).is_some_and(|state| state.recents_has_more)
             })
         {
             rows.push(resume_row(
@@ -783,12 +764,8 @@ impl AppState {
         if !self.resume.palette.active {
             return;
         }
-        let Some(index) = self
-            .resume
-            .palette
-            .sources
-            .iter()
-            .position(|source| source.project == project)
+        let Some(index) =
+            self.resume.palette.sources.iter().position(|source| source.project == project)
         else {
             return;
         };
@@ -884,9 +861,7 @@ impl AppState {
         match self.resume.palette.debounce_due_at {
             None => {
                 self.resume.palette.debounce_due_at = Some(now + HISTORY_SEARCH_DEBOUNCE_SECS);
-                tx.wake_after(std::time::Duration::from_secs_f64(
-                    HISTORY_SEARCH_DEBOUNCE_SECS,
-                ));
+                tx.wake_after(std::time::Duration::from_secs_f64(HISTORY_SEARCH_DEBOUNCE_SECS));
                 changed = true;
             }
             Some(at) if now < at => {
@@ -1095,12 +1070,7 @@ impl AppState {
             );
             return false;
         };
-        self.resume_submit(
-            source,
-            conversation_id.to_owned(),
-            ResumeOrigin::Palette,
-            None,
-        )
+        self.resume_submit(source, conversation_id.to_owned(), ResumeOrigin::Palette, None)
     }
 
     /// Resume a History page row: the selected project gives the visible scope,
@@ -1299,18 +1269,13 @@ impl AppState {
         let source = meta.source.clone();
         match meta.kind {
             PaletteRequestKind::Recents { offset, append } => {
-                let current = self
-                    .resume
-                    .palette
-                    .source_states
-                    .get(index)
-                    .is_some_and(|state| {
-                        if append {
-                            state.recents_more_request.as_deref() == Some(id)
-                        } else {
-                            state.recents_request.as_deref() == Some(id)
-                        }
-                    });
+                let current = self.resume.palette.source_states.get(index).is_some_and(|state| {
+                    if append {
+                        state.recents_more_request.as_deref() == Some(id)
+                    } else {
+                        state.recents_request.as_deref() == Some(id)
+                    }
+                });
                 if !current {
                     return true;
                 }
@@ -1371,15 +1336,10 @@ impl AppState {
                 true
             }
             PaletteRequestKind::Search { query } => {
-                let valid = self
-                    .resume
-                    .palette
-                    .source_states
-                    .get(index)
-                    .is_some_and(|state| {
-                        state.search_request.as_deref() == Some(id)
-                            && state.search_query.as_deref() == Some(query.as_str())
-                    });
+                let valid = self.resume.palette.source_states.get(index).is_some_and(|state| {
+                    state.search_request.as_deref() == Some(id)
+                        && state.search_query.as_deref() == Some(query.as_str())
+                });
                 if !valid {
                     return true;
                 }
@@ -1688,10 +1648,7 @@ mod tests {
             .filter(|row| matches!(row.action, PaletteAction::ResumeConversation(_)))
             .collect();
         assert_eq!(
-            conversations
-                .iter()
-                .map(|row| row.label.as_str())
-                .collect::<Vec<_>>(),
+            conversations.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
             ["Local recent", "Remote recent"],
             "missing native IDs, unsupported providers and live sessions are filtered; ties prefer the active host"
         );
@@ -1740,18 +1697,11 @@ mod tests {
             key: Key::Enter,
             mods: Mods::default(),
         }));
-        assert!(
-            !app.nav.palette.open,
-            "Enter closes the palette after submitting"
-        );
+        assert!(!app.nav.palette.open, "Enter closes the palette after submitting");
         assert_eq!(app.resume.in_flight.len(), 1);
         let attempt = app.resume.in_flight[0].clone();
         assert_eq!(
-            attempt
-                .target
-                .source
-                .as_ref()
-                .map(|source| source.project.as_str()),
+            attempt.target.source.as_ref().map(|source| source.project.as_str()),
             Some("desk:project_remote")
         );
         assert_eq!(attempt.target.conversation_id, "desk:conv_remote");
@@ -1929,11 +1879,7 @@ mod tests {
             }]})),
             None
         ));
-        assert!(
-            app.palette_visible()
-                .iter()
-                .any(|row| row.label == "Local 30")
-        );
+        assert!(app.palette_visible().iter().any(|row| row.label == "Local 30"));
 
         // Typing is debounced, then searches each host directly.
         app.nav.palette.query = TextEdit::new("needle");
@@ -1941,11 +1887,7 @@ mod tests {
         let mut tx = rune::Tx::default();
         assert!(app.resume_poll(0.0, &mut tx));
         assert!(!app.resume_poll(0.1, &mut tx));
-        assert_eq!(
-            app.resume.palette.pending.len(),
-            0,
-            "no request during debounce"
-        );
+        assert_eq!(app.resume.palette.pending.len(), 0, "no request during debounce");
         assert!(app.resume_poll(0.2, &mut tx));
         let searches: Vec<(String, ResumeSource, PaletteRequestKind)> = app
             .resume
@@ -2025,11 +1967,7 @@ mod tests {
             }]})),
             None
         ));
-        assert!(
-            !app.palette_visible()
-                .iter()
-                .any(|row| row.label == "Stale hit")
-        );
+        assert!(!app.palette_visible().iter().any(|row| row.label == "Stale hit"));
 
         // History uses the same submission once, rejects stale selections and clears busy on error.
         app.resume_from_history("other:conv");
@@ -2044,11 +1982,7 @@ mod tests {
         assert_eq!(app.resume.in_flight.len(), before + 1);
         assert!(app.history_resume_busy("desk:conv_remote"));
         app.resume_from_history("desk:conv_remote");
-        assert_eq!(
-            app.resume.in_flight.len(),
-            before + 1,
-            "repeated click sends once"
-        );
+        assert_eq!(app.resume.in_flight.len(), before + 1, "repeated click sends once");
         let history_id = app.resume.in_flight.last().unwrap().request_id.clone();
         assert!(app.resume_on_reply(&history_id, false, None, Some("already running".into())));
         assert!(

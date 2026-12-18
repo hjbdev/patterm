@@ -38,12 +38,7 @@ pub fn empty_state(
                 .color(if is_error { c.danger } else { c.primary })
                 .wrap(),
         )
-        .children(subtitle.map(|sub| {
-            text(sub)
-                .font(ty::tool_row())
-                .color(c.text_muted)
-                .wrap()
-        }))
+        .children(subtitle.map(|sub| text(sub).font(ty::tool_row()).color(c.text_muted).wrap()))
 }
 
 /// Format `"harness · model · host"` consistently across desktop sidebar and phone home list.

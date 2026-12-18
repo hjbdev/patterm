@@ -70,12 +70,7 @@ pub(super) fn about_block(s: &AppState, k: &Kit, fit: Fit) -> El {
         );
     }
     let row_el = if fit.roomy {
-        row()
-            .w_full()
-            .gap(24.0)
-            .center_y()
-            .child(left)
-            .children(control)
+        row().w_full().gap(24.0).center_y().child(left).children(control)
     } else {
         col().w_full().gap(10.0).child(left).children(control)
     };

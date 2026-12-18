@@ -70,18 +70,14 @@ pub fn apply_read(held: &mut Option<HeldWorkbench>, read: WorkbenchRead) -> (boo
         // Pushes may already have moved the held version past the reply's.
         WorkbenchRead::Current { epoch, version, .. } => (
             false,
-            held.as_ref()
-                .is_none_or(|cur| cur.epoch != epoch || cur.version < version),
+            held.as_ref().is_none_or(|cur| cur.epoch != epoch || cur.version < version),
         ),
         WorkbenchRead::Snapshot {
             snapshot,
             epoch,
             version,
         } => {
-            if held
-                .as_ref()
-                .is_some_and(|cur| cur.epoch == epoch && version < cur.version)
-            {
+            if held.as_ref().is_some_and(|cur| cur.epoch == epoch && version < cur.version) {
                 return (false, false);
             }
             *held = Some(HeldWorkbench {
@@ -294,11 +290,7 @@ impl Project {
 impl<T: DeserializeOwned> Keyed<T> {
     fn decode(patch: KeyedPatch) -> Option<Self> {
         if let Some(replace) = patch.replace {
-            return replace
-                .into_iter()
-                .map(decode)
-                .collect::<Option<_>>()
-                .map(Self::Replace);
+            return replace.into_iter().map(decode).collect::<Option<_>>().map(Self::Replace);
         }
         let upsert = patch
             .upsert
@@ -351,10 +343,8 @@ fn insert_after<T>(items: &mut Vec<T>, item: T, after: Option<&str>, key: impl F
 
 /// Keep only the listed items, in the listed order, as `workbenchPatch.ts` does.
 fn reorder_by_key<T>(items: &mut Vec<T>, order: &[String], key: impl Fn(&T) -> &str) {
-    let mut by_key: HashMap<String, T> = items
-        .drain(..)
-        .map(|it| (key(&it).to_owned(), it))
-        .collect();
+    let mut by_key: HashMap<String, T> =
+        items.drain(..).map(|it| (key(&it).to_owned(), it)).collect();
     items.extend(order.iter().filter_map(|id| by_key.remove(id)));
 }
 

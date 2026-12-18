@@ -252,20 +252,13 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .ml(-FIELD_PAD_X),
         )
-        .children((!s.context.todo_draft.text.is_empty()).then(|| {
-            text("Enter")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line()
-        }));
+        .children(
+            (!s.context.todo_draft.text.is_empty())
+                .then(|| text("Enter").font(ty::meta_11()).color(c.text_muted).single_line()),
+        );
 
-    let top = row()
-        .key("todos-top")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(quick_add)
-        .children((!mobile).then(|| {
+    let top = row().key("todos-top").w_full().gap(8.0).center_y().child(quick_add).children(
+        (!mobile).then(|| {
             search_field(
                 &s.context.todo_query,
                 "Search todos",
@@ -274,7 +267,8 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 |st| &mut st.context.todo_query,
                 k,
             )
-        }));
+        }),
+    );
 
     let groups = s.context.todo_groups();
     let mut column = col().w_full().child(top);
@@ -348,12 +342,7 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .key(format!("todo-group-{key}-rows"))
                     .role("list")
                     .w_full()
-                    .children(
-                        group
-                            .items
-                            .into_iter()
-                            .map(|todo| todo_row(s, todo, mobile)),
-                    ),
+                    .children(group.items.into_iter().map(|todo| todo_row(s, todo, mobile))),
             );
         }
     }
@@ -608,23 +597,23 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let priority = row().gap(2.0).children(
-        [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
-            let target = id.clone();
-            property_option(
-                format!("todo-detail-priority-{}", value.as_str()),
-                priority_label(value),
-                todo.priority == value,
-                priority_bars(value, c.text_muted),
-                move |st: &mut AppState| st.set_todo_priority(&target, value),
-            )
-        }),
-    );
+    let priority =
+        row()
+            .gap(2.0)
+            .children(
+                [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
+                    let target = id.clone();
+                    property_option(
+                        format!("todo-detail-priority-{}", value.as_str()),
+                        priority_label(value),
+                        todo.priority == value,
+                        priority_bars(value, c.text_muted),
+                        move |st: &mut AppState| st.set_todo_priority(&target, value),
+                    )
+                }),
+            );
     let assignees = if todo.assignments.is_empty() {
-        text("Unassigned")
-            .font(ty::ui_row())
-            .color(c.text_muted)
-            .single_line()
+        text("Unassigned").font(ty::ui_row()).color(c.text_muted).single_line()
     } else {
         text(
             todo.assignments
@@ -649,12 +638,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&icons::CIRCLE_SLASH, 14.0).color(c.warning))
-                .child(
-                    text(b.title.clone())
-                        .font(ty::ui_row())
-                        .color(c.primary)
-                        .truncate(),
-                )
+                .child(text(b.title.clone()).font(ty::ui_row()).color(c.primary).truncate())
         })
         .collect();
 
@@ -712,11 +696,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .gap(6.0)
-                .child(
-                    text("Waiting on")
-                        .font(ty::caption_medium())
-                        .color(c.text_muted),
-                )
+                .child(text("Waiting on").font(ty::caption_medium()).color(c.text_muted))
                 .children(waiting),
         );
     }
@@ -880,9 +860,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         .icon(&icons::PLUS)
         .on_press(|st: &mut AppState| {
             if st.context.scratchpad_draft.text.trim().is_empty() {
-                st.context
-                    .scratchpad_draft
-                    .replace_text("Untitled scratchpad");
+                st.context.scratchpad_draft.replace_text("Untitled scratchpad");
             }
             st.create_scratchpad(false);
         })
@@ -901,14 +879,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
             .key("scratch-top")
             .w_full()
             .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(tabs)
-                    .child(spacer())
-                    .child(new_btn),
-            )
+            .child(row().w_full().center_y().child(tabs).child(spacer()).child(new_btn))
             .child(search)
     } else {
         row()
@@ -958,11 +929,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         "scratchpads-page",
         SCRATCH_LIST_MAX_W,
         mobile,
-        col()
-            .w_full()
-            .child(top)
-            .child(list)
-            .children(error_line(s)),
+        col().w_full().child(top).child(list).children(error_line(s)),
     )
 }
 
@@ -1165,12 +1132,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(icon(&glyphs::ARCHIVE, 14.0).color(c.text_muted))
-                .child(
-                    text("Archived ·")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
+                .child(text("Archived ·").font(ty::caption()).color(c.text_muted).single_line())
                 .child(
                     row()
                         .key("scratch-doc-restore")
@@ -1294,12 +1256,7 @@ fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
                 .label(format!("{add} additions, {del} deletions"))
                 .gap(6.0)
                 .center_y()
-                .child(
-                    text(format!("+{add}"))
-                        .font(ty::diff_stat())
-                        .color(c.success)
-                        .single_line(),
-                )
+                .child(text(format!("+{add}")).font(ty::diff_stat()).color(c.success).single_line())
                 .child(
                     text(format!("\u{2212}{del}"))
                         .font(ty::diff_stat())
@@ -1394,41 +1351,33 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let mut body = col().w_full().gap(16.0);
     if create {
         body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(components::forms::field_label("Name"))
-                .child(
-                    TextInput::new(&s.context.worktree_draft)
-                        .placeholder("feature-name")
-                        .label("Name")
-                        .width(None)
-                        .height(sz::BTN_DEFAULT)
-                        .on_edit(|st: &mut AppState| &mut st.context.worktree_draft)
-                        .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
-                        .build(k)
-                        .key("worktree-name"),
-                ),
+            col().w_full().gap(6.0).child(components::forms::field_label("Name")).child(
+                TextInput::new(&s.context.worktree_draft)
+                    .placeholder("feature-name")
+                    .label("Name")
+                    .width(None)
+                    .height(sz::BTN_DEFAULT)
+                    .on_edit(|st: &mut AppState| &mut st.context.worktree_draft)
+                    .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
+                    .build(k)
+                    .key("worktree-name"),
+            ),
         );
     }
     body = body
         .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(components::forms::field_label(path_label))
-                .child(
-                    TextInput::new(&s.context.worktree_path_draft)
-                        .placeholder("/path/to/worktree")
-                        .label("Path")
-                        .width(None)
-                        .height(sz::BTN_DEFAULT)
-                        .text_style(ty::mono_sm())
-                        .on_edit(|st: &mut AppState| &mut st.context.worktree_path_draft)
-                        .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
-                        .build(k)
-                        .key("worktree-path"),
-                ),
+            col().w_full().gap(6.0).child(components::forms::field_label(path_label)).child(
+                TextInput::new(&s.context.worktree_path_draft)
+                    .placeholder("/path/to/worktree")
+                    .label("Path")
+                    .width(None)
+                    .height(sz::BTN_DEFAULT)
+                    .text_style(ty::mono_sm())
+                    .on_edit(|st: &mut AppState| &mut st.context.worktree_path_draft)
+                    .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
+                    .build(k)
+                    .key("worktree-path"),
+            ),
         )
         .children(error_line(s));
     let ready = if create {
@@ -1585,12 +1534,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
                     ),
             )
             .child(
-                col().w_full().gap(2.0).children(
-                    group
-                        .items
-                        .into_iter()
-                        .map(|entry| history_row(s, entry, today)),
-                ),
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .children(group.items.into_iter().map(|entry| history_row(s, entry, today))),
             );
     }
 
@@ -1605,11 +1552,8 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         ));
     }
     let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
-    provider_options.extend(
-        HISTORY_PROVIDERS
-            .iter()
-            .map(|(value, label)| SelectOption::new(*value, *label)),
-    );
+    provider_options
+        .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
     let provider_select = if mobile {
         components::inline_select_mobile(
@@ -1686,8 +1630,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
     if mobile {
         list.grow(1.0).w_full()
     } else {
-        list.w(HISTORY_LIST_W)
-            .border_sides([0.0, 1.0, 0.0, 0.0], theme::c().border_60)
+        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], theme::c().border_60)
     }
 }
 
@@ -1829,24 +1772,14 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
 fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = theme::c();
-    let entry = s
-        .context
-        .history_open
-        .as_deref()
-        .and_then(|id| s.context.history_entry(id));
+    let entry = s.context.history_open.as_deref().and_then(|id| s.context.history_entry(id));
     let Some(entry) = entry else {
-        return col()
-            .key("history-reader")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .center()
-            .child(
-                text("Choose a conversation to read it.")
-                    .font(ty::body())
-                    .color(c.text_muted)
-                    .single_line(),
-            );
+        return col().key("history-reader").grow(1.0).min_w(0.0).h_full().center().child(
+            text("Choose a conversation to read it.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .single_line(),
+        );
     };
     let provider = if entry.provider.is_empty() {
         "agent"
@@ -1905,12 +1838,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         );
     if let Some(host) = entry.host_label() {
         meta = meta
-            .child(
-                text("·")
-                    .font(ty::tool_row())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            .child(text("·").font(ty::tool_row()).color(c.text_muted).single_line())
             .child(
                 text(host.to_owned())
                     .key("history-reader-host")
@@ -1929,12 +1857,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         if part.is_empty() {
             continue;
         }
-        meta = meta.child(
-            text("·")
-                .font(ty::tool_row())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        meta = meta.child(text("·").font(ty::tool_row()).color(c.text_muted).single_line());
         if first {
             meta =
                 meta.child(icon(&super::context_sidebar::icons::CLOCK, 12.0).color(c.text_muted));
@@ -2096,9 +2019,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn open(page: ProjectPageKind, size: (f32, f32)) -> Runtime<AppState> {
@@ -2127,19 +2048,11 @@ mod tests {
     fn todos_group_by_status_and_open_in_a_dialog() {
         let mut rt = open(ProjectPageKind::Todos, (1280.0, 800.0));
         let column = live(&rt, "todos-page-column").expect("todos column");
-        assert!(
-            column.target[2] <= 960.5,
-            "max-w-[960px]: {:?}",
-            column.target
-        );
+        assert!(column.target[2] <= 960.5, "max-w-[960px]: {:?}", column.target);
         assert!(live(&rt, "todo-group-in_progress").is_some());
         let first = rt.state.context.todo_groups()[0].items[0].id.clone();
         let row = live(&rt, &format!("todo-{first}")).expect("todo row");
-        assert!(
-            (row.target[3] - 36.0).abs() < 4.5,
-            "h-9 row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 36.0).abs() < 4.5, "h-9 row: {:?}", row.target);
 
         // Completed starts folded; its heading toggles it.
         let done = rt
@@ -2157,10 +2070,7 @@ mod tests {
 
         rt.click(&format!("todo-{first}"));
         settle(&mut rt);
-        assert_eq!(
-            rt.state.context.selected_todo.as_deref(),
-            Some(first.as_str())
-        );
+        assert_eq!(rt.state.context.selected_todo.as_deref(), Some(first.as_str()));
         assert!(
             live(&rt, &format!("todo-detail-{first}")).is_some(),
             "dialog shows the todo"
@@ -2182,10 +2092,7 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.shell.terminal_drawer_open, "opens the drawer");
         assert!(
-            rt.state
-                .processes
-                .iter()
-                .any(|p| p.worktree_id.as_deref() == Some("wt_ctx")),
+            rt.state.processes.iter().any(|p| p.worktree_id.as_deref() == Some("wt_ctx")),
             "a shell for the worktree"
         );
         rt.click("worktree-create-open");
@@ -2209,10 +2116,7 @@ mod tests {
         rt.click("worktree-link-open");
         settle(&mut rt);
         assert_eq!(rt.state.context.worktree_form, Some(WorktreeForm::Link));
-        assert!(
-            live(&rt, "worktree-name").is_none(),
-            "Link asks only for a path"
-        );
+        assert!(live(&rt, "worktree-name").is_none(), "Link asks only for a path");
         assert!(live(&rt, "worktree-path").is_some());
     }
 
@@ -2223,11 +2127,7 @@ mod tests {
         assert!(live(&rt, "scratch-tab-archived").is_some());
         let pad = rt.state.context.visible_scratchpads()[0].id.clone();
         let row = live(&rt, &format!("pad-{pad}")).expect("pad row");
-        assert!(
-            (row.target[3] - 40.0).abs() < 0.5,
-            "h-10 row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 40.0).abs() < 0.5, "h-10 row: {:?}", row.target);
         rt.click(&format!("pad-{pad}"));
         settle(&mut rt);
         let doc = live(&rt, "scratchpad-doc-column").expect("document");
@@ -2242,11 +2142,7 @@ mod tests {
         let mut rt = open(ProjectPageKind::History, (1280.0, 800.0));
         assert!(live(&rt, "history-filters").is_some());
         let row = live(&rt, "history-conv_ctx").expect("history row");
-        assert!(
-            (row.target[3] - 34.0).abs() < 0.5,
-            "34px row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 34.0).abs() < 0.5, "34px row: {:?}", row.target);
         rt.click("history-conv_ctx");
         settle(&mut rt);
         assert_eq!(rt.state.context.history_open.as_deref(), Some("conv_ctx"));
@@ -2260,11 +2156,8 @@ mod tests {
         // Remote rows are host-labelled and rows without a native ID cannot resume.
         rt.update(|s, _| {
             s.context.history[0].host = Some("desk".into());
-            if let Some(entry) = s
-                .context
-                .history
-                .iter_mut()
-                .find(|entry| entry.id == "conv_protocol")
+            if let Some(entry) =
+                s.context.history.iter_mut().find(|entry| entry.id == "conv_protocol")
             {
                 entry.provider_conversation_id = None;
             }

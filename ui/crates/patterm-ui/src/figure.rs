@@ -36,22 +36,21 @@ impl FigureHost {
     pub fn from_source(title: &str, js: &str) -> Self {
         let answers = Rc::new(RefCell::new(Vec::new()));
         let answers_sink = answers.clone();
-        let options = host_options()
-            .setup(move |host| {
-                let sink = answers_sink.clone();
-                let ctx = host.ctx();
-                let patterm_mod = ctx.new_object(1);
-                let answer_fn = ctx.new_local_fn("answer", move |ctx, args| {
-                    let id = ctx.as_str(args.get(0)).unwrap_or_default();
-                    let label = ctx.as_str(args.get(1)).unwrap_or_else(|| id.clone());
-                    let value = Data::from_val(ctx, args.get(2)).to_json();
-                    sink.borrow_mut().push(FigureAnswer { id, label, value });
-                    Ok(Val::bool(true))
-                });
-                ctx.obj_set_str(patterm_mod, "answer", answer_fn);
-                host.register_module("patterm", patterm_mod);
-                Ok(())
+        let options = host_options().setup(move |host| {
+            let sink = answers_sink.clone();
+            let ctx = host.ctx();
+            let patterm_mod = ctx.new_object(1);
+            let answer_fn = ctx.new_local_fn("answer", move |ctx, args| {
+                let id = ctx.as_str(args.get(0)).unwrap_or_default();
+                let label = ctx.as_str(args.get(1)).unwrap_or_else(|| id.clone());
+                let value = Data::from_val(ctx, args.get(2)).to_json();
+                sink.borrow_mut().push(FigureAnswer { id, label, value });
+                Ok(Val::bool(true))
             });
+            ctx.obj_set_str(patterm_mod, "answer", answer_fn);
+            host.register_module("patterm", patterm_mod);
+            Ok(())
+        });
         let script = Script::with_options(title, sources(js), options);
         Self {
             script,
@@ -166,7 +165,9 @@ impl NativeFigureHost {
                 {
                     let mut bridge = answer_bridge.borrow_mut();
                     if !bridge.can_answer {
-                        return Err(ctx.error("Only the window in control of this agent can answer."));
+                        return Err(
+                            ctx.error("Only the window in control of this agent can answer.")
+                        );
                     }
                     if bridge.answers.contains_key(&id)
                         || bridge.pending.iter().any(|request| request.id == id)
@@ -244,11 +245,7 @@ fn host_options() -> ScriptOptions {
     let mermaid_node = HostNode::new("mermaid", |args| {
         let p = theme::c();
         let kit = theme::patterm_kit();
-        let src = args
-            .content()
-            .or_else(|| args.string("src"))
-            .unwrap_or("")
-            .trim();
+        let src = args.content().or_else(|| args.string("src")).unwrap_or("").trim();
         if src.is_empty() {
             return Ok(col()
                 .padding(12.0)
@@ -264,12 +261,7 @@ fn host_options() -> ScriptOptions {
                 .radius(8.0)
                 .fill(p.tool_block_bg)
                 .border(1.0, p.border_subtle)
-                .child(
-                    text(src)
-                        .font(kit.ty.mono)
-                        .color(kit.c.text_weak)
-                        .wrap(),
-                )
+                .child(text(src).font(kit.ty.mono).color(kit.c.text_weak).wrap())
         });
         Ok(diagram)
     })
@@ -302,10 +294,7 @@ fn host_options() -> ScriptOptions {
 
     let badge_node = HostNode::new("badge", |args| {
         let kit = theme::patterm_kit();
-        let label = args
-            .content()
-            .or_else(|| args.string("label"))
-            .unwrap_or("badge");
+        let label = args.content().or_else(|| args.string("label")).unwrap_or("badge");
         let variant = match args.string("variant").unwrap_or("neutral") {
             "success" => BadgeVariant::Success,
             "warning" => BadgeVariant::Warning,
@@ -349,7 +338,10 @@ fn clean_pick_text(value: &Value, max: usize) -> Option<String> {
     Some(compact.chars().take(max).collect())
 }
 
-fn parse_pick(value: &Value, ctx: &mut rune_psychoscript::HostCtx<'_>) -> Result<FigureAnswerPick, Val> {
+fn parse_pick(
+    value: &Value,
+    ctx: &mut rune_psychoscript::HostCtx<'_>,
+) -> Result<FigureAnswerPick, Val> {
     let Some(object) = value.as_object() else {
         return Err(ctx.error("patterm.answer picks need { label, value } objects"));
     };
@@ -363,10 +355,9 @@ fn parse_pick(value: &Value, ctx: &mut rune_psychoscript::HostCtx<'_>) -> Result
         .ok_or_else(|| ctx.error("patterm.answer picks need a value"))?;
     let item = match object.get("item") {
         None => None,
-        Some(raw) => Some(
-            clean_pick_text(raw, 120)
-                .ok_or_else(|| ctx.error("patterm.answer item must be a non-empty string or number"))?,
-        ),
+        Some(raw) => Some(clean_pick_text(raw, 120).ok_or_else(|| {
+            ctx.error("patterm.answer item must be a non-empty string or number")
+        })?),
     };
     Ok(FigureAnswerPick { item, label, value })
 }
@@ -400,10 +391,9 @@ fn parse_answer_picks(
     let raw = Data::from_val(ctx, args.get(1)).to_json();
     let picks = match raw {
         Value::Object(_) => vec![parse_pick(&raw, ctx)?],
-        Value::Array(items) if !items.is_empty() && items.len() <= 50 => items
-            .iter()
-            .map(|item| parse_pick(item, ctx))
-            .collect::<Result<Vec<_>, _>>()?,
+        Value::Array(items) if !items.is_empty() && items.len() <= 50 => {
+            items.iter().map(|item| parse_pick(item, ctx)).collect::<Result<Vec<_>, _>>()?
+        }
         _ => {
             return Err(ctx.error(
                 "patterm.answer needs an id and { label, value } picks (or an array of up to 50)",

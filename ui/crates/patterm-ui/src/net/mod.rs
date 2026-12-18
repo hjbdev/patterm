@@ -17,7 +17,12 @@ pub enum NetCommand {
     SavePreview(u64, String),
     #[cfg(target_os = "android")]
     /// `seq` names a checkpoint write the worker answers with `CacheSaved`; 0 for none.
-    Cache { generation: u64, key: String, write: Option<String>, seq: u64 },
+    Cache {
+        generation: u64,
+        key: String,
+        write: Option<String>,
+        seq: u64,
+    },
     SignIn {
         password: String,
     },
@@ -87,10 +92,17 @@ pub enum NetEvent {
     #[cfg(target_os = "android")]
     CacheReady(u64),
     #[cfg(target_os = "android")]
-    Cached { generation: u64, key: String, json: String },
+    Cached {
+        generation: u64,
+        key: String,
+        json: String,
+    },
     /// Whether the store wrote checkpoint `seq`. Dropped and refused writes answer false.
     #[cfg(target_os = "android")]
-    CacheSaved { seq: u64, ok: bool },
+    CacheSaved {
+        seq: u64,
+        ok: bool,
+    },
     AuthRequired {
         detail: String,
     },
@@ -167,12 +179,22 @@ impl NetClient {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let inner = native::NativeNet::start(server_url.clone(), sink.clone());
-            Self { server_url, inner, sink, blocked: Arc::default() }
+            Self {
+                server_url,
+                inner,
+                sink,
+                blocked: Arc::default(),
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let inner = web::WebNet::start(server_url.clone(), sink.clone());
-            Self { server_url, inner, sink, blocked: Arc::default() }
+            Self {
+                server_url,
+                inner,
+                sink,
+                blocked: Arc::default(),
+            }
         }
     }
 

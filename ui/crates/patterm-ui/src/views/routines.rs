@@ -4,18 +4,18 @@
 use patterm_protocol::routines::{RoutineCreatorType, RoutineDelivery, RoutineHarness};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, Kit, Placement, SelectOption, SelectState,
-    TextArea, TextInput,
+    Button, ButtonVariant, ComboboxOption, ComboboxState, ControlSize, Kit, Placement,
+    SelectOption, SelectState, TextArea, TextInput,
 };
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::{
     ActionKind, AutomationAction, AutomationRecord, AutomationRunRecord, AutomationStatus,
-    AutomationTrigger, DaySet, DraftLaunch, DraftTarget, IntervalUnit,
-    ROUTINE_HOSTS, RoutineGroup, RunTone, STRIP_RUNS, TriggerKind, ago,
-    day_and_time, day_short, harness_id, harness_label, is_code, next_line, parse_iso, routine_line,
-    run_heading, run_result, run_time, running, until, zone_note,
+    AutomationTrigger, DaySet, DraftLaunch, DraftTarget, IntervalUnit, ROUTINE_HOSTS, RoutineGroup,
+    RunTone, STRIP_RUNS, TriggerKind, ago, day_and_time, day_short, harness_id, harness_label,
+    is_code, next_line, parse_iso, routine_line, run_heading, run_result, run_time, running, until,
+    zone_note,
 };
 use crate::state::{AppState, ConnState};
 
@@ -94,9 +94,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     if mobile {
         let opened = r.editor_open || r.selected_routine.is_some() || reading;
         if !opened {
-            return page
-                .child(list_toolbar(s, k, layer))
-                .child(if bare { blank(s, k, loading) } else { list_pane(s, None, true) });
+            return page.child(list_toolbar(s, k, layer)).child(if bare {
+                blank(s, k, loading)
+            } else {
+                list_pane(s, None, true)
+            });
         }
         return page.child(opened_toolbar(s, k)).child(if r.editor_open {
             editor(s, k, true, layer)
@@ -172,7 +174,11 @@ fn opened_toolbar(s: &AppState, k: &Kit) -> El {
         .key("routines-back")
         .role("button")
         .focusable(true)
-        .label(if s.routines.editor_open { "Close without saving" } else { "Back to automations" })
+        .label(if s.routines.editor_open {
+            "Close without saving"
+        } else {
+            "Back to automations"
+        })
         .w(sz::TOUCH_MIN_H)
         .h(sz::TOUCH_MIN_H)
         .radius(r::LG)
@@ -189,7 +195,8 @@ fn opened_toolbar(s: &AppState, k: &Kit) -> El {
         children.push(toolbar_title(&editor_title(s)));
     } else {
         children.push(spacer());
-        children.extend(s.shown_routine(true).map(|a| routine_actions(s, a, k)).unwrap_or_default());
+        children
+            .extend(s.shown_routine(true).map(|a| routine_actions(s, a, k)).unwrap_or_default());
     }
     toolbar(children)
 }
@@ -207,17 +214,14 @@ fn error_banner(err: &str) -> El {
         .radius(r::LG)
         .fill(c.danger.alpha(0.10))
         .border(1.0, c.danger.alpha(0.30))
-        .child(
-            text(err.to_owned())
-                .font(ty::caption())
-                .color(c.danger)
-                .min_w(0.0)
-                .wrap(),
-        )
+        .child(text(err.to_owned()).font(ty::caption()).color(c.danger).min_w(0.0).wrap())
 }
 
 fn heading(label: &str) -> El {
-    text(label.to_owned()).font(ty::compact()).color(ds::c().text_muted).single_line()
+    text(label.to_owned())
+        .font(ty::compact())
+        .color(ds::c().text_muted)
+        .single_line()
 }
 
 /// The page before any automation exists, or while the first read is on its way.
@@ -268,17 +272,18 @@ fn blank(s: &AppState, k: &Kit, loading: bool) -> El {
 
 fn list_pane(s: &AppState, selected: Option<&str>, mobile: bool) -> El {
     let now = s.routines.now();
-    let groups = s.routines.groups().into_iter().map(|(group, list)| {
-        col()
-            .key(format!("routines-group-{group:?}"))
-            .w_full()
-            .min_w(0.0)
-            .gap(1.0)
-            .child(row().px(10.0).pb(4.0).child(heading(group.label())))
-            .children(list.into_iter().map(|a| {
-                routine_row(s, a, group, now, selected == Some(a.id.as_str()), mobile)
-            }))
-    });
+    let groups =
+        s.routines.groups().into_iter().map(|(group, list)| {
+            col()
+                .key(format!("routines-group-{group:?}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(row().px(10.0).pb(4.0).child(heading(group.label())))
+                .children(list.into_iter().map(|a| {
+                    routine_row(s, a, group, now, selected == Some(a.id.as_str()), mobile)
+                }))
+        });
     col()
         .key("routines-list")
         .grow(1.0)
@@ -292,7 +297,11 @@ fn list_pane(s: &AppState, selected: Option<&str>, mobile: bool) -> El {
                 .min_w(0.0)
                 .px(8.0)
                 .pt(14.0)
-                .pb(if mobile { 24.0 + s.sheet_bottom_inset() } else { 24.0 })
+                .pb(if mobile {
+                    24.0 + s.sheet_bottom_inset()
+                } else {
+                    24.0
+                })
                 .gap(16.0)
                 .children(page_error(s).filter(|_| mobile))
                 .children(groups),
@@ -301,7 +310,11 @@ fn list_pane(s: &AppState, selected: Option<&str>, mobile: bool) -> El {
 
 /// A failed read or write, except the one the missing report's own message covers.
 fn page_error(s: &AppState) -> Option<El> {
-    s.routines.error.as_deref().filter(|_| !s.routines.report_missing).map(error_banner)
+    s.routines
+        .error
+        .as_deref()
+        .filter(|_| !s.routines.report_missing)
+        .map(error_banner)
 }
 
 fn routine_row(
@@ -341,7 +354,11 @@ fn routine_row(
         .gap(12.0)
         .center_y()
         .radius(r::SM)
-        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+        .fill(if selected {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(if selected { c.row_active } else { c.row_hover })
         .press_fill(c.row_active)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
@@ -355,7 +372,11 @@ fn routine_row(
                 .gap(1.0)
                 .child(
                     text(a.name.clone())
-                        .font(if selected { ty::ui_control() } else { ty::ui_row() })
+                        .font(if selected {
+                            ty::ui_control()
+                        } else {
+                            ty::ui_row()
+                        })
                         .color(match (selected, quiet) {
                             (true, _) => c.primary,
                             (_, true) => c.text_muted,
@@ -396,7 +417,11 @@ fn run_strip(id: &str, runs: &[AutomationRunRecord], large: bool) -> Option<El> 
     if runs.is_empty() {
         return None;
     }
-    let (width, short, tall, gap) = if large { (6.0, 8.0, 18.0, 3.0) } else { (3.0, 5.0, 12.0, 2.0) };
+    let (width, short, tall, gap) = if large {
+        (6.0, 8.0, 18.0, 3.0)
+    } else {
+        (3.0, 5.0, 12.0, 2.0)
+    };
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for run in &runs {
         let (result, _) = run_result(run);
@@ -461,10 +486,19 @@ fn pane(key: &str, mobile: bool, bottom: f32, content: El) -> El {
 
 fn detail_pane(s: &AppState, k: &Kit, mobile: bool) -> El {
     let r = &s.routines;
-    let bottom = if mobile { 32.0 + s.sheet_bottom_inset() } else { 40.0 };
+    let bottom = if mobile {
+        32.0 + s.sheet_bottom_inset()
+    } else {
+        40.0
+    };
     let body = col().gap(18.0).children(page_error(s));
     let body = if r.awaiting_run.is_some() {
-        body.child(components::empty_state("routine-report-loading", "Loading the report…", None, false))
+        body.child(components::empty_state(
+            "routine-report-loading",
+            "Loading the report…",
+            None,
+            false,
+        ))
     } else if r.report_missing {
         body.child(components::empty_state(
             "routine-report-missing",
@@ -478,9 +512,19 @@ fn detail_pane(s: &AppState, k: &Kit, mobile: bool) -> El {
         // A report whose automation is gone from the list can still be read.
         body.children(run_detail(s, None, run, k, mobile))
     } else if r.loaded {
-        body.child(components::empty_state("routine-gone", "This automation no longer exists", None, false))
+        body.child(components::empty_state(
+            "routine-gone",
+            "This automation no longer exists",
+            None,
+            false,
+        ))
     } else {
-        body.child(components::empty_state("routines-loading", "Loading automations…", None, false))
+        body.child(components::empty_state(
+            "routines-loading",
+            "Loading automations…",
+            None,
+            false,
+        ))
     };
     pane("routine-detail", mobile, bottom, body)
 }
@@ -692,7 +736,11 @@ fn run_detail(
         .child(
             text(run_heading(run, s.routines.now()))
                 .font(ty::tool_row_medium())
-                .color(if tone == RunTone::Danger { c.danger } else { c.primary })
+                .color(if tone == RunTone::Danger {
+                    c.danger
+                } else {
+                    c.primary
+                })
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
@@ -848,7 +896,11 @@ fn run_row(s: &AppState, run: &AutomationRunRecord, selected: bool, mobile: bool
         .gap(12.0)
         .center_y()
         .radius(r::TAB)
-        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+        .fill(if selected {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(if selected { c.row_active } else { c.row_hover })
         .press_fill(c.row_active)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
@@ -895,7 +947,11 @@ const WORD_H: f32 = 30.0;
 
 fn editor_title(s: &AppState) -> String {
     let d = &s.routines.draft;
-    let title = if d.editing.is_some() { "Edit automation" } else { "New automation" };
+    let title = if d.editing.is_some() {
+        "Edit automation"
+    } else {
+        "New automation"
+    };
     // The host the form saves to stays in view while editing.
     match &d.pin.host {
         Some(host) => format!("{title} on {host}"),
@@ -913,7 +969,11 @@ fn field(label: &str, control: El) -> El {
 }
 
 fn hint(body: &str) -> El {
-    text(body.to_owned()).font(ty::caption()).color(ds::c().text_muted).min_w(0.0).wrap()
+    text(body.to_owned())
+        .font(ty::caption())
+        .color(ds::c().text_muted)
+        .min_w(0.0)
+        .wrap()
 }
 
 /// A plain word of the sentence.
@@ -979,14 +1039,38 @@ impl Form<'_, '_> {
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
         if self.mobile {
             components::searchable_select_mobile(
-                key, state, options, access, Some(current), name, placeholder, 300.0,
-                Placement::BottomStart, Some(trigger), None, choose, self.k, self.layer,
+                key,
+                state,
+                options,
+                access,
+                Some(current),
+                name,
+                placeholder,
+                300.0,
+                Placement::BottomStart,
+                Some(trigger),
+                None,
+                choose,
+                self.k,
+                self.layer,
                 self.s.sheet_bottom_inset(),
             )
         } else {
             components::searchable_select(
-                key, state, options, access, Some(current), name, placeholder, 340.0,
-                Placement::BottomStart, Some(trigger), None, choose, self.k, self.layer,
+                key,
+                state,
+                options,
+                access,
+                Some(current),
+                name,
+                placeholder,
+                340.0,
+                Placement::BottomStart,
+                Some(trigger),
+                None,
+                choose,
+                self.k,
+                self.layer,
             )
         }
     }
@@ -1006,20 +1090,41 @@ impl Form<'_, '_> {
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
         let trigger = if self.mobile {
             components::inline_select_mobile(
-                key, state, options, access, Some(current), name, Placement::BottomStart, choose,
-                self.k, self.layer, self.s.sheet_bottom_inset(),
+                key,
+                state,
+                options,
+                access,
+                Some(current),
+                name,
+                Placement::BottomStart,
+                choose,
+                self.k,
+                self.layer,
+                self.s.sheet_bottom_inset(),
             )
         } else {
             components::inline_select(
-                key, state, options, access, Some(current), name, Placement::BottomStart, choose,
-                self.k, self.layer,
+                key,
+                state,
+                options,
+                access,
+                Some(current),
+                name,
+                Placement::BottomStart,
+                choose,
+                self.k,
+                self.layer,
             )
         };
         trigger
             .h(WORD_H)
             .px(10.0)
             .radius(r::SM)
-            .fill(if state.is_open() { c.chip_active } else { c.chip_bg })
+            .fill(if state.is_open() {
+                c.chip_active
+            } else {
+                c.chip_bg
+            })
             .hover_fill(c.chip_hover)
             .press_fill(c.chip_active)
     }
@@ -1093,9 +1198,10 @@ impl Form<'_, '_> {
                 parts
             }
             TriggerKind::Every => {
-                let count = self.input("routine-every", "Interval", &d.every, "15", Some(64.0), |st| {
-                    &mut st.routines.draft.every
-                });
+                let count =
+                    self.input("routine-every", "Interval", &d.every, "15", Some(64.0), |st| {
+                        &mut st.routines.draft.every
+                    });
                 let options: Vec<SelectOption> = IntervalUnit::ALL
                     .iter()
                     .map(|u| SelectOption::new(u.label(), u.label()))
@@ -1108,7 +1214,8 @@ impl Form<'_, '_> {
                     |st| &mut st.routines.pickers.unit,
                     &pickers.unit,
                     |st, value| {
-                        if let Some(u) = IntervalUnit::ALL.into_iter().find(|u| u.label() == value) {
+                        if let Some(u) = IntervalUnit::ALL.into_iter().find(|u| u.label() == value)
+                        {
                             st.routines.draft.every_unit = u;
                         }
                     },
@@ -1116,15 +1223,21 @@ impl Form<'_, '_> {
                 vec![word("Every"), count, unit]
             }
             TriggerKind::Once => {
-                let date = self.input("routine-date", "Date", &d.date, "2026-12-18", Some(116.0), |st| {
-                    &mut st.routines.draft.date
-                });
+                let date =
+                    self.input("routine-date", "Date", &d.date, "2026-12-18", Some(116.0), |st| {
+                        &mut st.routines.draft.date
+                    });
                 vec![word("Once, on"), date, word("at"), time]
             }
             TriggerKind::Cron => {
-                let cron = self.input("routine-cron", "Cron line", &d.cron, "*/15 * * * *", Some(170.0), |st| {
-                    &mut st.routines.draft.cron
-                });
+                let cron = self.input(
+                    "routine-cron",
+                    "Cron line",
+                    &d.cron,
+                    "*/15 * * * *",
+                    Some(170.0),
+                    |st| &mut st.routines.draft.cron,
+                );
                 vec![word("On the cron schedule"), cron]
             }
         }
@@ -1140,13 +1253,17 @@ impl Form<'_, '_> {
                 ComboboxOption::new(DraftTarget::Spawn(h).key(), label)
             })
             .collect();
-        options.extend(self.s.routine_bots().into_iter().map(|(id, name)| {
-            ComboboxOption::new(DraftTarget::Bot(id).key(), name).detail("Bot")
-        }));
+        options.extend(
+            self.s.routine_bots().into_iter().map(|(id, name)| {
+                ComboboxOption::new(DraftTarget::Bot(id).key(), name).detail("Bot")
+            }),
+        );
         options.extend(self.s.routine_sessions().into_iter().map(|x| {
             let project = self.s.projects.iter().find(|p| p.id == x.project_id);
             ComboboxOption::new(DraftTarget::Session(x.process_id.clone()).key(), x.title.clone())
-                .detail(project.map_or("Running agent".into(), |p| format!("Running in {}", p.name)))
+                .detail(
+                    project.map_or("Running agent".into(), |p| format!("Running in {}", p.name)),
+                )
         }));
         let current = d.target.key();
         // A bot that is gone, or an agent that has closed, still shows as what is saved.
@@ -1181,13 +1298,18 @@ impl Form<'_, '_> {
         {
             projects.push(current);
         }
-        let mut options = vec![ComboboxOption::new("", "all projects").detail("Workspace automation")];
+        let mut options =
+            vec![ComboboxOption::new("", "all projects").detail("Workspace automation")];
         options.extend(projects.into_iter().map(|p| {
             ComboboxOption::new(p.id.clone(), p.name.clone())
                 .detail(p.host.clone().unwrap_or_else(|| p.path.clone()))
         }));
         let current = d.project_id.as_deref().unwrap_or("");
-        let value = options.iter().find(|o| o.id == current).map_or(current, |o| &o.label).to_owned();
+        let value = options
+            .iter()
+            .find(|o| o.id == current)
+            .map_or(current, |o| &o.label)
+            .to_owned();
         if self.s.draft_scope_fixed() {
             return word(&value);
         }
@@ -1209,7 +1331,10 @@ impl Form<'_, '_> {
     /// What a new agent starts with: the CLI's default, a saved preset or a model.
     fn launch(&mut self, harness: RoutineHarness) -> El {
         let d = &self.s.routines.draft;
-        let mut options = vec![ComboboxOption::new(DraftLaunch::Default.key(), "its default model")];
+        let mut options = vec![ComboboxOption::new(
+            DraftLaunch::Default.key(),
+            "its default model",
+        )];
         let mut presets = self.s.routine_presets(harness);
         if let DraftLaunch::Preset(name) = &d.launch
             && !presets.contains(name)
@@ -1219,17 +1344,21 @@ impl Form<'_, '_> {
         options.extend(presets.into_iter().map(|name| {
             ComboboxOption::new(DraftLaunch::Preset(name.clone()).key(), name).detail("Preset")
         }));
-        options.extend(self.s.routine_models(harness_id(harness)).iter().map(|m| {
-            ComboboxOption::new(DraftLaunch::Model(m.id.clone()).key(), m.label.clone())
-        }));
+        options.extend(
+            self.s.routine_models(harness_id(harness)).iter().map(|m| {
+                ComboboxOption::new(DraftLaunch::Model(m.id.clone()).key(), m.label.clone())
+            }),
+        );
         let current = d.launch.key();
         if let DraftLaunch::Model(id) = &d.launch
             && options.iter().all(|o| o.id != current)
         {
             options.push(ComboboxOption::new(current.clone(), id.clone()));
         }
-        let value =
-            options.iter().find(|o| o.id == current).map_or_else(String::new, |o| o.label.clone());
+        let value = options
+            .iter()
+            .find(|o| o.id == current)
+            .map_or_else(String::new, |o| o.label.clone());
         self.search(
             "routine-launch",
             "Model",
@@ -1255,7 +1384,9 @@ impl Form<'_, '_> {
         if let Some(id) = d.delivery_bot.as_ref().filter(|id| bots.iter().all(|(b, _)| b != *id)) {
             bots.push((id.clone(), id.clone()));
         }
-        options.extend(bots.into_iter().map(|(id, name)| SelectOption::new(format!("bot:{id}"), name)));
+        options.extend(
+            bots.into_iter().map(|(id, name)| SelectOption::new(format!("bot:{id}"), name)),
+        );
         options.push(SelectOption::new("none", "this page only"));
         let current = match (d.delivery, &d.delivery_bot) {
             (RoutineDelivery::Bot, Some(id)) => format!("bot:{id}"),
@@ -1290,7 +1421,11 @@ impl Form<'_, '_> {
         };
         let mut parts = self.schedule();
         if d.action == ActionKind::Code {
-            parts.extend([word("run a script in"), self.project(), word("and if it returns something,")]);
+            parts.extend([
+                word("run a script in"),
+                self.project(),
+                word("and if it returns something,"),
+            ]);
             parts.push(word(if spawn.is_some() { "start" } else { "tell" }));
             parts.push(self.target());
             if let Some(harness) = spawn {
@@ -1321,7 +1456,11 @@ impl Form<'_, '_> {
         let toggle = row()
             .key("routine-advanced")
             .role("button")
-            .label(if advanced { "Hide options" } else { "More options" })
+            .label(if advanced {
+                "Hide options"
+            } else {
+                "More options"
+            })
             .expanded(advanced)
             .focusable(true)
             .h(26.0)
@@ -1335,14 +1474,25 @@ impl Form<'_, '_> {
             .press_fill(c.row_active)
             .on_press(|st: &mut AppState| st.routines.draft.advanced = !st.routines.draft.advanced)
             .child(
-                text(if advanced { "Hide options" } else { "More options" })
-                    .font(ty::compact())
-                    .color(c.text_muted)
-                    .single_line(),
+                text(if advanced {
+                    "Hide options"
+                } else {
+                    "More options"
+                })
+                .font(ty::compact())
+                .color(c.text_muted)
+                .single_line(),
             )
             .child(
-                icon(if advanced { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0)
-                    .color(c.text_muted),
+                icon(
+                    if advanced {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(c.text_muted),
             );
         let mut out = col().w_full().min_w(0.0).gap(12.0).child(row().child(toggle));
         if !advanced {
@@ -1367,7 +1517,10 @@ impl Form<'_, '_> {
         let expires = self.input("routine-expires", "Ends", &d.expires, "Never", None, |st| {
             &mut st.routines.draft.expires
         });
-        let (zone, expires) = (field("Time zone", zone), field("Ends (a date such as 2027-01-31)", expires));
+        let (zone, expires) = (
+            field("Time zone", zone),
+            field("Ends (a date such as 2027-01-31)", expires),
+        );
         out.child(if self.mobile {
             col().w_full().min_w(0.0).gap(12.0).child(zone).child(expires)
         } else {
@@ -1434,7 +1587,10 @@ impl Form<'_, '_> {
             ),
         ];
         if let Some(state) = a.state.as_ref().and_then(|v| serde_json::to_string_pretty(v).ok()) {
-            out.push(field("What it remembers between runs", output_block("routine-state".into(), state)));
+            out.push(field(
+                "What it remembers between runs",
+                output_block("routine-state".into(), state),
+            ));
         }
         out
     }
@@ -1470,15 +1626,25 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .build(k)
         .key("routine-name");
 
-    let mut form = Form { s, k, mobile, layer };
+    let mut form = Form {
+        s,
+        k,
+        mobile,
+        layer,
+    };
     let sentence = form.sentence();
     let action = form.action();
     let more = form.more();
     let next = match s.draft_schedule() {
         Ok(trigger) => {
             let ends = s.draft_ends();
-            let none = if ends.is_some() { "It ends before its next run." } else { "That time has passed." };
-            let mut line = next_line(&trigger, &d.timezone.text, now, ends).unwrap_or_else(|| none.into());
+            let none = if ends.is_some() {
+                "It ends before its next run."
+            } else {
+                "That time has passed."
+            };
+            let mut line =
+                next_line(&trigger, &d.timezone.text, now, ends).unwrap_or_else(|| none.into());
             if let Some(note) = zone_note(&trigger, &d.timezone.text, now) {
                 line.push_str(" · ");
                 line.push_str(&note);
@@ -1498,34 +1664,43 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let body = col()
         .key("routine-form")
         .gap(16.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .center_y()
-                .children(title)
-                .child(kinds),
-        )
+        .child(row().w_full().min_w(0.0).gap(12.0).center_y().children(title).child(kinds))
         .children(d.error.as_deref().map(error_banner))
         .child(field("Name", name))
         .child(sentence)
         .child(col().w_full().min_w(0.0).gap(8.0).children(action))
-        .child(text(next).key("routine-next").font(ty::caption()).color(c.text_muted).min_w(0.0).wrap())
+        .child(
+            text(next)
+                .key("routine-next")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
         .child(more);
 
     let script = d.action == ActionKind::Code;
     let aside = match saved {
         Some(a) => {
             let id = a.id.clone();
-            forms::xs_ghost_danger_button("Delete", move |st: &mut AppState| st.ask_delete_routine(&id))
-                .key("routine-delete")
-                .ml(-6.0)
+            forms::xs_ghost_danger_button("Delete", move |st: &mut AppState| {
+                st.ask_delete_routine(&id)
+            })
+            .key("routine-delete")
+            .ml(-6.0)
         }
         None => forms::xs_ghost_button(
-            if script { "Use a prompt instead" } else { "Use a script instead" },
+            if script {
+                "Use a prompt instead"
+            } else {
+                "Use a script instead"
+            },
             move |st: &mut AppState| {
-                st.routines.draft.action = if script { ActionKind::Prompt } else { ActionKind::Code };
+                st.routines.draft.action = if script {
+                    ActionKind::Prompt
+                } else {
+                    ActionKind::Code
+                };
             },
             k,
         )
@@ -1545,7 +1720,11 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .max_w(DETAIL_MAX_W + 56.0)
         .px(if mobile { 12.0 } else { 28.0 })
         .pt(10.0)
-        .pb(if mobile { 10.0 + s.sheet_bottom_inset() } else { 12.0 })
+        .pb(if mobile {
+            10.0 + s.sheet_bottom_inset()
+        } else {
+            12.0
+        })
         .gap(8.0)
         .center_y()
         .child(aside)
@@ -1557,8 +1736,13 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             k,
         ))
         .child(
-            forms::compact_primary_button(save, d.pending, |st: &mut AppState| st.save_routine(), k)
-                .key("routine-save"),
+            forms::compact_primary_button(
+                save,
+                d.pending,
+                |st: &mut AppState| st.save_routine(),
+                k,
+            )
+            .key("routine-save"),
         );
     col()
         .key("routine-editor")
@@ -1567,7 +1751,11 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .child(pane("routine-form-scroll", mobile, 24.0, body))
         .child(
-            row().w_full().min_w(0.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell).child(footer),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+                .child(footer),
         )
 }
 
@@ -1585,7 +1773,9 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         "routine-delete-confirm",
         "Delete automation?",
         match s.routines.host.selected() {
-            Some(host) => format!("Delete {name} and its run history on {host}? Running agents keep running."),
+            Some(host) => {
+                format!("Delete {name} and its run history on {host}? Running agents keep running.")
+            }
             None => format!("Delete {name} and its run history? Running agents keep running."),
         },
         None,
@@ -1613,9 +1803,7 @@ mod tests {
     }
 
     fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn shows(rt: &Runtime<AppState>, needle: &str) -> bool {
@@ -1643,17 +1831,12 @@ mod tests {
             rt.update(|s, _| s.open_new_routine());
             settle(&mut rt);
             assert!(has_key(&rt, "routine-form"));
-            assert!(
-                has_key(&rt, "routine-type"),
-                "create offers Script or Prompt"
-            );
+            assert!(has_key(&rt, "routine-type"), "create offers Script or Prompt");
         }
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     /// The Host select shows only once a connected host shares its agents, in the header
@@ -1681,22 +1864,32 @@ mod tests {
             state.open_tab(Tab::Routines);
             let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
-            assert!(!has_key(&rt, "routines-host-trigger"), "a host hiding its agents offers nothing at {vw}");
+            assert!(
+                !has_key(&rt, "routines-host-trigger"),
+                "a host hiding its agents offers nothing at {vw}"
+            );
             rt.update(|s, _| s.settings.hosts = peers(true));
             settle(&mut rt);
-            let picker = find(&rt, "routines-host-trigger").unwrap_or_else(|| panic!("host select at {vw}"));
+            let picker =
+                find(&rt, "routines-host-trigger").unwrap_or_else(|| panic!("host select at {vw}"));
             assert!(picker.target[0] + picker.target[2] <= vw + 0.5, "{:?}", picker.target);
             if vw > 600.0 {
                 let header = find(&rt, "standalone-header").expect("shell header");
-                assert!(picker.target[1] >= header.target[1] - 0.5
-                    && picker.target[1] + picker.target[3] <= header.target[1] + header.target[3] + 0.5);
+                assert!(
+                    picker.target[1] >= header.target[1] - 0.5
+                        && picker.target[1] + picker.target[3]
+                            <= header.target[1] + header.target[3] + 0.5
+                );
             }
             rt.update(|s, _| {
                 s.select_routines_host(Some("work".into()));
                 s.open_new_routine();
             });
             settle(&mut rt);
-            assert!(shows(&rt, "New automation on work"), "the form names its host at {vw}");
+            assert!(
+                shows(&rt, "New automation on work"),
+                "the form names its host at {vw}"
+            );
             rt.update(|s, _| {
                 s.close_routine_editor();
                 s.select_routines_host(None);
@@ -1710,9 +1903,7 @@ mod tests {
     #[test]
     fn mobile_host_and_project_pickers_open_bottom_sheets() {
         fn tap(rt: &mut Runtime<AppState>, key: &str) {
-            let [x, y, w, h] = find(rt, key)
-                .unwrap_or_else(|| panic!("{key} not mounted"))
-                .target;
+            let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key} not mounted")).target;
             rt.pointer_move(x + w * 0.5, y + h * 0.5);
             settle(rt);
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
@@ -1742,8 +1933,11 @@ mod tests {
             tap(&mut rt, "routines-host-trigger");
             if mobile {
                 let sheet = find(&rt, "routines-host-sheet").expect("host sheet");
-                assert!(sheet.target[0] >= -0.5 && sheet.target[0] + sheet.target[2] <= vw + 0.5
-                    && sheet.target[1] + sheet.target[3] <= vh + 0.5);
+                assert!(
+                    sheet.target[0] >= -0.5
+                        && sheet.target[0] + sheet.target[2] <= vw + 0.5
+                        && sheet.target[1] + sheet.target[3] <= vh + 0.5
+                );
                 assert!(find(&rt, "routines-host-content").is_none());
             } else {
                 assert!(find(&rt, "routines-host-content").is_some());
@@ -1764,8 +1958,11 @@ mod tests {
             tap(&mut rt, "routine-project-picker-trigger");
             if mobile {
                 let sheet = find(&rt, "routine-project-picker-sheet").expect("project sheet");
-                assert!(sheet.target[0] >= -0.5 && sheet.target[0] + sheet.target[2] <= vw + 0.5
-                    && sheet.target[1] + sheet.target[3] <= vh + 0.5);
+                assert!(
+                    sheet.target[0] >= -0.5
+                        && sheet.target[0] + sheet.target[2] <= vw + 0.5
+                        && sheet.target[1] + sheet.target[3] <= vh + 0.5
+                );
                 assert!(find(&rt, "routine-project-picker-content").is_none());
             } else {
                 assert!(find(&rt, "routine-project-picker-content").is_some());
@@ -1782,9 +1979,8 @@ mod tests {
                 })
                 .and_then(|e| e.key)
                 .expect("project option");
-            let project_id = option_key
-                .trim_start_matches("routine-project-picker-option-")
-                .to_owned();
+            let project_id =
+                option_key.trim_start_matches("routine-project-picker-option-").to_owned();
             tap(&mut rt, &option_key);
             assert_eq!(
                 rt.state.routines.draft.project_id.as_deref(),
@@ -1799,26 +1995,26 @@ mod tests {
     fn desktop_shows_the_list_beside_the_open_automation() {
         let mut state = AppState::demo();
         state.open_tab(Tab::Routines);
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         // The title and `+ New` live in the 44px shell header.
         let header = find(&rt, "standalone-header").expect("shell header");
         assert!((header.target[3] - 44.0).abs() < 0.5);
         let new = find(&rt, "routines-new").expect("New");
         assert!((new.target[3] - 28.0).abs() < 0.5, "New is h-7: {:?}", new.target);
-        assert!(new.target[1] >= header.target[1] - 0.5
-            && new.target[1] + new.target[3] <= header.target[1] + header.target[3] + 0.5);
+        assert!(
+            new.target[1] >= header.target[1] - 0.5
+                && new.target[1] + new.target[3] <= header.target[1] + header.target[3] + 0.5
+        );
         assert!(!has_key(&rt, "routines-toolbar"), "no duplicate desktop toolbar");
 
         for group in ["Needs you", "Coming up", "Paused"] {
             assert!(shows(&rt, group), "{group}");
         }
-        assert!(shows(&rt, "Last 10 runs: 2 failed, 8 quiet"), "the strip says what it shows");
+        assert!(
+            shows(&rt, "Last 10 runs: 2 failed, 8 quiet"),
+            "the strip says what it shows"
+        );
 
         // The first one listed opens by itself, on its newest run.
         let (list, detail) = (
@@ -1827,8 +2023,14 @@ mod tests {
         );
         assert!((list.target[2] - super::LIST_W).abs() < 2.0, "{:?}", list.target);
         assert!(detail.target[0] >= list.target[0] + list.target[2] - 1.0);
-        assert!(shows(&rt, "Every 15 minutes, run a script. If it returns something, send it to Patterm Assistant."));
-        assert!(has_key(&rt, "run-output-run_ci_2"), "a script's output shows as it is");
+        assert!(shows(
+            &rt,
+            "Every 15 minutes, run a script. If it returns something, send it to Patterm Assistant."
+        ));
+        assert!(
+            has_key(&rt, "run-output-run_ci_2"),
+            "a script's output shows as it is"
+        );
 
         // Another opens beside the list, and its earlier runs open in place.
         rt.update(|s, _| s.open_routine("routine_roundup"));
@@ -1836,7 +2038,10 @@ mod tests {
         assert!(has_key(&rt, "routines-list") && has_key(&rt, "routine-prompt-text"));
         let runs = rt.state.routines.runs_of("routine_roundup");
         let (newest, older) = (runs[0].id.clone(), runs[2].id.clone());
-        assert!(has_key(&rt, &format!("run-report-{newest}")), "an agent's report is Markdown");
+        assert!(
+            has_key(&rt, &format!("run-report-{newest}")),
+            "an agent's report is Markdown"
+        );
         rt.update(|s, _| s.select_routine_run("routine_roundup", &older));
         settle(&mut rt);
         assert!(has_key(&rt, &format!("run-{older}")) && !has_key(&rt, &format!("run-{newest}")));
@@ -1847,16 +2052,14 @@ mod tests {
         let mut state = AppState::demo();
         state.open_tab(Tab::Routines);
         state.open_edit_routine("routine_audit");
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         assert!(has_key(&rt, "routine-code-view"));
         assert!(!has_key(&rt, "routine-code"));
-        assert!(!has_key(&rt, "routine-project-picker-trigger"), "its project is fixed");
+        assert!(
+            !has_key(&rt, "routine-project-picker-trigger"),
+            "its project is fixed"
+        );
         assert!(!has_key(&rt, "routine-type"), "type is fixed once created");
         assert!(has_key(&rt, "routine-delete"));
 

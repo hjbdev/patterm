@@ -210,9 +210,8 @@ pub fn process_port(name: &str, command: &str) -> Option<String> {
                 continue;
             };
             let run = after.iter().take_while(|b| b.is_ascii_digit()).count();
-            let boundary = after
-                .get(run)
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+            let boundary =
+                after.get(run).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
             if (2..=5).contains(&run) && boundary {
                 return std::str::from_utf8(&after[..run]).ok().map(str::to_owned);
             }
@@ -229,9 +228,7 @@ pub fn process_port(name: &str, command: &str) -> Option<String> {
 pub fn link_port(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let (host, port) = authority.rsplit_once(':')?;
     (!host.is_empty()
         && !port.is_empty()
@@ -262,10 +259,7 @@ pub fn normalise_address(value: &str) -> Option<String> {
     }
     let local =
         value.starts_with("localhost") || value.starts_with("127.") || value.starts_with("[::1]");
-    Some(format!(
-        "{}://{value}",
-        if local { "http" } else { "https" }
-    ))
+    Some(format!("{}://{value}", if local { "http" } else { "https" }))
 }
 
 /// A tab's address without its scheme or trailing slash (`shortUrl`).
@@ -357,10 +351,9 @@ impl AppState {
         let process = match self.tab {
             Tab::Conversation => self.active_agent_process_id(),
             // A phone shows the bot picker in place of the chat while it is open.
-            Tab::Bots if !(self.bots.picker_open && self.startup.phone.get() == Some(true)) => self
-                .bots
-                .selected()
-                .and_then(|bot| bot.process_id.as_deref()),
+            Tab::Bots if !(self.bots.picker_open && self.startup.phone.get() == Some(true)) => {
+                self.bots.selected().and_then(|bot| bot.process_id.as_deref())
+            }
             _ => None,
         };
         process.filter(|id| has_browser(id)).map(str::to_owned)
@@ -651,9 +644,8 @@ impl AppState {
         if let Some((image, _)) = &self.browser.incoming {
             if let Some(error) = image.error() {
                 // A frame the decoder refused: stop streaming rather than retry it.
-                self.browser.frame_error = Some(format!(
-                    "Patterm cannot show this browser's frames ({error})."
-                ));
+                self.browser.frame_error =
+                    Some(format!("Patterm cannot show this browser's frames ({error})."));
                 self.browser.incoming = None;
                 changed = true;
             } else if image.is_ready() {
@@ -760,11 +752,7 @@ impl AppState {
             }
             return;
         };
-        if frame
-            .data
-            .as_ref()
-            .is_some_and(|data| data.len() > MAX_FRAME_BASE64)
-        {
+        if frame.data.as_ref().is_some_and(|data| data.len() > MAX_FRAME_BASE64) {
             self.browser_frame_refused("too large");
             return;
         }
@@ -809,9 +797,8 @@ impl AppState {
     /// A frame the peek will not decode stops the stream until the peek opens again.
     fn browser_frame_refused(&mut self, why: &str) {
         self.browser.incoming = None;
-        self.browser.frame_error = Some(format!(
-            "Patterm cannot show this browser's frames ({why})."
-        ));
+        self.browser.frame_error =
+            Some(format!("Patterm cannot show this browser's frames ({why})."));
     }
 
     fn browser_control_reply(
@@ -896,9 +883,7 @@ impl AppState {
             object.insert("process_id".into(), Value::String(process.clone()));
         }
         #[cfg(test)]
-        self.browser
-            .sent_log
-            .push((next.control, arguments.clone()));
+        self.browser.sent_log.push((next.control, arguments.clone()));
         let Some(net) = &self.net else {
             self.browser.queue.clear();
             return;
@@ -997,10 +982,7 @@ mod tests {
             normalise_address("127.0.0.1:8080/x"),
             Some("http://127.0.0.1:8080/x".into())
         );
-        assert_eq!(
-            normalise_address("http://a.test"),
-            Some("http://a.test".into())
-        );
+        assert_eq!(normalise_address("http://a.test"), Some("http://a.test".into()));
         assert_eq!(normalise_address("   "), None);
         assert_eq!(short_url("https://a.test/"), "a.test");
         assert!(has_browser("proc_1"));
@@ -1040,18 +1022,13 @@ mod tests {
     const FIXTURE_JPEG: &str = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==";
 
     fn fixture_bytes() -> Vec<u8> {
-        base64::engine::general_purpose::STANDARD
-            .decode(FIXTURE_JPEG)
-            .unwrap()
+        base64::engine::general_purpose::STANDARD.decode(FIXTURE_JPEG).unwrap()
     }
 
     /// The fixture with its start-of-frame header claiming `width` × `height`.
     fn resized(width: u16, height: u16) -> Vec<u8> {
         let mut bytes = fixture_bytes();
-        let sof = bytes
-            .windows(2)
-            .position(|w| w == [0xff, 0xc0])
-            .expect("SOF0");
+        let sof = bytes.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0");
         bytes[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
         bytes[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
         bytes
@@ -1100,10 +1077,7 @@ mod tests {
         for (why, data) in cases {
             let mut app = AppState::demo();
             app.tab = Tab::Conversation;
-            let process = app
-                .active_agent_process_id()
-                .expect("demo agent")
-                .to_owned();
+            let process = app.active_agent_process_id().expect("demo agent").to_owned();
             app.open_browser_peek(None);
             let epoch = app.browser.epoch;
             app.browser_on_net_reply(
@@ -1115,16 +1089,10 @@ mod tests {
             assert!(app.browser.incoming.is_none(), "{why}");
             assert_eq!(app.browser.seq, 0, "{why}");
             assert!(
-                app.browser
-                    .frame_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains(why)),
+                app.browser.frame_error.as_deref().is_some_and(|e| e.contains(why)),
                 "{why}"
             );
-            assert!(
-                app.browser.frame_retry_after.is_none(),
-                "{why}: no retry loop"
-            );
+            assert!(app.browser.frame_retry_after.is_none(), "{why}: no retry loop");
         }
     }
 
@@ -1144,10 +1112,7 @@ mod tests {
     fn stale_browser_replies_are_dropped_and_help_opens_once() {
         let mut app = AppState::demo();
         app.tab = Tab::Conversation;
-        let process = app
-            .active_agent_process_id()
-            .expect("demo agent")
-            .to_owned();
+        let process = app.active_agent_process_id().expect("demo agent").to_owned();
         app.browser.watched = Some(process.clone());
         app.browser.state_reads = 5;
         app.browser.state_in_flight = true;
@@ -1159,12 +1124,7 @@ mod tests {
             None,
         );
         assert!(app.browser.state.is_none(), "older read");
-        app.browser_on_net_reply(
-            "browser:state:5:agent_other",
-            true,
-            Some(state_json(None)),
-            None,
-        );
+        app.browser_on_net_reply("browser:state:5:agent_other", true, Some(state_json(None)), None);
         assert!(app.browser.state.is_none(), "another agent");
         app.browser_on_net_reply(
             &format!("browser:state:5:{process}"),
@@ -1191,10 +1151,7 @@ mod tests {
             Some(state_json(Some("a"))),
             None,
         );
-        assert!(
-            app.browser.process.is_none(),
-            "the same request does not reopen it"
-        );
+        assert!(app.browser.process.is_none(), "the same request does not reopen it");
         app.browser.state_reads = 7;
         app.browser_on_net_reply(
             &format!("browser:state:7:{process}"),
@@ -1231,10 +1188,7 @@ mod tests {
             None,
         );
         assert_eq!(app.browser.seq, 10);
-        assert_eq!(
-            app.browser.incoming.as_ref().map(|(_, size)| *size),
-            Some([800, 600])
-        );
+        assert_eq!(app.browser.incoming.as_ref().map(|(_, size)| *size), Some([800, 600]));
 
         // Closing drops the stream; a late frame for it changes nothing.
         app.close_browser_peek();
@@ -1285,10 +1239,18 @@ mod tests {
 
         app.browser.state = serde_json::from_value(state_json(None)).ok();
         empty(&mut app, true);
-        assert_eq!(app.browser.frame_retry_after, Some(EMPTY_GAP_S), "running: a short pause");
+        assert_eq!(
+            app.browser.frame_retry_after,
+            Some(EMPTY_GAP_S),
+            "running: a short pause"
+        );
         app.browser.frame_retry_after = None;
         empty(&mut app, false);
-        assert_eq!(app.browser.frame_retry_after, Some(RETRY_S), "running, failed: back off");
+        assert_eq!(
+            app.browser.frame_retry_after,
+            Some(RETRY_S),
+            "running, failed: back off"
+        );
     }
 
     #[test]
@@ -1299,26 +1261,14 @@ mod tests {
         assert_eq!(link_port("http://[::1]"), None);
         assert_eq!(link_port("not a url"), None);
         // `processPort`: the name's `:port`, then the command's markers, then a bare port.
-        assert_eq!(
-            process_port("Vite :5173", "pnpm dev").as_deref(),
-            Some("5173")
-        );
-        assert_eq!(
-            process_port("Vite :5173  ", "x --port 9000").as_deref(),
-            Some("5173")
-        );
-        assert_eq!(
-            process_port("web", "pnpm dev --port=4000").as_deref(),
-            Some("4000")
-        );
+        assert_eq!(process_port("Vite :5173", "pnpm dev").as_deref(), Some("5173"));
+        assert_eq!(process_port("Vite :5173  ", "x --port 9000").as_deref(), Some("5173"));
+        assert_eq!(process_port("web", "pnpm dev --port=4000").as_deref(), Some("4000"));
         assert_eq!(
             process_port("web", "PORT=3000 node server.js").as_deref(),
             Some("3000")
         );
-        assert_eq!(
-            process_port("web", "serve -p 8080").as_deref(),
-            Some("8080")
-        );
+        assert_eq!(process_port("web", "serve -p 8080").as_deref(), Some("8080"));
         assert_eq!(
             process_port("web", "python -m http.server 8000").as_deref(),
             Some("8000")
@@ -1345,10 +1295,7 @@ mod tests {
         app.tab = Tab::Terminal;
         assert!(app.browser_owner().is_none());
         app.browser_follow();
-        assert!(
-            app.browser.process.is_none(),
-            "leaving the agent closes the peek"
-        );
+        assert!(app.browser.process.is_none(), "leaving the agent closes the peek");
     }
 
     /// A phone's server card pairs the server with its owner's preview link by port, and
@@ -1405,12 +1352,7 @@ mod tests {
             app.browser.card.as_ref().unwrap().url.is_none(),
             "an older read is dropped"
         );
-        app.browser_on_net_reply(
-            &format!("browser:card:{reads}:pty_1"),
-            true,
-            Some(context),
-            None,
-        );
+        app.browser_on_net_reply(&format!("browser:card:{reads}:pty_1"), true, Some(context), None);
         assert_eq!(
             app.browser.card.as_ref().unwrap().url.as_deref(),
             Some("http://localhost:5173/")

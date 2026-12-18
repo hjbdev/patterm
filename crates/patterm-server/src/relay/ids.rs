@@ -609,7 +609,10 @@ mod tests {
         assert_eq!(page["conversation"]["processId"], "workstation:process_3");
         assert_eq!(page["conversation"]["worktreeId"], "workstation:worktree_4");
         assert_eq!(page["conversation"]["sourceFileId"], "workstation:source_5");
-        assert_eq!(page["conversation"]["providerConversationId"], "ses_provider:1");
+        assert_eq!(
+            page["conversation"]["providerConversationId"],
+            "ses_provider:1"
+        );
         assert_eq!(page["conversation"]["metadata"], provider_metadata);
         assert_eq!(
             page["messages"][0]["id"], "message_1",
@@ -626,10 +629,7 @@ mod tests {
         );
         assert_eq!(page["messages"][0]["turnId"], "native:turn");
         assert_eq!(page["messages"][0]["metadata"], provider_metadata);
-        assert_eq!(
-            page["messages"][0]["media"][0]["sha256"],
-            qualified_hash
-        );
+        assert_eq!(page["messages"][0]["media"][0]["sha256"], qualified_hash);
 
         let list = view.qualify_history_list(json!({
             "conversations": [{
@@ -680,7 +680,10 @@ mod tests {
             "total": 1,
             "hasMore": false
         }));
-        assert_eq!(families["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(
+            families["conversations"][0]["id"],
+            "workstation:conversation_1"
+        );
         assert!(families["conversations"][0]["parentConversationId"].is_null());
         assert_eq!(
             families["descendants"][0]["parentConversationId"],
@@ -698,9 +701,15 @@ mod tests {
             }],
             "semantic": true
         }));
-        assert_eq!(search["conversations"][0]["id"], "workstation:conversation_1");
+        assert_eq!(
+            search["conversations"][0]["id"],
+            "workstation:conversation_1"
+        );
         assert_eq!(search["conversations"][0]["projectId"], "project_local");
-        assert_eq!(search["conversations"][0]["root"]["id"], "workstation:conversation_0");
+        assert_eq!(
+            search["conversations"][0]["root"]["id"],
+            "workstation:conversation_0"
+        );
         assert_eq!(
             search["conversations"][0]["match"],
             json!({ "messageId": "native:message", "preview": "hit", "semantic": true })
@@ -788,7 +797,10 @@ mod tests {
             workspace["results"][0]["target"]["terminal_process_id"],
             "workstation:process_7"
         );
-        assert_eq!(workspace["results"][0]["target"]["project_id"], "project_local");
+        assert_eq!(
+            workspace["results"][0]["target"]["project_id"],
+            "project_local"
+        );
         assert_eq!(workspace["results"][1]["owner_id"], "native:message_1");
         assert_eq!(
             workspace["results"][1]["target"]["conversation_id"],

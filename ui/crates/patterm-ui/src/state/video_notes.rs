@@ -99,11 +99,7 @@ fn split_note(text: &str) -> Option<(&str, Note<'_>)> {
     let (body, prefix, video) = if let Some(body) = text.strip_suffix(FILE_END) {
         (body, FILE_START, false)
     } else {
-        (
-            ENDS.iter().find_map(|end| text.strip_suffix(end))?,
-            START,
-            true,
-        )
+        (ENDS.iter().find_map(|end| text.strip_suffix(end))?, START, true)
     };
     let start = body.rfind(prefix)?;
     let (described, path) = body[start + prefix.len()..].rsplit_once(SAVED)?;
@@ -113,9 +109,7 @@ fn split_note(text: &str) -> Option<(&str, Note<'_>)> {
     if video != (kind == "video")
         || [kind, subtype].iter().any(|part| {
             part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-.+".contains(&b))
+                || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.+".contains(&b))
         })
     {
         return None;
@@ -129,9 +123,9 @@ fn split_note(text: &str) -> Option<(&str, Note<'_>)> {
 fn split_upload(text: &str) -> Option<(&str, &str)> {
     let start = match text.strip_suffix('"') {
         Some(body) => body.rfind('"')?,
-        None => text.rfind(char::is_whitespace).map_or(0, |at| {
-            at + text[at..].chars().next().map_or(0, char::len_utf8)
-        }),
+        None => text
+            .rfind(char::is_whitespace)
+            .map_or(0, |at| at + text[at..].chars().next().map_or(0, char::len_utf8)),
     };
     is_upload(text[start..].trim_matches('"')).then_some((&text[..start], &text[start..]))
 }
@@ -140,9 +134,7 @@ fn split_upload(text: &str) -> Option<(&str, &str)> {
 fn is_size(size: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match size.strip_suffix(" MiB") {
-        Some(size) => size
-            .split_once('.')
-            .is_some_and(|(a, b)| digits(a) && digits(b)),
+        Some(size) => size.split_once('.').is_some_and(|(a, b)| digits(a) && digits(b)),
         None => size.strip_suffix(" KiB").is_some_and(digits),
     }
 }
@@ -162,8 +154,6 @@ fn is_upload(path: &str) -> bool {
         })
         && name.strip_prefix('-').is_some_and(|name| {
             !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }

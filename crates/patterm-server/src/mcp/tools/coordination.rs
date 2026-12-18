@@ -138,11 +138,13 @@ async fn send_chat_message(call: Call, args: SendChatMessage) -> AppResult<Value
         ));
     };
     let turn_started_at: Option<String> = match sender.process_id.as_deref() {
-        Some(process_id) => sqlx::query_scalar("select turn_started_at from processes where id = ?")
-            .bind(process_id)
-            .fetch_optional(call.app.db.read())
-            .await?
-            .flatten(),
+        Some(process_id) => {
+            sqlx::query_scalar("select turn_started_at from processes where id = ?")
+                .bind(process_id)
+                .fetch_optional(call.app.db.read())
+                .await?
+                .flatten()
+        }
         None => None,
     };
     let message = crate::bots::messages::append(

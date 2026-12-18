@@ -27,15 +27,9 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .child(
             col()
                 .gap(4.0)
+                .child(text("Sign in to Patterm").font(ty::dialog_title()).color(c.primary))
                 .child(
-                    text("Sign in to Patterm")
-                        .font(ty::dialog_title())
-                        .color(c.primary),
-                )
-                .child(
-                    text(format!("Server: {server_label}"))
-                        .font(ty::caption())
-                        .color(c.text_muted),
+                    text(format!("Server: {server_label}")).font(ty::caption()).color(c.text_muted),
                 ),
         )
         .child(
@@ -49,12 +43,11 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .on_submit(|st: &mut AppState, _| st.submit_sign_in())
                 .build(k),
         )
-        .children(s.auth_error.as_ref().map(|err| {
-            text(err.clone())
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }))
+        .children(
+            s.auth_error
+                .as_ref()
+                .map(|err| text(err.clone()).font(ty::caption()).color(c.danger).wrap()),
+        )
         .child(
             row()
                 .gap(8.0)
@@ -74,11 +67,5 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 ),
         );
 
-    col()
-        .w_full()
-        .h_full()
-        .padding(16.0)
-        .fill(c.frame)
-        .center()
-        .child(card)
+    col().w_full().h_full().padding(16.0).fill(c.frame).center().child(card)
 }

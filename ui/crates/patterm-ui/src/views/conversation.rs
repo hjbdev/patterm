@@ -28,13 +28,7 @@ const ROW_ESTIMATE: f32 = 80.0;
 /// `ConversationTranscript.vue`'s `px-4` on the reading column.
 const TRANSCRIPT_GUTTER: f32 = 16.0;
 
-pub fn view(
-    s: &AppState,
-    k: &Kit,
-    cx: &mut Cx<AppState>,
-    mobile: bool,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let header = header(s, k, mobile, layer);
 
@@ -66,35 +60,48 @@ pub fn view(
     // is pending. Never mount Markdown links, media or action handlers here.
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
-        let working = s.active_session().is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
-        items.iter().filter(|item| {
-            item.row.kind == MessageKind::Text
-                && matches!(item.row.role, Role::User | Role::Assistant)
-                && !item.row.text.is_empty()
-        }).map(|item| {
-            // Replies render as the Markdown they will be once live, from the same parse
-            // cache, so the first frame never shows raw source. The tail keeps its streaming
-            // parse even if the process reports idle meanwhile, or a cut-off span would show
-            // its markers. A preview holds at most 16 short rows. Prompts stay plain text,
-            // with their mentions as pills.
-            let streaming = items.last().is_some_and(|last| last.row.id == item.row.id)
-                && (working || item.row.streaming);
-            let body = if item.row.role == Role::Assistant {
-                transcript::with_mentions(rune_kit::Markdown::new(&item.row.text), &item.row.text, Some(s))
+        let working = s
+            .active_session()
+            .is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
+        items
+            .iter()
+            .filter(|item| {
+                item.row.kind == MessageKind::Text
+                    && matches!(item.row.role, Role::User | Role::Assistant)
+                    && !item.row.text.is_empty()
+            })
+            .map(|item| {
+                // Replies render as the Markdown they will be once live, from the same parse
+                // cache, so the first frame never shows raw source. The tail keeps its streaming
+                // parse even if the process reports idle meanwhile, or a cut-off span would show
+                // its markers. A preview holds at most 16 short rows. Prompts stay plain text,
+                // with their mentions as pills.
+                let streaming = items.last().is_some_and(|last| last.row.id == item.row.id)
+                    && (working || item.row.streaming);
+                let body = if item.row.role == Role::Assistant {
+                    transcript::with_mentions(
+                        rune_kit::Markdown::new(&item.row.text),
+                        &item.row.text,
+                        Some(s),
+                    )
                     .streaming(streaming)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
                     .render(&md_style)
-            } else {
-                let shown = s.mention_display(&item.row.text);
-                text(shown.text).font(ty::body()).color(k.c.text_base).wrap().pills(
-                    shown.chips.iter().map(|(range, chip)| {
-                        (range.clone(), transcript::mention_pill_style(chip))
-                    }),
-                )
-            };
-            col().w_full().pb(transcript::preview_row_pb(item.row, streaming, &md_style)).child(body)
-        }).collect()
+                } else {
+                    let shown = s.mention_display(&item.row.text);
+                    text(shown.text).font(ty::body()).color(k.c.text_base).wrap().pills(
+                        shown.chips.iter().map(|(range, chip)| {
+                            (range.clone(), transcript::mention_pill_style(chip))
+                        }),
+                    )
+                };
+                col()
+                    .w_full()
+                    .pb(transcript::preview_row_pb(item.row, streaming, &md_style))
+                    .child(body)
+            })
+            .collect()
     } else {
         transcript::render_grouped(
             &items,
@@ -111,7 +118,9 @@ pub fn view(
                 bot_bubbles: false,
                 tool_names: s.settings.appearance.conversation_tool_names,
                 breakout: s.settings.appearance.conversation_breakout,
-                prose_width: s.conversation_breakout_width().map(|_| s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER),
+                prose_width: s
+                    .conversation_breakout_width()
+                    .map(|_| s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER),
                 on_toggle_expand: AppState::toggle_row_expanded,
                 on_retry_send: AppState::retry_send,
             },
@@ -120,19 +129,19 @@ pub fn view(
 
     // `ConversationTranscript.vue` shows no placeholder while loading or empty, only a failed
     // read.
-    let error_notice = s
-        .messages
-        .is_empty()
-        .then_some(())
-        .and(s.conversation_error.as_ref())
-        .map(|err| {
-            col()
-                .key("conv-error")
-                .w_full()
-                .py(36.0)
-                .center()
-                .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
-        });
+    let error_notice =
+        s.messages
+            .is_empty()
+            .then_some(())
+            .and(s.conversation_error.as_ref())
+            .map(|err| {
+                col()
+                    .key("conv-error")
+                    .w_full()
+                    .py(36.0)
+                    .center()
+                    .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
+            });
 
     // Inside a breakout column, everything but wide tables and media keeps to the reading
     // column.
@@ -147,75 +156,100 @@ pub fn view(
         // very top and under a moving wheel or finger too, where `El::scroll_anchor` lets go.
         column.animated_changes().growth(GrowthSpec::default()).virtualize(ROW_ESTIMATE)
     };
-    let scroll =
-        col()
-            .key(TRANSCRIPT_SCROLL)
-            // Resize the viewport with the composer even inside an instant thread swap.
-            .animated_changes()
-            .motion(crate::motion::SHELF_GLIDE)
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .w_full()
-            .scroll(ScrollSpec::stick_bottom())
-            .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
-                let changed = st.nav.transcript_far != far;
-                st.nav.transcript_far = far;
-                changed
-            })
-            // A short thread sits by the composer, so earlier rows only ever arrive above it.
-            .child(el().key("conv-transcript-lead").grow(1.0))
-            .child(
-                column
-                    .w_full()
-                    // Wide tables and media use the breakout column; rows keep to the
-                    // reading column inside it (`TranscriptHooks::prose_width`).
-                    .max_w(
-                        s.conversation_breakout_width()
-                            .map_or(s.conversation_width(), |w| w + 2.0 * TRANSCRIPT_GUTTER),
-                    )
-                    .self_center()
-                    .px(TRANSCRIPT_GUTTER)
-                    // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
-                    // `pb-3`/`pb-5` rhythm instead of a uniform gap.
-                    .pt(24.0)
-                    .pb(24.0)
-                    .children(preview.then(|| {
-                        prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
-                    }))
-                    .children((s.reconnecting() && !preview && s.messages.is_empty()
-                        && s.conversation_error.is_none() && s.active_session().is_some()).then(|| {
-                        prose(text("This conversation will load when you reconnect.")
-                            .key("conv-offline-empty").font(ty::body()).color(c.text_muted).wrap())
-                    }))
-                    .children(error_notice.map(prose))
-                    .children(s.conversation.older.cursor.as_ref().map(|_| {
-                        let older = &s.conversation.older;
-                        // The error shares the one line, so a failure moves nothing.
-                        let label = if older.pending.is_some() {
-                            "Loading earlier messages…".to_owned()
-                        } else if let Some(error) = &older.error {
-                            format!("Retry loading earlier messages: {error}")
-                        } else {
-                            "Load earlier messages".to_owned()
-                        };
-                        let color = if older.error.is_some() { c.danger } else { c.text_muted };
-                        let button = list_row("conv-earlier".into(), label.clone(), mobile)
-                            .center()
-                            .on_visible(|st: &mut AppState, visible, _| {
-                                if visible && st.conversation.older.error.is_none() {
-                                    st.load_older_rows();
-                                }
-                            })
-                            .on_press(|st: &mut AppState| st.load_older_rows())
-                            .child(row_label(label, color));
-                        // A new element per page: one that stays in view reports again, so a
-                        // short page is followed by the next.
-                        col().key(format!("conv-earlier-{}", older.pages)).child(button)
-                    }).map(prose))
-                    .children(if preview { grouped_rows.into_iter().map(prose).collect() } else { grouped_rows })
-                    .children(figure_notice(s).map(prose)),
-            );
+    let scroll = col()
+        .key(TRANSCRIPT_SCROLL)
+        // Resize the viewport with the composer even inside an instant thread swap.
+        .animated_changes()
+        .motion(crate::motion::SHELF_GLIDE)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
+            let changed = st.nav.transcript_far != far;
+            st.nav.transcript_far = far;
+            changed
+        })
+        // A short thread sits by the composer, so earlier rows only ever arrive above it.
+        .child(el().key("conv-transcript-lead").grow(1.0))
+        .child(
+            column
+                .w_full()
+                // Wide tables and media use the breakout column; rows keep to the
+                // reading column inside it (`TranscriptHooks::prose_width`).
+                .max_w(
+                    s.conversation_breakout_width()
+                        .map_or(s.conversation_width(), |w| w + 2.0 * TRANSCRIPT_GUTTER),
+                )
+                .self_center()
+                .px(TRANSCRIPT_GUTTER)
+                // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
+                // `pb-3`/`pb-5` rhythm instead of a uniform gap.
+                .pt(24.0)
+                .pb(24.0)
+                .children(preview.then(|| {
+                    prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
+                }))
+                .children(
+                    (s.reconnecting()
+                        && !preview
+                        && s.messages.is_empty()
+                        && s.conversation_error.is_none()
+                        && s.active_session().is_some())
+                    .then(|| {
+                        prose(
+                            text("This conversation will load when you reconnect.")
+                                .key("conv-offline-empty")
+                                .font(ty::body())
+                                .color(c.text_muted)
+                                .wrap(),
+                        )
+                    }),
+                )
+                .children(error_notice.map(prose))
+                .children(
+                    s.conversation
+                        .older
+                        .cursor
+                        .as_ref()
+                        .map(|_| {
+                            let older = &s.conversation.older;
+                            // The error shares the one line, so a failure moves nothing.
+                            let label = if older.pending.is_some() {
+                                "Loading earlier messages…".to_owned()
+                            } else if let Some(error) = &older.error {
+                                format!("Retry loading earlier messages: {error}")
+                            } else {
+                                "Load earlier messages".to_owned()
+                            };
+                            let color = if older.error.is_some() {
+                                c.danger
+                            } else {
+                                c.text_muted
+                            };
+                            let button = list_row("conv-earlier".into(), label.clone(), mobile)
+                                .center()
+                                .on_visible(|st: &mut AppState, visible, _| {
+                                    if visible && st.conversation.older.error.is_none() {
+                                        st.load_older_rows();
+                                    }
+                                })
+                                .on_press(|st: &mut AppState| st.load_older_rows())
+                                .child(row_label(label, color));
+                            // A new element per page: one that stays in view reports again, so a
+                            // short page is followed by the next.
+                            col().key(format!("conv-earlier-{}", older.pages)).child(button)
+                        })
+                        .map(prose),
+                )
+                .children(if preview {
+                    grouped_rows.into_iter().map(prose).collect()
+                } else {
+                    grouped_rows
+                })
+                .children(figure_notice(s).map(prose)),
+        );
     let reading = col()
         .key(format!(
             "reading-{}",
@@ -328,9 +362,7 @@ fn jump_to_end() -> El {
         .h(36.0)
         .center()
         .animated_changes()
-        .transition(
-            rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()),
-        )
+        .transition(rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()))
         .transition_motion(crate::motion::POPOVER_ENTER, crate::motion::popover_exit())
         .child(
             row()
@@ -364,8 +396,12 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let session = s.active_session();
     let title = session
         .map(|it| it.title.clone())
-        .or_else(|| s.conversation.missing_peer.as_ref()
-            .map(|peer| format!("{} unavailable · {}", peer.host, peer.title)))
+        .or_else(|| {
+            s.conversation
+                .missing_peer
+                .as_ref()
+                .map(|peer| format!("{} unavailable · {}", peer.host, peer.title))
+        })
         .unwrap_or_else(|| "Conversation".into());
     // A host the project already names stays off the title.
     let project_host = s.active_project().and_then(|p| p.host.clone());
@@ -374,12 +410,7 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .filter(|h| s.nav.sidebar.all_agents || mobile || Some(h) != project_host.as_ref());
     let status_label = session.and_then(|it| it.status_label.clone());
 
-    let mut title_row = row()
-        .key("conv-title-row")
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y();
+    let mut title_row = row().key("conv-title-row").w_full().min_w(0.0).gap(4.0).center_y();
     if mobile {
         title_row = title_row.child(super::mobile_back_btn());
     }
@@ -543,19 +574,31 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
     }
     // The agent's browser, whether or not it runs yet (the chip shows only once it does).
     if s.browser_openable() {
-        rows.push(agent_menu_row("conv-more-browser", &super::browser::GLOBE, "Browser", false, |st| {
-            st.open_browser_peek(None)
-        }));
+        rows.push(agent_menu_row(
+            "conv-more-browser",
+            &super::browser::GLOBE,
+            "Browser",
+            false,
+            |st| st.open_browser_peek(None),
+        ));
     }
     if sess.is_snoozed() {
-        rows.push(agent_menu_row("conv-more-wake", &icons::ROTATE_CW, "Wake", false, |st| {
-            st.wake_agent()
-        }));
+        rows.push(agent_menu_row(
+            "conv-more-wake",
+            &icons::ROTATE_CW,
+            "Wake",
+            false,
+            |st| st.wake_agent(),
+        ));
     }
     rows.push(separator("conv-more-sep"));
-    rows.push(agent_menu_row("conv-more-close", &icons::CLOSE, "Close agent", true, move |st| {
-        st.ask_close_session(&session_id)
-    }));
+    rows.push(agent_menu_row(
+        "conv-more-close",
+        &icons::CLOSE,
+        "Close agent",
+        true,
+        move |st| st.ask_close_session(&session_id),
+    ));
     components::bottom_sheet(
         "conv-more",
         &sess.title,
@@ -567,7 +610,11 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
 
 /// `counted(n, one, many)`.
 fn counted(n: usize, one: &str, many: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
@@ -577,11 +624,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     let open = |which| s.nav.popover == Some(which);
     // Desktop wraps; a phone keeps one row that scrolls sideways (`max-sm:flex-nowrap
     // max-sm:overflow-x-auto`), so the strip never costs the transcript a second row.
-    let mut strip = row()
-        .key("conv-context-chips")
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y();
+    let mut strip = row().key("conv-context-chips").min_w(0.0).gap(6.0).center_y();
     strip = if mobile {
         strip
     } else {
@@ -589,19 +632,21 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     };
 
     if let Some(error) = &ctx_state.session_error {
-        strip = strip.child(
-            text(error.clone())
-                .role("alert")
-                .font(ty::caption())
-                .color(theme::c().danger),
-        );
+        strip = strip
+            .child(text(error.clone()).role("alert").font(ty::caption()).color(theme::c().danger));
     }
-    let mut chip = |which: ContextPopover, glyph: &'static Icon, label: String, pin: bool, rows: Vec<El>| -> El {
+    let mut chip = |which: ContextPopover,
+                    glyph: &'static Icon,
+                    label: String,
+                    pin: bool,
+                    rows: Vec<El>|
+     -> El {
         let is_open = open(which);
-        let mut trigger = context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
-            st.toggle_context_popover(which)
-        })
-        .key(format!("conv-chip-{}", which.title().to_lowercase()));
+        let mut trigger =
+            context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
+                st.toggle_context_popover(which)
+            })
+            .key(format!("conv-chip-{}", which.title().to_lowercase()));
         if mobile {
             // `CHIP` `max-sm:h-8 max-sm:rounded-lg max-sm:px-3`.
             trigger = trigger.h(32.0).radius(r::LG).px(12.0);
@@ -657,7 +702,13 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
             counted(servers.len(), "server", "servers")
         };
         let rows = server_rows(&servers, mobile);
-        strip = strip.child(chip(ContextPopover::Servers, &icons::MONITOR_PLAY, label, false, rows));
+        strip = strip.child(chip(
+            ContextPopover::Servers,
+            &icons::MONITOR_PLAY,
+            label,
+            false,
+            rows,
+        ));
     }
 
     let agents = s.family_agents(&sess.id);
@@ -931,10 +982,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             .child(lead)
             .child(row_label(server.label.clone(), c.primary))
             .children(server.port.as_ref().map(|port| {
-                text(format!(":{port}"))
-                    .font(ty::mono_sm())
-                    .color(c.text_muted)
-                    .single_line()
+                text(format!(":{port}")).font(ty::mono_sm()).color(c.text_muted).single_line()
             }));
             let main = match &url {
                 Some(url) => components::overlay::link_hold(main, url, mobile),
@@ -986,10 +1034,11 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                         format!("Open {} in the browser", server.label),
                         "Open in browser",
                     );
-                    components::overlay::link_hold(button, &url, mobile)
-                        .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+                    components::overlay::link_hold(button, &url, mobile).on_press(
+                        move |_: &mut AppState, tx: &mut rune::Tx| {
                             let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
-                        })
+                        },
+                    )
                 }))
         })
         .collect()
@@ -1077,12 +1126,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
         list_row(key, label.clone(), mobile)
             .child(row_label(label, c.primary))
             .children(detail.map(|d| {
-                text(d)
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate()
+                text(d).font(ty::caption()).color(c.text_muted).grow(1.0).min_w(0.0).truncate()
             }))
             .child(spacer())
             .children(chosen.then(|| icon(&icons::CHECK, 14.0).color(c.text_muted)))
@@ -1098,28 +1142,30 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                     .map(|b| b.rsplit('/').next().unwrap_or(b).to_owned())
                     .unwrap_or_else(|| "Detached HEAD".into());
                 let chosen = s.context.session_worktrees.iter().any(|x| x.id == w.id);
-                pick(format!("ctx-add-wt-{}", w.id), name, Some(w.worktree_path.clone()), chosen)
-                    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.instant();
-                        st.link_session_worktree(&id);
-                    })
+                pick(
+                    format!("ctx-add-wt-{}", w.id),
+                    name,
+                    Some(w.worktree_path.clone()),
+                    chosen,
+                )
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.link_session_worktree(&id);
+                })
             }));
         }
         AddStep::Todo => {
             rows.extend(
-                s.context
-                    .todos
-                    .iter()
-                    .filter(|t| t.status != TodoStatus::Completed)
-                    .map(|t| {
-                        let id = t.id.clone();
-                        let chosen = s.context.session_todos.iter().any(|x| x.id == t.id);
-                        pick(format!("ctx-add-todo-{}", t.id), t.title.clone(), None, chosen)
-                            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                                tx.instant();
-                                st.assign_session_todo(&id);
-                            })
-                    }),
+                s.context.todos.iter().filter(|t| t.status != TodoStatus::Completed).map(|t| {
+                    let id = t.id.clone();
+                    let chosen = s.context.session_todos.iter().any(|x| x.id == t.id);
+                    pick(format!("ctx-add-todo-{}", t.id), t.title.clone(), None, chosen).on_press(
+                        move |st: &mut AppState, tx: &mut rune::Tx| {
+                            tx.instant();
+                            st.assign_session_todo(&id);
+                        },
+                    )
+                }),
             );
         }
         AddStep::Scratchpad => {
@@ -1193,12 +1239,7 @@ fn pin_bar(which: ContextPopover) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
             .child(icon(glyph, 14.0).color(c.text_muted))
-            .child(
-                text(label.to_owned())
-                    .font(ty::compact_125())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            .child(text(label.to_owned()).font(ty::compact_125()).color(c.text_muted).single_line())
     };
     row()
         .key(format!("ctx-pin-bar-{}", title.to_lowercase()))
@@ -1262,42 +1303,39 @@ fn context_popover(
         // `ResponsivePopover.vue:20`: `w-80`.
         _ => 320.0,
     };
-    crate::components::overlay::popover(
-        key,
-        chip,
-        is_open,
-        |st: &mut AppState| st.close_context_popover(),
+    crate::components::overlay::popover(key, chip, is_open, |st: &mut AppState| {
+        st.close_context_popover()
+    })
+    .placement(Placement::BottomStart)
+    .gutter(6.0)
+    .width(width)
+    // The 6px `p-1.5` lives on the list below so the pin bar stays full-bleed.
+    .padding(0.0)
+    .surface_fill(c.popover)
+    .backdrop_blur(0.0)
+    .label(title)
+    .child(
+        col()
+            .key(format!("{key}-body"))
+            .w_full()
+            .min_h(0.0)
+            .shrink()
+            .children(pinned_list.then(|| pin_bar(which)))
+            .child(
+                col()
+                    .w_full()
+                    .min_h(0.0)
+                    .shrink()
+                    .max_h(360.0)
+                    .px(6.0)
+                    .pb(6.0)
+                    .pt(if pinned_list { 0.0 } else { 6.0 })
+                    .gap(1.0)
+                    .scroll(ScrollSpec::default())
+                    .children(rows),
+            ),
     )
-        .placement(Placement::BottomStart)
-        .gutter(6.0)
-        .width(width)
-        // The 6px `p-1.5` lives on the list below so the pin bar stays full-bleed.
-        .padding(0.0)
-        .surface_fill(c.popover)
-        .backdrop_blur(0.0)
-        .label(title)
-        .child(
-            col()
-                .key(format!("{key}-body"))
-                .w_full()
-                .min_h(0.0)
-                .shrink()
-                .children(pinned_list.then(|| pin_bar(which)))
-                .child(
-                    col()
-                        .w_full()
-                        .min_h(0.0)
-                        .shrink()
-                        .max_h(360.0)
-                        .px(6.0)
-                        .pb(6.0)
-                        .pt(if pinned_list { 0.0 } else { 6.0 })
-                        .gap(1.0)
-                        .scroll(ScrollSpec::default())
-                        .children(rows),
-                ),
-        )
-        .build(k, layer)
+    .build(k, layer)
 }
 
 fn figure_notice(s: &AppState) -> Option<El> {
@@ -1351,7 +1389,11 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     let max_w = (window_w - if mobile { 40.0 } else { 160.0 }).max(160.0);
     // Leave room for both 36pt arrows and the two 12pt gaps before
     // scaling, otherwise a wide photo gets squeezed only horizontally.
-    let image_w = if total > 1 { (max_w - 96.0).max(1.0) } else { max_w };
+    let image_w = if total > 1 {
+        (max_w - 96.0).max(1.0)
+    } else {
+        max_w
+    };
     let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
     let image = s.transcript_image(&item.sha256, item.name.as_deref());
     let body = match image {
@@ -1400,7 +1442,8 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             ),
     };
 
-    let body = body.animated_changes()
+    let body = body
+        .animated_changes()
         .matched(format!("media-{}", item.sha256))
         .matched_crop()
         .matched_motion(crate::motion::ACCORDION);
@@ -1431,13 +1474,13 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         .min_w(0.0)
         .gap(12.0)
         .center_y()
-        .children((total > 1).then(|| viewer_step_button(
-            "conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1,
-        )))
+        .children((total > 1).then(|| {
+            viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1)
+        }))
         .child(row().grow(1.0).min_w(0.0).center().child(body))
-        .children((total > 1).then(|| viewer_step_button(
-            "conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1,
-        )));
+        .children((total > 1).then(|| {
+            viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1)
+        }));
 
     Some(
         crate::motion::apply_backdrop(col())
@@ -1475,15 +1518,12 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 }
                 _ => false,
             })
-            .child(
-                el().key("conv-media-viewer-top")
-                    .grow(1.0)
-                    .w_full()
-                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.animated();
-                        st.close_media_viewer();
-                    }),
-            )
+            .child(el().key("conv-media-viewer-top").grow(1.0).w_full().on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.animated();
+                    st.close_media_viewer();
+                },
+            ))
             .child(
                 col()
                     .key("conv-media-viewer-content")
@@ -1494,15 +1534,12 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                     .child(bar)
                     .child(stage),
             )
-            .child(
-                el().key("conv-media-viewer-bottom")
-                    .grow(1.0)
-                    .w_full()
-                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.animated();
-                        st.close_media_viewer();
-                    }),
-            ),
+            .child(el().key("conv-media-viewer-bottom").grow(1.0).w_full().on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.animated();
+                    st.close_media_viewer();
+                },
+            )),
     )
 }
 
@@ -1568,9 +1605,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn tap(rt: &mut Runtime<AppState>, key: &str) {
@@ -1586,12 +1621,7 @@ mod tests {
         let mut app = AppState::demo();
         app.tab = Tab::Conversation;
         app.settings_set_conversation_width(ConversationWidth::Narrow);
-        let mut rt = Runtime::new(
-            app,
-            crate::views::view,
-            (1600.0, 900.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(app, crate::views::view, (1600.0, 900.0), Env::new(true, 1.0));
         settle(&mut rt);
         for key in ["conv-transcript-col", "conv-header"] {
             assert_eq!(find(&rt, key).unwrap().target[2], 680.0);
@@ -1607,9 +1637,14 @@ mod tests {
         use patterm_protocol::settings::ConversationBreakout;
         let reply = "Intro paragraph.\n\n| Setting | Effect |\n|---|---|\n| Breakout | Wider tables |\n\nAfter the table.";
         rt.update(|s, _| {
-            let mut row = s.messages.iter().rev()
-                .find(|m| m.role == patterm_protocol::conversation::Role::Assistant
-                    && m.kind == patterm_protocol::conversation::MessageKind::Text)
+            let mut row = s
+                .messages
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.role == patterm_protocol::conversation::Role::Assistant
+                        && m.kind == patterm_protocol::conversation::MessageKind::Text
+                })
                 .expect("demo reply")
                 .clone();
             row.id = "breakout-reply".into();
@@ -1641,7 +1676,10 @@ mod tests {
         settle(&mut rt);
         rt.key(rune::KeyEvent {
             key: rune::Key::Command('a'),
-            mods: rune::Mods { cmd: true, ..rune::Mods::default() },
+            mods: rune::Mods {
+                cmd: true,
+                ..rune::Mods::default()
+            },
         });
         settle(&mut rt);
         let all = rt.selected_text().unwrap_or_default();
@@ -1734,16 +1772,14 @@ mod tests {
 
         let mut app = AppState::demo();
         app.tab = Tab::Conversation;
-        app.messages = snapshot.messages.iter().cloned()
+        app.messages = snapshot
+            .messages
+            .iter()
+            .cloned()
             .map(|m| crate::state::chat_row::from_message(m, false))
             .collect();
         app.conversation.snapshot = Some(snapshot);
-        let mut rt = Runtime::new(
-            app,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
 
         assert!(find(&rt, "conv-media").is_none());
@@ -1779,10 +1815,7 @@ mod tests {
         rt.update(|s, _| s.open_media_viewer(items, 0));
         settle(&mut rt);
         assert!(find(&rt, "conv-media-viewer").is_some());
-        assert!(
-            find(&rt, "conv-media-next").is_some(),
-            "two images can step"
-        );
+        assert!(find(&rt, "conv-media-next").is_some(), "two images can step");
         tap(&mut rt, "conv-media-next");
         assert!(find(&rt, "conv-media-viewer").is_some());
         tap(&mut rt, "conv-media-close");
@@ -1792,7 +1825,10 @@ mod tests {
     #[test]
     fn images_on_earlier_pages_show_as_thumbnails() {
         use patterm_protocol::conversation::{Message, MessageKind, Role};
-        for (size, mobile, side) in [((1280.0, 800.0), false, 112.0), ((390.0, 844.0), true, 96.0)] {
+        for (size, mobile, side) in [
+            ((1280.0, 800.0), false, 112.0),
+            ((390.0, 844.0), true, 96.0),
+        ] {
             let mut app = AppState::demo();
             app.tab = Tab::Conversation;
             if mobile {
@@ -1807,7 +1843,8 @@ mod tests {
                 message.attachments.push(image.as_object().unwrap().clone());
             }
             app.messages.clear();
-            app.conversation.older.rows = vec![crate::state::chat_row::from_message(message, false)];
+            app.conversation.older.rows =
+                vec![crate::state::chat_row::from_message(message, false)];
             let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
             settle(&mut rt);
             let [.., w, h] = find(&rt, "attachment-old-0").expect("thumbnail").rect;
@@ -1822,12 +1859,16 @@ mod tests {
         use patterm_protocol::conversation::{Message, MessageKind, Role};
         let note = "[Attached video \"clip.mp4\" (video/mp4, 18 KiB) is saved at /data/uploads/0123abcd-0123-4abc-8abc-0123456789ab-clip.mp4. Patterm can't pass video to you directly, so open that file with your own tools, such as ffprobe for its details or ffmpeg to extract frames to look at.]";
         let quoted = format!("why does it say {note} here?");
-        for (text, copied) in [(format!("watch this {note}"), "watch this"), (quoted.clone(), quoted.as_str())] {
+        for (text, copied) in [
+            (format!("watch this {note}"), "watch this"),
+            (quoted.clone(), quoted.as_str()),
+        ] {
             let mut app = AppState::demo();
             app.tab = Tab::Conversation;
             let message = Message::new("sent", Role::User, MessageKind::Text, text);
             app.messages = vec![crate::state::chat_row::from_message(message, false)];
-            let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+            let mut rt =
+                Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
             let clipboard = rune::clipboard::memory();
             rt.use_clipboard(&clipboard);
             settle(&mut rt);
@@ -1852,7 +1893,10 @@ mod tests {
         tap(&mut rt, "conv-more");
         assert!(find(&rt, "conv-more-context").is_some());
         tap(&mut rt, "conv-more-close");
-        assert!(find(&rt, "conv-more-context").is_none(), "choosing an action closes the sheet");
+        assert!(
+            find(&rt, "conv-more-context").is_none(),
+            "choosing an action closes the sheet"
+        );
         assert!(rt.state.shell.confirm.is_some(), "Close agent asks first");
     }
 
@@ -1862,36 +1906,65 @@ mod tests {
     /// nothing: Done stays local and the peek never acts on its own.
     #[test]
     fn browser_chip_opens_a_peek_with_help_controls() {
-        use patterm_protocol::browser::{BrowserHelpRequest, BrowserState, BrowserTab, ChromeInstallState};
+        use patterm_protocol::browser::{
+            BrowserHelpRequest, BrowserState, BrowserTab, ChromeInstallState,
+        };
         let seeded = || {
-        let mut app = AppState::demo();
-        app.tab = Tab::Conversation;
-        let process = app.active_agent_process_id().expect("demo agent").to_owned();
-        app.browser.watched = Some(process.clone());
-        app.browser.state = Some(BrowserState {
-            running: true,
-            headed: false,
-            version: Some("140".into()),
-            install: ChromeInstallState::Installed { version: "140".into() },
-            tabs: vec![
-                BrowserTab { target_id: "t1".into(), url: "https://example.test/".into(), title: "Example".into() },
-                BrowserTab { target_id: "t2".into(), url: "about:blank".into(), title: String::new() },
-            ],
-            active_target_id: Some("t1".into()),
-            help: Some(BrowserHelpRequest { reason: "Solve the CAPTCHA".into(), requested_at: "2026-12-14T10:00:00Z".into() }),
-        });
-        (app, process)
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            let process = app.active_agent_process_id().expect("demo agent").to_owned();
+            app.browser.watched = Some(process.clone());
+            app.browser.state = Some(BrowserState {
+                running: true,
+                headed: false,
+                version: Some("140".into()),
+                install: ChromeInstallState::Installed {
+                    version: "140".into(),
+                },
+                tabs: vec![
+                    BrowserTab {
+                        target_id: "t1".into(),
+                        url: "https://example.test/".into(),
+                        title: "Example".into(),
+                    },
+                    BrowserTab {
+                        target_id: "t2".into(),
+                        url: "about:blank".into(),
+                        title: String::new(),
+                    },
+                ],
+                active_target_id: Some("t1".into()),
+                help: Some(BrowserHelpRequest {
+                    reason: "Solve the CAPTCHA".into(),
+                    requested_at: "2026-12-14T10:00:00Z".into(),
+                }),
+            });
+            (app, process)
         };
         let (app, process) = seeded();
         let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
-        assert!(find(&rt, "conv-chip-browser").is_some(), "running browser shows its chip");
-        assert!(find(&rt, "conv-chip-browser-help").is_some(), "help request marks the chip");
+        assert!(
+            find(&rt, "conv-chip-browser").is_some(),
+            "running browser shows its chip"
+        );
+        assert!(
+            find(&rt, "conv-chip-browser-help").is_some(),
+            "help request marks the chip"
+        );
         assert!(find(&rt, "browser-peek").is_none());
 
         tap(&mut rt, "conv-chip-browser");
         assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
-        for key in ["browser-peek-panel", "browser-help", "browser-help-done", "browser-help-decline", "browser-tabs-trigger", "browser-open-external", "browser-placeholder"] {
+        for key in [
+            "browser-peek-panel",
+            "browser-help",
+            "browser-help-done",
+            "browser-help-decline",
+            "browser-tabs-trigger",
+            "browser-open-external",
+            "browser-placeholder",
+        ] {
             assert!(find(&rt, key).is_some(), "{key}");
         }
         let panel = find(&rt, "browser-peek-panel").unwrap().target;
@@ -1899,7 +1972,10 @@ mod tests {
 
         tap(&mut rt, "browser-help-done");
         assert!(!rt.state.browser.finishing, "nothing is sent without a live socket");
-        assert!(rt.state.browser.state.as_ref().unwrap().help.is_some(), "only the server clears help");
+        assert!(
+            rt.state.browser.state.as_ref().unwrap().help.is_some(),
+            "only the server clears help"
+        );
 
         tap(&mut rt, "browser-close");
         assert!(find(&rt, "browser-peek-panel").is_none());
@@ -1907,7 +1983,10 @@ mod tests {
 
         tap(&mut rt, "conv-chip-browser");
         assert!(find(&rt, "browser-peek-panel").is_some());
-        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
         settle(&mut rt);
         assert!(find(&rt, "browser-peek-panel").is_none(), "Escape closes the peek");
 
@@ -1930,8 +2009,8 @@ mod tests {
     /// no browser, and the phone sheet keeps the server's terminal.
     #[test]
     fn inactive_browser_opens_by_hand_and_only_the_user_starts_it() {
-        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
         use crate::state::browser::Control;
+        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
         let stopped = || BrowserState {
             running: false,
             headed: false,
@@ -1958,7 +2037,10 @@ mod tests {
         let (app, process) = seeded(false);
         let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
-        assert!(find(&rt, "conv-chip-browser").is_none(), "the chip waits for a running browser");
+        assert!(
+            find(&rt, "conv-chip-browser").is_none(),
+            "the chip waits for a running browser"
+        );
         tap(&mut rt, "conv-chip-add");
         tap(&mut rt, "ctx-add-browser");
         assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
@@ -1966,7 +2048,11 @@ mod tests {
         assert!(find(&rt, "browser-placeholder").is_some());
         assert!(find(&rt, "browser-address").is_some());
         settle(&mut rt);
-        assert!(rt.state.browser.sent_log.is_empty(), "viewing sends no control: {:?}", rt.state.browser.sent_log);
+        assert!(
+            rt.state.browser.sent_log.is_empty(),
+            "viewing sends no control: {:?}",
+            rt.state.browser.sent_log
+        );
         assert!(rt.state.browser.open_url.is_none());
 
         // The user's own address opens the page, as the agent's controller.
@@ -1993,7 +2079,10 @@ mod tests {
             );
         });
         settle(&mut rt);
-        assert_eq!(rt.state.browser.error.as_deref(), Some("Take control of this agent to use its browser."));
+        assert_eq!(
+            rt.state.browser.error.as_deref(),
+            Some("Take control of this agent to use its browser.")
+        );
         assert!(find(&rt, "browser-error").is_some());
         assert_eq!(rt.state.browser.sent_log.len(), 1);
 
@@ -2017,23 +2106,38 @@ mod tests {
         tap(&mut rt, "conv-more");
         assert!(find(&rt, "conv-more-browser").is_some());
         if pty.is_some() {
-            assert!(find(&rt, "conv-more-terminal").is_some(), "the server's terminal stays reachable");
+            assert!(
+                find(&rt, "conv-more-terminal").is_some(),
+                "the server's terminal stays reachable"
+            );
         }
         tap(&mut rt, "conv-more-browser");
         assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
         assert_eq!(find(&rt, "browser-peek-panel").expect("phone peek").target[2], 390.0);
-        assert!(rt.state.browser.sent_log.is_empty(), "opening the sheet starts nothing");
+        assert!(
+            rt.state.browser.sent_log.is_empty(),
+            "opening the sheet starts nothing"
+        );
 
         // Paired and ended agents offer no browser anywhere.
         for (label, edit) in [
-            ("paired", Box::new(|s: &mut SessionEntry| s.process_id = format!("workstation:{}", s.process_id)) as Box<dyn Fn(&mut SessionEntry)>),
+            (
+                "paired",
+                Box::new(|s: &mut SessionEntry| {
+                    s.process_id = format!("workstation:{}", s.process_id)
+                }) as Box<dyn Fn(&mut SessionEntry)>,
+            ),
             ("ended", Box::new(|s: &mut SessionEntry| s.status = "exited".into())),
         ] {
             for phone in [false, true] {
                 let (mut app, _) = seeded(phone);
                 let id = app.selected_session_id.clone().unwrap();
                 edit(app.sessions.iter_mut().find(|s| s.id == id).unwrap());
-                let size = if phone { (390.0, 844.0) } else { (1280.0, 800.0) };
+                let size = if phone {
+                    (390.0, 844.0)
+                } else {
+                    (1280.0, 800.0)
+                };
                 let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
                 settle(&mut rt);
                 assert!(!rt.state.browser_openable(), "{label}");
@@ -2045,7 +2149,10 @@ mod tests {
                     assert!(find(&rt, "ctx-add-worktree").is_some());
                     assert!(find(&rt, "ctx-add-browser").is_none(), "{label}");
                 }
-                assert!(rt.state.browser.process.is_none() && rt.state.browser.sent_log.is_empty(), "{label}");
+                assert!(
+                    rt.state.browser.process.is_none() && rt.state.browser.sent_log.is_empty(),
+                    "{label}"
+                );
             }
         }
     }
@@ -2056,15 +2163,17 @@ mod tests {
     #[test]
     fn browser_frame_takes_taps_swipes_and_clicks() {
         use base64::Engine as _;
+        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
         use rune::TouchPhase;
         use serde_json::Value;
-        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
         let jpeg = base64::engine::general_purpose::STANDARD.decode(
             "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==",
         ).unwrap();
         let types = |log: &[(crate::state::browser::Control, Value)]| -> Vec<String> {
             log.iter()
-                .map(|(_, args)| args.pointer("/input/type").and_then(Value::as_str).unwrap_or("").to_owned())
+                .map(|(_, args)| {
+                    args.pointer("/input/type").and_then(Value::as_str).unwrap_or("").to_owned()
+                })
                 .collect()
         };
         for phone in [true, false] {
@@ -2095,7 +2204,11 @@ mod tests {
             assert_eq!(image.wait().ok(), Some([16, 12]));
             app.browser.frame = Some(image);
             app.browser.frame_size = [1280, 960];
-            let size = if phone { (390.0, 844.0) } else { (1280.0, 800.0) };
+            let size = if phone {
+                (390.0, 844.0)
+            } else {
+                (1280.0, 800.0)
+            };
             let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
             settle(&mut rt);
             settle(&mut rt);
@@ -2105,21 +2218,38 @@ mod tests {
                 rt.touch(1, TouchPhase::Started, cx, cy, 1.0);
                 rt.touch(1, TouchPhase::Ended, cx, cy, 1.05);
                 settle(&mut rt);
-                assert_eq!(types(&rt.state.browser.sent_log), ["mousePressed", "mouseReleased"], "a tap clicks");
+                assert_eq!(
+                    types(&rt.state.browser.sent_log),
+                    ["mousePressed", "mouseReleased"],
+                    "a tap clicks"
+                );
                 let (_, press) = &rt.state.browser.sent_log[0];
                 let px = press.pointer("/input/x").and_then(Value::as_f64).unwrap();
                 assert!((px - 640.0).abs() <= 2.0, "tap maps to the page centre: {px}");
                 rt.state.browser.sent_log.clear();
                 rt.touch(2, TouchPhase::Started, cx, cy, 2.0);
                 for step in 1..=6 {
-                    rt.touch(2, TouchPhase::Moved, cx, cy - 10.0 * step as f32, 2.0 + 0.016 * step as f64);
+                    rt.touch(
+                        2,
+                        TouchPhase::Moved,
+                        cx,
+                        cy - 10.0 * step as f32,
+                        2.0 + 0.016 * step as f64,
+                    );
                     rt.frame(1.0 / 60.0);
                 }
                 rt.touch(2, TouchPhase::Ended, cx, cy - 60.0, 2.2);
                 settle(&mut rt);
                 let sent = types(&rt.state.browser.sent_log);
-                assert!(!sent.is_empty() && sent.iter().all(|t| t == "mouseWheel"), "a swipe only scrolls: {sent:?}");
-                let down = rt.state.browser.sent_log.iter()
+                assert!(
+                    !sent.is_empty() && sent.iter().all(|t| t == "mouseWheel"),
+                    "a swipe only scrolls: {sent:?}"
+                );
+                let down = rt
+                    .state
+                    .browser
+                    .sent_log
+                    .iter()
                     .filter_map(|(_, a)| a.pointer("/input/deltaY").and_then(Value::as_f64))
                     .sum::<f64>();
                 assert!(down > 0.0, "swiping up scrolls the page down: {down}");

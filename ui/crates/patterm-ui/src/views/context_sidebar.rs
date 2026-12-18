@@ -5,7 +5,9 @@
 //! unlink actions appear on hover. The rows here are shared with the header chips' popovers
 //! (`ContextList.vue`), which show them `dense`.
 
-use patterm_protocol::context::{Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus};
+use patterm_protocol::context::{
+    Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus,
+};
 use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::Kit;
 
@@ -35,8 +37,6 @@ pub(crate) mod icons {
         view: 24.0,
         body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
-
-
 }
 
 /// `ROW` text: `text-[13px] leading-5`.
@@ -77,13 +77,7 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
                 .children(sections(s, k, false)),
         );
 
-    col()
-        .key("context-sidebar")
-        .w(304.0)
-        .h_full()
-        .py(8.0)
-        .pr(8.0)
-        .child(card)
+    col().key("context-sidebar").w(304.0).h_full().py(8.0).pr(8.0).child(card)
 }
 
 /// Mobile bottom sheet, mounted by the phone layout while open.
@@ -201,19 +195,8 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .collect();
     out.push(section("Links", links));
 
-    if let Some(error) = s
-        .context
-        .session_error
-        .as_ref()
-        .or(s.context.error.as_ref())
-    {
-        out.push(
-            text(error.clone())
-                .font(ty::caption())
-                .color(c.danger)
-                .w_full()
-                .wrap(),
-        );
+    if let Some(error) = s.context.session_error.as_ref().or(s.context.error.as_ref()) {
+        out.push(text(error.clone()).font(ty::caption()).color(c.danger).w_full().wrap());
     }
     out
 }
@@ -231,7 +214,11 @@ fn section(title: &str, rows: Vec<El>) -> El {
         .child(
             text(title.to_owned())
                 .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                .color(if count > 0 { c.text_muted } else { c.text_muted.alpha(0.60) })
+                .color(if count > 0 {
+                    c.text_muted
+                } else {
+                    c.text_muted.alpha(0.60)
+                })
                 .single_line(),
         )
         .children((count > 0).then(|| {
@@ -277,7 +264,11 @@ pub(crate) fn row_action(
             on_press(st);
         })
         .child(icon(glyph, 14.0).color(c.text_muted.alpha(0.80)));
-    if always { btn } else { btn.group_opacity(0.0, 1.0) }
+    if always {
+        btn
+    } else {
+        btn.group_opacity(0.0, 1.0)
+    }
 }
 
 /// `DiffStat.vue`: `+adds −dels` in mono `text-[11px]`, or `WorktreeChanges` "No changes".
@@ -296,12 +287,7 @@ pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
         row()
             .gap(6.0)
             .center_y()
-            .child(
-                text(format!("+{adds}"))
-                    .font(diff_stat_font())
-                    .color(c.success)
-                    .single_line(),
-            )
+            .child(text(format!("+{adds}")).font(diff_stat_font()).color(c.success).single_line())
             .child(
                 text(format!("−{dels}"))
                     .font(diff_stat_font())
@@ -315,12 +301,7 @@ pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
 pub(crate) fn worktree_name(wt: &SessionWorktree) -> String {
     match wt.branch.as_deref() {
         Some(branch) => branch.rsplit('/').next().unwrap_or(branch).to_owned(),
-        None => wt
-            .worktree_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&wt.worktree_path)
-            .to_owned(),
+        None => wt.worktree_path.rsplit('/').next().unwrap_or(&wt.worktree_path).to_owned(),
     }
 }
 
@@ -363,8 +344,16 @@ pub(crate) fn worktree_row(
         .min_w(0.0)
         .radius(r::MD)
         .center_y()
-        .fill(if active { c.muted.alpha(0.60) } else { Color::TRANSPARENT })
-        .hover_fill(if active { c.muted.alpha(0.60) } else { c.muted.alpha(0.40) })
+        .fill(if active {
+            c.muted.alpha(0.60)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            c.muted.alpha(0.60)
+        } else {
+            c.muted.alpha(0.40)
+        })
         .child(
             row()
                 .key(format!("{prefix}-open-{}", wt.id))
@@ -385,14 +374,7 @@ pub(crate) fn worktree_row(
                     st.open_session_worktree(&id);
                 })
                 .child(icon(&kit_icons::GIT_BRANCH, 14.0).color(c.text_muted))
-                .child(
-                    text(name)
-                        .font(row_text())
-                        .color(c.primary)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+                .child(text(name).font(row_text()).color(c.primary).grow(1.0).min_w(0.0).truncate())
                 .children(worktree_changes(s.nav.worktree_stats.get(&wt.id).copied())),
         )
         .child(trailing)
@@ -481,16 +463,13 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                 }),
         )
         .children(
-            todo.blockers
-                .iter()
-                .filter(|b| b.status != TodoStatus::Completed)
-                .map(|b| {
-                    text(format!("Waiting for {}", b.title))
-                        .font(meta)
-                        .color(c.text_muted)
-                        .w_full()
-                        .truncate()
-                }),
+            todo.blockers.iter().filter(|b| b.status != TodoStatus::Completed).map(|b| {
+                text(format!("Waiting for {}", b.title))
+                    .font(meta)
+                    .color(c.text_muted)
+                    .w_full()
+                    .truncate()
+            }),
         )
         .children(todo.lease.as_ref().map(|lease| {
             text(format!("Owned until {}", clock_from_ms(lease.expires_at)))

@@ -6,9 +6,7 @@
 
 use std::rc::Rc;
 
-use rune::{
-    Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Tx, col, el, icon, row, text,
-};
+use rune::{Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::headless::{
     ComboboxFilter, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome, anchor_trigger,
     combobox_option_key, combobox_search_label, filter_combobox_options,
@@ -129,7 +127,8 @@ pub fn searchable_select<S: UsageTelemetryHost>(
                 });
             }
             // Closing on down avoids toggling the picker back on release.
-            let close = t.expanded(true).on_press(move |s: &mut S| access(s).close()).press_on_down();
+            let close =
+                t.expanded(true).on_press(move |s: &mut S| access(s).close()).press_on_down();
             return anchor_trigger(trigger_key(&key), Some(close));
         }
         combo = combo.trigger(t);
@@ -176,8 +175,8 @@ pub fn host_picker(
     list: crate::state::hosts::HostList,
     scope: &crate::state::hosts::HostScope,
     access: impl for<'a> Fn(&'a mut crate::state::AppState) -> &'a mut crate::state::hosts::HostScope
-        + Clone
-        + 'static,
+    + Clone
+    + 'static,
     on_choose: impl Fn(&mut crate::state::AppState, Option<String>, &mut Tx) + Clone + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
@@ -353,9 +352,7 @@ pub fn choice_sheet<S: UsageTelemetryHost>(
                         true
                     }
                     Key::Down => {
-                        if let Some(next) = position
-                            .and_then(|p| enabled_keys.get(p + 1))
-                        {
+                        if let Some(next) = position.and_then(|p| enabled_keys.get(p + 1)) {
                             tx.focus(next.clone(), true);
                             tx.scroll_into_view(next.clone());
                         }
@@ -477,10 +474,7 @@ pub fn searchable_select_mobile<S: UsageTelemetryHost>(
             toggle_combobox(state, toggle_current.as_deref(), &toggle_key, tx);
         }
     });
-    let trigger = anchor_trigger(
-        rune_kit::headless::trigger_key(&key),
-        Some(trigger_visual),
-    );
+    let trigger = anchor_trigger(rune_kit::headless::trigger_key(&key), Some(trigger_visual));
     if open {
         let choose: Rc<dyn Fn(&mut S, &str, &mut Tx)> = Rc::new(on_choose);
         let sheet = mobile_combobox_sheet(
@@ -542,7 +536,13 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
         .on_edit(move |st: &mut S| edit_access(st).search_mut())
         .on_change(move |st: &mut S, tx: &mut Tx| {
             let state = change_access(st);
-            on_combobox_search_change(state, &change_options, &ComboboxFilter::BuiltIn, &change_key, tx);
+            on_combobox_search_change(
+                state,
+                &change_options,
+                &ComboboxFilter::BuiltIn,
+                &change_key,
+                tx,
+            );
         })
         .on_key(move |st: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             let outcome = handle_combobox_search_key_with(
@@ -608,13 +608,10 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
                 press_choose(st, &press_id, tx);
             });
         }
-        let mut body = col().grow(1.0).min_w(0.0).gap(1.0).child(
-            text(opt.label.clone())
-                .font(ty::ui_row())
-                .color(c.primary)
-                .w_full()
-                .truncate(),
-        );
+        let mut body =
+            col().grow(1.0).min_w(0.0).gap(1.0).child(
+                text(opt.label.clone()).font(ty::ui_row()).color(c.primary).w_full().truncate(),
+            );
         if !opt.detail.is_empty() {
             body = body.child(
                 text(opt.detail.clone())
@@ -662,12 +659,7 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
         .shrink()
         .gap(8.0)
         .child(search)
-        .child(
-            el().w_full()
-                .h(1.0)
-                .fill(c.border)
-                .a11y_hidden(),
-        )
+        .child(el().w_full().h(1.0).fill(c.border).a11y_hidden())
         .child(list);
     if let Some(footer) = footer {
         body = body
@@ -740,8 +732,8 @@ pub fn host_picker_mobile(
     list: crate::state::hosts::HostList,
     scope: &crate::state::hosts::HostScope,
     access: impl for<'a> Fn(&'a mut crate::state::AppState) -> &'a mut crate::state::hosts::HostScope
-        + Clone
-        + 'static,
+    + Clone
+    + 'static,
     on_choose: impl Fn(&mut crate::state::AppState, Option<String>, &mut Tx) + Clone + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
@@ -808,12 +800,7 @@ pub fn mention_popup_mobile<S: UsageTelemetryHost>(
         .on_active(on_active)
         .on_choose(on_choose)
         .build_list(k);
-    let body = col()
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .shrink()
-        .child(list);
+    let body = col().w_full().min_w(0.0).min_h(0.0).shrink().child(list);
     layer.push(components::overlay::bottom_sheet_passive(
         &key, title, bottom_pad, on_close, body,
     ));

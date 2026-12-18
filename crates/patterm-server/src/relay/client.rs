@@ -172,8 +172,10 @@ fn client_reply(view: &View, path: &str, reply: Value) -> Value {
     // Native pages and their examples contain arbitrary, schema-validated
     // JSON. Even fields named project_id or sha256 belong to the figure.
     match path {
-        "/api/native-figures/{sha256}" | "/api/native-figure-templates/page"
-        | "/api/native-figure-templates/example" | "/api/settings/native-figure-templates" => reply,
+        "/api/native-figures/{sha256}"
+        | "/api/native-figure-templates/page"
+        | "/api/native-figure-templates/example"
+        | "/api/settings/native-figure-templates" => reply,
         // Integrated payloads use typed transforms: native row IDs and
         // harness payloads are opaque, while the owning process and stored
         // transcript image hashes are qualified.
@@ -247,13 +249,7 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
             } else {
                 serde_json::from_slice(&bytes).ok()
             };
-            reject_unknown_history_owners(
-                &names,
-                route.path,
-                &segments,
-                &query,
-                parsed.as_ref(),
-            )?;
+            reject_unknown_history_owners(&names, route.path, &segments, &query, parsed.as_ref())?;
             request = Request::from_parts(parts, Body::from(bytes));
         }
         if host.as_deref() == Some(names.me.as_str()) {
@@ -1059,12 +1055,7 @@ fn peer_lacks_upload_method(error: &PeerError) -> bool {
     )
 }
 
-async fn send_relay_chunk(
-    app: &App,
-    peer: &UploadPeer,
-    id: &str,
-    bytes: &[u8],
-) -> AppResult<()> {
+async fn send_relay_chunk(app: &App, peer: &UploadPeer, id: &str, bytes: &[u8]) -> AppResult<()> {
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     app.peers
         .request_via(
@@ -1383,13 +1374,17 @@ mod tests {
     #[test]
     fn native_figure_data_is_opaque_to_record_qualification() {
         let view = View {
-            peer: "peer".into(), me: "here".into(),
+            peer: "peer".into(),
+            me: "here".into(),
             links: vec![("project_local".into(), "project_remote".into())],
         };
         let page = json!({"sha256": "a".repeat(64), "data": {
             "project_id": "project_remote", "session_id": "session_1"
         }});
-        for path in ["/api/native-figures/{sha256}", "/api/native-figure-templates/example"] {
+        for path in [
+            "/api/native-figures/{sha256}",
+            "/api/native-figure-templates/example",
+        ] {
             assert_eq!(client_reply(&view, path, page.clone()), page);
         }
         let ordinary = client_reply(&view, "/api/projects", page);
@@ -1426,8 +1421,14 @@ mod tests {
         );
         assert_eq!(list["conversations"][0]["id"], "workstation:conversation_1");
         assert_eq!(list["conversations"][0]["projectId"], "project_local");
-        assert_eq!(list["conversations"][0]["sessionId"], "workstation:session_2");
-        assert_eq!(list["conversations"][0]["providerConversationId"], "ses_provider:1");
+        assert_eq!(
+            list["conversations"][0]["sessionId"],
+            "workstation:session_2"
+        );
+        assert_eq!(
+            list["conversations"][0]["providerConversationId"],
+            "ses_provider:1"
+        );
         assert_eq!(list["conversations"][0]["metadata"], metadata);
 
         let search = client_reply(
@@ -1444,8 +1445,14 @@ mod tests {
                 "semantic": false
             }),
         );
-        assert_eq!(search["conversations"][0]["id"], "workstation:conversation_1");
-        assert_eq!(search["conversations"][0]["root"]["id"], "workstation:conversation_0");
+        assert_eq!(
+            search["conversations"][0]["id"],
+            "workstation:conversation_1"
+        );
+        assert_eq!(
+            search["conversations"][0]["root"]["id"],
+            "workstation:conversation_0"
+        );
         assert_eq!(
             search["conversations"][0]["match"],
             json!({ "messageId": "native:message", "preview": "hit" })
@@ -1474,9 +1481,15 @@ mod tests {
         );
         assert_eq!(page["conversation"]["id"], "workstation:conversation_1");
         assert_eq!(page["messages"][0]["id"], "message_1");
-        assert_eq!(page["messages"][0]["conversationId"], "workstation:conversation_1");
+        assert_eq!(
+            page["messages"][0]["conversationId"],
+            "workstation:conversation_1"
+        );
         assert_eq!(page["messages"][0]["providerMessageId"], "native:message");
-        assert_eq!(page["messages"][0]["parentProviderMessageId"], "native:parent");
+        assert_eq!(
+            page["messages"][0]["parentProviderMessageId"],
+            "native:parent"
+        );
         assert_eq!(page["messages"][0]["turnId"], "native:turn");
         assert_eq!(page["messages"][0]["metadata"], metadata);
         assert_eq!(
@@ -1502,7 +1515,10 @@ mod tests {
                 "hasMore": false
             }),
         );
-        assert_eq!(families["descendants"][0]["parentConversationId"], "workstation:conversation_1");
+        assert_eq!(
+            families["descendants"][0]["parentConversationId"],
+            "workstation:conversation_1"
+        );
         assert_eq!(families["descendants"][0]["metadata"], metadata);
 
         let media = client_reply(
@@ -1515,17 +1531,21 @@ mod tests {
                 "messageId": "message_3"
             }], "total": 1 }),
         );
+        assert_eq!(media["items"][0]["sha256"], format!("workstation:{hash}"));
         assert_eq!(
-            media["items"][0]["sha256"],
-            format!("workstation:{hash}")
+            media["items"][0]["conversationId"],
+            "workstation:conversation_1"
         );
-        assert_eq!(media["items"][0]["conversationId"], "workstation:conversation_1");
         assert_eq!(media["items"][0]["sessionId"], "workstation:session_2");
         assert_eq!(media["items"][0]["messageId"], "message_3");
 
         let data = json!({ "mime": "image/png", "data": "aGVsbG8=" });
         assert_eq!(
-            client_reply(&view, "/api/projects/{project}/media/{sha256}", data.clone()),
+            client_reply(
+                &view,
+                "/api/projects/{project}/media/{sha256}",
+                data.clone()
+            ),
             data
         );
 
@@ -1585,7 +1605,10 @@ mod tests {
             workspace["results"][0]["target"]["conversation_message_id"],
             "native:message_1"
         );
-        assert_eq!(workspace["groups"]["session"][0]["owner_id"], "workstation:session_1");
+        assert_eq!(
+            workspace["groups"]["session"][0]["owner_id"],
+            "workstation:session_1"
+        );
         assert_eq!(
             workspace["groups"]["session"][0]["target"]["terminal_process_id"],
             "workstation:process_7"
@@ -1602,9 +1625,19 @@ mod tests {
         let empty = query.as_object().unwrap();
         let project = |value: &str| vec![("project", value.to_owned())];
         let conversation = |value: &str| vec![("conversation", value.to_owned())];
-        for allowed in ["project_local", "workstation:project_remote", "laptop:project_remote"] {
-            reject_unknown_history_owners(&names, "/api/projects/{project}/history", &project(allowed), empty, None)
-                .unwrap_or_else(|error| panic!("{allowed} should be allowed: {error}"));
+        for allowed in [
+            "project_local",
+            "workstation:project_remote",
+            "laptop:project_remote",
+        ] {
+            reject_unknown_history_owners(
+                &names,
+                "/api/projects/{project}/history",
+                &project(allowed),
+                empty,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{allowed} should be allowed: {error}"));
         }
         let error = reject_unknown_history_owners(
             &names,
@@ -1614,7 +1647,10 @@ mod tests {
             None,
         )
         .expect_err("a stale project owner is refused");
-        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        assert!(
+            error.to_string().contains("No paired host is called gone."),
+            "{error}"
+        );
         let error = reject_unknown_history_owners(
             &names,
             "/api/history/conversations/{conversation}",
@@ -1623,7 +1659,10 @@ mod tests {
             None,
         )
         .expect_err("a stale conversation owner is refused");
-        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        assert!(
+            error.to_string().contains("No paired host is called gone."),
+            "{error}"
+        );
 
         // Opaque search text and message anchors may contain colons.
         let search_query = json!({ "query": "gone:needle" });
@@ -1649,15 +1688,13 @@ mod tests {
             "conversation_id": "gone:conversation_1",
             "project_id": "project_local"
         });
-        let error = reject_unknown_history_owners(
-            &names,
-            "/api/history/resume",
-            &[],
-            empty,
-            Some(&resume),
-        )
-        .expect_err("a stale resume owner is refused");
-        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        let error =
+            reject_unknown_history_owners(&names, "/api/history/resume", &[], empty, Some(&resume))
+                .expect_err("a stale resume owner is refused");
+        assert!(
+            error.to_string().contains("No paired host is called gone."),
+            "{error}"
+        );
         let resume = json!({
             "conversation_id": "workstation:conversation_1",
             "project_id": "project_local"
@@ -1673,7 +1710,10 @@ mod tests {
             None,
         )
         .expect_err("a stale media session owner is refused");
-        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        assert!(
+            error.to_string().contains("No paired host is called gone."),
+            "{error}"
+        );
         let workspace_query = json!({ "project_id": "gone:project_a" });
         let error = reject_unknown_history_owners(
             &names,
@@ -1683,7 +1723,10 @@ mod tests {
             None,
         )
         .expect_err("a stale workspace project owner is refused");
-        assert!(error.to_string().contains("No paired host is called gone."), "{error}");
+        assert!(
+            error.to_string().contains("No paired host is called gone."),
+            "{error}"
+        );
     }
 
     #[test]

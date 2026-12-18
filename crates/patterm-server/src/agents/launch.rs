@@ -997,7 +997,11 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
     if plan.rune_figures {
         runtime.insert("runeFigures".into(), json!(true));
     }
-    if let Some(at) = plan.resume.as_ref().and_then(|r| r.restart_activity_at.as_ref()) {
+    if let Some(at) = plan
+        .resume
+        .as_ref()
+        .and_then(|r| r.restart_activity_at.as_ref())
+    {
         runtime.insert("restartActivityAt".into(), json!(at));
     }
     sqlx::query(

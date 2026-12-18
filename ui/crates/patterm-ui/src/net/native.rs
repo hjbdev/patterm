@@ -21,7 +21,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{
-    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, reject_unsent, ws_url_of,
+    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, reject_unsent,
+    ws_url_of,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -48,17 +49,11 @@ fn raster_image(file: &rune::FileHandle, cover: bool) -> Option<String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     const SIZE: u32 = 64;
     let mut bytes = Vec::new();
-    file.reader()
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.reader().ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -157,7 +152,11 @@ impl NativeNet {
                 ));
             })
             .expect("spawn patterm-ui-net thread");
-        Self { tx, socket, sink: events }
+        Self {
+            tx,
+            socket,
+            sink: events,
+        }
     }
 
     pub fn send(&self, cmd: NetCommand) {
@@ -303,11 +302,7 @@ impl SharedHttp {
             }
             return;
         }
-        for raw in headers
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-        {
+        for raw in headers.get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok()) {
             match parse_session_cookie(raw) {
                 Some(SessionCookie::Set(pair)) => self.replace_cookie(sent, Some(pair.to_owned())),
                 Some(SessionCookie::Cleared) => self.replace_cookie(sent, None),
@@ -508,9 +503,7 @@ async fn run_loop(
             Ok(_) => {}
             Err(err) => {
                 shared.disconnected(format!("Server unreachable: {err}"));
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 if !wait_or_command(&mut rx, &shared, backoff_ms).await {
                     break 'outer;
                 }
@@ -535,9 +528,7 @@ async fn run_loop(
 
         match connect_async(req).await {
             Ok((ws_stream, _)) => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, true);
+                shared.timings.record("connection", connection_started, None, true);
                 backoff_ms = 1_000;
                 let generation = socket.fetch_add(1, Ordering::AcqRel) + 1;
                 (sink)(NetEvent::Connected);
@@ -711,17 +702,13 @@ async fn run_loop(
                 super::reject_pending(&mut pending, &sink);
             }
             Err(_) if skip_probe => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 continue;
             }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp))
                 if resp.status() == StatusCode::UNAUTHORIZED =>
             {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 if !shared.replace_cookie(sent.as_deref(), None) {
                     continue;
                 }
@@ -730,9 +717,7 @@ async fn run_loop(
                 });
             }
             Err(err) => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 shared.disconnected(err.to_string());
             }
         }
@@ -786,10 +771,7 @@ async fn check_session(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let session = resp
-        .json::<ServerSession>()
-        .await
-        .map_err(|e| e.to_string())?;
+    let session = resp.json::<ServerSession>().await.map_err(|e| e.to_string())?;
     Ok(Some(session))
 }
 
@@ -910,10 +892,7 @@ async fn http_send(
     let timeout = mutation_timeout(&method, &path);
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let mut req = shared
-        .http
-        .request(method, &url)
-        .header(ORIGIN, &shared.origin);
+    let mut req = shared.http.request(method, &url).header(ORIGIN, &shared.origin);
     if let Some(timeout) = timeout {
         req = req.timeout(timeout);
     }
@@ -1094,12 +1073,7 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
 
 fn launch_gets(shared: &std::sync::Arc<SharedHttp>, starts: Vec<schedule::Start>) {
     for start in starts {
-        let task = tokio::spawn(run_http_get(
-            shared.clone(),
-            start.ticket,
-            start.id,
-            start.path,
-        ));
+        let task = tokio::spawn(run_http_get(shared.clone(), start.ticket, start.id, start.path));
         // The task cannot run before this returns: the runtime is single-threaded.
         shared.gets().attach(start.ticket, task.abort_handle());
     }
@@ -1118,10 +1092,7 @@ async fn run_http_get(shared: std::sync::Arc<SharedHttp>, ticket: u64, id: Strin
 async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
     #[cfg(target_os = "android")]
     if id.starts_with("preview:")
-        && tokio::task::spawn_blocking(|| crate::android::prefetch(-2))
-            .await
-            .unwrap_or(2)
-            == 2
+        && tokio::task::spawn_blocking(|| crate::android::prefetch(-2)).await.unwrap_or(2) == 2
     {
         return NetEvent::RpcReply {
             id,
@@ -1130,10 +1101,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
             error: None,
         };
     }
-    let timing = shared
-        .timings
-        .start()
-        .and_then(|at| get_kind(&path).map(|kind| (kind, at)));
+    let timing = shared.timings.start().and_then(|at| get_kind(&path).map(|kind| (kind, at)));
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
     let mut request = shared.http.get(&url);
@@ -1149,9 +1117,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if let Some((kind, at)) = timing {
-                shared
-                    .timings
-                    .record(kind, Some(at), Some(text.len()), status.is_success());
+                shared.timings.record(kind, Some(at), Some(text.len()), status.is_success());
             }
             if status.is_success() {
                 match serde_json::from_str::<Value>(&text) {
@@ -1283,15 +1249,20 @@ mod tests {
         use base64::Engine;
         let mut bytes = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
-            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
         let file = rune::FileHandle::from_bytes("logo.png", bytes.into_inner());
         let data = raster_image(&file, false).unwrap();
-        let png = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (64, 64));
         assert_eq!(image.get_pixel(32, 0).0[3], 0);
         assert_eq!(image.get_pixel(32, 32).0, [1, 2, 3, 255]);
-        assert!(raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none());
+        assert!(
+            raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none()
+        );
     }
 
     #[test]
@@ -1309,10 +1280,10 @@ mod tests {
         image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
             .write_to(&mut logo_bytes, image::ImageFormat::Png)
             .unwrap();
-        let logo = raster_image(&rune::FileHandle::from_bytes(
-            "logo.png",
-            logo_bytes.into_inner(),
-        ), false)
+        let logo = raster_image(
+            &rune::FileHandle::from_bytes("logo.png", logo_bytes.into_inner()),
+            false,
+        )
         .expect("logo");
         let logo = decode(&logo);
         assert_eq!(logo.dimensions(), (64, 64));
@@ -1328,13 +1299,11 @@ mod tests {
             }
         }
         let mut avatar_bytes = std::io::Cursor::new(Vec::new());
-        avatar
-            .write_to(&mut avatar_bytes, image::ImageFormat::Png)
-            .unwrap();
-        let cropped = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.png",
-            avatar_bytes.into_inner(),
-        ), true)
+        avatar.write_to(&mut avatar_bytes, image::ImageFormat::Png).unwrap();
+        let cropped = raster_image(
+            &rune::FileHandle::from_bytes("avatar.png", avatar_bytes.into_inner()),
+            true,
+        )
         .expect("avatar");
         let cropped = decode(&cropped);
         assert_eq!(cropped.dimensions(), (64, 64));
@@ -1347,10 +1316,10 @@ mod tests {
         image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]))
             .write_to(&mut webp_bytes, image::ImageFormat::WebP)
             .unwrap();
-        let webp = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.webp",
-            webp_bytes.into_inner(),
-        ), true)
+        let webp = raster_image(
+            &rune::FileHandle::from_bytes("avatar.webp", webp_bytes.into_inner()),
+            true,
+        )
         .expect("webp avatar");
         let webp = decode(&webp);
         assert_eq!(webp.dimensions(), (64, 64));
@@ -1361,10 +1330,10 @@ mod tests {
         image::RgbImage::from_pixel(40, 20, image::Rgb([90, 120, 150]))
             .write_to(&mut jpeg_bytes, image::ImageFormat::Jpeg)
             .unwrap();
-        let jpeg = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.jpg",
-            jpeg_bytes.into_inner(),
-        ), true)
+        let jpeg = raster_image(
+            &rune::FileHandle::from_bytes("avatar.jpg", jpeg_bytes.into_inner()),
+            true,
+        )
         .expect("jpeg avatar");
         let jpeg = decode(&jpeg);
         assert_eq!(jpeg.dimensions(), (64, 64));
@@ -1393,44 +1362,35 @@ mod tests {
         assert!(shared.replace_cookie(sent.as_deref(), Some("patterm_session=new".into())));
         assert!(!shared.replace_cookie(sent.as_deref(), None));
         assert!(!shared.replace_cookie(None, None));
-        assert_eq!(
-            shared.cookie_header().as_deref(),
-            Some("patterm_session=new")
-        );
+        assert_eq!(shared.cookie_header().as_deref(), Some("patterm_session=new"));
         assert!(shared.replace_cookie(Some("patterm_session=new"), None));
         assert!(shared.cookie_header().is_none());
         shared.signed_in("patterm_session=login".into());
         assert!(!shared.replace_cookie(sent.as_deref(), None));
-        assert_eq!(
-            shared.cookie_header().as_deref(),
-            Some("patterm_session=login")
-        );
+        assert_eq!(shared.cookie_header().as_deref(), Some("patterm_session=login"));
     }
 
     #[test]
     fn upload_stream_preserves_large_files_and_rejects_size_changes() {
         use http_body_util::BodyExt;
         use std::io::{Cursor, Read};
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let size = 11 * 1024 * 1024 + 17;
-                let reader = std::io::repeat(0x5a).take(size);
-                let mut body = upload_body(Box::new(reader), Some(size));
-                let mut total = 0;
-                while let Some(frame) = body.frame().await {
-                    let bytes = frame.unwrap().into_data().unwrap();
-                    assert!(bytes.len() <= 128 * 1024);
-                    assert!(bytes.iter().all(|&b| b == 0x5a));
-                    total += bytes.len() as u64;
-                }
-                assert_eq!(total, size);
-                for expected in [1, 3] {
-                    let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
-                    assert!(body.collect().await.is_err());
-                }
-            });
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let size = 11 * 1024 * 1024 + 17;
+            let reader = std::io::repeat(0x5a).take(size);
+            let mut body = upload_body(Box::new(reader), Some(size));
+            let mut total = 0;
+            while let Some(frame) = body.frame().await {
+                let bytes = frame.unwrap().into_data().unwrap();
+                assert!(bytes.len() <= 128 * 1024);
+                assert!(bytes.iter().all(|&b| b == 0x5a));
+                total += bytes.len() as u64;
+            }
+            assert_eq!(total, size);
+            for expected in [1, 3] {
+                let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
+                assert!(body.collect().await.is_err());
+            }
+        });
     }
 
     #[test]
@@ -1518,19 +1478,13 @@ mod tests {
     #[test]
     fn timing_labels_cover_only_the_measured_gets() {
         assert_eq!(get_kind("/api/workbench"), Some("workbench"));
-        assert_eq!(
-            get_kind("/api/workbench?epoch=4&version=9"),
-            Some("workbench")
-        );
+        assert_eq!(get_kind("/api/workbench?epoch=4&version=9"), Some("workbench"));
         assert_eq!(
             get_kind("/api/agents/process_1/conversation"),
             Some("conversation_http")
         );
         assert_eq!(get_kind("/api/agents/process_1/older?cursor=x"), None);
-        assert_eq!(
-            get_kind("/api/agents/process_1/delivery?message_id=x"),
-            None
-        );
+        assert_eq!(get_kind("/api/agents/process_1/delivery?message_id=x"), None);
         assert_eq!(get_kind("/api/agents"), None);
         assert_eq!(get_kind("/api/projects"), None);
     }
@@ -1542,28 +1496,16 @@ mod tests {
     #[test]
     fn reads_are_laned_by_what_the_user_is_looking_at() {
         use schedule::{Lane, lane};
-        assert_eq!(
-            lane("workbench:3", "/api/workbench?epoch=a&version=2"),
-            Lane::Active
-        );
+        assert_eq!(lane("workbench:3", "/api/workbench?epoch=a&version=2"), Lane::Active);
         assert_eq!(lane("conv:1:p", "/api/agents/p/conversation"), Lane::Active);
-        assert_eq!(
-            lane("older:x", "/api/agents/p/older?cursor=c"),
-            Lane::Active
-        );
+        assert_eq!(lane("older:x", "/api/agents/p/older?cursor=c"), Lane::Active);
         assert_eq!(
             lane("delivery:m", "/api/agents/p/delivery?message_id=m"),
             Lane::Active
         );
-        assert_eq!(
-            lane("preview:u", "/api/agents/p/conversation"),
-            Lane::Preview
-        );
+        assert_eq!(lane("preview:u", "/api/agents/p/conversation"), Lane::Preview);
         assert_eq!(lane("settings:x", "/api/settings/x"), Lane::Background);
-        assert_eq!(
-            lane("bot_conv:p", "/api/agents//conversation"),
-            Lane::Background
-        );
+        assert_eq!(lane("bot_conv:p", "/api/agents//conversation"), Lane::Background);
     }
 
     #[test]
@@ -1575,10 +1517,7 @@ mod tests {
         assert_eq!(started(&first), ["settings:a"]);
         for name in ["b", "c", "d", "e"] {
             let s = gets.submit(format!("settings:{name}"), format!("/api/{name}"));
-            assert!(
-                s.start.is_empty(),
-                "{name} should queue while the workbench loads"
-            );
+            assert!(s.start.is_empty(), "{name} should queue while the workbench loads");
         }
         // An active read is never held back by the queue.
         let conv = gets.submit("conv:1:p".into(), "/api/agents/p/conversation".into());
@@ -1651,14 +1590,8 @@ mod tests {
             subscribe_reply(r#"{"id":7,"result":{"subscribed":true}}"#),
             Some((7, true))
         );
-        assert_eq!(
-            subscribe_reply(r#"{"id":8,"error":"unavailable"}"#),
-            Some((8, false))
-        );
-        assert_eq!(
-            subscribe_reply(r#"{"event":"agent:delta","payload":{}}"#),
-            None
-        );
+        assert_eq!(subscribe_reply(r#"{"id":8,"error":"unavailable"}"#), Some((8, false)));
+        assert_eq!(subscribe_reply(r#"{"event":"agent:delta","payload":{}}"#), None);
         assert_eq!(subscribe_reply("not json"), None);
     }
 }

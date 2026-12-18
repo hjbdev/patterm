@@ -129,10 +129,7 @@ impl AppState {
         });
         self.settings_send(NetCommand::HttpGet {
             id: self.settings.host.fence("settings:figure_templates"),
-            path: self
-                .settings
-                .host
-                .path("/api/settings/native-figure-templates"),
+            path: self.settings.host.path("/api/settings/native-figure-templates"),
         });
     }
 
@@ -179,10 +176,7 @@ impl AppState {
             return;
         }
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:figures_save:{revision}")),
+            id: self.settings.host.fence(&format!("settings:figures_save:{revision}")),
             path,
             body: Some(json!({ "enabled": next })),
         });
@@ -214,9 +208,8 @@ impl AppState {
             status: FigureExampleStatus::Loading,
         };
         if self.conn != ConnState::Live {
-            preview.status = FigureExampleStatus::Error(
-                "Connect to load this template's example.".into(),
-            );
+            preview.status =
+                FigureExampleStatus::Error("Connect to load this template's example.".into());
             self.settings.figures.example = Some(preview);
             return;
         }
@@ -236,28 +229,21 @@ impl AppState {
         let path = figure_example_path(host.as_deref(), name, version);
         self.settings.figures.example = Some(preview);
         self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:figures_example:{revision}")),
+            id: self.settings.host.fence(&format!("settings:figures_example:{revision}")),
             path,
         });
     }
 
-    pub(crate) fn settings_figures_example_poll(
-        &mut self,
-        now: f64,
-        tx: &mut rune::Tx,
-    ) -> bool {
-        let host = self
-            .settings
-            .figures
-            .example
-            .as_ref()
-            .and_then(|example| match &example.status {
-                FigureExampleStatus::Ready { host, .. } => Some(host.clone()),
-                _ => None,
-            });
+    pub(crate) fn settings_figures_example_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let host =
+            self.settings
+                .figures
+                .example
+                .as_ref()
+                .and_then(|example| match &example.status {
+                    FigureExampleStatus::Ready { host, .. } => Some(host.clone()),
+                    _ => None,
+                });
         host.is_some_and(|host| host.poll(now, tx))
     }
 
@@ -282,9 +268,9 @@ impl AppState {
                     error.unwrap_or_else(|| "Could not load this template's example.".into()),
                 )
             } else {
-                match result.and_then(|value| {
-                    serde_json::from_value::<NativeTemplateExample>(value).ok()
-                }) {
+                match result
+                    .and_then(|value| serde_json::from_value::<NativeTemplateExample>(value).ok())
+                {
                     Some(example) if example.name == name && example.version == version => {
                         let title = format!("{name} v{version}");
                         let source_text = format!(
@@ -307,9 +293,9 @@ impl AppState {
                             sha256: example.sha256,
                         }
                     }
-                    _ => FigureExampleStatus::Error(
-                        "Could not read this template's example.".into(),
-                    ),
+                    _ => {
+                        FigureExampleStatus::Error("Could not read this template's example.".into())
+                    }
                 }
             };
             if let Some(current) = self.settings.figures.example.as_mut() {
@@ -416,10 +402,7 @@ mod tests {
         assert!(rows[0].latest && rows[0].count == 2);
         assert!(!rows[1].latest && rows[1].count == 2);
         assert!(rows[2].latest && rows[2].count == 1);
-        assert_eq!(
-            publisher_label(&rows[0].version.published_by),
-            "agent \"Builder\""
-        );
+        assert_eq!(publisher_label(&rows[0].version.published_by), "agent \"Builder\"");
     }
 
     fn live_with_mac_peer() -> AppState {
@@ -537,17 +520,10 @@ mod tests {
         assert_eq!(example.host.as_deref(), Some("mac-studio"));
         assert!(matches!(example.status, FigureExampleStatus::Loading));
         let revision = s.settings.figures.example_revision;
-        let paired_reply = s
-            .settings
-            .host
-            .fence(&format!("settings:figures_example:{revision}"));
+        let paired_reply = s.settings.host.fence(&format!("settings:figures_example:{revision}"));
         s.settings_on_net_reply(&paired_reply, true, Some(example_json(2)), None);
         match &s.settings.figures.example.as_ref().unwrap().status {
-            FigureExampleStatus::Ready {
-                host,
-                data,
-                sha256,
-            } => {
+            FigureExampleStatus::Ready { host, data, sha256 } => {
                 assert_eq!(host.title(), "cards/verdict v2");
                 assert_eq!(data["title"], "Example 2");
                 assert_eq!(sha256, &"b".repeat(64));
@@ -565,10 +541,8 @@ mod tests {
             FigureExampleStatus::Loading
         ));
         let local_revision = s.settings.figures.example_revision;
-        let stale_local = s
-            .settings
-            .host
-            .fence(&format!("settings:figures_example:{local_revision}"));
+        let stale_local =
+            s.settings.host.fence(&format!("settings:figures_example:{local_revision}"));
         s.settings_on_net_reply(&stale_local, true, Some(example_json(1)), None);
         assert!(matches!(
             s.settings.figures.example.as_ref().unwrap().status,
@@ -590,10 +564,7 @@ mod tests {
         assert!(s.settings.figures.example.is_none());
         s.settings_toggle_figure_example("cards/verdict", 2);
         let revision = s.settings.figures.example_revision;
-        let reply = s
-            .settings
-            .host
-            .fence(&format!("settings:figures_example:{revision}"));
+        let reply = s.settings.host.fence(&format!("settings:figures_example:{revision}"));
         s.settings_on_net_reply(&reply, false, None, Some("not saved".into()));
         match &s.settings.figures.example.as_ref().unwrap().status {
             FigureExampleStatus::Error(message) => assert_eq!(message, "not saved"),

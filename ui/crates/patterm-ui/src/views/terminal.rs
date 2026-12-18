@@ -12,10 +12,7 @@ use crate::theme::{self, icons};
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = theme::c();
     let active_pty = s.selected_pty_id.as_deref();
-    let active_proc = s
-        .processes
-        .iter()
-        .find(|p| active_pty == Some(p.pty_process_id.as_str()));
+    let active_proc = s.processes.iter().find(|p| active_pty == Some(p.pty_process_id.as_str()));
 
     // Vue `TerminalPage.vue:37-40` & Penpot Page 04: `h-9` (36px), `border-b white/[0.06]`,
     // RowStatus + `14/500` name + right ghost `h-7` (28px) action buttons with 14px icons.
@@ -35,30 +32,24 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     if let Some(proc_item) = active_proc {
-        header = header
-            .child(theme::status_dot("idle"))
-            .child(
-                text(proc_item.name.clone())
-                    .font(ty::ui_control())
-                    .color(c.primary)
-                    .shrink()
-                    .truncate(),
-            );
+        header = header.child(theme::status_dot("idle")).child(
+            text(proc_item.name.clone())
+                .font(ty::ui_control())
+                .color(c.primary)
+                .shrink()
+                .truncate(),
+        );
     }
 
     let proj_procs: Vec<_> = s
         .processes
         .iter()
-        .filter(|p| {
-            s.selected_project_id
-                .as_deref()
-                .is_none_or(|pid| p.project_id == pid)
-        })
+        .filter(|p| s.selected_project_id.as_deref().is_none_or(|pid| p.project_id == pid))
         .take(if mobile { 2 } else { 5 })
         .collect();
     if proj_procs.len() > 1 {
-        let pty_chips = row().gap(4.0).min_w(0.0).center_y().children(
-            proj_procs.into_iter().map(|p| {
+        let pty_chips =
+            row().gap(4.0).min_w(0.0).center_y().children(proj_procs.into_iter().map(|p| {
                 let selected = active_pty == Some(p.pty_process_id.as_str());
                 let pty_id = p.pty_process_id.clone();
                 row()
@@ -83,8 +74,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                             .color(if selected { c.primary } else { c.text_muted })
                             .single_line(),
                     )
-            }),
-        );
+            }));
         header = header.child(pty_chips);
     }
 
@@ -147,12 +137,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .press_fill(c.row_active)
                 .on_press(move |st: &mut AppState| st.ask_close_process(&close_id))
                 .child(icon(&icons::CLOSE, 14.0).color(c.text_muted))
-                .child(
-                    text("Close")
-                        .font(ty::caption_medium())
-                        .color(c.text_soft)
-                        .single_line(),
-                ),
+                .child(text("Close").font(ty::caption_medium()).color(c.text_soft).single_line()),
         );
     }
 
@@ -200,16 +185,12 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             handle_terminal_key(st, ev, tx, mobile)
         })
-        .on_drag(
-            move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-                selection_drag(st, drag, tx, mobile);
-            },
-        )
-        .on_wheel(
-            move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                wheel_scroll(st, &ev, mobile)
-            },
-        );
+        .on_drag(move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+            selection_drag(st, drag, tx, mobile);
+        })
+        .on_wheel(move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+            wheel_scroll(st, &ev, mobile)
+        });
 
     let canvas_frame = col()
         .key("term-frame")
@@ -239,8 +220,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .children(search_open.then(|| search_bar(s, k)))
         .child(canvas_frame);
     #[cfg(target_os = "android")]
-    let pane = pane.children((s.terminal_controlling && active_pty.is_some() && !search_open)
-        .then(|| super::terminal_touch::bar(s, k)));
+    let pane = pane.children(
+        (s.terminal_controlling && active_pty.is_some() && !search_open)
+            .then(|| super::terminal_touch::bar(s, k)),
+    );
     pane
 }
 
@@ -403,9 +386,7 @@ pub(crate) fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut 
     };
     match drag.phase {
         Phase::Down => {
-            let anchor = st
-                .terminal_cell_at(drag.start_x, drag.start_y, mobile)
-                .unwrap_or(point);
+            let anchor = st.terminal_cell_at(drag.start_x, drag.start_y, mobile).unwrap_or(point);
             st.terminal_grid.begin_selection(anchor.row, anchor.col);
             if drag.dx.hypot(drag.dy) >= 4.0 && anchor != point {
                 st.terminal_grid.extend_selection(point.row, point.col);
@@ -444,9 +425,7 @@ pub(crate) fn wheel_scroll(st: &mut AppState, ev: &rune::WheelEvent, mobile: boo
     if lines == 0 {
         return false;
     }
-    let (col, row) = st
-        .terminal_cell_at(ev.x, ev.y, mobile)
-        .map_or((0, 0), |p| (p.col, p.row));
+    let (col, row) = st.terminal_cell_at(ev.x, ev.y, mobile).map_or((0, 0), |p| (p.col, p.row));
     // Rune reports content motion. The PTY expects the browser wheel delta.
     st.send_terminal_wheel(-lines, col, row)
 }
@@ -601,8 +580,8 @@ fn with_alt(ev: &KeyEvent, text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, KeyEvent, Mods, Runtime};
     use crate::state::{ConnState, MobileScreen, Tab};
+    use rune::{Env, KeyEvent, Mods, Runtime};
 
     fn settle(rt: &mut Runtime<AppState>) {
         rt.frame(0.0);
@@ -616,12 +595,7 @@ mod tests {
         state.tab = Tab::Terminal;
         state.mobile_screen = MobileScreen::Detail;
         state.conn = ConnState::Live;
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         let clipboard = rune::clipboard::memory();
         rt.use_clipboard(&clipboard);
@@ -641,7 +615,10 @@ mod tests {
         clipboard.set_text(callback);
         rt.key(KeyEvent {
             key: Key::Command('v'),
-            mods: Mods { ctrl: true, ..Mods::default() },
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
         });
         settle(&mut rt);
         assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
@@ -650,7 +627,10 @@ mod tests {
         clipboard.set_text("echo ordinary");
         rt.key(KeyEvent {
             key: Key::Command('v'),
-            mods: Mods { ctrl: true, ..Mods::default() },
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
         });
         settle(&mut rt);
         assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);

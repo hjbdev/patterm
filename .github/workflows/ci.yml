@@ -78,8 +78,10 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libdbus-1-dev libx11-dev
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt --no-self-update
           rustup default "$RUST_VERSION"
+      - name: Format
+        run: cargo fmt --all -- --check
       # Dependencies only: the key ignores Patterm's own sources, which rebuild
       # each run. Pull requests read main's cache and never save their own.
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5

@@ -122,7 +122,9 @@ fn check_patterm_tool(
         None => tools
             .get(tool_name)
             .filter(|tool| !tool.hidden)
-            .ok_or_else(|| AppError::refused(format!("unknown Patterm tool: patterm.{tool_name}")))?,
+            .ok_or_else(|| {
+                AppError::refused(format!("unknown Patterm tool: patterm.{tool_name}"))
+            })?,
     };
     let policy = policies.effective(tool);
     if policy == McpToolPolicy::Deny {
@@ -140,12 +142,15 @@ async fn check_external_tool(
 ) -> AppResult<McpToolPolicy> {
     let hub = &app.external.get()?.hub;
     if let Some(cached) = hub.cached_tools(&server.id) {
-        let descriptor = cached.iter().find(|tool| tool.name == tool_name).ok_or_else(|| {
-            AppError::refused(format!(
-                "Unknown tool {}.{} on MCP server {}",
-                server.namespace, tool_name, server.name
-            ))
-        })?;
+        let descriptor = cached
+            .iter()
+            .find(|tool| tool.name == tool_name)
+            .ok_or_else(|| {
+                AppError::refused(format!(
+                    "Unknown tool {}.{} on MCP server {}",
+                    server.namespace, tool_name, server.name
+                ))
+            })?;
         let policy = external_policy(&app.db, &server.id, descriptor).await?;
         if policy == McpToolPolicy::Deny {
             return Err(AppError::refused(format!(
@@ -182,7 +187,9 @@ async fn check_external_tool(
             Ok(policy)
         }
         Err(
-            McpClientError::Connect(_) | McpClientError::Disabled(_) | McpClientError::UnknownServer(_),
+            McpClientError::Connect(_)
+            | McpClientError::Disabled(_)
+            | McpClientError::UnknownServer(_),
         ) => {
             // If the MCP server isn't reachable right now, fall back to saved override
             // or conservative `Ask` so creation still validates safely.

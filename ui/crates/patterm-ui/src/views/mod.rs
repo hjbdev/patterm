@@ -60,8 +60,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (w, h) = cx.window_size();
     let mobile = w < 640.0 || (cfg!(target_os = "android") && h < 480.0);
     s.startup.phone.set(Some(mobile));
-    s.sheet_bottom
-        .set(cx.safe_area()[2].max(cx.keyboard_inset()));
+    s.sheet_bottom.set(cx.safe_area()[2].max(cx.keyboard_inset()));
     let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
     let phone = mobile || cfg!(target_os = "android");
     if waiting && (!s.startup.ready || s.startup.licences) {
@@ -124,20 +123,29 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.
         let c = theme::c();
-        let label = if s.workbench_retrying() { "Retrying workspace…" } else { "Reconnecting…" };
+        let label = if s.workbench_retrying() {
+            "Retrying workspace…"
+        } else {
+            "Reconnecting…"
+        };
         layer.push(
             row()
                 .key("connection-status")
                 .role("status")
                 .label(label)
                 .inert()
-                .pin(None, Some(cx.safe_area()[0] + if phone { 48.0 } else { 12.0 }),
-                     Some(cx.safe_area()[1] + 16.0), None)
+                .pin(
+                    None,
+                    Some(cx.safe_area()[0] + if phone { 48.0 } else { 12.0 }),
+                    Some(cx.safe_area()[1] + 16.0),
+                    None,
+                )
                 .radius(r::FULL)
                 .fill(c.popover)
                 .border(1.0, c.border)
-                .px(12.0).py(6.0)
-                .child(text(label).font(ty::compact()).color(c.primary))
+                .px(12.0)
+                .py(6.0)
+                .child(text(label).font(ty::compact()).color(c.primary)),
         );
     }
 
@@ -152,8 +160,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
         Some((Feedback::Notice(notice), _)) => Some((notice.as_str(), &icons::CHECK)),
-        Some((Feedback::ImportFailed(notice), _))
-        | Some((Feedback::ActionFailed(notice), _)) => {
+        Some((Feedback::ImportFailed(notice), _)) | Some((Feedback::ActionFailed(notice), _)) => {
             Some((notice.as_str(), &icons::ALERT_TRIANGLE))
         }
         Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some(("Saved", &icons::CHECK)),
@@ -166,14 +173,30 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             Some((Feedback::ImportFailed(_) | Feedback::ActionFailed(_), _))
         );
         layer.push(motion::reveal(
-            row().key(format!("feedback-{label}"))
-                .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
-                .role(if failed { "alert" } else { "status" }).label(label.to_owned()).inert()
-                .radius(if failed { r::LG } else { r::FULL }).fill(c.popover).border(1.0, c.border)
+            row()
+                .key(format!("feedback-{label}"))
+                .pin(
+                    None,
+                    Some(cx.safe_area()[0] + 12.0),
+                    Some(cx.safe_area()[1] + 16.0),
+                    None,
+                )
+                .role(if failed { "alert" } else { "status" })
+                .label(label.to_owned())
+                .inert()
+                .radius(if failed { r::LG } else { r::FULL })
+                .fill(c.popover)
+                .border(1.0, c.border)
                 .max_w((w - 32.0).min(420.0))
-                .px(12.0).py(6.0).min_h(32.0).center_y().gap(6.0)
+                .px(12.0)
+                .py(6.0)
+                .min_h(32.0)
+                .center_y()
+                .gap(6.0)
                 .child(icon(glyph, 14.0).color(c.primary))
-                .child(text(label.to_owned()).font(ty::compact()).color(c.primary).min_w(0.0).wrap()),
+                .child(
+                    text(label.to_owned()).font(ty::compact()).color(c.primary).min_w(0.0).wrap(),
+                ),
             -3.0,
         ));
     }
@@ -301,13 +324,9 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         )
         .child(title_block);
     if !header_actions.is_empty() {
-        header = header.child(spacer()).child(
-            row()
-                .key("standalone-actions")
-                .gap(8.0)
-                .center_y()
-                .children(header_actions),
-        );
+        header = header
+            .child(spacer())
+            .child(row().key("standalone-actions").gap(8.0).center_y().children(header_actions));
     }
     let mut root = col()
         .key("standalone-page")
@@ -316,22 +335,20 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(header)
-        .child(
-            card_chrome(
-                col()
-                    .key("workspace-card")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    // `mx-1.5 mb-1.5`.
-                    .mx(6.0)
-                    .mb(6.0)
-                    .instant_changes()
-                    .fill(c.surface)
-                    .child(content),
-                CardEdge::Top,
-            ),
-        );
+        .child(card_chrome(
+            col()
+                .key("workspace-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                // `mx-1.5 mb-1.5`.
+                .mx(6.0)
+                .mb(6.0)
+                .instant_changes()
+                .fill(c.surface)
+                .child(content),
+            CardEdge::Top,
+        ));
     if s.shell.notification_tray_open {
         root = root.child(components::notification_panel(s));
     }
@@ -386,9 +403,15 @@ fn mode_rail(s: &AppState) -> El {
                 .pt(8.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
                 .children(s.shell.sidebar_collapsed.then(|| {
-                    utility_btn("rail-show-sidebar", &icons::PANEL_LEFT, "Show sidebar", false, |st| {
-                        st.shell.sidebar_collapsed = false;
-                    })
+                    utility_btn(
+                        "rail-show-sidebar",
+                        &icons::PANEL_LEFT,
+                        "Show sidebar",
+                        false,
+                        |st| {
+                            st.shell.sidebar_collapsed = false;
+                        },
+                    )
                 }))
                 .child(utility_btn(
                     "rail-search",
@@ -408,10 +431,16 @@ fn mode_rail(s: &AppState) -> El {
                 .child(utility_btn("rail-usage", &icons::GAUGE, "Usage", false, |st| {
                     st.open_tab(Tab::Usage)
                 }))
-                .child(utility_btn("rail-settings", &icons::SETTINGS, "Settings", false, |st| {
-                    let section = st.settings.section;
-                    st.open_settings(section);
-                })),
+                .child(utility_btn(
+                    "rail-settings",
+                    &icons::SETTINGS,
+                    "Settings",
+                    false,
+                    |st| {
+                        let section = st.settings.section;
+                        st.open_settings(section);
+                    },
+                )),
         )
 }
 
@@ -423,16 +452,17 @@ enum RailBadge {
 }
 
 /// A 40×40 `rounded-xl` mode button; the active mode carries the `4×20` white bar.
-fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: Option<RailBadge>) -> El {
+fn mode_btn(
+    s: &AppState,
+    mode: SidebarMode,
+    glyph: &'static rune::Icon,
+    badge: Option<RailBadge>,
+) -> El {
     let c = theme::c();
     let active = s.sidebar_mode() == mode;
     let label = mode.label();
     let slug = label.to_lowercase();
-    let mut wrap = row()
-        .key(format!("rail-mode-{slug}"))
-        .w_full()
-        .h(40.0)
-        .center();
+    let mut wrap = row().key(format!("rail-mode-{slug}")).w_full().h(40.0).center();
 
     if active {
         wrap = wrap.child(
@@ -482,7 +512,11 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
             .h(40.0)
             .radius(r::XL)
             .center()
-            .fill(if active { c.rail_active } else { Color::TRANSPARENT })
+            .fill(if active {
+                c.rail_active
+            } else {
+                Color::TRANSPARENT
+            })
             .hover_fill(if active { c.rail_active } else { c.chip_bg })
             .press_fill(if active { c.rail_active } else { c.chip_hover })
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
@@ -502,30 +536,18 @@ fn pinned_bots(s: &AppState) -> Option<El> {
     if bots.is_empty() {
         return None;
     }
-    let active = (s.tab == Tab::Bots)
-        .then(|| s.bots.selected_bot_id.clone())
-        .flatten();
+    let active = (s.tab == Tab::Bots).then(|| s.bots.selected_bot_id.clone()).flatten();
     Some(
         col()
             .key("rail-pinned-bots")
             .w_full()
             .items_center()
             .gap(6.0)
-            .child(
-                el().key("rail-pinned-divider")
-                    .my(8.0)
-                    .w(24.0)
-                    .h(1.0)
-                    .fill(c.tree_line),
-            )
+            .child(el().key("rail-pinned-divider").my(8.0).w(24.0).h(1.0).fill(c.tree_line))
             .children(bots.into_iter().map(|bot| {
                 let selected = active.as_deref() == Some(bot.id.as_str());
                 let id = bot.id.clone();
-                let mut wrap = row()
-                    .key(format!("rail-bot-{}", bot.id))
-                    .w_full()
-                    .h(40.0)
-                    .center();
+                let mut wrap = row().key(format!("rail-bot-{}", bot.id)).w_full().h(40.0).center();
                 if selected {
                     wrap = wrap.child(
                         el().key(format!("rail-bot-bar-{}", bot.id))
@@ -546,9 +568,17 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                     .h(40.0)
                     .radius(r::XL)
                     .center()
-                    .fill(if selected { c.rail_active } else { Color::TRANSPARENT })
+                    .fill(if selected {
+                        c.rail_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover_fill(if selected { c.rail_active } else { c.chip_bg })
-                    .press_fill(if selected { c.rail_active } else { c.chip_hover })
+                    .press_fill(if selected {
+                        c.rail_active
+                    } else {
+                        c.chip_hover
+                    })
                     .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.open_tab(Tab::Bots);
@@ -557,12 +587,18 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                     .child(bots::bot_avatar(s, bot, 24.0, s.bot_responding(&bot.id)))
                     .children(
                         (!selected)
-                            .then(|| bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid)))
+                            .then(|| {
+                                bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid))
+                            })
                             .flatten()
                             .and_then(|u| components::status::urgency_dot(Some(u)))
                             .map(|dot| {
-                                dot.key(format!("rail-bot-unread-{}", bot.id))
-                                    .pin(None, Some(4.0), Some(4.0), None)
+                                dot.key(format!("rail-bot-unread-{}", bot.id)).pin(
+                                    None,
+                                    Some(4.0),
+                                    Some(4.0),
+                                    None,
+                                )
                             }),
                     )
                     .children(s.bot_waiting_helper(bot).then(|| {
@@ -601,7 +637,11 @@ fn utility_btn(
         .h(36.0)
         .radius(r::XL)
         .center()
-        .fill(if active { c.rail_active } else { Color::TRANSPARENT })
+        .fill(if active {
+            c.rail_active
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(if active { c.rail_active } else { c.chip_bg })
         .press_fill(if active { c.rail_active } else { c.chip_hover })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
@@ -703,9 +743,7 @@ mod verification {
     }
 
     fn find_live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn assert_in_viewport(el: &rune::ElementInfo, vw: f32, vh: f32, max_h: f32, label: &str) {
@@ -761,12 +799,7 @@ mod verification {
             });
         }
         if let Some(snapshot) = state.conversation.snapshot.as_mut() {
-            if let Some(sel) = snapshot
-                .controls
-                .selectors
-                .iter_mut()
-                .find(|s| s.id == "model")
-            {
+            if let Some(sel) = snapshot.controls.selectors.iter_mut().find(|s| s.id == "model") {
                 sel.value = "gpt-6.2-astra".into();
                 sel.options = options;
             }
@@ -778,12 +811,9 @@ mod verification {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
             seed_50_models(&mut state);
-            state
-                .conversation
-                .combo_mut("model")
-                .step(ComboboxEvent::Toggle {
-                    current: Some("gpt-6.2-astra"),
-                });
+            state.conversation.combo_mut("model").step(ComboboxEvent::Toggle {
+                current: Some("gpt-6.2-astra"),
+            });
 
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
@@ -793,8 +823,8 @@ mod verification {
             } else {
                 ("conv-sel-model-content", 360.0)
             };
-            let content = find_live(&rt, content_key)
-                .expect("model combobox picker should be mounted");
+            let content =
+                find_live(&rt, content_key).expect("model combobox picker should be mounted");
             assert_in_viewport(&content, vw, vh, max_h, &format!("model combobox ({vw}x{vh})"));
 
             // Filter by typing "haiku" and confirm with Enter.
@@ -815,11 +845,9 @@ mod verification {
 
             // Re-open, step with Down arrow + Enter, and verify keyboard selection changes value.
             rt.update(|s, _| {
-                s.conversation
-                    .combo_mut("model")
-                    .step(ComboboxEvent::Toggle {
-                        current: Some("claude-haiku-5.5"),
-                    });
+                s.conversation.combo_mut("model").step(ComboboxEvent::Toggle {
+                    current: Some("claude-haiku-5.5"),
+                });
             });
             settle(&mut rt);
             send_key(&mut rt, Key::Down);
@@ -837,11 +865,9 @@ mod verification {
             // Re-open and Escape must close without mutating selection.
             let before_esc = next_chosen.map(str::to_owned);
             rt.update(|s, _| {
-                s.conversation
-                    .combo_mut("model")
-                    .step(ComboboxEvent::Toggle {
-                        current: before_esc.as_deref(),
-                    });
+                s.conversation.combo_mut("model").step(ComboboxEvent::Toggle {
+                    current: before_esc.as_deref(),
+                });
             });
             settle(&mut rt);
             assert!(rt.state.conversation.combo("model").is_open());
@@ -860,12 +886,9 @@ mod verification {
         state.conversation = ConversationUiState::demo_shell();
         // All composer selectors (model, reasoning, mode) use ONE unified Combobox primitive
         // matching Vue `IntegratedControlPicker.vue` so their popover borders & surfaces never diverge.
-        state
-            .conversation
-            .combo_mut("reasoning")
-            .step(ComboboxEvent::Toggle {
-                current: Some("medium"),
-            });
+        state.conversation.combo_mut("reasoning").step(ComboboxEvent::Toggle {
+            current: Some("medium"),
+        });
 
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -889,11 +912,9 @@ mod verification {
 
         // Re-open, type "low", Enter chooses & closes.
         rt.update(|s, _| {
-            s.conversation
-                .combo_mut("reasoning")
-                .step(ComboboxEvent::Toggle {
-                    current: Some("high"),
-                });
+            s.conversation.combo_mut("reasoning").step(ComboboxEvent::Toggle {
+                current: Some("high"),
+            });
         });
         settle(&mut rt);
         send_key(&mut rt, Key::Text("low".into()));
@@ -910,11 +931,9 @@ mod verification {
 
         // Re-open and press Escape -> closes without changing selection.
         rt.update(|s, _| {
-            s.conversation
-                .combo_mut("reasoning")
-                .step(ComboboxEvent::Toggle {
-                    current: Some("low"),
-                });
+            s.conversation.combo_mut("reasoning").step(ComboboxEvent::Toggle {
+                current: Some("low"),
+            });
         });
         settle(&mut rt);
         assert!(rt.state.conversation.combo("reasoning").is_open());
@@ -957,8 +976,8 @@ mod verification {
         });
         settle(&mut rt);
 
-        let popup = find_live(&rt, "conv-mentions-content")
-            .expect("typing @car must open mention popup");
+        let popup =
+            find_live(&rt, "conv-mentions-content").expect("typing @car must open mention popup");
         assert_in_viewport(&popup, 1280.0, 800.0, 300.0, "mention popup");
 
         // Keyboard Enter completes the active mention into a pill and closes the popup.
@@ -1094,7 +1113,10 @@ mod verification {
     #[test]
     fn live_hydration_clears_all_demo_state_with_zero_leaks() {
         let state = AppState::demo();
-        assert!(!state.composer.text.is_empty(), "demo fixture starts with sample composer");
+        assert!(
+            !state.composer.text.is_empty(),
+            "demo fixture starts with sample composer"
+        );
         assert!(!state.messages.is_empty(), "demo fixture starts with sample messages");
         assert!(!state.shell.notifications.is_empty());
         assert!(!state.bots.bots.is_empty());
@@ -1129,7 +1151,11 @@ mod verification {
         settle(&mut rt);
 
         let s = &rt.state;
-        assert!(s.composer.text.is_empty(), "demo composer text leaked: {:?}", s.composer.text);
+        assert!(
+            s.composer.text.is_empty(),
+            "demo composer text leaked: {:?}",
+            s.composer.text
+        );
         assert!(s.composer.marks().is_empty(), "demo composer pills leaked");
         assert!(s.messages.is_empty(), "demo transcript rows leaked");
         assert!(s.conversation.snapshot.is_none(), "demo conversation snapshot leaked");
@@ -1224,27 +1250,15 @@ mod verification {
         });
         let s = &rt.state;
         assert!(s.bots.error.is_none(), "{:?}", s.bots.error);
-        assert_eq!(
-            s.bots.bots.len(),
-            2,
-            "the entry without an id is dropped alone"
-        );
+        assert_eq!(s.bots.bots.len(), 2, "the entry without an id is dropped alone");
         let assistant = s.bot_avatar("assistant").expect("assistant avatar");
         assert_eq!(assistant.kind, BotAvatarKind::Face);
         assert_eq!(assistant.look.color, FaceColor::Violet);
         assert_eq!(assistant.look.hat, FaceHat::Halo);
         assert!(!assistant.look.cheeks);
-        assert_eq!(
-            s.bot_avatar("catwalk").expect("catwalk").kind,
-            BotAvatarKind::Face
-        );
-        let process = |id: &str| {
-            s.bots
-                .bots
-                .iter()
-                .find(|b| b.id == id)
-                .and_then(|b| b.process_id.clone())
-        };
+        assert_eq!(s.bot_avatar("catwalk").expect("catwalk").kind, BotAvatarKind::Face);
+        let process =
+            |id: &str| s.bots.bots.iter().find(|b| b.id == id).and_then(|b| b.process_id.clone());
         assert_eq!(process("assistant").as_deref(), Some("proc_a"));
         assert_eq!(process("catwalk").as_deref(), Some("proc_c"));
 
@@ -1256,27 +1270,23 @@ mod verification {
             .enumerate()
             .find(|(_, e)| e.help.as_deref() == Some("acme") && !e.exiting)
             .expect("project logo mounted");
+        assert!(logo_el.fill.a < 0.01, "logo draws pixels, not a monogram tile");
         assert!(
-            logo_el.fill.a < 0.01,
-            "logo draws pixels, not a monogram tile"
-        );
-        assert!(
-            !elements
-                .iter()
-                .any(|e| e.parent == Some(index) && e.text.is_some()),
+            !elements.iter().any(|e| e.parent == Some(index) && e.text.is_some()),
             "no monogram letter over a logo"
         );
 
         // A stopped parent keeps its live subagents nested under it (`activeAgentSessions`):
         // only a closed or absent parent makes them roots. Old stops and failures drop out.
-        let session = |id: &str, parent: Option<&str>, status: &str, exited: Option<&str>, activity: &str| {
-            serde_json::json!({
-                "id": id, "parentId": parent, "processId": format!("proc_{id}"),
-                "processStatus": status, "sessionRole": "agent", "resumeStatus": "resumable",
-                "activity": activity, "backgroundTasks": 0, "startedAt": "2026-12-14T09:00:00Z",
-                "exitedAt": exited, "title": id
-            })
-        };
+        let session =
+            |id: &str, parent: Option<&str>, status: &str, exited: Option<&str>, activity: &str| {
+                serde_json::json!({
+                    "id": id, "parentId": parent, "processId": format!("proc_{id}"),
+                    "processStatus": status, "sessionRole": "agent", "resumeStatus": "resumable",
+                    "activity": activity, "backgroundTasks": 0, "startedAt": "2026-12-14T09:00:00Z",
+                    "exitedAt": exited, "title": id
+                })
+            };
         let tree = |sessions: Vec<serde_json::Value>, version: u64| {
             let project = serde_json::json!({
                 "project": {
@@ -1314,30 +1324,48 @@ mod verification {
         };
         let old = Some("2020-01-01T00:00:00Z");
         let recent = Some("2999-01-01T00:00:00Z");
-        read(&mut rt, tree(vec![
-            session("p", None, "exited", old, "idle"),
-            session("c1", Some("p"), "running", None, "working"),
-            session("c2", Some("p"), "running", None, "idle"),
-            session("c3", Some("p"), "exited", old, "idle"),
-            session("q", None, "closed", old, "idle"),
-            session("d", Some("q"), "running", None, "idle"),
-            session("e", Some("sess_absent"), "running", None, "idle"),
-            session("f", None, "failed", recent, "idle"),
-            session("g", None, "failed", old, "idle"),
-        ], 2));
+        read(
+            &mut rt,
+            tree(
+                vec![
+                    session("p", None, "exited", old, "idle"),
+                    session("c1", Some("p"), "running", None, "working"),
+                    session("c2", Some("p"), "running", None, "idle"),
+                    session("c3", Some("p"), "exited", old, "idle"),
+                    session("q", None, "closed", old, "idle"),
+                    session("d", Some("q"), "running", None, "idle"),
+                    session("e", Some("sess_absent"), "running", None, "idle"),
+                    session("f", None, "failed", recent, "idle"),
+                    session("g", None, "failed", old, "idle"),
+                ],
+                2,
+            ),
+        );
         let ids = |s: &AppState| {
             let mut ids: Vec<String> = s.sessions.iter().map(|x| x.id.clone()).collect();
             ids.sort();
             ids
         };
-        assert_eq!(ids(&rt.state), ["c1", "c2", "d", "e", "f", "p"], "stopped ancestors stay; old stops and closed agents go");
+        assert_eq!(
+            ids(&rt.state),
+            ["c1", "c2", "d", "e", "f", "p"],
+            "stopped ancestors stay; old stops and closed agents go"
+        );
         let scope: Vec<&crate::state::SessionEntry> = rt.state.sessions.iter().collect();
-        let mut roots: Vec<&str> = AppState::family_roots(&scope).iter().map(|x| x.id.as_str()).collect();
+        let mut roots: Vec<&str> =
+            AppState::family_roots(&scope).iter().map(|x| x.id.as_str()).collect();
         roots.sort();
-        assert_eq!(roots, ["d", "e", "f", "p"], "c1 and c2 stay under p; a closed or absent parent makes a root");
+        assert_eq!(
+            roots,
+            ["d", "e", "f", "p"],
+            "c1 and c2 stay under p; a closed or absent parent makes a root"
+        );
         let parent = scope.iter().find(|x| x.id == "p").unwrap();
         assert_eq!(parent.status, "exited");
-        assert!(AppState::family_waiting(&scope, parent), "a stopped parent needs the user");
+        assert!(
+            AppState::family_waiting(&scope, parent),
+            "a stopped parent needs the user"
+        );
         rt.update(|s, _| {
             s.selected_project_id = Some("proj_tree".into());
             s.nav.sidebar.all_agents = false;
@@ -1352,31 +1380,55 @@ mod verification {
         assert_eq!(toggle.label.as_deref(), Some("Hide 1 idle subagent"));
         let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
         for kid in ["sess-c1", "sess-c2"] {
-            assert!(row_x(kid) > row_x("sess-p"), "{kid} is indented under the stopped parent");
+            assert!(
+                row_x(kid) > row_x("sess-p"),
+                "{kid} is indented under the stopped parent"
+            );
         }
-        assert!(row_x("sess-d") <= row_x("sess-p") + 0.5, "d, under a closed parent, is a root row");
+        assert!(
+            row_x("sess-d") <= row_x("sess-p") + 0.5,
+            "d, under a closed parent, is a root row"
+        );
 
         // Live: once the last subagent exits, the stopped parent has nothing left to hold.
-        read(&mut rt, tree(vec![
-            session("p", None, "exited", old, "idle"),
-            session("c1", Some("p"), "exited", old, "idle"),
-            session("c2", Some("p"), "running", None, "idle"),
-        ], 3));
+        read(
+            &mut rt,
+            tree(
+                vec![
+                    session("p", None, "exited", old, "idle"),
+                    session("c1", Some("p"), "exited", old, "idle"),
+                    session("c2", Some("p"), "running", None, "idle"),
+                ],
+                3,
+            ),
+        );
         assert_eq!(ids(&rt.state), ["c2", "p"]);
-        read(&mut rt, tree(vec![
-            session("p", None, "exited", old, "idle"),
-            session("c2", Some("p"), "exited", old, "idle"),
-        ], 4));
+        read(
+            &mut rt,
+            tree(
+                vec![
+                    session("p", None, "exited", old, "idle"),
+                    session("c2", Some("p"), "exited", old, "idle"),
+                ],
+                4,
+            ),
+        );
         assert!(rt.state.sessions.is_empty(), "{:?}", ids(&rt.state));
         assert!(find_live(&rt, "sess-fam-p").is_none());
 
         // The same through incremental `workbench-patch` pushes, not only full reads.
-        read(&mut rt, tree(vec![
-            session("p", None, "running", None, "working"),
-            session("c", Some("p"), "running", None, "working"),
-            session("r", None, "running", None, "working"),
-            session("k", Some("r"), "running", None, "working"),
-        ], 5));
+        read(
+            &mut rt,
+            tree(
+                vec![
+                    session("p", None, "running", None, "working"),
+                    session("c", Some("p"), "running", None, "working"),
+                    session("r", None, "running", None, "working"),
+                    session("k", Some("r"), "running", None, "working"),
+                ],
+                5,
+            ),
+        );
         let patch = |rt: &mut Runtime<AppState>, from: u64, sessions: serde_json::Value| {
             rt.update(|s, tx| {
                 s.on_net_event(
@@ -1403,29 +1455,54 @@ mod verification {
         };
         assert_eq!(roots(&rt.state), ["p", "r"]);
         // Both parents stop; their subagents keep running.
-        patch(&mut rt, 5, serde_json::json!({"upsert": [
-            {"item": session("p", None, "exited", old, "idle"), "after": null},
-            {"item": session("r", None, "exited", old, "idle"), "after": "c"},
-        ]}));
+        patch(
+            &mut rt,
+            5,
+            serde_json::json!({"upsert": [
+                {"item": session("p", None, "exited", old, "idle"), "after": null},
+                {"item": session("r", None, "exited", old, "idle"), "after": "c"},
+            ]}),
+        );
         assert_eq!(ids(&rt.state), ["c", "k", "p", "r"]);
-        assert_eq!(roots(&rt.state), ["p", "r"], "live subagents stay under their stopped parents");
+        assert_eq!(
+            roots(&rt.state),
+            ["p", "r"],
+            "live subagents stay under their stopped parents"
+        );
         assert!(
-            rt.state.sessions.iter().filter(|x| x.id == "p" || x.id == "r").all(|x| x.status == "exited"),
+            rt.state
+                .sessions
+                .iter()
+                .filter(|x| x.id == "p" || x.id == "r")
+                .all(|x| x.status == "exited"),
             "the patch applied"
         );
-        assert!(find_live(&rt, "sess-fam-p").is_none(), "c is at work, so nothing folds");
+        assert!(
+            find_live(&rt, "sess-fam-p").is_none(),
+            "c is at work, so nothing folds"
+        );
         let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
-        assert!(row_x("sess-c") > row_x("sess-p"), "c is indented under its stopped parent");
+        assert!(
+            row_x("sess-c") > row_x("sess-p"),
+            "c is indented under its stopped parent"
+        );
         // A later patch closes p and removes r: only then do their subagents become roots.
-        patch(&mut rt, 6, serde_json::json!({
-            "remove": ["r"],
-            "upsert": [{"item": session("p", None, "closed", old, "idle"), "after": null}],
-        }));
+        patch(
+            &mut rt,
+            6,
+            serde_json::json!({
+                "remove": ["r"],
+                "upsert": [{"item": session("p", None, "closed", old, "idle"), "after": null}],
+            }),
+        );
         assert_eq!(ids(&rt.state), ["c", "k"]);
         assert_eq!(roots(&rt.state), ["c", "k"]);
         assert!(find_live(&rt, "sess-fam-p").is_none());
         let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
-        assert!((row_x("sess-c") - row_x("sess-k")).abs() < 0.5, "c is now a root row like k");
+        assert!(
+            (row_x("sess-c") - row_x("sess-k")).abs() < 0.5,
+            "c is now a root row like k"
+        );
     }
 
     #[test]
@@ -1493,12 +1570,9 @@ mod verification {
         if let Some(snap) = state.conversation.snapshot.as_mut() {
             snap.controls.selectors.push(selector);
         }
-        state
-            .conversation
-            .combo_mut("agent")
-            .step(ComboboxEvent::Toggle {
-                current: Some("agent-0"),
-            });
+        state.conversation.combo_mut("agent").step(ComboboxEvent::Toggle {
+            current: Some("agent-0"),
+        });
 
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -1545,16 +1619,12 @@ mod verification {
                 rt.set_keyboard_inset(0.0);
                 settle(&mut rt);
             } else {
-                let pop = find_live(&rt, "hero-model-content")
-                    .expect("desktop hero model popover");
+                let pop = find_live(&rt, "hero-model-content").expect("desktop hero model popover");
                 assert_in_viewport(&pop, vw, vh, 360.0, "hero model popover");
                 assert!(find_live(&rt, "hero-model-sheet").is_none());
             }
             click(&mut rt, "hero-model-option-gpt-5.4-mini");
-            assert_eq!(
-                rt.state.launch_selection().model.as_deref(),
-                Some("gpt-5.4-mini")
-            );
+            assert_eq!(rt.state.launch_selection().model.as_deref(), Some("gpt-5.4-mini"));
             assert!(find_live(&rt, "hero-model-sheet").is_none());
             assert!(find_live(&rt, "hero-model-content").is_none());
 
@@ -1726,8 +1796,8 @@ mod verification {
             settle(&mut rt);
             click(&mut rt, "fselect-trigger-form_demo_1:mode");
             if vw < 640.0 {
-                let sheet = find_live(&rt, "fselect-form_demo_1:mode-sheet")
-                    .expect("form select sheet");
+                let sheet =
+                    find_live(&rt, "fselect-form_demo_1:mode-sheet").expect("form select sheet");
                 assert_in_viewport(&sheet, vw, vh, vh * 0.9, "form select sheet");
                 assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_none());
                 click(&mut rt, "fselect-form_demo_1:mode-option-fast");
@@ -1788,14 +1858,14 @@ mod verification {
             settle(&mut rt);
             click(&mut rt, "browser-tabs-trigger");
             if vw < 640.0 {
-                let sheet = find_live(&rt, "browser-tabs-sheet")
-                    .expect("browser tabs sheet on phone");
+                let sheet =
+                    find_live(&rt, "browser-tabs-sheet").expect("browser tabs sheet on phone");
                 assert_in_viewport(&sheet, vw, vh, vh * 0.9, "browser tabs sheet");
                 assert!(find_live(&rt, "browser-tabs-content").is_none());
                 click(&mut rt, "browser-tabs-option-t2");
             } else {
-                let pop = find_live(&rt, "browser-tabs-content")
-                    .expect("desktop browser tabs popover");
+                let pop =
+                    find_live(&rt, "browser-tabs-content").expect("desktop browser tabs popover");
                 assert_in_viewport(&pop, vw, vh, 320.0, "browser tabs popover");
                 assert!(find_live(&rt, "browser-tabs-sheet").is_none());
                 click(&mut rt, "browser-tabs-option-t2");
@@ -1826,7 +1896,8 @@ mod verification {
                 let nav = find_live(&rt, "mobile-nav").expect("mobile-nav in live empty state");
                 assert_in_viewport(&nav, vw, vh, 140.0, "live empty mobile-nav");
             } else {
-                let sb = find_live(&rt, "sidebar-panel").expect("sidebar-panel in live empty state");
+                let sb =
+                    find_live(&rt, "sidebar-panel").expect("sidebar-panel in live empty state");
                 assert_in_viewport(&sb, vw, vh, vh + 1.0, "live empty sidebar");
             }
         }
@@ -1920,8 +1991,8 @@ mod verification {
 
     #[test]
     fn stress_100_messages_and_long_strings_stay_within_viewport() {
-        use patterm_protocol::conversation::{MessageKind, Role};
         use crate::state::ChatRow;
+        use patterm_protocol::conversation::{MessageKind, Role};
 
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
@@ -1970,8 +2041,8 @@ mod verification {
 
     #[test]
     fn shared_transcript_tool_group_expands_in_agents_and_bots() {
-        use patterm_protocol::conversation::{MessageKind, Role};
         use crate::state::ChatRow;
+        use patterm_protocol::conversation::{MessageKind, Role};
 
         // 1. Agent conversation tool group
         let mut state = AppState::demo();
@@ -2153,11 +2224,7 @@ mod verification {
             .any(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.ends_with(&failed)));
         assert!(shown, "the refused prompt stays visible with Retry");
         let kept = |s: &AppState| {
-            let row = s
-                .messages
-                .iter()
-                .find(|row| row.id == sent)
-                .map(|row| row.text.clone());
+            let row = s.messages.iter().find(|row| row.id == sent).map(|row| row.text.clone());
             (row, s.conversation.sent_attachments.get(&sent).cloned())
         };
         let (text, files) = kept(&rt.state);
@@ -2217,16 +2284,19 @@ mod verification {
                 NetEvent::RpcReply {
                     id: "workbench:0".into(),
                     ok: true,
-                    result: Some(serde_json::to_value(WorkbenchRead::Snapshot {
-                        epoch: "e2".into(),
-                        version: 2,
-                        snapshot: WorkbenchSnapshot {
-                            projects: Vec::new(),
-                            harnesses: Vec::new(),
-                            sidebar_state: Default::default(),
-                            terminal_available: false,
-                        },
-                    }).unwrap()),
+                    result: Some(
+                        serde_json::to_value(WorkbenchRead::Snapshot {
+                            epoch: "e2".into(),
+                            version: 2,
+                            snapshot: WorkbenchSnapshot {
+                                projects: Vec::new(),
+                                harnesses: Vec::new(),
+                                sidebar_state: Default::default(),
+                                terminal_available: false,
+                            },
+                        })
+                        .unwrap(),
+                    ),
                     error: None,
                 },
                 tx,
@@ -2244,7 +2314,14 @@ mod verification {
             let mut rt = demo_rt(vw, vh);
             assert!(find_live(&rt, "palette-dialog").is_none());
 
-            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
+            chord(
+                &mut rt,
+                Key::Command('k'),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
             assert!(rt.state.nav.palette.open, "Ctrl+K opens the palette ({vw})");
             let dialog = find_live(&rt, "palette-dialog").expect("palette mounts");
             assert_in_viewport(&dialog, vw, vh, vh, "palette dialog");
@@ -2276,21 +2353,52 @@ mod verification {
             assert!(rt.state.shell.new_project_open, "Enter ran New project");
 
             // While a modal is open, Cmd+K / Ctrl+K must not open the palette behind it.
-            chord(&mut rt, Key::Command('k'), Mods { cmd: true, ..Mods::default() });
+            chord(
+                &mut rt,
+                Key::Command('k'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            );
             assert!(!rt.state.nav.palette.open, "Cmd+K ignored over open modal ({vw})");
 
             rt.update(|s, _| s.close_new_project());
             settle(&mut rt);
 
             // Escape closes it; Cmd+K / Ctrl+K toggles it too.
-            chord(&mut rt, Key::Command('k'), Mods { cmd: true, ..Mods::default() });
+            chord(
+                &mut rt,
+                Key::Command('k'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            );
             assert!(rt.state.nav.palette.open);
-            assert!(rt.state.nav.palette.query.text.is_empty(), "reopening clears the query");
+            assert!(
+                rt.state.nav.palette.query.text.is_empty(),
+                "reopening clears the query"
+            );
             send_key(&mut rt, Key::Escape);
             assert!(!rt.state.nav.palette.open);
             assert!(find_live(&rt, "palette-dialog").is_none());
-            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
-            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
+            chord(
+                &mut rt,
+                Key::Command('k'),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
+            chord(
+                &mut rt,
+                Key::Command('k'),
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            );
             assert!(!rt.state.nav.palette.open);
         }
     }
@@ -2306,7 +2414,6 @@ mod verification {
 
     #[test]
     fn routines_usage_pages_render_within_both_viewports() {
-
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             // Routines list
             let mut state = AppState::demo();
@@ -2316,7 +2423,12 @@ mod verification {
             settle(&mut rt);
             let page = find_live(&rt, "routines-page").expect("routines page mounted");
             assert_in_viewport(&page, vw, vh, vh, &format!("routines page ({vw}x{vh})"));
-            for id in ["routine_roundup", "routine_deps", "routine_audit", "routine_followup"] {
+            for id in [
+                "routine_roundup",
+                "routine_deps",
+                "routine_audit",
+                "routine_followup",
+            ] {
                 let row = find_live(&rt, &format!("routine-row-{id}"))
                     .unwrap_or_else(|| panic!("routine row {id} missing at {vw}"));
                 assert_within_width(&row, vw, &format!("routine row {id}"));
@@ -2333,7 +2445,10 @@ mod verification {
             );
             rt.update(|s, _| s.open_routine("routine_roundup"));
             settle(&mut rt);
-            assert!(find_live(&rt, "routine-run").is_some(), "local routines offer Run now");
+            assert!(
+                find_live(&rt, "routine-run").is_some(),
+                "local routines offer Run now"
+            );
             let newest = rt.state.routines.runs_of("routine_roundup")[0].id.clone();
             let row = find_live(&rt, &format!("run-row-{newest}")).expect("run row mounted");
             assert_within_width(&row, vw, "run row");
@@ -2347,7 +2462,13 @@ mod verification {
             state.open_tab(Tab::Usage);
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
-            for key in ["usage-page", "usage-header", "usage-summary", "quota-card-claude", "usage-chart"] {
+            for key in [
+                "usage-page",
+                "usage-header",
+                "usage-summary",
+                "quota-card-claude",
+                "usage-chart",
+            ] {
                 let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} missing at {vw}"));
                 assert_within_width(&el, vw, key);
             }
@@ -2368,7 +2489,9 @@ mod verification {
             let count = rt
                 .elements()
                 .into_iter()
-                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("usage-bar-")))
+                .filter(|e| {
+                    !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("usage-bar-"))
+                })
                 .count();
             assert_eq!(count, 90);
         }
@@ -2409,7 +2532,13 @@ mod verification {
             });
             settle(&mut rt);
             assert_eq!(rt.state.tab, Tab::NewConversation);
-            for key in ["hero-fan", "hero-card", "hero-pickers", "hero-send", "hero-attach"] {
+            for key in [
+                "hero-fan",
+                "hero-card",
+                "hero-pickers",
+                "hero-send",
+                "hero-attach",
+            ] {
                 let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} mounts at {vw}"));
                 assert_in_viewport(&el, vw, vh, vh, key);
             }
@@ -2419,12 +2548,7 @@ mod verification {
 
             // Choosing a sibling in the fan changes the harness and the placeholder.
             let before = rt.state.shell.launch_harness;
-            let other = rt
-                .state
-                .launch_harnesses()
-                .into_iter()
-                .find(|h| *h != before)
-                .unwrap();
+            let other = rt.state.launch_harnesses().into_iter().find(|h| *h != before).unwrap();
             let choice = format!("hero-choice-{}", other.as_str());
             let selected = format!("hero-selected-{}", other.as_str());
             let [x, y, w, h] = rt.presented(&choice).unwrap().0;
@@ -2434,7 +2558,10 @@ mod verification {
             let moving = rt.presented(&selected).unwrap().0;
             settle(&mut rt);
             let end = rt.presented(&selected).unwrap().0;
-            assert!(moving[2] < end[2] && moving[2] >= w, "fan: {w} -> {moving:?} -> {end:?}");
+            assert!(
+                moving[2] < end[2] && moving[2] >= w,
+                "fan: {w} -> {moving:?} -> {end:?}"
+            );
             assert_eq!(rt.state.shell.launch_harness, other);
             assert!(find_live(&rt, &format!("hero-fan-{}", other.as_str())).is_some());
         }
@@ -2487,8 +2614,10 @@ mod verification {
             });
             settle(&mut rt);
             assert!(find_live(&rt, "hero-starting").is_none());
-            assert_eq!(find_live(&rt, "hero-send").unwrap().label.as_deref(),
-                Some("Waiting for another agent to start"));
+            assert_eq!(
+                find_live(&rt, "hero-send").unwrap().label.as_deref(),
+                Some("Waiting for another agent to start")
+            );
         }
     }
 
@@ -2511,9 +2640,7 @@ mod verification {
         assert_eq!(waiting_roots.len(), waiting, "Needs you counts families");
         assert!(!quiet_roots.is_empty());
         let shown = |rt: &Runtime<AppState>, ids: &[String]| {
-            ids.iter()
-                .filter(|id| find_live(rt, &format!("sess-{id}")).is_some())
-                .count()
+            ids.iter().filter(|id| find_live(rt, &format!("sess-{id}")).is_some()).count()
         };
         assert_eq!(shown(&rt, &quiet_roots), quiet_roots.len());
 
@@ -2552,11 +2679,8 @@ mod verification {
                 assert!(find_live(&rt, &chip).is_some(), "{chip} mounts at {vw}");
                 rt.update(|s, _| s.toggle_context_popover(which));
                 settle(&mut rt);
-                let key = format!(
-                    "{}-{}",
-                    which.key(),
-                    if vw < 640.0 { "sheet" } else { "content" }
-                );
+                let key =
+                    format!("{}-{}", which.key(), if vw < 640.0 { "sheet" } else { "content" });
                 let key = key.as_str();
                 let pop = find_live(&rt, key).unwrap_or_else(|| panic!("{key} mounts at {vw}"));
                 assert_in_viewport(&pop, vw, vh, vh * 0.9, key);
@@ -2690,12 +2814,18 @@ mod verification {
         let row_key = format!("sess-{target_id}");
         let row = find_live(&rt, &row_key).expect("sidebar session row mounted");
         assert!(
-            !rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sess-close-"))),
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sess-close-"))),
             "no close button takes room from the title"
         );
         let title = find_live(&rt, &format!("sess-title-{target_id}")).expect("title");
         let right = |el: &rune::ElementInfo| el.target[0] + el.target[2];
-        assert!(right(&row) - right(&title) <= 8.5, "the title runs to the row's padding: {:?}", title.target);
+        assert!(
+            right(&row) - right(&title) <= 8.5,
+            "the title runs to the row's padding: {:?}",
+            title.target
+        );
 
         let [x, y, w, h] = row.target;
         rt.pointer_move(x + w * 0.5, y + h * 0.5);
@@ -2838,7 +2968,10 @@ mod verification {
             rt.frame(1.0 / 60.0);
             rt.pointer_up(x + w * 0.5, y + h * 0.5);
             settle(&mut rt);
-            assert!(!rt.state.shell.notification_tray_open && rt.state.nav.popover.is_none(), "{key}");
+            assert!(
+                !rt.state.shell.notification_tray_open && rt.state.nav.popover.is_none(),
+                "{key}"
+            );
         }
     }
 
@@ -2863,10 +2996,7 @@ mod verification {
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         let labels = rail_labels(&rt);
-        let notifications = labels
-            .iter()
-            .filter(|l| l.starts_with("Notifications"))
-            .count();
+        let notifications = labels.iter().filter(|l| l.starts_with("Notifications")).count();
         assert_eq!(notifications, 1, "one bell in the rail: {labels:?}");
         let rest: Vec<&str> = labels
             .iter()
@@ -2875,26 +3005,51 @@ mod verification {
             .collect();
         assert_eq!(
             rest,
-            ["Threads", "Bots", "Projects", "Search or jump to", "Automations", "Usage", "Settings"],
+            [
+                "Threads",
+                "Bots",
+                "Projects",
+                "Search or jump to",
+                "Automations",
+                "Usage",
+                "Settings"
+            ],
             "rail holds the three modes and Vue's foot utilities, in order"
         );
-        for gone in ["Terminals", "Diff Review", "Figures", "Library", "Reconnect to server", "Toggle session context"] {
+        for gone in [
+            "Terminals",
+            "Diff Review",
+            "Figures",
+            "Library",
+            "Reconnect to server",
+            "Toggle session context",
+        ] {
             assert!(!labels.iter().any(|l| l == gone), "{gone} must leave the rail");
         }
 
         // Choosing a mode switches the sidebar panel, not the main view.
         assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Projects);
-        assert!(find_live(&rt, "sb-page-links").is_some(), "Projects shows its page links");
+        assert!(
+            find_live(&rt, "sb-page-links").is_some(),
+            "Projects shows its page links"
+        );
         click(&mut rt, "rail-mode-btn-threads");
         assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Threads);
         assert!(rt.state.nav.sidebar.all_agents);
         assert!(find_live(&rt, "sb-page-links").is_none());
-        assert!(find_live(&rt, "sess-sess_mobile").is_some(), "Threads lists every project");
+        assert!(
+            find_live(&rt, "sess-sess_mobile").is_some(),
+            "Threads lists every project"
+        );
         assert_eq!(rt.state.tab, Tab::Conversation);
         click(&mut rt, "rail-mode-btn-bots");
         assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Bots);
         assert!(find_live(&rt, "sb-bots-header").is_some());
-        assert_eq!(rt.state.tab, Tab::Conversation, "Bots mode keeps the open conversation");
+        assert_eq!(
+            rt.state.tab,
+            Tab::Conversation,
+            "Bots mode keeps the open conversation"
+        );
 
         // A mode unfolds a collapsed sidebar.
         click(&mut rt, "sb-collapse");
@@ -3142,9 +3297,19 @@ mod verification {
         rt.update(|s, tx| {
             s.usage.loading = true;
             s.routines.loading = true;
-            s.on_net_event(NetEvent::Disconnected { reason: "interrupted".into() }, tx);
+            s.on_net_event(
+                NetEvent::Disconnected {
+                    reason: "interrupted".into(),
+                },
+                tx,
+            );
             assert!(!s.usage.loading && !s.routines.loading);
-            s.on_net_event(NetEvent::AuthRequired { detail: String::new() }, tx);
+            s.on_net_event(
+                NetEvent::AuthRequired {
+                    detail: String::new(),
+                },
+                tx,
+            );
         });
         settle(&mut rt);
         assert!(rt.state.startup.projects.is_empty());
@@ -3175,7 +3340,12 @@ mod verification {
         let selected = rt.state.selected_session_id.clone();
         let count = rt.state.messages.len();
         rt.update(|s, tx| {
-            s.on_net_event(NetEvent::Disconnected { reason: "interrupted".into() }, tx);
+            s.on_net_event(
+                NetEvent::Disconnected {
+                    reason: "interrupted".into(),
+                },
+                tx,
+            );
         });
         settle(&mut rt);
         assert!(find_live(&rt, "connection-status").is_some());
@@ -3202,7 +3372,9 @@ mod verification {
         rt.update(|s, _| {
             s.conn = crate::state::ConnState::Live;
             s.conversation.missing_peer = Some(crate::state::conversation::MissingPeer {
-                host: "desk".into(), host_id: "original".into(), title: "remote".into(),
+                host: "desk".into(),
+                host_id: "original".into(),
+                title: "remote".into(),
             });
         });
         settle(&mut rt);
@@ -3212,7 +3384,14 @@ mod verification {
         assert!(rt.state.composer.text.contains("peer draft"));
         assert!(!rt.state.conversation_controlling());
         rt.update(|s, _| s.conversation.missing_peer = None);
-        rt.update(|s, tx| s.on_net_event(NetEvent::AuthRequired { detail: String::new() }, tx));
+        rt.update(|s, tx| {
+            s.on_net_event(
+                NetEvent::AuthRequired {
+                    detail: String::new(),
+                },
+                tx,
+            )
+        });
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_none());
     }
@@ -3238,7 +3417,10 @@ mod verification {
         let mut rt = demo_rt(1280.0, 800.0);
         assert!(find_live(&rt, "terminal-drawer").is_none());
         for gone in ["sb-worktrees", "sb-terminals-list"] {
-            assert!(find_live(&rt, gone).is_none(), "{gone} no longer lists in the sidebar");
+            assert!(
+                find_live(&rt, gone).is_none(),
+                "{gone} no longer lists in the sidebar"
+            );
         }
         click(&mut rt, "sb-terminals");
         assert!(rt.state.shell.terminal_drawer_open);
@@ -3247,7 +3429,10 @@ mod verification {
         let [dx, dy, dw, dh] = drawer.target;
         let [cx, cy, cw, ch] = card.target;
         assert!(
-            dx >= cx - 0.5 && dy >= cy - 0.5 && dx + dw <= cx + cw + 0.5 && dy + dh <= cy + ch + 0.5,
+            dx >= cx - 0.5
+                && dy >= cy - 0.5
+                && dx + dw <= cx + cw + 0.5
+                && dy + dh <= cy + ch + 0.5,
             "drawer {:?} docks inside the workspace card {:?}",
             drawer.target,
             card.target
@@ -3292,7 +3477,10 @@ mod verification {
                 let origin = previous.unwrap().0[0];
                 let moving = rt.presented("mobile-nav-Threads-selection").unwrap().0[0];
                 let target = find_live(&rt, "mobile-nav-Threads-selection").unwrap().target[0];
-                assert!(moving > target && moving <= origin, "indicator: {origin} -> {moving} -> {target}");
+                assert!(
+                    moving > target && moving <= origin,
+                    "indicator: {origin} -> {moving} -> {target}"
+                );
             }
             rt.frame(1.0 / 60.0);
             let (next, opacity) = rt.presented(&key).unwrap();
@@ -3305,7 +3493,11 @@ mod verification {
         }
 
         // Interrupt an entrance, then open a thread from the restored list.
-        for button in ["mobile-nav-Projects", "mobile-nav-Library", "mobile-nav-Threads"] {
+        for button in [
+            "mobile-nav-Projects",
+            "mobile-nav-Library",
+            "mobile-nav-Threads",
+        ] {
             // Runtime::click settles all motion before dispatch, so send raw taps here.
             let ([x, y, w, h], _) = rt.presented(button).unwrap();
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
@@ -3335,21 +3527,36 @@ mod verification {
         let bar = find_live(&rt, "mobile-nav").expect("tabs below the thread");
         let composer = find_live(&rt, "conv-composer-card").unwrap().rect;
         assert!(composer[1] + composer[3] <= bar.rect[1] + 0.5);
-        assert!(find_live(&rt, "mobile-settings").is_none(), "no Settings gear in phone headers");
+        assert!(
+            find_live(&rt, "mobile-settings").is_none(),
+            "no Settings gear in phone headers"
+        );
 
         click(&mut rt, "mobile-nav-Projects");
         assert_eq!(rt.state.shell.mobile_section, MobileSection::Projects);
-        for key in ["mobile-search", "rail-bell", "mobile-new-project", "m-proj-proj_patterm", "m-proj-proj_rune"] {
+        for key in [
+            "mobile-search",
+            "rail-bell",
+            "mobile-new-project",
+            "m-proj-proj_patterm",
+            "m-proj-proj_rune",
+        ] {
             let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} on phone Projects"));
             assert_in_viewport(&el, 390.0, 844.0, 844.0, key);
         }
         click(&mut rt, "m-proj-proj_rune");
         assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_rune"));
         assert!(find_live(&rt, "m-thread-sess_mobile").is_some());
-        assert!(find_live(&rt, "m-thread-sess_rune_spike").is_none(), "a project lists its own");
+        assert!(
+            find_live(&rt, "m-thread-sess_rune_spike").is_none(),
+            "a project lists its own"
+        );
 
         click(&mut rt, "mobile-nav-Threads");
-        assert!(find_live(&rt, "m-thread-sess_rune_spike").is_some(), "Threads lists every project");
+        assert!(
+            find_live(&rt, "m-thread-sess_rune_spike").is_some(),
+            "Threads lists every project"
+        );
     }
 
     #[test]
@@ -3370,11 +3577,21 @@ mod verification {
                         && e.target[0] < rail_right
                         && e.key.as_deref().is_some_and(|k| k.starts_with("bot-avatar-"))
                 })
-                .map(|e| [e.target[0] - 3.5, e.target[1] - 3.5, e.target[2] + 7.0, e.target[3] + 7.0])
+                .map(|e| {
+                    [
+                        e.target[0] - 3.5,
+                        e.target[1] - 3.5,
+                        e.target[2] + 7.0,
+                        e.target[3] + 7.0,
+                    ]
+                })
                 .collect();
             let in_comet = |r: [f32; 4]| {
                 comets.iter().any(|c| {
-                    r[0] >= c[0] && r[1] >= c[1] && r[0] + r[2] <= c[0] + c[2] && r[1] + r[3] <= c[1] + c[3]
+                    r[0] >= c[0]
+                        && r[1] >= c[1]
+                        && r[0] + r[2] <= c[0] + c[2]
+                        && r[1] + r[3] <= c[1] + c[3]
                 })
             };
             for e in rt.elements() {
@@ -3387,9 +3604,19 @@ mod verification {
                 let dw = (e.rect[2] - e.target[2]).abs();
                 let dh = (e.rect[3] - e.target[3]).abs();
                 assert!(
-                    !e.exiting && (e.opacity >= 0.99 || in_comet(e.rect)) && dx <= 0.1 && dy <= 0.1 && dw <= 0.1 && dh <= 0.1,
+                    !e.exiting
+                        && (e.opacity >= 0.99 || in_comet(e.rect))
+                        && dx <= 0.1
+                        && dy <= 0.1
+                        && dw <= 0.1
+                        && dh <= 0.1,
                     "[{tag}] unexpected rail animation on key={:?} label={:?} exiting={} op={:.2} rect={:?} target={:?}",
-                    e.key, e.label, e.exiting, e.opacity, e.rect, e.target
+                    e.key,
+                    e.label,
+                    e.exiting,
+                    e.opacity,
+                    e.rect,
+                    e.target
                 );
             }
         };
@@ -3478,7 +3705,10 @@ mod verification {
             assert!(cur + 1e-4 >= prev, "bell hover-in dipped at f{f}: {prev} -> {cur}");
             prev = cur;
         }
-        assert!((prev - 0.06).abs() < 0.005, "bell hover fill should reach 6% white, got {prev}");
+        assert!(
+            (prev - 0.06).abs() < 0.005,
+            "bell hover fill should reach 6% white, got {prev}"
+        );
 
         rt.pointer_down(bx + bw * 0.5, by + bh * 0.5);
         rt.pointer_up(bx + bw * 0.5, by + bh * 0.5);
@@ -3499,7 +3729,8 @@ mod verification {
         let mut rt = demo_rt(1280.0, 800.0);
         // The demo's sess_mobile has exited; an idle root here is a live, idle agent.
         rt.update(|s, _| {
-            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().status = "running".into();
+            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().status =
+                "running".into();
         });
         settle(&mut rt);
         // Projects mode: leading status ring/mark, no project logo on rows.
@@ -3550,23 +3781,31 @@ mod verification {
             settle(&mut rt);
             let end = mark(&rt, "sess_mobile");
             assert!((end.scale - scale).abs() < 0.01 && (end.opacity - opacity).abs() < 0.01);
-            assert_eq!(find_live(&rt, "sess-lead-comet-sess_mobile").is_some(), working == "working");
+            assert_eq!(
+                find_live(&rt, "sess-lead-comet-sess_mobile").is_some(),
+                working == "working"
+            );
             assert_eq!(find_live(&rt, "sess-lead-logo-sess_mobile").unwrap().target, slot);
             let (cx, cy) = centre(end.rect);
             let (sx, sy) = centre(slot);
-            assert!((cx - sx).abs() < 0.5 && (cy - sy).abs() < 0.5, "the mark stays centred");
+            assert!(
+                (cx - sx).abs() < 0.5 && (cy - sy).abs() < 0.5,
+                "the mark stays centred"
+            );
         }
         // An uploaded logo moves the same way. Reduce Motion lands the size at once and keeps
         // only the fade.
         const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         rt.update(|s, _| {
-            let project = s.sessions.iter().find(|x| x.id == "sess_mobile").unwrap().project_id.clone();
+            let project =
+                s.sessions.iter().find(|x| x.id == "sess_mobile").unwrap().project_id.clone();
             s.projects.iter_mut().find(|p| p.id == project).unwrap().logo = Some(PNG.into());
         });
         settle(&mut rt);
         rt.set_system_reduced_motion(true);
         rt.update(|s, _| {
-            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().activity = "working".into();
+            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().activity =
+                "working".into();
         });
         rt.frame(0.0);
         rt.frame(0.016);
@@ -3647,8 +3886,15 @@ mod verification {
         ];
         let present: Vec<usize> = expected.iter().filter_map(|k| rank(k)).collect();
         assert!(present.windows(2).all(|w| w[0] < w[1]), "chip order {order:?}");
-        assert_eq!(order.last().map(String::as_str), Some("conv-chip-add"), "+ comes last");
-        assert!(find_live(&rt, "conv-inline-figure").is_none(), "no figure under the transcript");
+        assert_eq!(
+            order.last().map(String::as_str),
+            Some("conv-chip-add"),
+            "+ comes last"
+        );
+        assert!(
+            find_live(&rt, "conv-inline-figure").is_none(),
+            "no figure under the transcript"
+        );
         assert!(
             !rt.elements().iter().any(|e| e.label.as_deref() == Some("Figure")),
             "no invented Figure chip"
@@ -3675,8 +3921,16 @@ mod verification {
         settle(&mut rt);
         click(&mut rt, "conv-chip-add");
         assert_eq!(rt.state.nav.popover, Some(ContextPopover::Add));
-        assert!(!rt.state.context.sidebar_open, "+ no longer toggles the context panel");
-        for key in ["ctx-add-worktree", "ctx-add-todo", "ctx-add-scratchpad", "ctx-add-link"] {
+        assert!(
+            !rt.state.context.sidebar_open,
+            "+ no longer toggles the context panel"
+        );
+        for key in [
+            "ctx-add-worktree",
+            "ctx-add-todo",
+            "ctx-add-scratchpad",
+            "ctx-add-link",
+        ] {
             assert!(find_live(&rt, key).is_some(), "{key} listed");
         }
 
@@ -3721,38 +3975,68 @@ mod verification {
         use rune::{TouchPhase, WheelEvent};
         let scroller = "conv-transcript-scroll";
         for (width, input, cursor) in [
-            (1280.0, "still", Some("c1")), (1280.0, "still", None), (1280.0, "wheel", Some("c1")),
-            (1280.0, "touchpad", Some("c1")), (390.0, "still", None), (390.0, "drag", Some("c1")),
+            (1280.0, "still", Some("c1")),
+            (1280.0, "still", None),
+            (1280.0, "wheel", Some("c1")),
+            (1280.0, "touchpad", Some("c1")),
+            (390.0, "still", None),
+            (390.0, "drag", Some("c1")),
             (390.0, "fling", Some("c1")),
         ] {
             let mut runs: [Vec<f32>; 2] = Default::default();
             for (page, ys) in runs.iter_mut().enumerate() {
                 let mut rt = demo_rt(width, 844.0);
                 rt.update(|s, tx| {
-                    s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                    s.attach_net(crate::net::NetClient::connect(
+                        "http://127.0.0.1:9".into(),
+                        std::sync::Arc::new(|_| {}),
+                    ));
                     s.conn = crate::state::ConnState::Live;
                     // The thread starts with tool calls, and so does the page's end.
-                    s.messages = (0..20).map(|i| crate::state::ChatRow {
-                        id: format!("live-{i}"), role: Role::Assistant,
-                        kind: if i < 3 { MessageKind::Tool } else { MessageKind::Text },
-                        text: "Some words to wrap. ".repeat(1 + i * 7 % 23), ..Default::default()
-                    }).collect();
+                    s.messages = (0..20)
+                        .map(|i| crate::state::ChatRow {
+                            id: format!("live-{i}"),
+                            role: Role::Assistant,
+                            kind: if i < 3 {
+                                MessageKind::Tool
+                            } else {
+                                MessageKind::Text
+                            },
+                            text: "Some words to wrap. ".repeat(1 + i * 7 % 23),
+                            ..Default::default()
+                        })
+                        .collect();
                     s.conversation.older.cursor = Some("c0".into());
                     s.toggle_row_expanded("grp-live-0");
                     tx.scroll_to_instant(scroller, 0.0, 0.0);
                 });
-                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                for _ in 0..30 {
+                    rt.frame(1.0 / 60.0);
+                }
                 rt.update(|_, tx| tx.scroll_to_instant(scroller, 0.0, 0.0));
-                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+                for _ in 0..10 {
+                    rt.frame(1.0 / 60.0);
+                }
                 // A failure moves nothing either, and waits to be retried.
                 for failed in [true, false] {
                     let y = find_live(&rt, "row-live-3").unwrap().rect[1];
-                    let pending = rt.state.conversation.older.pending.clone().expect("a page was asked for");
+                    let pending =
+                        rt.state.conversation.older.pending.clone().expect("a page was asked for");
                     if failed {
-                        rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
-                            id: format!("older:{pending}"), ok: false, result: None, error: Some("Server busy".into()),
-                        }, tx));
-                        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                        rt.update(|s, tx| {
+                            s.on_net_event(
+                                NetEvent::RpcReply {
+                                    id: format!("older:{pending}"),
+                                    ok: false,
+                                    result: None,
+                                    error: Some("Server busy".into()),
+                                },
+                                tx,
+                            )
+                        });
+                        for _ in 0..20 {
+                            rt.frame(1.0 / 60.0);
+                        }
                         assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
                         assert!(rt.state.conversation.older.pending.is_none());
                         rt.update(|s, _| s.load_older_rows());
@@ -3760,28 +4044,50 @@ mod verification {
                     }
                     for f in 0..50 {
                         if f == 10 && page == 1 {
-                            let messages: Vec<_> = (0..12).map(|i| Message::new(
-                                format!("old-{i}"), Role::Assistant,
-                                if i < 9 { MessageKind::Text } else { MessageKind::Tool }, "Earlier words. ".repeat(1 + i * 5 % 17),
-                            )).collect();
+                            let messages: Vec<_> = (0..12)
+                                .map(|i| {
+                                    Message::new(
+                                        format!("old-{i}"),
+                                        Role::Assistant,
+                                        if i < 9 {
+                                            MessageKind::Text
+                                        } else {
+                                            MessageKind::Tool
+                                        },
+                                        "Earlier words. ".repeat(1 + i * 5 % 17),
+                                    )
+                                })
+                                .collect();
                             rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
                                 id: format!("older:{pending}"), ok: true, error: None,
                                 result: Some(serde_json::json!({ "messages": messages, "cursor": cursor })),
                             }, tx));
                         }
                         let (x, t) = (width * 0.6, 100.0 + f as f64 / 60.0);
-                        let (step, last) = if input == "fling" { (-14.0, 6) } else { (-5.0, 30) };
+                        let (step, last) = if input == "fling" {
+                            (-14.0, 6)
+                        } else {
+                            (-5.0, 30)
+                        };
                         let y = 500.0 + step * f.min(last) as f32;
                         match (input, f) {
                             ("wheel", 0 | 6 | 10 | 18) | ("touchpad", 0..30) => {
-                                let mut e = WheelEvent::new(0.0, if input == "wheel" { -120.0 } else { -8.0 });
-                                (e.x, e.y, e.notch, e.precise) = (x, 400.0, input == "wheel", input != "wheel");
+                                let mut e = WheelEvent::new(
+                                    0.0,
+                                    if input == "wheel" { -120.0 } else { -8.0 },
+                                );
+                                (e.x, e.y, e.notch, e.precise) =
+                                    (x, 400.0, input == "wheel", input != "wheel");
                                 e.ticks = e.notch.then_some(-1.0);
                                 rt.wheel_event(e);
                             }
                             ("drag" | "fling", 0) => rt.touch(9, TouchPhase::Started, x, y, t),
-                            ("drag" | "fling", f) if f < last => rt.touch(9, TouchPhase::Moved, x, y, t),
-                            ("drag" | "fling", f) if f == last => rt.touch(9, TouchPhase::Ended, x, y, t),
+                            ("drag" | "fling", f) if f < last => {
+                                rt.touch(9, TouchPhase::Moved, x, y, t)
+                            }
+                            ("drag" | "fling", f) if f == last => {
+                                rt.touch(9, TouchPhase::Ended, x, y, t)
+                            }
                             _ => {}
                         }
                         rt.frame(1.0 / 60.0);
@@ -3789,19 +4095,29 @@ mod verification {
                     }
                 }
                 if page == 1 {
-                    assert!(rt.state.expanded_rows.contains("grp-old-9"), "the joined group keeps its fold");
+                    assert!(
+                        rt.state.expanded_rows.contains("grp-old-9"),
+                        "the joined group keeps its fold"
+                    );
                 }
                 // An image above the view that decodes late changes its row's height like this.
                 if page == 1 && input == "still" {
                     let y = *ys.last().unwrap();
-                    rt.update(|s, _| s.conversation.older.rows[2].text.push_str(&" More words.".repeat(80)));
-                    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                    rt.update(|s, _| {
+                        s.conversation.older.rows[2].text.push_str(&" More words.".repeat(80))
+                    });
+                    for _ in 0..20 {
+                        rt.frame(1.0 / 60.0);
+                    }
                     assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
                 }
             }
             let [without, with] = runs;
             for (f, (a, b)) in without.iter().zip(&with).enumerate() {
-                assert!((a - b).abs() <= 0.6, "{input} at {width}, {cursor:?}, frame {f}: {b}, not {a}");
+                assert!(
+                    (a - b).abs() <= 0.6,
+                    "{input} at {width}, {cursor:?}, frame {f}: {b}, not {a}"
+                );
             }
             if input != "still" {
                 assert!(with[0] - with[49] > 100.0, "{input} scrolled: {with:?}");
@@ -3817,23 +4133,54 @@ mod verification {
         let reply = "The last reply of this thread.";
         use patterm_protocol::conversation::DeliveryStatus;
         for (size, working) in [
-            ((1280.0, 1304.0), false), ((1280.0, 1304.0), true), ((390.0, 844.0), false), ((390.0, 844.0), true),
+            ((1280.0, 1304.0), false),
+            ((1280.0, 1304.0), true),
+            ((390.0, 844.0), false),
+            ((390.0, 844.0), true),
         ] {
             let mut rt = demo_rt(size.0, size.1);
             let target = rt.state.active_session().expect("a session").clone();
-            rt.update(|s, _| for x in &mut s.sessions {
-                if x.id == target.id { x.activity = if working { "working" } else { "idle" }.into(); }
+            rt.update(|s, _| {
+                for x in &mut s.sessions {
+                    if x.id == target.id {
+                        x.activity = if working { "working" } else { "idle" }.into();
+                    }
+                }
             });
-            let other = rt.state.sessions.iter().find(|s| s.id != target.id && s.process_id != target.process_id)
-                .expect("another session").id.clone();
-            let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive().snapshot.unwrap();
-            (snapshot.permissions, snapshot.questions, snapshot.forms, snapshot.queue) = Default::default();
+            let other = rt
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id != target.id && s.process_id != target.process_id)
+                .expect("another session")
+                .id
+                .clone();
+            let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive()
+                .snapshot
+                .unwrap();
+            (
+                snapshot.permissions,
+                snapshot.questions,
+                snapshot.forms,
+                snapshot.queue,
+            ) = Default::default();
             // The composer keeps its height, so only the transcript can move the reply.
             (snapshot.tasks, snapshot.goal, snapshot.status_detail) = Default::default();
-            snapshot.status = if working { DeliveryStatus::Working } else { DeliveryStatus::Idle };
+            snapshot.status = if working {
+                DeliveryStatus::Working
+            } else {
+                DeliveryStatus::Idle
+            };
             snapshot.messages = (0..5)
-                .map(|i| Message::new(format!("tool-{i}"), Role::Assistant, MessageKind::Tool, "ok"))
-                .chain([Message::new("reply", Role::Assistant, MessageKind::Text, reply)])
+                .map(|i| {
+                    Message::new(format!("tool-{i}"), Role::Assistant, MessageKind::Tool, "ok")
+                })
+                .chain([Message::new(
+                    "reply",
+                    Role::Assistant,
+                    MessageKind::Text,
+                    reply,
+                )])
                 .collect();
             snapshot.history_cursor = Some("c0".into());
             let conv = patterm_protocol::agents::AgentConversation {
@@ -3844,7 +4191,10 @@ mod verification {
                 snapshot,
             };
             rt.update(|s, _| {
-                s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                s.attach_net(crate::net::NetClient::connect(
+                    "http://127.0.0.1:9".into(),
+                    std::sync::Arc::new(|_| {}),
+                ));
                 s.conn = crate::state::ConnState::Live;
             });
             let saved = conv.clone();
@@ -3855,8 +4205,13 @@ mod verification {
             let id = target.id.clone();
             rt.update(move |s, _| s.select_session(&id));
             let end = |rt: &Runtime<AppState>| {
-                let drawn: Vec<_> = rt.elements().into_iter()
-                    .filter(|e| !e.exiting && e.text.as_ref().is_some_and(|t| t.contains("last reply of this")))
+                let drawn: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && e.text.as_ref().is_some_and(|t| t.contains("last reply of this"))
+                    })
                     .collect();
                 assert_eq!(drawn.len(), 1, "the reply is drawn once");
                 assert_eq!(drawn[0].layer_opacity, 1.0, "the reply never fades");
@@ -3866,20 +4221,34 @@ mod verification {
             assert!(rt.state.messages.is_empty(), "the saved tail is on screen");
             let y = end(&rt);
             let view = find_live(&rt, "conv-transcript-scroll").unwrap().rect;
-            assert!(view[1] + view[3] - y < 110.0, "the saved tail sits by the composer: {y} in {view:?}");
+            assert!(
+                view[1] + view[3] - y < 110.0,
+                "the saved tail sits by the composer: {y} in {view:?}"
+            );
             let hold = |rt: &mut Runtime<AppState>, what: &str| {
                 for f in 0..40 {
                     rt.frame(1.0 / 60.0);
                     let moved = end(rt) - y;
-                    assert!(moved.abs() <= 0.6, "{what}, frame {f}: reply moved {moved} px ({size:?}, working {working})");
+                    assert!(
+                        moved.abs() <= 0.6,
+                        "{what}, frame {f}: reply moved {moved} px ({size:?}, working {working})"
+                    );
                 }
             };
             hold(&mut rt, "preview");
             let reply = serde_json::to_value(&conv).unwrap();
             let key = format!("conv:{}:{}", rt.state.conversation_read, target.process_id);
-            rt.update(|s, tx| s.on_net_event(
-                NetEvent::RpcReply { id: key, ok: true, result: Some(reply), error: None }, tx,
-            ));
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::RpcReply {
+                        id: key,
+                        ok: true,
+                        result: Some(reply),
+                        error: None,
+                    },
+                    tx,
+                )
+            });
             assert_eq!(rt.state.messages.len(), 6, "the live window landed");
             hold(&mut rt, "live");
             // Short pages keep coming until the view is full, all without a scroll.
@@ -3887,9 +4256,14 @@ mod verification {
             while let Some(pending) = rt.state.conversation.older.pending.clone() {
                 pages += 1;
                 assert!(pages < 60, "loading stops once the view is full");
-                let messages = [0, 1].map(|i| Message::new(
-                    format!("p{pages}-{i}"), Role::Assistant, MessageKind::Text, "Earlier words. ".repeat(12),
-                ));
+                let messages = [0, 1].map(|i| {
+                    Message::new(
+                        format!("p{pages}-{i}"),
+                        Role::Assistant,
+                        MessageKind::Text,
+                        "Earlier words. ".repeat(12),
+                    )
+                });
                 rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
                     id: format!("older:{pending}"), ok: true, error: None,
                     result: Some(serde_json::json!({ "messages": messages, "cursor": format!("c{pages}") })),
@@ -3908,21 +4282,31 @@ mod verification {
         let clipboard = rune::clipboard::memory();
         rt.use_clipboard(&clipboard);
         rt.update(|s, _| {
-            s.messages = [("ask", Role::User), ("answer", Role::Assistant)].map(|(id, role)| crate::state::ChatRow {
-                id: id.into(), role, text: format!("The {id}"),
-                created_at: Some("2026-01-01T10:00:00Z".into()), ..Default::default()
-            }).into();
+            s.messages = [("ask", Role::User), ("answer", Role::Assistant)]
+                .map(|(id, role)| crate::state::ChatRow {
+                    id: id.into(),
+                    role,
+                    text: format!("The {id}"),
+                    created_at: Some("2026-01-01T10:00:00Z".into()),
+                    ..Default::default()
+                })
+                .into();
         });
         settle(&mut rt);
         for id in ["ask", "answer"] {
-            let copy = rt.elements().into_iter()
+            let copy = rt
+                .elements()
+                .into_iter()
                 .filter_map(|e| e.key.filter(|k| k.contains(id) && k.ends_with("-copy")))
-                .next().unwrap_or_else(|| panic!("{id} copy"));
+                .next()
+                .unwrap_or_else(|| panic!("{id} copy"));
             let footer = copy.strip_suffix("-copy").unwrap();
             let shown = |rt: &Runtime<AppState>| find_live(rt, footer).expect("footer").opacity;
             let hover = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
                 rt.pointer_move(x, y);
-                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                for _ in 0..30 {
+                    rt.frame(1.0 / 60.0);
+                }
             };
             hover(&mut rt, 5.0, 5.0);
             assert_eq!(shown(&rt), 0.0, "{id}: hidden until hovered");
@@ -3935,14 +4319,18 @@ mod verification {
             clipboard.set_text("before");
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
             rt.pointer_up(x + w * 0.5, y + h * 0.5);
-            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
             assert_eq!(clipboard.text().unwrap().as_str(), format!("The {id}"));
             assert_eq!(shown(&rt), 1.0, "{id}: still shown after copying");
             hover(&mut rt, 5.0, 5.0);
             assert_eq!(shown(&rt), 0.0, "{id}: hidden again");
             for _ in 0..200 {
                 send_key(&mut rt, Key::Tab);
-                if find_live(&rt, &copy).unwrap().focused { break; }
+                if find_live(&rt, &copy).unwrap().focused {
+                    break;
+                }
             }
             assert!(find_live(&rt, &copy).unwrap().focus_visible, "{id}: Tab reaches Copy");
             assert_eq!(shown(&rt), 1.0, "{id}: shown for keyboard focus");
@@ -3951,22 +4339,37 @@ mod verification {
         // The Copy that floats over an open command behaves the same.
         rt.update(|s, _| {
             s.messages = vec![crate::state::ChatRow {
-                id: "run".into(), kind: patterm_protocol::conversation::MessageKind::Tool,
-                role: Role::Assistant, tool_command: Some("cargo test".into()), ..Default::default()
+                id: "run".into(),
+                kind: patterm_protocol::conversation::MessageKind::Tool,
+                role: Role::Assistant,
+                tool_command: Some("cargo test".into()),
+                ..Default::default()
             }];
-            for key in ["grp-run", "run"] { s.expanded_rows.insert(key.into()); }
+            for key in ["grp-run", "run"] {
+                s.expanded_rows.insert(key.into());
+            }
         });
         settle(&mut rt);
         let [x, y, w, h] = find_live(&rt, "copy-cmd-run").expect("command Copy").rect;
         rt.pointer_move(x - 40.0, y + h * 0.5);
-        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
         assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0);
         rt.pointer_move(x + w * 0.5, y + h * 0.5);
-        for _ in 0..30 { rt.frame(1.0 / 60.0); }
-        assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0, "shown under the pointer");
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            find_live(&rt, "copy-cmd-run").unwrap().opacity,
+            1.0,
+            "shown under the pointer"
+        );
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
-        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
         assert_eq!(clipboard.text().unwrap().as_str(), "cargo test");
     }
 
@@ -3983,13 +4386,19 @@ mod verification {
             }
         });
         settle(&mut rt);
-        assert!(find_live(&rt, "conv-jump-end").is_none(), "at the end, no jump button");
+        assert!(
+            find_live(&rt, "conv-jump-end").is_none(),
+            "at the end, no jump button"
+        );
         rt.update(|_, tx| tx.scroll_to_y("conv-transcript-scroll", 0.0));
         settle(&mut rt);
         assert!(rt.state.nav.transcript_far);
         click(&mut rt, "conv-jump-end");
         settle(&mut rt);
-        assert!(find_live(&rt, "conv-jump-end").is_none(), "jumping to the end hides it");
+        assert!(
+            find_live(&rt, "conv-jump-end").is_none(),
+            "jumping to the end hides it"
+        );
     }
 
     #[test]
@@ -4023,16 +4432,13 @@ mod verification {
         // glides closed, with its header bar staying anchored flush above the composer on every
         // frame (never clipped behind the composer or jumping in 1 frame), and cards above it
         // gliding smoothly in lockstep.
-        let box_closed = find_live(&rt, "conv-task-shelf-box")
-            .expect("task shelf box mounted")
-            .target;
+        let box_closed =
+            find_live(&rt, "conv-task-shelf-box").expect("task shelf box mounted").target;
         let closed_h = box_closed[3];
-        let cards_closed_y = find_live(&rt, "conv-cards")
-            .expect("cards above shelf mounted")
-            .target[1];
-        let composer_top = find_live(&rt, "conv-composer-card")
-            .expect("composer card mounted")
-            .target[1];
+        let cards_closed_y =
+            find_live(&rt, "conv-cards").expect("cards above shelf mounted").target[1];
+        let composer_top =
+            find_live(&rt, "conv-composer-card").expect("composer card mounted").target[1];
         let hdr = find_live(&rt, "conv-tasks-hdr").expect("task shelf header");
         let [hx, hy, hw, hh] = hdr.target;
         rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
@@ -4087,9 +4493,7 @@ mod verification {
             "opened shelf target {open_target} must exceed closed {closed_h}"
         );
         assert!(
-            open_frames
-                .iter()
-                .any(|&(_, cur, tgt)| cur > closed_h + 2.0 && cur < tgt - 2.0),
+            open_frames.iter().any(|&(_, cur, tgt)| cur > closed_h + 2.0 && cur < tgt - 2.0),
             "task shelf must glide through intermediate heights when opening, got {open_frames:?}"
         );
         assert!(
@@ -4147,10 +4551,9 @@ mod verification {
         );
 
         // Goal chip must never overlap the working status label in the composer toolbar.
-        if let (Some(goal), Some(working)) = (
-            find_live(&rt, "conv-goal-chip"),
-            find_live(&rt, "conv-working-label"),
-        ) {
+        if let (Some(goal), Some(working)) =
+            (find_live(&rt, "conv-goal-chip"), find_live(&rt, "conv-working-label"))
+        {
             assert!(
                 goal.target[0] + goal.target[2] <= working.target[0] + 0.5,
                 "goal chip {:?} overlapped working label {:?}",
@@ -4180,7 +4583,11 @@ mod verification {
                 }
                 assert!(rt.state.nav.transcript_far);
             }
-            let key = if pinned { "row-shelf-39" } else { "row-shelf-0" };
+            let key = if pinned {
+                "row-shelf-39"
+            } else {
+                "row-shelf-0"
+            };
             let y = find_live(&rt, key).unwrap().rect[1];
             let top = find_live(&rt, "conv-task-shelf-box").unwrap().rect[1];
             let [x, h, w, height] = find_live(&rt, "conv-tasks-hdr").unwrap().rect;
@@ -4219,9 +4626,7 @@ mod verification {
             "expanded tool group target {grp_open_target} must exceed closed {grp_closed}"
         );
         assert!(
-            grp_heights
-                .iter()
-                .any(|&(cur, tgt)| cur > grp_closed + 2.0 && cur < tgt - 2.0),
+            grp_heights.iter().any(|&(cur, tgt)| cur > grp_closed + 2.0 && cur < tgt - 2.0),
             "transcript tool group must glide through intermediate heights when opening, got {grp_heights:?}"
         );
     }
@@ -4241,23 +4646,38 @@ mod verification {
             settle(&mut rt);
             let card = find_live(&rt, "workspace-card").expect("workspace card");
             assert!(card.clips, "{tab:?}: the card clips its content");
-            assert!((card.radius - crate::ds::r::XL).abs() < 0.01, "{tab:?}: radius {}", card.radius);
+            assert!(
+                (card.radius - crate::ds::r::XL).abs() < 0.01,
+                "{tab:?}: radius {}",
+                card.radius
+            );
             let border = find_live(&rt, "workspace-card-border").expect("hairline overlay");
             assert_eq!(border.border_color, Some(c.border_shell), "{tab:?}: hairline colour");
             for i in 0..4 {
-                assert!((border.target[i] - card.target[i]).abs() < 0.5, "{tab:?}: overlay covers the card");
+                assert!(
+                    (border.target[i] - card.target[i]).abs() < 0.5,
+                    "{tab:?}: overlay covers the card"
+                );
             }
             // The overlay comes after the content, so it paints over it.
             let elements = rt.elements();
-            let index = |key: &str| elements.iter().position(|e| e.key.as_deref() == Some(key) && !e.exiting);
-            let content = index("workspace-content")
-                .or_else(|| index("settings-page"))
-                .unwrap_or(0);
-            assert!(index("workspace-card-border").unwrap() > content, "{tab:?}: hairline over content");
+            let index = |key: &str| {
+                elements.iter().position(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            };
+            let content =
+                index("workspace-content").or_else(|| index("settings-page")).unwrap_or(0);
+            assert!(
+                index("workspace-card-border").unwrap() > content,
+                "{tab:?}: hairline over content"
+            );
 
             if tab == Tab::Settings {
                 // `mx-1.5 mb-1.5`.
-                assert!((card.target[0] - 6.0).abs() < 0.5, "standalone inset {:?}", card.target);
+                assert!(
+                    (card.target[0] - 6.0).abs() < 0.5,
+                    "standalone inset {:?}",
+                    card.target
+                );
                 assert!((card.target[0] + card.target[2] - (vw - 6.0)).abs() < 0.5);
                 assert!((card.target[1] + card.target[3] - (vh - 6.0)).abs() < 0.5);
             }
@@ -4280,7 +4700,11 @@ mod verification {
         // The corner lies outside the 12px rounding: nothing of the card is drawn there, so the
         // frame behind shows through.
         assert!(at(0, 0)[3] < 8, "corner pixel is clipped: {:?}", at(0, 0));
-        assert!(at(w - 1, h - 1)[3] < 8, "bottom corner clipped: {:?}", at(w - 1, h - 1));
+        assert!(
+            at(w - 1, h - 1)[3] < 8,
+            "bottom corner clipped: {:?}",
+            at(w - 1, h - 1)
+        );
         // The top edge's middle is the hairline over the surface: lighter than one row inside.
         let edge = at(w / 2, 0);
         let inside = at(w / 2, 3);
@@ -4319,13 +4743,28 @@ mod verification {
         let rail = find_live(&rt, "mode-rail").expect("rail");
         let panel = find_live(&rt, "sidebar-panel").expect("sidebar");
         assert!((panel.target[0] - (rail.target[0] + rail.target[2])).abs() < 0.5);
-        assert_eq!(panel.border_color, Some(c.border_shell), "left hairline beside the rail");
+        assert_eq!(
+            panel.border_color,
+            Some(c.border_shell),
+            "left hairline beside the rail"
+        );
         // `py-2 pl-2 pr-1.5`.
         let header = find_live(&rt, "sb-proj-header").expect("project header");
-        assert!((header.target[0] - (panel.target[0] + 8.0)).abs() < 1.5, "pl-2: {:?}", header.target);
-        assert!((header.target[1] - (panel.target[1] + 8.0)).abs() < 0.5, "pt-2: {:?}", header.target);
+        assert!(
+            (header.target[0] - (panel.target[0] + 8.0)).abs() < 1.5,
+            "pl-2: {:?}",
+            header.target
+        );
+        assert!(
+            (header.target[1] - (panel.target[1] + 8.0)).abs() < 0.5,
+            "pt-2: {:?}",
+            header.target
+        );
         let right = header.target[0] + header.target[2];
-        assert!((right - (panel.target[0] + panel.target[2] - 6.0)).abs() < 0.5, "pr-1.5: {right}");
+        assert!(
+            (right - (panel.target[0] + panel.target[2] - 6.0)).abs() < 0.5,
+            "pr-1.5: {right}"
+        );
         // `SidebarList.vue:39` `px-0.5` on the list.
         let list = find_live(&rt, "sb-sessions").expect("agents list");
         let first = find_live(&rt, "sb-family-sess_rune_spike").expect("first family");
@@ -4377,7 +4816,10 @@ mod verification {
         // One at work, waiting or failed keeps its row in a folded family.
         for activity in ["working", "question", "error"] {
             set(&mut rt, "sess_review", activity);
-            assert!(find_live(&rt, "sess-sess_review").is_some(), "{activity} stays in view");
+            assert!(
+                find_live(&rt, "sess-sess_review").is_some(),
+                "{activity} stays in view"
+            );
             assert!(find_live(&rt, "sess-sess_snap").is_none());
             assert_eq!(label(&rt).as_deref(), Some("Show 1 idle subagent"));
         }
@@ -4389,7 +4831,10 @@ mod verification {
         set(&mut rt, "sess_snap", "idle");
         rt.update(|s, _| s.select_session("sess_snap"));
         settle(&mut rt);
-        assert!(find_live(&rt, "sess-sess_snap").is_some() && find_live(&rt, "sess-sess_review").is_none());
+        assert!(
+            find_live(&rt, "sess-sess_snap").is_some()
+                && find_live(&rt, "sess-sess_review").is_none()
+        );
         assert_eq!(label(&rt).as_deref(), Some("Show 1 idle subagent"));
     }
 
@@ -4409,7 +4854,9 @@ mod verification {
         let elements = rt.elements();
         let status_ix = elements
             .iter()
-            .position(|e| e.key.as_deref() == Some("sess-lead-status-sess_rune_spike") && !e.exiting)
+            .position(|e| {
+                e.key.as_deref() == Some("sess-lead-status-sess_rune_spike") && !e.exiting
+            })
             .expect("status ring");
         let status = &elements[status_ix];
         assert!((status.target[2] - 16.0).abs() < 0.01 && (status.target[3] - 16.0).abs() < 0.01);
@@ -4421,7 +4868,10 @@ mod verification {
         assert_eq!(super::components::chips::IDLE_RING_STROKE, 1.25);
         let title = find_live(&rt, "sess-title-sess_rune_spike").expect("title");
         let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("toggle");
-        assert!(toggle.target[1] >= title.target[1] + title.target[3] - 0.5, "below the title");
+        assert!(
+            toggle.target[1] >= title.target[1] + title.target[3] - 0.5,
+            "below the title"
+        );
         assert!(elements.iter().any(|e| e.text.as_deref() == Some("2 idle")));
     }
 
@@ -4597,7 +5047,10 @@ module.exports = {
         let logo = find_live(&rt, "sb-proj-logo").expect("logo");
         assert!((bar.target[3] - 2.0).abs() < 0.01, "2px bar");
         assert!((bar.target[2] - logo.target[2]).abs() < 0.5, "as wide as the logo");
-        assert!((bar.target[1] - (logo.target[1] + logo.target[3] + 3.0)).abs() < 0.5, "5px below its top edge");
+        assert!(
+            (bar.target[1] - (logo.target[1] + logo.target[3] + 3.0)).abs() < 0.5,
+            "5px below its top edge"
+        );
         assert_eq!(bar.fill, crate::theme::c().warning);
 
         rt.update(|s, _| {
@@ -4619,6 +5072,9 @@ module.exports = {
             }
         });
         settle(&mut rt);
-        assert!(find_live(&rt, "sb-proj-status-working").is_none(), "an idle project has no bar");
+        assert!(
+            find_live(&rt, "sb-proj-status-working").is_none(),
+            "an idle project has no bar"
+        );
     }
 }

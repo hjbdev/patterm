@@ -29,9 +29,7 @@ pub(crate) fn split_figure_tokens(source: &str) -> Vec<ReplyFigurePart> {
     let mut fence: Option<(u8, usize)> = None;
     for raw_line in source.split_inclusive('\n') {
         let without_newline = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line = without_newline
-            .strip_suffix('\r')
-            .unwrap_or(without_newline);
+        let line = without_newline.strip_suffix('\r').unwrap_or(without_newline);
         let marker = fence_marker(line);
         let was_inside = fence.is_some();
         match (fence, marker) {
@@ -64,10 +62,7 @@ pub(crate) fn split_figure_tokens(source: &str) -> Vec<ReplyFigurePart> {
 }
 
 fn token_line(line: &str) -> Option<String> {
-    let inner = line
-        .trim()
-        .strip_prefix("[patterm_figure:")?
-        .strip_suffix(']')?;
+    let inner = line.trim().strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
     valid_figure_id(inner).then(|| inner.to_owned())
 }
 
@@ -111,11 +106,15 @@ pub(crate) fn figure_ref(
             format!("No page named {figure_id} in this conversation")
         };
         return col().key(key).w_full().min_w(0.0).py(2.0).child(
-            text(if legacy { hint.clone() } else { token.to_owned() })
-                .font(crate::ds::ty::caption())
-                .color(c.text_muted)
-                .help(hint)
-                .wrap(),
+            text(if legacy {
+                hint.clone()
+            } else {
+                token.to_owned()
+            })
+            .font(crate::ds::ty::caption())
+            .color(c.text_muted)
+            .help(hint)
+            .wrap(),
         );
     };
     let title = match def {
@@ -133,21 +132,12 @@ pub(crate) fn figure_ref(
                 .radius(10.0)
                 .fill(c.composer_bg)
                 .border(1.0, c.border_subtle)
-                .child(
-                    text("Loading figure…")
-                        .font(crate::ds::ty::caption())
-                        .color(c.text_muted),
-                ),
+                .child(text("Loading figure…").font(crate::ds::ty::caption()).color(c.text_muted)),
             None,
             None,
         ),
         FigureCardData::Error(message) => {
-            (
-                title,
-                error_card(format!("{key}:error"), &message),
-                None,
-                None,
-            )
+            (title, error_card(format!("{key}:error"), &message), None, None)
         }
         FigureCardData::Ready(host) => {
             let title = host.title().to_owned();
@@ -156,11 +146,8 @@ pub(crate) fn figure_ref(
             let body = if let Some(error) = host.error() {
                 error_card(format!("{key}:stopped"), &error)
             } else {
-                let canvas = col()
-                    .key(format!("{key}:canvas"))
-                    .w_full()
-                    .min_w(0.0)
-                    .child(host.view(cx));
+                let canvas =
+                    col().key(format!("{key}:canvas")).w_full().min_w(0.0).child(host.view(cx));
                 if host.dismissed.get() {
                     canvas.on_any_press(move |_: &mut AppState, _, _, _| host.dismissed.set(false))
                 } else {
@@ -172,58 +159,52 @@ pub(crate) fn figure_ref(
     };
     let source_key = format!("{key}:source-toggle");
     let source_open = expanded.contains(&format!("{key}:source"));
-    let mut card = col()
-        .key(key.clone())
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .py(4.0)
-        .child(
-            row()
-                .key(format!("{key}:header"))
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(title.clone())
-                        .key(format!("{key}:title"))
-                        .font(TextStyle::new(13.0, 500.0).lh(18.0))
-                        .color(c.primary)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .children(source.as_ref().map(|_| {
-                    let toggle_key = format!("{key}:source");
-                    let label = if source_open { "Page" } else { "Source" };
-                    row()
-                        .key(source_key)
-                        .role("button")
-                        .label(label.to_owned())
-                        .help(if source_open {
-                            "Show the figure page"
-                        } else {
-                            "Show the figure source"
-                        })
-                        .focusable(true)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(r::SM)
-                        .center_y()
-                        .hover_fill(c.row_hover)
-                        .press_fill(c.row_active)
-                        .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
-                            on_toggle(st, &toggle_key);
-                        })
-                        .child(
-                            text(label.to_owned())
-                                .font(crate::ds::ty::caption())
-                                .color(c.text_muted)
-                                .single_line(),
-                        )
-                })),
-        );
+    let mut card = col().key(key.clone()).w_full().min_w(0.0).gap(6.0).py(4.0).child(
+        row()
+            .key(format!("{key}:header"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(title.clone())
+                    .key(format!("{key}:title"))
+                    .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                    .color(c.primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .children(source.as_ref().map(|_| {
+                let toggle_key = format!("{key}:source");
+                let label = if source_open { "Page" } else { "Source" };
+                row()
+                    .key(source_key)
+                    .role("button")
+                    .label(label.to_owned())
+                    .help(if source_open {
+                        "Show the figure page"
+                    } else {
+                        "Show the figure source"
+                    })
+                    .focusable(true)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(r::SM)
+                    .center_y()
+                    .hover_fill(c.row_hover)
+                    .press_fill(c.row_active)
+                    .on_press(move |st: &mut AppState, _: &mut rune::Tx| {
+                        on_toggle(st, &toggle_key);
+                    })
+                    .child(
+                        text(label.to_owned())
+                            .font(crate::ds::ty::caption())
+                            .color(c.text_muted)
+                            .single_line(),
+                    )
+            })),
+    );
     if source_open {
         if let Some(source) = source {
             card = card.child(
@@ -252,10 +233,7 @@ pub(crate) fn figure_ref(
         card = card.child(content);
     }
     if let Some(confirmation) = confirmation {
-        card = card.child(answer_confirmation(
-            format!("{key}:answer-confirm"),
-            confirmation,
-        ));
+        card = card.child(answer_confirmation(format!("{key}:answer-confirm"), confirmation));
     }
     card
 }

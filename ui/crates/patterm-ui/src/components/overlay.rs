@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use crate::state::telemetry::UsageTelemetryHost;
 use crate::state::AppState;
+use crate::state::telemetry::UsageTelemetryHost;
 use crate::theme::icons;
 use rune::{Color, El, Link, PointerPress, ScrollSpec, Span, Tx, col, el, icon, row, text};
 
@@ -94,12 +94,7 @@ pub fn bottom_sheet_passive<S: UsageTelemetryHost>(
     on_close: impl Fn(&mut S) + 'static,
     body: El,
 ) -> El {
-    let body = col()
-        .w_full()
-        .min_h(0.0)
-        .shrink()
-        .preserve_focus_on_press(true)
-        .child(body);
+    let body = col().w_full().min_h(0.0).shrink().preserve_focus_on_press(true).child(body);
     sheet_shell(key_prefix, title, bottom_pad, on_close, body, false, 0.35, true)
 }
 
@@ -128,15 +123,18 @@ fn sheet_shell<S: UsageTelemetryHost>(
             .shadow(12.0, 28.0, Color::BLACK.alpha(0.55))
             .pt(10.0)
             .px(16.0)
-            .pb(if outer_bottom { 14.0 } else { 14.0 + bottom_pad })
+            .pb(if outer_bottom {
+                14.0
+            } else {
+                14.0 + bottom_pad
+            })
             .gap(10.0)
             .child(
-                row().w_full().center().py(2.0).child(
-                    el().w(48.0)
-                        .h(6.0)
-                        .radius(r::FULL)
-                        .fill(c.text_muted.alpha(0.40)),
-                ),
+                row()
+                    .w_full()
+                    .center()
+                    .py(2.0)
+                    .child(el().w(48.0).h(6.0).radius(r::FULL).fill(c.text_muted.alpha(0.40))),
             )
             .child(
                 text(title.to_owned())
@@ -166,8 +164,7 @@ fn sheet_shell<S: UsageTelemetryHost>(
         .label(title.to_owned())
         .fill(Color::BLACK.alpha(backdrop_alpha))
         .child(
-            el()
-                .key(format!("{key_prefix}-backdrop"))
+            el().key(format!("{key_prefix}-backdrop"))
                 .grow(1.0)
                 .w_full()
                 .on_press(move |st: &mut S| close_backdrop(st)),
@@ -236,13 +233,20 @@ fn open_link(st: &mut AppState, url: &str, tx: &mut Tx) {
     // an opener or referrer on the web, or in the default browser natively.
     let failed = |st: &mut AppState| {
         st.shell.feedback = Some((
-            crate::state::shell::Feedback::ActionFailed("Couldn’t open this link. Check your default browser or mail app.".into()),
+            crate::state::shell::Feedback::ActionFailed(
+                "Couldn’t open this link. Check your default browser or mail app.".into(),
+            ),
             None,
         ));
     };
-    if tx.open_url_redacted_then(url, move |st: &mut AppState, result, _| {
-        if result.is_err() { failed(st); }
-    }).is_err() {
+    if tx
+        .open_url_redacted_then(url, move |st: &mut AppState, result, _| {
+            if result.is_err() {
+                failed(st);
+            }
+        })
+        .is_err()
+    {
         failed(st);
     }
 }
@@ -284,29 +288,25 @@ pub fn link_sheet(url: &str, bottom: f32) -> El {
             .color(c.text_muted)
             .wrap_anywhere()
             .max_lines(3),
-        action("link-copy", "Copy link", &icons::COPY)
-            .autofocus()
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        action("link-copy", "Copy link", &icons::COPY).autofocus().on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
                 if let Some(url) = st.link_menu.take() {
                     st.shell.feedback = Some((crate::state::shell::Feedback::LinkCopied, None));
                     tx.copy(url);
                 }
-            }),
+            },
+        ),
     ];
     if url.split_once(':').is_some_and(|(scheme, _)| {
-        ["https", "http", "mailto"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
+        ["https", "http", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
     }) {
-        items.push(
-            action("link-open", "Open link", &icons::ARROW_UP_RIGHT).on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    if let Some(url) = st.link_menu.take() {
-                        open_link(st, &url, tx);
-                    }
-                },
-            ),
-        );
+        items.push(action("link-open", "Open link", &icons::ARROW_UP_RIGHT).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                if let Some(url) = st.link_menu.take() {
+                    open_link(st, &url, tx);
+                }
+            },
+        ));
     }
     items.push(action("link-cancel", "Cancel", &icons::CHEVRON_DOWN).on_press(close));
     bottom_sheet("link-actions", "Link", bottom, close, items).modal(false, close)

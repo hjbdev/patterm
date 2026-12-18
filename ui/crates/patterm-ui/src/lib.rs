@@ -27,8 +27,8 @@ mod patterm_kit_imports {
 
 use crate::net::{NetClient, default_server_url};
 use crate::state::context::ProjectPageKind;
-use crate::state::settings::SettingsSection;
 use crate::state::conversation::ConversationUiState;
+use crate::state::settings::SettingsSection;
 use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
 use patterm_protocol::snooze::AgentSnooze;
@@ -211,10 +211,20 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
                 sel.options = (0..50)
                     .map(|i| {
                         let (val, label, prov) = match i {
-                            0 => ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode"),
-                            1 => ("subq-savant-1.4".into(), "SubQ Savant 1.4 Free".into(), "OpenCode Go"),
+                            0 => {
+                                ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode")
+                            }
+                            1 => (
+                                "subq-savant-1.4".into(),
+                                "SubQ Savant 1.4 Free".into(),
+                                "OpenCode Go",
+                            ),
                             2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
-                            3 => ("claude-haiku-5.5".into(), "Claude Haiku 5.5".into(), "OpenCode Go"),
+                            3 => (
+                                "claude-haiku-5.5".into(),
+                                "Claude Haiku 5.5".into(),
+                                "OpenCode Go",
+                            ),
                             4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
                             _ => (
                                 format!("model-{i:02}"),
@@ -231,11 +241,9 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
                     .collect();
             }
         }
-        s.conversation
-            .combo_mut("model")
-            .step(rune_kit::ComboboxEvent::Toggle {
-                current: Some("claude-haiku-5.5"),
-            });
+        s.conversation.combo_mut("model").step(rune_kit::ComboboxEvent::Toggle {
+            current: Some("claude-haiku-5.5"),
+        });
     }),
     ("bots", |s| {
         s.tab = Tab::Bots;
@@ -576,9 +584,8 @@ pub fn run_native() {
     #[cfg(target_os = "android")]
     let demo_mode = false;
     #[cfg(not(target_os = "android"))]
-    let demo_mode = std::env::args().any(|arg| {
-        matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
-    });
+    let demo_mode =
+        std::env::args().any(|arg| matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo"));
     #[cfg(not(target_os = "android"))]
     {
         // Demo and snapshot runs never read the person's settings, sign-in or running window.

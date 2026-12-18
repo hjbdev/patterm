@@ -44,10 +44,16 @@ mod tests {
         assert_eq!(a.len(), 36);
         let parts: Vec<&str> = a.split('-').collect();
         assert_eq!(parts.len(), 5);
-        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
         assert!(parts[2].starts_with('4'), "expected v4 marker, got {a}");
         let variant = parts[3].chars().next().unwrap();
-        assert!(matches!(variant, '8' | '9' | 'a' | 'b'), "expected RFC 4122 variant, got {a}");
+        assert!(
+            matches!(variant, '8' | '9' | 'a' | 'b'),
+            "expected RFC 4122 variant, got {a}"
+        );
         assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit())));
     }
 }

@@ -15,8 +15,8 @@ pub const DEFAULT_BG: u32 = 0x151515;
 pub const MUTED_FG: u32 = 0xa1a1aa;
 
 const ANSI_16: [u32; 16] = [
-    0x18181b, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xd946ef, 0x06b6d4, 0xe4e4e7,
-    0x71717a, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xe879f9, 0x22d3ee, 0xfafafa,
+    0x18181b, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xd946ef, 0x06b6d4, 0xe4e4e7, 0x71717a,
+    0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xe879f9, 0x22d3ee, 0xfafafa,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,43 +252,127 @@ impl TerminalGrid {
 
         put(1, 2, badge_bg, green, FLAG_BOLD, " PATTERM ");
         put(1, 11, DEFAULT_FG, 0x27272a, 0, " patterm/rune-ui-spike ");
-        put(1, 35, cyan, DEFAULT_BG, FLAG_BOLD, "~/Dev/patterm-desktop/.worktrees/rune-ui-spike");
+        put(
+            1,
+            35,
+            cyan,
+            DEFAULT_BG,
+            FLAG_BOLD,
+            "~/Dev/patterm-desktop/.worktrees/rune-ui-spike",
+        );
 
         put(3, 2, green, DEFAULT_BG, FLAG_BOLD, "$");
-        put(3, 4, DEFAULT_FG, DEFAULT_BG, 0, "cargo test --manifest-path ui/Cargo.toml");
+        put(
+            3,
+            4,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "cargo test --manifest-path ui/Cargo.toml",
+        );
 
         put(5, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
         put(5, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-protocol v0.1.0");
         put(6, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
-        put(6, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-ui v0.1.0 (rune rev 116a53ac)");
+        put(
+            6,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "patterm-ui v0.1.0 (rune rev 116a53ac)",
+        );
         put(7, 5, green, DEFAULT_BG, FLAG_BOLD, "Finished");
-        put(7, 14, DEFAULT_FG, DEFAULT_BG, 0, "`test` profile [unoptimized + debuginfo] in 4.18s");
+        put(
+            7,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "`test` profile [unoptimized + debuginfo] in 4.18s",
+        );
         put(8, 6, blue, DEFAULT_BG, FLAG_BOLD, "Running");
-        put(8, 14, DEFAULT_FG, DEFAULT_BG, 0, "unittests src/lib.rs (target/debug/deps/patterm_ui)");
+        put(
+            8,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "unittests src/lib.rs (target/debug/deps/patterm_ui)",
+        );
 
-        put(10, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::decodes_v3_snapshot_and_links ... ");
+        put(
+            10,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::decodes_v3_snapshot_and_links ... ",
+        );
         put(10, 68, green, DEFAULT_BG, FLAG_BOLD, "ok");
-        put(11, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::applies_damage_and_rejects_stale ... ");
+        put(
+            11,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::applies_damage_and_rejects_stale ... ",
+        );
         put(11, 71, green, DEFAULT_BG, FLAG_BOLD, "ok");
-        put(12, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::decodes_indexed_rgb_and_dim_colors ... ");
+        put(
+            12,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::decodes_indexed_rgb_and_dim_colors ... ",
+        );
         put(12, 73, green, DEFAULT_BG, FLAG_BOLD, "ok");
 
         put(14, 2, DEFAULT_FG, DEFAULT_BG, 0, "test result: ");
         put(14, 15, green, DEFAULT_BG, FLAG_BOLD, "ok.");
-        put(14, 19, DEFAULT_FG, DEFAULT_BG, 0, " 6 passed; 0 failed; 0 ignored; 0 measured; finished in 0.01s");
+        put(
+            14,
+            19,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            " 6 passed; 0 failed; 0 ignored; 0 measured; finished in 0.01s",
+        );
 
         put(16, 2, amber, DEFAULT_BG, FLAG_BOLD, "WASM");
         put(16, 7, muted, DEFAULT_BG, 0, "|");
         put(16, 9, cyan, DEFAULT_BG, 0, "http://127.0.0.1:8787/api/events");
-        put(16, 42, muted, DEFAULT_BG, FLAG_DIM, "v3 binary stream (WebGPU + WebGL2)");
+        put(
+            16,
+            42,
+            muted,
+            DEFAULT_BG,
+            FLAG_DIM,
+            "v3 binary stream (WebGPU + WebGL2)",
+        );
 
         put(17, 2, lilac, DEFAULT_BG, FLAG_BOLD, "DIFF");
         put(17, 7, muted, DEFAULT_BG, 0, "|");
         put(17, 9, green, DEFAULT_BG, 0, "+184 ");
         put(17, 14, red, DEFAULT_BG, 0, "-12 ");
-        put(17, 18, DEFAULT_FG, DEFAULT_BG, FLAG_UNDERLINE, "crates/patterm-protocol/src/workbench.rs");
+        put(
+            17,
+            18,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            FLAG_UNDERLINE,
+            "crates/patterm-protocol/src/workbench.rs",
+        );
 
-        put(19, 2, muted, DEFAULT_BG, FLAG_DIM, "[17:42:09] terminal compositor: 1024x1024 R8Unorm atlas @ 2.0x HiDPI, 0% idle GPU");
+        put(
+            19,
+            2,
+            muted,
+            DEFAULT_BG,
+            FLAG_DIM,
+            "[17:42:09] terminal compositor: 1024x1024 R8Unorm atlas @ 2.0x HiDPI, 0% idle GPU",
+        );
         put(21, 2, green, DEFAULT_BG, FLAG_BOLD, "rune-ui-spike");
         put(21, 16, cyan, DEFAULT_BG, FLAG_BOLD, ">");
         put(21, 18, DEFAULT_FG, DEFAULT_BG, 0, "ls -la ui/target/web/");
@@ -363,32 +447,21 @@ impl<'a> Reader<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, &'static str> {
-        let slice: [u8; 2] = self
-            .buf
-            .get(self.pos..self.pos + 2)
-            .ok_or("truncated u16")?
-            .try_into()
-            .unwrap();
+        let slice: [u8; 2] =
+            self.buf.get(self.pos..self.pos + 2).ok_or("truncated u16")?.try_into().unwrap();
         self.pos += 2;
         Ok(u16::from_le_bytes(slice))
     }
 
     fn u32(&mut self) -> Result<u32, &'static str> {
-        let slice: [u8; 4] = self
-            .buf
-            .get(self.pos..self.pos + 4)
-            .ok_or("truncated u32")?
-            .try_into()
-            .unwrap();
+        let slice: [u8; 4] =
+            self.buf.get(self.pos..self.pos + 4).ok_or("truncated u32")?.try_into().unwrap();
         self.pos += 4;
         Ok(u32::from_le_bytes(slice))
     }
 
     fn str_bytes(&mut self, len: usize) -> Result<String, &'static str> {
-        let slice = self
-            .buf
-            .get(self.pos..self.pos + len)
-            .ok_or("truncated utf8 slice")?;
+        let slice = self.buf.get(self.pos..self.pos + len).ok_or("truncated utf8 slice")?;
         self.pos += len;
         Ok(String::from_utf8_lossy(slice).into_owned())
     }

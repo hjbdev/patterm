@@ -33,7 +33,8 @@ async fn upload(
         return Err(UploadError::TooLarge.into_app_error());
     }
     // A paired host's agent gets its file on its own machine.
-    let path = match upload_target(&app, query.process_id.as_deref(), query.host.as_deref()).await? {
+    let path = match upload_target(&app, query.process_id.as_deref(), query.host.as_deref()).await?
+    {
         UploadTarget::Local => app
             .uploads
             .save_stream(name, declared_size, body)

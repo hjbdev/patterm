@@ -1,0 +1,4 @@
+# Rune views are long builder chains. The default widths would break up short
+# ones and add thousands of lines.
+chain_width = 80
+fn_call_width = 70

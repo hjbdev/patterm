@@ -82,8 +82,7 @@ impl DesktopDelivery {
         if ids.is_empty() {
             return;
         }
-        self.pending
-            .retain(|pending| !ids.iter().any(|id| id == &pending.note.id));
+        self.pending.retain(|pending| !ids.iter().any(|id| id == &pending.note.id));
     }
 
     pub fn advance_clock(&mut self, now: f64) {
@@ -145,8 +144,8 @@ pub fn deliver(note: NativeNotification) {
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32"), not(test)))]
 mod native {
     use std::collections::HashMap;
-    use std::sync::mpsc::{self, SyncSender};
     use std::sync::OnceLock;
+    use std::sync::mpsc::{self, SyncSender};
 
     use patterm_protocol::notifications::NotificationUrgency;
 
@@ -156,12 +155,10 @@ mod native {
         static SENDER: OnceLock<SyncSender<NativeNotification>> = OnceLock::new();
         SENDER.get_or_init(|| {
             let (sender, receiver) = mpsc::sync_channel(32);
-            let _ = std::thread::Builder::new()
-                .name("patterm-notifications".into())
-                .spawn(move || {
-                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
+            let _ =
+                std::thread::Builder::new().name("patterm-notifications".into()).spawn(move || {
+                    let Ok(runtime) =
+                        tokio::runtime::Builder::new_current_thread().enable_all().build()
                     else {
                         return;
                     };
@@ -170,8 +167,11 @@ mod native {
                         // A stalled notification service must not stall the UI or
                         // retain an unbounded queue of private notification text.
                         let sent = runtime.block_on(async {
-                            tokio::time::timeout(std::time::Duration::from_secs(5),
-                                show(&mut connection, &note)).await
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                show(&mut connection, &note),
+                            )
+                            .await
                         });
                         if !matches!(sent, Ok(Ok(()))) {
                             eprintln!("patterm-ui: desktop notification failed");
@@ -200,18 +200,12 @@ mod native {
         note: &NativeNotification,
     ) -> Result<(), String> {
         if connection.is_none() {
-            *connection = Some(
-                zbus::Connection::session()
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+            *connection =
+                Some(zbus::Connection::session().await.map_err(|error| error.to_string())?);
         }
         let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
         hints.insert("urgency", zbus::zvariant::Value::U8(urgency(note.urgency)));
-        hints.insert(
-            "desktop-entry",
-            zbus::zvariant::Value::Str("patterm".into()),
-        );
+        hints.insert("desktop-entry", zbus::zvariant::Value::Str("patterm".into()));
         if note.urgency == NotificationUrgency::Low {
             hints.insert("suppress-sound", zbus::zvariant::Value::Bool(true));
         }

@@ -14,12 +14,7 @@ use crate::state::usage::ago_label;
 
 use super::{Fit, settings_item, settings_list, settings_row, settings_section, subtle_badge};
 
-pub(super) fn figure_sections(
-    s: &AppState,
-    cx: &Cx<AppState>,
-    k: &Kit,
-    fit: Fit,
-) -> Vec<El> {
+pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit) -> Vec<El> {
     let enabled = s.settings.figures.enabled;
     let toggle = forms::switch_only(
         enabled.unwrap_or(true),
@@ -51,9 +46,7 @@ pub(super) fn figure_sections(
         None => (Vec::new(), "Loading templates…"),
         Some(rows) if rows.is_empty() => (Vec::new(), "No templates yet."),
         Some(rows) => (
-            rows.iter()
-                .map(|entry| template_item(s, cx, entry, k, fit))
-                .collect(),
+            rows.iter().map(|entry| template_item(s, cx, entry, k, fit)).collect(),
             "No templates yet.",
         ),
     };
@@ -128,18 +121,8 @@ fn template_item(
         },
         k,
     )
-    .key(format!(
-        "settings-figure-example-{slug}-{}",
-        version.version
-    ));
-    let item = settings_item(
-        format!("{key}:row"),
-        title,
-        Some(meta),
-        vec![action],
-        None,
-        fit,
-    );
+    .key(format!("settings-figure-example-{slug}-{}", version.version));
+    let item = settings_item(format!("{key}:row"), title, Some(meta), vec![action], None, fit);
     let row = if entry.latest {
         item
     } else {
@@ -158,24 +141,16 @@ fn template_item(
 fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
     let c = crate::ds::c();
     let slug = example.name.replace('/', "-");
-    let key = format!(
-        "settings-figure-example-preview-{slug}-{}",
-        example.version
+    let key = format!("settings-figure-example-preview-{slug}-{}", example.version);
+    let mut header = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+        text(format!("Example: {} v{}", example.name, example.version))
+            .key(format!("{key}:title"))
+            .font(ty::tool_row_medium())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
     );
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(format!("Example: {} v{}", example.name, example.version))
-                .key(format!("{key}:title"))
-                .font(ty::tool_row_medium())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
     if let Some(host) = &example.host {
         header = header.child(
             text(format!("from {host}"))
@@ -193,11 +168,7 @@ fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
             .radius(10.0)
             .fill(c.composer_bg)
             .border(1.0, c.border_subtle)
-            .child(
-                text("Loading example…")
-                    .font(ty::caption())
-                    .color(c.text_muted),
-            ),
+            .child(text("Loading example…").font(ty::caption()).color(c.text_muted)),
         FigureExampleStatus::Error(message) => col()
             .key(format!("{key}:error"))
             .w_full()
@@ -207,11 +178,7 @@ fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
             .radius(10.0)
             .fill(c.danger.alpha(0.10))
             .border(1.0, c.danger.alpha(0.40))
-            .child(
-                text("Could not show this example")
-                    .font(ty::tool_row_medium())
-                    .color(c.danger),
-            )
+            .child(text("Could not show this example").font(ty::tool_row_medium()).color(c.danger))
             .child(
                 text(message.clone())
                     .font(ty::caption())
@@ -230,11 +197,7 @@ fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
                     .radius(10.0)
                     .fill(c.danger.alpha(0.10))
                     .border(1.0, c.danger.alpha(0.40))
-                    .child(
-                        text("This example stopped")
-                            .font(ty::tool_row_medium())
-                            .color(c.danger),
-                    )
+                    .child(text("This example stopped").font(ty::tool_row_medium()).color(c.danger))
                     .child(
                         text(error)
                             .font(ty::caption())
@@ -243,11 +206,7 @@ fn example_preview(example: &FigureExamplePreview, cx: &Cx<AppState>) -> El {
                             .selectable(true),
                     )
             } else {
-                col()
-                    .key(format!("{key}:canvas"))
-                    .w_full()
-                    .min_w(0.0)
-                    .child(host.view(cx))
+                col().key(format!("{key}:canvas")).w_full().min_w(0.0).child(host.view(cx))
             }
         }
     };
