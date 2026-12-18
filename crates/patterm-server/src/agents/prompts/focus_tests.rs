@@ -1228,6 +1228,111 @@ async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
 }
 
 #[tokio::test]
+async fn a_restart_sends_what_waited_but_never_what_was_being_sent() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        app.agents.forget("session_assistant");
+        sqlx::raw_sql(
+            "update sessions set session_role = 'orchestrator', bot_id = null,
+               runtime_state = '{\"hostKind\":\"harness\"}';
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+               ('process_old', 'project_assistant', 'agent', 'Old', 'exited', '2026-11-01', '2026-11-01');
+             insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, exited_at, resume_id) values
+               ('session_old', 'project_assistant', 'process_old', 'codex', 'child', null, '2026-11-01', '2026-11-02', 'thread')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::raw_sql(
+            "insert into integrated_held_prompts (process_id, message_id, payload, turn_kind, state, created_at) values
+               ('process_old', 'sending', '{\"text\":\"sending\"}', 'review', 'held', '2026-11-01'),
+               ('process_old', 'waiting', '{\"text\":\"waiting\"}', 'review', 'held', '2026-11-01')",
+        )
+        .execute(app.db.write())
+        .await?;
+        assert!(store::claim_held(&app.db, "process_old", "sending", "hash").await?);
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+
+        let mut held = crate::harness::Reconnected::default();
+        held.sessions.push(SessionInfo {
+            session_id: "session_assistant".into(),
+            harness: Harness::Codex,
+            native_id: "thread".into(),
+            epoch: "epoch".into(),
+            status: DeliveryStatus::Idle,
+            ended: false,
+            failure: None,
+            saved: None,
+            codex_instructions: None,
+        });
+        app.agents.reconcile(&app, held).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.agents.held_queue(&app.db, "process_assistant").await?.len() != 1
+                || app
+                    .agents
+                    .prompt_pending(&app.db, "process_assistant")
+                    .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, AppError>(())
+        })
+        .await
+        .expect("the waiting prompt was sent")?;
+
+        let queue = app.agents.held_queue(&app.db, "process_assistant").await?;
+        assert_eq!(queue[0].id, "sending");
+        assert!(queue[0].error.is_some());
+        assert_eq!(count_op(&script, "prompt"), 1);
+        assert_eq!(count_op(&script, "native:waiting"), 1);
+        let reserved = submission(&app.db, "process_assistant", "sending").await?;
+        assert_eq!(reserved.expect("reserved").state, "uncertain");
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("restart");
+}
+
+#[tokio::test]
+async fn a_held_prompt_is_either_withdrawn_or_sent() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let process = "process_assistant";
+        sqlx::raw_sql(
+            "insert into integrated_held_prompts (process_id, message_id, payload, turn_kind, state, created_at) values
+               ('process_assistant', 'withdrawn', '{\"text\":\"withdrawn\"}', 'review', 'held', '2026-12-01'),
+               ('process_assistant', 'sending', '{\"text\":\"sending\"}', 'review', 'held', '2026-12-01')",
+        )
+        .execute(app.db.write())
+        .await?;
+        app.agents
+            .update_queued(&app, process, "withdrawn", false)
+            .await?;
+        assert!(!store::claim_held(&app.db, process, "withdrawn", "hash").await?);
+        assert!(submission(&app.db, process, "withdrawn").await?.is_none());
+
+        // Once it's being sent, withdrawing is up to the agent.
+        assert!(store::claim_held(&app.db, process, "sending", "hash").await?);
+        assert!(app.agents.held_queue(&app.db, process).await?.is_empty());
+        app.agents
+            .update_queued(&app, process, "sending", false)
+            .await?;
+        assert_eq!(count_op(&script, "update_queued"), 1);
+        assert!(store::settle_held(&app.db, process, "sending", store::Settled::Held(None)).await?);
+        assert_eq!(app.agents.held_queue(&app.db, process).await?.len(), 1);
+        assert!(submission(&app.db, process, "sending").await?.is_none());
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("withdrawal");
+}
+
+#[tokio::test]
 async fn focus_dispatch_uses_the_distinct_op_for_opencode() {
     let (app, _data, script) = test_app().await;
     script

@@ -621,8 +621,6 @@ impl Bots {
                     hold_previous_timers(&app.db, &app.timers, bot_id, &running.process_id).await?,
                 );
                 adopt_previous(app, bot_id, &running.session_id, &running.process_id).await?;
-                self.adopt_held(app, bot_id, &running.session_id, &running.process_id)
-                    .await?;
                 state(&app.db, bot_id).await
             }
             .await;
@@ -884,39 +882,9 @@ impl Bots {
         launched: agents::launch::Launched,
     ) -> AppResult<BotState> {
         adopt_previous(app, bot_id, &launched.session_id, &launched.process_id).await?;
-        self.adopt_held(app, bot_id, &launched.session_id, &launched.process_id)
-            .await?;
         emit(app, bot_id).await;
         app.bots_relay.launched(app, bot_id);
         state(&app.db, bot_id).await
-    }
-
-    /// Moves held prompts to a replacement once its host has acknowledged
-    /// the same native thread, then sends them if it is idle. Predecessor
-    /// prompt chains stay held across the writer transaction, so a drain in
-    /// its native gap cannot re-insert a row behind the move.
-    pub(crate) async fn adopt_held(
-        &self,
-        app: &App,
-        bot_id: &str,
-        session_id: &str,
-        process_id: &str,
-    ) -> AppResult<()> {
-        let mut chains = Vec::new();
-        for previous in sessions(&app.db, bot_id, Some(process_id)).await? {
-            chains.push(app.agents.hold_send_chain(&previous).await);
-        }
-        app.agents.adopt_held(app, session_id, process_id).await?;
-        let activity: Option<String> =
-            sqlx::query_scalar("select activity from processes where id = ?")
-                .bind(process_id)
-                .fetch_optional(app.db.read())
-                .await?;
-        if matches!(activity.as_deref(), Some("idle" | "error")) {
-            app.agents.flush_held(app, process_id, false);
-        }
-        drop(chains);
-        Ok(())
     }
 
     /// The bot's hidden project and folder, kept where the TypeScript server

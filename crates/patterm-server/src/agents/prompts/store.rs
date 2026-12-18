@@ -16,7 +16,6 @@ pub(super) struct Submission {
 
 #[derive(sqlx::FromRow, Clone)]
 pub(super) struct Held {
-    pub(super) seq: i64,
     pub(super) message_id: String,
     pub(super) payload: String,
     pub(super) payload_hash: Option<String>,
@@ -28,7 +27,7 @@ pub(super) struct Held {
 
 macro_rules! held_select {
     () => {
-        "select seq, message_id, payload, payload_hash, turn_kind, error, state, created_at
+        "select message_id, payload, payload_hash, turn_kind, error, state, created_at
          from integrated_held_prompts"
     };
 }
@@ -131,67 +130,125 @@ pub(super) async fn remove_submission(
     Ok(())
 }
 
+/// Marks a held prompt as being sent, and reserves its id, so a crash can
+/// neither lose it nor send it twice. False when it was withdrawn first.
+/// Being sent is `unconfirmed` with no error yet.
 pub(super) async fn claim_held(
     db: &Database,
     process_id: &str,
-    row: &Held,
+    message_id: &str,
     hash: &str,
-) -> AppResult<()> {
-    sqlx::query("delete from integrated_held_prompts where process_id = ? and message_id = ?")
-        .bind(process_id)
-        .bind(&row.message_id)
-        .execute(db.write())
-        .await?;
-    record(
-        db,
-        process_id,
-        &row.message_id,
-        hash,
-        "uncertain",
-        None,
-        None,
+) -> AppResult<bool> {
+    let mut tx = db.begin().await?;
+    let claimed = sqlx::query(
+        "update integrated_held_prompts set state = 'unconfirmed', error = null
+         where process_id = ? and message_id = ? and state = 'held'",
     )
-    .await
-}
-
-/// Puts a claimed prompt back in its place: held when it definitively
-/// wasn't sent, unconfirmed when it may have been.
-pub(super) async fn release_held(
-    db: &Database,
-    process_id: &str,
-    row: &Held,
-    hash: &str,
-    error: Option<&str>,
-    state: &str,
-) -> AppResult<()> {
-    if state == "held" {
-        remove_submission(db, process_id, &row.message_id).await?;
-    } else {
-        record(
-            db,
-            process_id,
-            &row.message_id,
-            hash,
-            "uncertain",
-            None,
-            error,
-        )
-        .await?;
+    .bind(process_id)
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Ok(false);
     }
     sqlx::query(
-        "insert into integrated_held_prompts
-           (seq, process_id, message_id, payload, payload_hash, turn_kind, error, state, created_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "insert into integrated_submissions (process_id, message_id, payload_hash, state, created_at)
+         values (?, ?, ?, 'uncertain', ?)
+         on conflict (process_id, message_id) do update set
+           payload_hash = excluded.payload_hash, state = excluded.state, result = null,
+           error = null, created_at = excluded.created_at",
     )
-    .bind(row.seq)
     .bind(process_id)
-    .bind(&row.message_id)
-    .bind(&row.payload)
-    .bind(row.payload_hash.as_deref())
-    .bind(&row.turn_kind)
-    .bind(error)
-    .bind(state)
-    .bind(&row.created_at)
+    .bind(message_id)
+    .bind(hash)
+    .bind(now_iso())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// How a claimed prompt's send ended.
+pub(super) enum Settled<'a> {
+    Accepted(&'a AgentSent),
+    /// It definitively wasn't sent, so it waits in its place again.
+    Held(Option<&'a str>),
+    /// It may have been sent, so it never is again.
+    Unconfirmed(&'a str),
+    Dropped,
+}
+
+/// Records a claimed prompt's outcome. False when it was no longer claimed.
+pub(super) async fn settle_held(
+    db: &Database,
+    process_id: &str,
+    message_id: &str,
+    outcome: Settled<'_>,
+) -> AppResult<bool> {
+    let (held, submission, error) = match &outcome {
+        Settled::Accepted(sent) => (
+            None,
+            Some((
+                "accepted",
+                Some(serde_json::to_string(sent).map_err(AppError::internal)?),
+            )),
+            None,
+        ),
+        Settled::Held(error) => (Some("held"), None, *error),
+        Settled::Unconfirmed(error) => {
+            (Some("unconfirmed"), Some(("uncertain", None)), Some(*error))
+        }
+        Settled::Dropped => (None, None, None),
+    };
+    let mut tx = db.begin().await?;
+    let settled = match held {
+        Some(state) => sqlx::query(
+            "update integrated_held_prompts set state = ?, error = ?
+             where process_id = ? and message_id = ? and state = 'unconfirmed'",
+        )
+        .bind(state)
+        .bind(error),
+        None => sqlx::query(
+            "delete from integrated_held_prompts
+             where process_id = ? and message_id = ? and state = 'unconfirmed'",
+        ),
+    }
+    .bind(process_id)
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if settled == 0 {
+        return Ok(false);
+    }
+    match submission {
+        Some((state, result)) => sqlx::query(
+            "update integrated_submissions set state = ?, result = ?, error = ?
+             where process_id = ? and message_id = ?",
+        )
+        .bind(state)
+        .bind(result)
+        .bind(error),
+        None => sqlx::query(
+            "delete from integrated_submissions where process_id = ? and message_id = ?",
+        ),
+    }
+    .bind(process_id)
+    .bind(message_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Shows prompts that were being sent when Patterm stopped as unconfirmed.
+pub(in crate::agents) async fn expose_interrupted(db: &Database) -> AppResult<()> {
+    sqlx::query(
+        "update integrated_held_prompts
+         set error = 'Patterm stopped while sending this, so it may not have arrived.'
+         where state = 'unconfirmed' and error is null",
+    )
     .execute(db.write())
     .await?;
     Ok(())
