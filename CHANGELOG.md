@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agents started by an automation are told to report back when they finish, so their results reach you.
 - An automation run whose agent closed no longer shows as running for ever. If the agent never reported, the run shows as failed.
 - Deleting an automation made as a routine in an older version no longer brings it back at the next start.
+- A command that finishes the moment it starts no longer shows as running for ever.
+- Restarting a command just as it exits no longer marks the new one as exited.
 
 ## [0.9.0-beta.9] - 2026-12-16
 
