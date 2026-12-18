@@ -185,6 +185,7 @@ impl Agents {
             bot_id: Option<String>,
             hibernated: i64,
         }
+        prompts::expose_interrupted(&app.db).await?;
         let live: Vec<Row> = sqlx::query_as::<_, Row>(
             "select sessions.id as session_id, sessions.process_id, sessions.harness, sessions.bot_id,
                json_extract(sessions.runtime_state, '$.hibernatedAt') is not null as hibernated
@@ -314,6 +315,11 @@ impl Agents {
                 .fetch_optional(app.db.read())
                 .await?
                 .ok_or_else(|| not_found(session_id))?;
+        // Prompts that waited for the agent before it was restarted or
+        // resumed come with it. If that fails, the agent still runs.
+        if let Err(error) = self.adopt_held(app, session_id, &row.process_id).await {
+            tracing::warn!(%error, session = session_id, "held prompts could not be moved");
+        }
         // A new conversation in the process holds none of its memory yet.
         app.memory_push.forget(&row.process_id);
         let stale_native = lock(&self.sessions)
@@ -365,6 +371,14 @@ impl Agents {
         );
         self.mark_snapshot(app, &process_id, session_id, &subscribed.snapshot)
             .await?;
+        // A turn that ended while nobody followed left no status to send
+        // held prompts on.
+        if matches!(
+            subscribed.snapshot.status,
+            DeliveryStatus::Idle | DeliveryStatus::Error
+        ) {
+            self.flush_held(app, &process_id, false);
+        }
         // Failures from before this subscription, such as at launch. A
         // replay never raises a notice the agent already had, read or not,
         // and a notice that fails never stops the agent being followed.
