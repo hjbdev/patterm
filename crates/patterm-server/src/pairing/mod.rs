@@ -65,6 +65,9 @@ const SERVER_BYTES: usize = 128 * 1024 * 1024;
 /// Egress: calls waiting for an answer, and bytes queued to the socket.
 const EGRESS_REQUESTS: usize = 64;
 const EGRESS_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes the other host may have left to read when more terminal output is
+/// put on the link. Replies and events wait behind what's already there.
+const TERMINAL_AHEAD_BYTES: usize = 256 * 1024;
 
 /// A request's deadline when it names none, and the bounds on one it names.
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -556,6 +559,24 @@ impl Peers {
             return false;
         };
         link.generation == generation && link.send_binary(frame)
+    }
+
+    /// Resolves once the other host has nearly caught up on `generation`, or
+    /// at once when that has closed.
+    pub async fn caught_up(&self, host_id: &str, generation: u64) {
+        let link = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .filter(|link| link.generation == generation)
+            .cloned();
+        if let Some(link) = link {
+            let queued = || link.buffered.load(Ordering::Relaxed);
+            let _ = link
+                .in_flight
+                .clone()
+                .wait_for(|in_flight| in_flight + queued() <= TERMINAL_AHEAD_BYTES)
+                .await;
+        }
     }
 
     /// Closes the host's link if `generation` is still current, as one that

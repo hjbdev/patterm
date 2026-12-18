@@ -27,12 +27,18 @@ const MAX_CONCURRENT: usize = 4;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 /// Bytes sent between the pings that measure how far a client has read. Less
 /// than `CAUGHT_UP_BYTES`, as what follows the last ping isn't confirmed.
-const CONFIRM_BYTES: usize = 32 * 1024;
+pub const CONFIRM_BYTES: usize = 32 * 1024;
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-fn ping(sent: usize) -> Message {
-    Message::Ping(Bytes::copy_from_slice(&sent.to_le_bytes()))
+/// The ping payload for `sent` bytes; its pong returns it.
+pub fn sent_payload(sent: usize) -> Bytes {
+    Bytes::copy_from_slice(&sent.to_le_bytes())
+}
+
+/// The bytes a pong says were read, if it answers a [`sent_payload`].
+pub fn read_payload(payload: &[u8]) -> Option<usize> {
+    payload.try_into().map(usize::from_le_bytes).ok()
 }
 
 /// Serves one client until it leaves or the server drops it.
@@ -151,9 +157,8 @@ impl Connection {
                     }
                     Some(Ok(Message::Pong(payload))) => {
                         answered = true;
-                        let total = payload.as_ref().try_into().map(usize::from_le_bytes);
                         // A pong never confirms more than was sent.
-                        if let Ok(total) = total
+                        if let Some(total) = read_payload(&payload)
                             && (read..=sent).contains(&total)
                         {
                             inbox.read(total - read);
@@ -169,7 +174,7 @@ impl Connection {
                     if !answered {
                         return Some(Shutdown::Terminate);
                     }
-                    if let Err(ended) = send(socket, &mut inbox.shutdown, ping(sent)).await {
+                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
                         return ended;
                     }
                     pinged = sent;
@@ -184,7 +189,7 @@ impl Connection {
                     }
                     sent += size;
                     if sent - pinged >= CONFIRM_BYTES {
-                        if let Err(ended) = send(socket, &mut inbox.shutdown, ping(sent)).await {
+                        if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
                             return ended;
                         }
                         pinged = sent;
