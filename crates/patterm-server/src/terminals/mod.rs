@@ -5,21 +5,23 @@
 //! New terminals start on the current generation. Older generations keep
 //! serving the terminals they hold until Quit, because a background job can
 //! outlive every PTY in its host; a generation whose unit has stopped is
-//! forgotten at the next start. Losing a host connection restarts the server,
-//! which reconnects and reconciles; nothing is replayed.
+//! forgotten at the next start. A lost connection is reattached in place and
+//! its terminals reconciled; nothing is replayed.
 
 pub mod frames;
 pub mod socket;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
-use crate::hosts::{Frame, HostConnection, HostError, Role, Supervisor, child_environment};
+use crate::hosts::{
+    Frame, Generation, HostConnection, HostError, Role, Supervisor, child_environment,
+};
 use crate::util::lock;
 
 /// One terminal a host holds, as `terminal.process.list` reports it.
@@ -49,18 +51,26 @@ pub struct Launch<'a> {
     pub cwd: Option<&'a str>,
 }
 
+/// What the hosts' connections bring, in order.
+#[derive(Debug)]
+pub enum Incoming {
+    Frame(Frame),
+    /// The connection to this generation ended, after its last frame.
+    Disconnected(Generation),
+}
+
 struct Connected {
     current: String,
-    hosts: HashMap<String, HostConnection>,
+    hosts: Mutex<HashMap<String, Arc<HostConnection>>>,
     /// Which generation holds each terminal.
     routes: Mutex<HashMap<String, String>>,
+    frames: mpsc::Sender<Incoming>,
 }
 
 #[derive(Default)]
 pub struct Terminals {
     connected: OnceLock<Connected>,
     stopping: AtomicBool,
-    lost: Arc<Lost>,
     /// The last resize sequence sent to each terminal, whichever client
     /// sent it. The renderer drops frames from older sizes.
     resize_seqs: Mutex<HashMap<String, u32>>,
@@ -85,7 +95,7 @@ impl Terminals {
     pub async fn start(
         &self,
         supervisor: &Supervisor,
-    ) -> Result<(Vec<HostTerminal>, mpsc::Receiver<Frame>), HostError> {
+    ) -> Result<(Vec<HostTerminal>, mpsc::Receiver<Incoming>), HostError> {
         let current = supervisor.current(Role::Terminal).await?;
         supervisor.start(&current, &child_environment()).await?;
         let (frames, received) = mpsc::channel(1024);
@@ -98,22 +108,18 @@ impl Terminals {
                 continue;
             }
             let (connection, host_frames) = supervisor.connect(&generation).await?;
-            let listed: Inventory = serde_json::from_value(
-                connection
-                    .request("terminal.process.list", json!({}))
-                    .await?,
-            )?;
-            for terminal in listed.processes {
+            for terminal in inventory_of(&connection).await? {
                 routes.insert(terminal.process_id.clone(), generation.id.clone());
                 inventory.push(terminal);
             }
-            tokio::spawn(forward(host_frames, frames.clone(), Arc::clone(&self.lost)));
-            hosts.insert(generation.id.clone(), connection);
+            hosts.insert(generation.id.clone(), Arc::new(connection));
+            tokio::spawn(forward(host_frames, frames.clone(), generation));
         }
         let connected = Connected {
             current: current.id,
-            hosts,
+            hosts: Mutex::new(hosts),
             routes: Mutex::new(routes),
+            frames,
         };
         if self.connected.set(connected).is_err() {
             return Err(HostError::Protocol(
@@ -131,15 +137,28 @@ impl Terminals {
         self.connected.get().is_some() && !self.stopping()
     }
 
-    /// Resolves when a host connection ends while the server isn't stopping.
-    pub async fn lost(&self) {
-        loop {
-            let notified = self.lost.notify.notified();
-            if !self.stopping() && self.lost.count.load(Ordering::Relaxed) > 0 {
-                return;
-            }
-            notified.await;
+    /// Connects to a generation whose connection ended, and returns every
+    /// terminal it had: those it still holds, and any it no longer does as
+    /// exited. A generation that has stopped has none; the current one is
+    /// started again, for new terminals.
+    pub async fn reattach(
+        &self,
+        supervisor: &Supervisor,
+        generation: &Generation,
+    ) -> Result<Vec<HostTerminal>, HostError> {
+        let connected = self.connected()?;
+        if connected.current == generation.id {
+            supervisor.start(generation, &child_environment()).await?;
+        } else if !supervisor.is_active(generation).await? {
+            lock(&connected.hosts).remove(&generation.id);
+            return Ok(connected.settle(generation, Vec::new()));
         }
+        let (connection, host_frames) = supervisor.connect(generation).await?;
+        let held = inventory_of(&connection).await?;
+        lock(&connected.hosts).insert(generation.id.clone(), Arc::new(connection));
+        let frames = connected.frames.clone();
+        tokio::spawn(forward(host_frames, frames, generation.clone()));
+        Ok(connected.settle(generation, held))
     }
 
     pub fn stopping(&self) -> bool {
@@ -151,11 +170,9 @@ impl Terminals {
         self.stopping.store(true, Ordering::Relaxed);
     }
 
-    /// A failed Quit: terminals work again, and a host lost meanwhile ends
-    /// the server as it would have.
+    /// A failed Quit: terminals work again.
     pub fn end_stopping(&self) {
         self.stopping.store(false, Ordering::Relaxed);
-        self.lost.notify.notify_one();
     }
 
     /// Starts a terminal on the current generation and returns its ID.
@@ -245,26 +262,106 @@ impl Terminals {
 }
 
 impl Connected {
-    fn host(&self, generation: &str) -> Result<&HostConnection, HostError> {
-        self.hosts.get(generation).ok_or_else(|| {
+    fn host(&self, generation: &str) -> Result<Arc<HostConnection>, HostError> {
+        lock(&self.hosts).get(generation).cloned().ok_or_else(|| {
             HostError::Refused("The terminal host is unavailable for this process".to_owned())
         })
     }
+
+    /// Routes to what a generation holds now, and adds the terminals it was
+    /// thought to hold but doesn't, as exited.
+    fn settle(&self, generation: &Generation, mut held: Vec<HostTerminal>) -> Vec<HostTerminal> {
+        let mut routes = lock(&self.routes);
+        let mut gone = Vec::new();
+        routes.retain(|id, owner| {
+            let kept =
+                *owner != generation.id || held.iter().any(|terminal| terminal.process_id == *id);
+            if !kept {
+                gone.push(HostTerminal {
+                    process_id: id.clone(),
+                    status: "exited".to_owned(),
+                    exit_code: None,
+                    activity: "idle".to_owned(),
+                });
+            }
+            kept
+        });
+        for terminal in &held {
+            routes.insert(terminal.process_id.clone(), generation.id.clone());
+        }
+        held.extend(gone);
+        held
+    }
 }
 
-/// Host connections that ended.
-#[derive(Debug, Default)]
-struct Lost {
-    count: AtomicUsize,
-    notify: Notify,
+async fn inventory_of(connection: &HostConnection) -> Result<Vec<HostTerminal>, HostError> {
+    let listed: Inventory = serde_json::from_value(
+        connection
+            .request("terminal.process.list", json!({}))
+            .await?,
+    )?;
+    Ok(listed.processes)
 }
 
-async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost: Arc<Lost>) {
+async fn forward(
+    mut from: mpsc::Receiver<Frame>,
+    to: mpsc::Sender<Incoming>,
+    generation: Generation,
+) {
     while let Some(frame) = from.recv().await {
-        if to.send(frame).await.is_err() {
+        if to.send(Incoming::Frame(frame)).await.is_err() {
             return;
         }
     }
-    lost.count.fetch_add(1, Ordering::Relaxed);
-    lost.notify.notify_one();
+    let _ = to.send(Incoming::Disconnected(generation)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settling_a_generation_ends_the_terminals_it_no_longer_holds() {
+        let generation = |id: &str| Generation {
+            role: Role::Terminal,
+            id: id.to_owned(),
+            dir: std::path::PathBuf::new(),
+        };
+        let routes = [("kept", "new"), ("gone", "new"), ("other", "old")];
+        let connected = Connected {
+            current: "new".to_owned(),
+            hosts: Mutex::default(),
+            routes: Mutex::new(
+                routes
+                    .map(|(id, owner)| (id.to_owned(), owner.to_owned()))
+                    .into(),
+            ),
+            frames: mpsc::channel(1).0,
+        };
+        let held = ["kept", "unrouted"].map(|id| HostTerminal {
+            process_id: id.to_owned(),
+            status: "running".to_owned(),
+            exit_code: None,
+            activity: "working".to_owned(),
+        });
+        let settled = connected.settle(&generation("new"), held.into());
+        let seen: Vec<_> = settled
+            .iter()
+            .map(|terminal| (terminal.process_id.as_str(), terminal.status.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("kept", "running"),
+                ("unrouted", "running"),
+                ("gone", "exited")
+            ]
+        );
+        assert_eq!(
+            *lock(&connected.routes),
+            [("kept", "new"), ("unrouted", "new"), ("other", "old")]
+                .map(|(id, owner)| (id.to_owned(), owner.to_owned()))
+                .into()
+        );
+    }
 }

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use patterm_protocol::socket::{
@@ -12,8 +13,9 @@ use patterm_protocol::socket::{
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 
+use super::{Incoming, socket};
 use crate::app::App;
-use crate::hosts::Frame;
+use crate::hosts::Generation;
 use crate::processes::{self, ExitHandler};
 
 pub const DAMAGE: u8 = 0x05;
@@ -39,12 +41,19 @@ struct Lifecycle {
     too_many_links: bool,
 }
 
-/// Runs until every host connection has closed.
-pub async fn consume(app: App, mut frames: mpsc::Receiver<Frame>) {
+/// Runs for as long as the server does.
+pub async fn consume(app: App, mut frames: mpsc::Receiver<Incoming>) {
     let exits = Arc::new(ExitHandler::default());
     let activity = Arc::new(Activity::default());
     tokio::spawn(Arc::clone(&activity).record(app.clone()));
-    while let Some(frame) = frames.recv().await {
+    while let Some(incoming) = frames.recv().await {
+        let frame = match incoming {
+            Incoming::Frame(frame) => frame,
+            Incoming::Disconnected(generation) => {
+                tokio::spawn(recover(app.clone(), Arc::clone(&exits), generation));
+                continue;
+            }
+        };
         if frame.kind == DAMAGE {
             match damage_process_id(&frame.payload) {
                 Some(process_id) => {
@@ -128,6 +137,44 @@ pub async fn consume(app: App, mut frames: mpsc::Receiver<Frame>) {
             }
             ("activity", Some(latest)) => activity.set(lifecycle.process_id, latest),
             _ => {}
+        }
+    }
+}
+
+/// Reattaches a generation whose connection ended, then catches up on what
+/// its terminals did meanwhile. Requests that were in flight have failed and
+/// aren't sent again.
+async fn recover(app: App, exits: Arc<ExitHandler>, generation: Generation) {
+    let mut delay = Duration::from_millis(500);
+    let terminals = loop {
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
+        if app.terminals.stopping() {
+            continue;
+        }
+        match app.terminals.reattach(&app.supervisor, &generation).await {
+            Ok(terminals) => break terminals,
+            Err(error) => {
+                tracing::warn!(%error, generation = %generation.id, "could not reattach a terminal host");
+            }
+        }
+    };
+    tracing::info!(generation = %generation.id, "reattached a terminal host");
+    for terminal in terminals {
+        let pty = terminal.process_id;
+        let caught_up = async {
+            if terminal.status != "running" {
+                return exits.exited(&app, &pty, terminal.exit_code).await;
+            }
+            processes::activity_changed(&app, &pty, &terminal.activity).await?;
+            if app.sockets.subscribed(&pty) {
+                // The host streams again, starting with the whole screen.
+                socket::sync(&app.terminals, &app.sockets, &pty).await?;
+            }
+            Ok(())
+        };
+        if let Err(error) = caught_up.await {
+            tracing::warn!(process_id = pty, %error, "catching up with a terminal failed");
         }
     }
 }

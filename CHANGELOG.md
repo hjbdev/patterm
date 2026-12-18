@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
 - A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
 - Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
 - Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
