@@ -159,7 +159,8 @@ pub fn view(s: &AppState) -> El {
             |st| st.shell.terminal_drawer_open = false,
         ));
 
-    let body_inner = if active.is_some() {
+    let away = s.missing_terminal_host();
+    let body_inner = if active.is_some() || away.is_some() {
         el().key("term-drawer-canvas")
             .grow(1.0)
             .min_h(0.0)
@@ -229,6 +230,7 @@ pub fn view(s: &AppState) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
+        .children(away.map(super::terminal::away_notice))
         .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
         .child(body_inner);
     #[cfg(target_os = "android")]
