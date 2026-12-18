@@ -9,7 +9,7 @@
 //! damage until it arrives. `resize_seq` can jump, so it is a watermark:
 //! frames older than the latest snapshot's are dropped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -406,13 +406,14 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
         return;
     };
     let prefix = format!("{name}:");
-    for (qualified, client) in sockets.subscribed_with_prefix(&prefix) {
+    let mut waiting = VecDeque::from(sockets.subscribed_with_prefix(&prefix));
+    while let Some((qualified, client)) = waiting.pop_front() {
         if super::conversations::is(peers, &qualified) {
             continue;
         }
         let id = &qualified[prefix.len()..];
         let gate = subscription_gate(peers, host_id, id);
-        let _turn = gate.lock().await;
+        let turn = gate.lock().await;
         if !sockets.subscribed(&qualified) {
             continue;
         }
@@ -459,6 +460,11 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
                     ?error,
                     "a paired host's terminal could not be watched again"
                 );
+                if super::worth_repeating(&error) {
+                    drop(turn);
+                    waiting.push_back((qualified, client));
+                    tokio::time::sleep(super::REPEAT_AFTER).await;
+                }
             }
         }
     }

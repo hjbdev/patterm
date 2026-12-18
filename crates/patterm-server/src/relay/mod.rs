@@ -36,13 +36,15 @@ use serde_json::Value;
 use crate::app::{App, AppState};
 use crate::database::Database;
 use crate::error::AppResult;
-use crate::pairing::{Peers, hosts};
+use crate::pairing::{PeerError, Peers, hosts};
 use crate::socket::{ClientId, Sockets};
 
 /// The caller's deadline for relays (PEER-V3, Deadlines).
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Reads, such as `workbench.read`.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to leave a busy host before asking it again.
+const REPEAT_AFTER: Duration = Duration::from_secs(3);
 /// Uploads.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the paired hosts' names are trusted before they're read again.
@@ -157,6 +159,16 @@ impl State {
     }
 }
 
+/// Whether a call that failed this way may work if it's made again on the same
+/// link: the other host was too busy or slow to answer it.
+fn worth_repeating(error: &PeerError) -> bool {
+    match error {
+        PeerError::Timeout | PeerError::Busy => true,
+        PeerError::Remote { status, .. } => *status >= 500,
+        PeerError::NotConnected | PeerError::Closed => false,
+    }
+}
+
 /// A link generation was installed.
 pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
     let peers = &app.peers;
@@ -174,9 +186,11 @@ pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
     notifications::reset(&app.peers);
     workbench::reconnected(&app);
     tokio::spawn(async move {
-        workbench::refresh(&app, &host_id).await;
-        terminals::reconnected(&app.peers, &host_id, generation).await;
-        conversations::reconnected(&app.peers, &host_id, generation, &name).await;
+        tokio::join!(
+            workbench::refresh(&app, &host_id),
+            terminals::reconnected(&app.peers, &host_id, generation),
+            conversations::reconnected(&app.peers, &host_id, generation, &name),
+        );
     });
 }
 
