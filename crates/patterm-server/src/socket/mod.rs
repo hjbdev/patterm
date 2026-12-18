@@ -83,7 +83,7 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// the link, which has its own egress bound, so it holds what one frame
 /// carries: a screen that fits a browser here fits this.
 const MAX_PEER_QUEUED_BYTES: usize = 16 * 1024 * 1024;
-/// Bytes one client hasn't read yet, besides its last full screen, before it
+/// Bytes one client may have left to read, besides one full screen, before it
 /// misses terminal frames. Replies and typing wait behind them.
 const BEHIND_BYTES: usize = 64 * 1024;
 /// Bytes left to read when such a client has caught up.
@@ -173,8 +173,12 @@ impl Backlog {
         // Read under the lock, which `due` also takes after a message is read,
         // so the last message read can't overlook a miss.
         let mut missed = lock(&self.missed);
-        let limit = BEHIND_BYTES + self.screen.load(Ordering::Relaxed);
-        if self.unread.load(Ordering::Relaxed) > limit {
+        let screen = if snapshot {
+            size
+        } else {
+            self.screen.load(Ordering::Relaxed)
+        };
+        if self.unread.load(Ordering::Relaxed) + size > BEHIND_BYTES + screen {
             let asked = missed.entry(process_id.to_owned()).or_default();
             if snapshot {
                 *asked = None;
@@ -1182,7 +1186,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::Relaxed), 0);
 
         // Catching up asks once, and damage waits for the answer.
-        assert_eq!(drain(&mut slow_inbox).await, 5);
+        assert_eq!(drain(&mut slow_inbox).await, 4);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 0);
@@ -1193,10 +1197,14 @@ mod tests {
 
         // A screen over the limit doesn't by itself put the client behind.
         let screen = Bytes::from(vec![0; BEHIND_BYTES * 2]);
-        sockets.send_frame("pty", screen, true);
+        sockets.send_frame("pty", screen.clone(), true);
         sockets.send_frame("pty", damage(), false);
         assert_eq!(drain(&mut slow_inbox).await, 2);
         assert_eq!(asked.load(Ordering::Relaxed), 1);
+        // Two of them do.
+        sockets.send_frame("pty", screen.clone(), false);
+        sockets.send_frame("pty", screen, false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
     }
 
     #[test]
