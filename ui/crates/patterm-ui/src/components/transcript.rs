@@ -19,6 +19,7 @@ use rune_kit::MarkdownStyle;
 use rune_kit::diff as kdiff;
 use rune_kit::syntax::{self, Paint};
 
+use crate::components::overlay::with_code_copy;
 use crate::ds::{self, r};
 use crate::motion;
 use crate::state::images::{MediaItem, MediaStatus};
@@ -141,6 +142,13 @@ struct Ctx<'a> {
     last_id: Option<String>,
     native: NativeIndex,
     session_id: Option<String>,
+}
+
+impl Ctx<'_> {
+    /// A phone, or a larger touch screen.
+    fn touch(&self) -> bool {
+        self.mobile || self.hooks.cx.is_some_and(|cx| cx.touch_controls())
+    }
 }
 
 /// One native child as the parent transcript needs it: identity for links, label for the
@@ -3271,10 +3279,16 @@ fn render_agent_message(
         });
 
     let mut text_box = col().key(format!("{p}agent-body-{}", m.id)).w_full().min_w(0.0).child(
-        with_mentions(
-            crate::components::overlay::markdown(body, ctx.mobile),
+        with_code_copy(
+            with_mentions(
+                crate::components::overlay::markdown(body, ctx.mobile),
+                body,
+                ctx.hooks.media.map(|(state, _)| state),
+            ),
             body,
-            ctx.hooks.media.map(|(state, _)| state),
+            format!("{p}agent-{}", m.id),
+            ctx.hooks.copied_key,
+            ctx.touch(),
         )
         .selectable(true)
         .wrap_anywhere(true)
@@ -3369,22 +3383,30 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .media
         .filter(|_| p.is_empty() && !ctx.hooks.bot_bubbles && m.text.contains("!["));
     let tile = inline.map(|_| format!("reply-images-{}", m.id));
-    let markdown_keyed = |source: &str, streaming: bool, keys: Vec<(usize, String)>| {
-        let md = with_mentions(
-            crate::components::overlay::markdown(source, ctx.mobile).block_keys(keys),
-            source,
-            ctx.hooks.media.map(|(state, _)| state),
-        );
-        let md = match (inline, &tile) {
-            (Some((s, _)), Some(tile)) => s.reply_images(md, tile),
-            _ => md,
+    let markdown_keyed =
+        |source: &str, streaming: bool, part: usize, keys: Vec<(usize, String)>| {
+            let md = with_mentions(
+                crate::components::overlay::markdown(source, ctx.mobile).block_keys(keys),
+                source,
+                ctx.hooks.media.map(|(state, _)| state),
+            );
+            let md = match (inline, &tile) {
+                (Some((s, _)), Some(tile)) => s.reply_images(md, tile),
+                _ => md,
+            };
+            let md = with_code_copy(
+                md,
+                source,
+                format!("{p}reply-{}-{part}", m.id),
+                ctx.hooks.copied_key,
+                ctx.touch(),
+            );
+            md.streaming(streaming)
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_anywhere(true)
+                .render(ctx.md_style)
         };
-        md.streaming(streaming)
-            .selectable(true)
-            .scroll_wide(true)
-            .wrap_anywhere(true)
-            .render(ctx.md_style)
-    };
     let figure_parts = match (ctx.hooks.cx, ctx.hooks.media) {
         (Some(_), Some(_)) if !ctx.hooks.bot_bubbles => {
             crate::views::figures::split_figure_tokens(&m.text)
@@ -3414,7 +3436,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                         .chain(source.match_indices('\n').map(|(at, _)| at + 1))
                         .map(|at| (at, format!("f{part_index}-{at}")))
                         .collect();
-                    let part = markdown_keyed(&source, streaming, keys)
+                    let part = markdown_keyed(&source, streaming, part_index, keys)
                         .key(format!("{p}reply-fig-text-{}-{part_index}", m.id))
                         .w_full()
                         .min_w(0.0);
@@ -3464,7 +3486,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                         .chain(source.match_indices('\n').map(|(at, _)| at + 1))
                         .map(|at| (at, format!("p{i}-{at}")))
                         .collect();
-                    let part = markdown_keyed(source, m.streaming && i == last, keys)
+                    let part = markdown_keyed(source, m.streaming && i == last, i, keys)
                         .selection_group(false)
                         .key(format!("{p}reply-part-{}-{i}", m.id));
                     if !*wide {
@@ -3480,7 +3502,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                     })
                 }))
         } else {
-            let md = markdown_keyed(&m.text, m.streaming, Vec::new());
+            let md = markdown_keyed(&m.text, m.streaming, 0, Vec::new());
             if ctx.hooks.bot_bubbles {
                 md
             } else {
@@ -3591,8 +3613,12 @@ fn breakout_parts(source: &str) -> Vec<(String, bool)> {
 }
 
 fn copy_button(ctx: &Ctx<'_>, key: String, content: String, label: &str) -> El {
+    copy_icon(ctx.hooks.copied_key == Some(key.as_str()), key, content, label)
+}
+
+/// A copy button that shows a tick while `copied`.
+pub(super) fn copy_icon(copied: bool, key: String, content: String, label: &str) -> El {
     let c = ds::c();
-    let copied = ctx.hooks.copied_key == Some(key.as_str());
     row()
         .key(key.clone())
         .role("button")
@@ -4754,6 +4780,33 @@ mod tests {
             s.toggle_row_expanded(&id);
         });
         settle(rt);
+    }
+
+    #[test]
+    fn each_code_block_in_a_reply_copies_its_own_code() {
+        let row = |text: &str| ChatRow {
+            id: "r".into(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            text: text.into(),
+            ..ChatRow::default()
+        };
+        let mut rt = runtime(vec![row(
+            "```sh\necho one\n```\n\n```sh\necho two\n```\n\n```diff\n-old\n+new\n```",
+        )]);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        for (key, copied) in [
+            ("reply-r-0-code-1", "echo two"),
+            ("reply-r-0-diff-0", "-old\n+new"),
+        ] {
+            let [x, y, w, h] = rect(&rt, key);
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.shell.copied_key(), Some(key));
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(copied));
+        }
     }
 
     #[test]

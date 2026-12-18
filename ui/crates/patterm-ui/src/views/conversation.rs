@@ -80,7 +80,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                     && (working || item.row.streaming);
                 let body = if item.row.role == Role::Assistant {
                     transcript::with_mentions(
-                        rune_kit::Markdown::new(&item.row.text),
+                        rune_kit::Markdown::new(&item.row.text).hard_breaks(true),
                         &item.row.text,
                         Some(s),
                     )
