@@ -209,12 +209,16 @@ pub async fn list_all(db: &Database) -> AppResult<Vec<Row>> {
 
 /// Leaves out worktrees deleted outside Patterm. Their records stay, because
 /// history links old conversations through them. One whose repository is
-/// missing too is kept: the drive may not be mounted.
+/// missing too is kept: the drive may not be mounted. A linked worktree can be
+/// recorded as its own repository, which says nothing about the drive.
 async fn present(rows: Vec<Row>) -> AppResult<Vec<Row>> {
     tokio::task::spawn_blocking(move || {
         let gone = |path: &str| matches!(Path::new(path).try_exists(), Ok(false));
         rows.into_iter()
-            .filter(|row| !gone(&row.worktree_path) || gone(&row.repo_path))
+            .filter(|row| {
+                !gone(&row.worktree_path)
+                    || (row.repo_path != row.worktree_path && gone(&row.repo_path))
+            })
             .collect()
     })
     .await
