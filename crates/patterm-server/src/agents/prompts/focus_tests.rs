@@ -1234,11 +1234,12 @@ async fn a_restart_sends_what_waited_but_never_what_was_being_sent() {
         seed_wake(&app).await?;
         app.agents.forget("session_assistant");
         sqlx::raw_sql(
-            "update sessions set runtime_state = '{\"hostKind\":\"harness\"}';
+            "update sessions set session_role = 'orchestrator', bot_id = null,
+               runtime_state = '{\"hostKind\":\"harness\"}';
              insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
                ('process_old', 'project_assistant', 'agent', 'Old', 'exited', '2026-11-01', '2026-11-01');
              insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, exited_at, resume_id) values
-               ('session_old', 'project_assistant', 'process_old', 'codex', 'assistant', 'assistant', '2026-11-01', '2026-11-02', 'thread')",
+               ('session_old', 'project_assistant', 'process_old', 'codex', 'child', null, '2026-11-01', '2026-11-02', 'thread')",
         )
         .execute(app.db.write())
         .await?;

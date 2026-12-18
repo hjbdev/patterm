@@ -231,7 +231,8 @@ impl Agents {
     /// move to its resumed process; an unconfirmed one's reservation moves
     /// with it, so it can never be sent again there. The target must be the
     /// same live, acknowledged session, and the earlier rows must share its
-    /// bot, role and project, all checked in the writer transaction. A send
+    /// bot and project, all checked in the writer transaction. Its role can
+    /// differ: a helper reopened from History is no longer a child. A send
     /// the earlier process has under way settles first.
     pub async fn adopt_held(&self, app: &App, session_id: &str, process_id: &str) -> AppResult<()> {
         macro_rules! earlier {
@@ -240,7 +241,6 @@ impl Agents {
                  join sessions latest on latest.id = ? and latest.process_id = ?
                  where earlier.harness = latest.harness and earlier.resume_id = latest.resume_id
                    and earlier.project_id = latest.project_id
-                   and earlier.session_role = latest.session_role
                    and earlier.bot_id is latest.bot_id
                    and earlier.process_id != latest.process_id and earlier.exited_at is not null"
             };
