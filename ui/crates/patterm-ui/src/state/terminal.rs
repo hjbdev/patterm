@@ -48,7 +48,7 @@ impl AppState {
 
     pub fn ensure_terminal_subscribed(&mut self) {
         let Some(net) = self.net.clone() else { return };
-        if self.conn != ConnState::Live || self.workbench_retrying() {
+        if self.conn != ConnState::Live || self.workbench_missing() {
             return;
         }
         let Some(pty_id) = self.selected_pty_id.clone() else {
