@@ -220,7 +220,8 @@ pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
 
 /// Removes a finished worktree's directory, then forgets it. Refuses, and
 /// changes nothing, while a process runs there or Git would lose work. A main
-/// checkout, a symlink, or a directory that's already gone is only forgotten.
+/// checkout, a path through a symlink, or a directory that's already gone is
+/// only forgotten.
 pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<AbandonedWorktree> {
     let row = find(&app.db, worktree_id).await?;
     let (app, actor) = (app.clone(), actor.clone());
@@ -238,12 +239,10 @@ pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<Ab
 }
 
 async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
-    // A symlink may point at another checkout than it did when it was linked.
-    if path.is_symlink() {
-        return Ok(false);
-    }
     let path = match tokio::fs::canonicalize(path).await {
-        Ok(path) => path,
+        Ok(real) if real == path => real,
+        // A symlink may lead to another checkout than when this was linked.
+        Ok(_) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
