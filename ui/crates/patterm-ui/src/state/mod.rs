@@ -20,6 +20,7 @@ pub mod launch_targets;
 pub mod palette;
 #[cfg(target_arch = "wasm32")]
 mod preview;
+pub mod record_edit;
 pub mod resume;
 pub mod routines;
 pub mod settings;
