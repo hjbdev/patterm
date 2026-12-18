@@ -851,10 +851,13 @@ async fn delete_automation(db: &Database, id: &str) -> AppResult<()> {
 /// Ends runs whose agent has stopped, and fails those it never reported on.
 /// Returns how many ended.
 async fn finish_ended_runs(db: &Database) -> AppResult<u64> {
+    const UNREPORTED: &str = "The agent ended before it reported.";
     let ended = sqlx::query(
         "update automation_runs
          set finished_at = coalesce((select exited_at from processes where id = process_id), ?),
-             excerpt = iif(status = 'running', 'The agent ended before it reported.', excerpt),
+             excerpt = iif(status = 'running', ?, excerpt),
+             output = iif(status = 'running', ?, output),
+             outcome = iif(status = 'running', 'failed', outcome),
              status = iif(status = 'running', 'failed', status)
          where finished_at is null and process_id is not null
            and status in ('running', 'reported')
@@ -863,6 +866,8 @@ async fn finish_ended_runs(db: &Database) -> AppResult<u64> {
            )",
     )
     .bind(now_iso())
+    .bind(UNREPORTED)
+    .bind(UNREPORTED)
     .execute(db.write())
     .await?
     .rows_affected();
@@ -2449,12 +2454,12 @@ mod tests {
                ('closed', 'p', 'agent', 'A', 'closed', '2026-12-01T10:05:00.000Z', '', '');
              insert into automations (id, name, trigger_json, timezone, action_type, action_json, target_json, created_by_type, created_at, updated_at)
                values ('a', 'A', '{}', 'UTC', 'prompt', '{}', '{}', 'user', '', '');
-             insert into automation_runs (id, automation_id, scheduled_for, process_id, status, excerpt, created_at) values
-               ('1 working', 'a', '', 'live', 'running', 'Task', ''),
-               ('2 starting', 'a', '', null, 'running', null, ''),
-               ('3 unreported', 'a', '', 'closed', 'running', 'Task', ''),
-               ('4 reported', 'a', '', 'closed', 'reported', 'All good', ''),
-               ('5 still open', 'a', '', 'live', 'reported', 'All good', '');",
+             insert into automation_runs (id, automation_id, scheduled_for, process_id, status, outcome, output, excerpt, created_at) values
+               ('1 working', 'a', '', 'live', 'running', 'fired', 'Task', 'Task', ''),
+               ('2 starting', 'a', '', null, 'running', null, null, null, ''),
+               ('3 unreported', 'a', '', 'closed', 'running', 'fired', 'Task', 'Task', ''),
+               ('4 reported', 'a', '', 'closed', 'reported', 'fired', 'Task', 'All good', ''),
+               ('5 still open', 'a', '', 'live', 'reported', 'fired', 'Task', 'All good', '');",
         )
         .execute(db.write())
         .await
@@ -2462,34 +2467,21 @@ mod tests {
 
         assert_eq!(finish_ended_runs(&db).await.expect("finish"), 2);
         assert_eq!(finish_ended_runs(&db).await.expect("finish"), 0);
-        let runs: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "select id, status, excerpt, finished_at from automation_runs order by id",
+        let runs: Vec<String> = sqlx::query_scalar(
+            "select concat_ws(' | ', id, status, outcome, output, excerpt, finished_at)
+             from automation_runs order by id",
         )
         .fetch_all(db.read())
         .await
         .expect("runs");
-        let run = |id: &str, status: &str, excerpt: Option<&str>, finished: Option<&str>| {
-            (
-                id.to_owned(),
-                status.to_owned(),
-                excerpt.map(str::to_owned),
-                finished.map(str::to_owned),
-            )
-        };
-        let closed = Some("2026-12-01T10:05:00.000Z");
         assert_eq!(
             runs,
             [
-                run("1 working", "running", Some("Task"), None),
-                run("2 starting", "running", None, None),
-                run(
-                    "3 unreported",
-                    "failed",
-                    Some("The agent ended before it reported."),
-                    closed
-                ),
-                run("4 reported", "reported", Some("All good"), closed),
-                run("5 still open", "reported", Some("All good"), None),
+                "1 working | running | fired | Task | Task",
+                "2 starting | running",
+                "3 unreported | failed | failed | The agent ended before it reported. | The agent ended before it reported. | 2026-12-01T10:05:00.000Z",
+                "4 reported | reported | fired | Task | All good | 2026-12-01T10:05:00.000Z",
+                "5 still open | reported | fired | Task | All good",
             ]
         );
     }
