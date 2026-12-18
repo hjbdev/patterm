@@ -1464,19 +1464,51 @@ impl AppState {
     pub fn select_todo(&mut self, id: &str) {
         self.context.selected_todo = Some(id.to_owned());
         self.context.page = ProjectPageKind::Todos;
-        let record = self
-            .context
-            .todos
-            .iter()
-            .find(|t| t.id == id)
-            .or_else(|| self.context.session_todos.iter().find(|t| t.id == id))
-            .map(Version::from);
-        match record {
-            Some(todo) => self.context.todo_edit.open(todo),
-            None => self.context.todo_edit.close(),
-        }
+        self.context.todo_edit.close();
         self.open_tab(crate::state::Tab::ProjectPages);
         self.ensure_context_loaded();
+        if self.conn == ConnState::Live {
+            self.load_todo();
+        } else if let Some(todo) = self.context.selected_todo_record().map(Version::from) {
+            self.context.todo_edit.open(todo);
+        }
+    }
+
+    /// Reads the whole open todo. Its editor opens once it arrives.
+    fn load_todo(&self) {
+        let (ConnState::Live, Some(net), Some(id)) =
+            (self.conn, &self.net, &self.context.selected_todo)
+        else {
+            return;
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!("ctx:{}:todo_get", self.context.seq),
+            path: format!("/api/projects/{}/context/todo_get", url_encode_component(&project_id)),
+            body: Some(json!({ "todo_id": id })),
+        });
+    }
+
+    fn on_todo(&mut self, todo: &Todo) {
+        if self.context.selected_todo.as_deref() != Some(todo.id.as_str()) {
+            return;
+        }
+        let edit = &mut self.context.todo_edit;
+        if edit.opened().is_some() {
+            edit.refresh(todo.into());
+        } else {
+            edit.open(todo.into());
+        }
+    }
+
+    /// Reads the open todo again when the list shows a newer version.
+    fn refresh_open_todo(&mut self) {
+        let Some(listed) = self.context.selected_todo_record().map(|todo| todo.revision) else {
+            return;
+        };
+        if self.context.todo_edit.opened().is_none_or(|opened| opened.revision < listed) {
+            self.load_todo();
+        }
     }
 
     pub fn open_session_todo(&mut self, id: &str) {
@@ -1751,9 +1783,7 @@ impl AppState {
     /// Drops the open todo's unsaved text and shows the latest version.
     pub fn discard_todo_edits(&mut self) {
         self.context.todo_edit.discard();
-        if let Some(todo) = self.context.selected_todo_record().map(Version::from) {
-            self.context.todo_edit.refresh(todo);
-        }
+        self.refresh_open_todo();
     }
 
     pub fn create_scratchpad(&mut self, for_session: bool) {
@@ -2785,7 +2815,7 @@ impl AppState {
                 // A change of our own, such as to the status, is the open
                 // editor's next version, not someone else's.
                 if let Ok(todo) = serde_json::from_value::<Todo>(value) {
-                    self.context.todo_edit.refresh(Version::from(&todo));
+                    self.on_todo(&todo);
                 }
                 self.context_bump();
                 if self.conn == ConnState::Live {
@@ -2824,15 +2854,18 @@ impl AppState {
                     }
                     if op == "scratchpad_list" {
                         self.refresh_open_scratchpad();
-                    } else if let Some(todo) =
-                        self.context.selected_todo_record().map(Version::from)
-                    {
-                        self.context.todo_edit.refresh(todo);
+                    } else {
+                        self.refresh_open_todo();
                     }
                 }
                 "worktrees" => {
                     if let Ok(list) = serde_json::from_value::<WorktreeList>(value) {
                         self.context.worktrees = list.worktrees;
+                    }
+                }
+                "todo_get" => {
+                    if let Ok(todo) = serde_json::from_value::<Todo>(value) {
+                        self.on_todo(&todo);
                     }
                 }
                 "scratchpad_get" => {
@@ -3635,8 +3668,19 @@ mod tests {
         })
     }
 
-    fn list_todos(app: &mut AppState, todos: &[Value]) {
-        reply(app, "todo_list", json!({ "items": todos, "total": todos.len() }));
+    /// Lists todos as the server does, without their notes.
+    fn list_todos(app: &mut AppState, todos: &[(&str, i64)]) {
+        let mut rows: Vec<Value> =
+            todos.iter().map(|(id, revision)| todo_json(id, *revision, "")).collect();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("notes");
+        }
+        reply(app, "todo_list", json!({ "items": rows, "total": rows.len() }));
+    }
+
+    fn open_todo(app: &mut AppState, id: &str, revision: i64, notes: &str) {
+        app.select_todo(id);
+        reply(app, "todo_get", todo_json(id, revision, notes));
     }
 
     fn pad_json(revision: i64, page: Value) -> Value {
@@ -3662,12 +3706,21 @@ mod tests {
     #[test]
     fn a_todo_save_names_the_version_that_was_opened() {
         let mut app = live_records();
-        list_todos(&mut app, &[todo_json("a", 3, "Original"), todo_json("b", 1, "")]);
+        list_todos(&mut app, &[("a", 3), ("b", 1)]);
         app.select_todo("a");
+        app.save_todo_edits();
+        assert!(app.context.todo_edit.opened().is_none(), "its notes haven't loaded");
+        reply(&mut app, "todo_get", todo_json("a", 3, "Original"));
+        assert_eq!(app.context.todo_edit.body.text, "Original");
         app.context.todo_edit.body.replace_text("Mine");
 
         // An agent changes it, and the list behind the dialog is read again.
-        list_todos(&mut app, &[todo_json("a", 4, "Agent's"), todo_json("b", 1, "")]);
+        list_todos(&mut app, &[("a", 4), ("b", 1)]);
+        assert!(
+            app.context.todo_edit.error.is_none(),
+            "a list row can't show what changed"
+        );
+        reply(&mut app, "todo_get", todo_json("a", 4, "Agent's"));
         assert_eq!(app.context.todo_edit.body.text, "Mine");
         assert!(
             app.context.todo_edit.error.is_some(),
@@ -3675,10 +3728,10 @@ mod tests {
         );
 
         // The text outlives a visit to another todo, with its version.
-        app.select_todo("b");
+        open_todo(&mut app, "b", 1, "");
         assert_eq!(app.context.todo_edit.body.text, "");
         app.close_todo();
-        app.select_todo("a");
+        open_todo(&mut app, "a", 4, "Agent's");
         assert_eq!(app.context.todo_edit.body.text, "Mine");
         assert_eq!(app.context.todo_edit.begin_save().unwrap().revision, 3);
 
@@ -3694,6 +3747,7 @@ mod tests {
         assert!(app.context.notice.is_none());
 
         app.discard_todo_edits();
+        reply(&mut app, "todo_get", todo_json("a", 4, "Agent's"));
         assert_eq!(app.context.todo_edit.body.text, "Agent's");
         assert!(app.context.todo_edit.error.is_none() && !app.context.todo_edit.dirty());
     }
@@ -3701,8 +3755,8 @@ mod tests {
     #[test]
     fn a_todo_save_keeps_what_was_typed_while_it_was_sent() {
         let mut app = live_records();
-        list_todos(&mut app, &[todo_json("a", 3, "Original")]);
-        app.select_todo("a");
+        list_todos(&mut app, &[("a", 3)]);
+        open_todo(&mut app, "a", 3, "Original");
         app.save_todo_edits();
         assert!(!app.context.todo_edit.saving(), "nothing to save");
 
@@ -3716,13 +3770,22 @@ mod tests {
         assert_eq!(app.context.notice.as_deref(), Some("Todo saved"));
         assert_eq!(app.context.todo_edit.body.text, "First, then more");
         assert_eq!(app.context.todo_edit.begin_save().unwrap().revision, 4);
+
+        // Undone and closed while that save is sent: still newer than it.
+        app.context.todo_edit.body.replace_text("First");
+        app.close_todo();
+        let sent = todo_json("a", 5, "First, then more");
+        app.on_context_reply("ctx:0:todo_save:a", true, Some(sent), None);
+        open_todo(&mut app, "a", 5, "First, then more");
+        let save = app.context.todo_edit.begin_save().unwrap();
+        assert_eq!((save.revision, save.body.as_str()), (5, "First"));
     }
 
     #[test]
     fn our_own_status_change_does_not_conflict_with_unsaved_notes() {
         let mut app = live_records();
-        list_todos(&mut app, &[todo_json("a", 3, "Original")]);
-        app.select_todo("a");
+        list_todos(&mut app, &[("a", 3)]);
+        open_todo(&mut app, "a", 3, "Original");
         app.context.todo_edit.body.replace_text("Mine");
         reply(&mut app, "mutate", todo_json("a", 4, "Original"));
         assert!(app.context.todo_edit.error.is_none());

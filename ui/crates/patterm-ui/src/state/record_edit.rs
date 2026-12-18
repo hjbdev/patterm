@@ -22,6 +22,7 @@ pub struct Version {
 }
 
 impl From<&Todo> for Version {
+    /// `todo` has its notes, which a list row leaves out.
     fn from(todo: &Todo) -> Self {
         Self {
             id: todo.id.clone(),
@@ -117,9 +118,11 @@ impl RecordEdit {
 
     /// Closes the record, keeping unsaved text for its next visit.
     pub fn close(&mut self) {
-        let dirty = self.dirty();
+        // A save under way makes its own text the stored version, so text that
+        // looks unchanged now may not be by the time it's answered.
+        let unsaved = self.dirty() || self.saving();
         if let Some(opened) = self.opened.take()
-            && dirty
+            && unsaved
         {
             self.drafts.insert(
                 opened.id.clone(),

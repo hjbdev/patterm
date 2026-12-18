@@ -644,6 +644,8 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         })
         .collect();
 
+    let loaded = s.context.todo_edit.opened().is_some();
+    let title_style = TextStyle::new(20.0, 600.0).lh(27.5);
     let mut body = col()
         .key(format!("todo-detail-{}", todo.id))
         .w_full()
@@ -654,20 +656,27 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(8.0)
                 .items_start()
-                .child(
+                .child(if loaded {
                     TextInput::new(&s.context.todo_edit.title)
                         .plain()
                         .placeholder("Untitled todo")
                         .label("Title")
                         .width(None)
-                        .text_style(TextStyle::new(20.0, 600.0).lh(27.5))
+                        .text_style(title_style)
                         .on_edit(|st: &mut AppState| &mut st.context.todo_edit.title)
                         .on_submit(|st: &mut AppState, _| st.save_todo_edits())
                         .build(k)
                         .grow(1.0)
                         .min_w(0.0)
-                        .ml(-FIELD_PAD_X),
-                )
+                        .ml(-FIELD_PAD_X)
+                } else {
+                    text(todo.title.clone())
+                        .font(title_style)
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                })
                 .child(components::icon_button(
                     "todo-detail-close",
                     &icons::CLOSE,
@@ -684,15 +693,17 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .child(property("Priority", priority))
                 .child(property("Assignees", assignees)),
         )
-        .child(
+        .child(if loaded {
             TextArea::new(&s.context.todo_edit.body)
                 .label("Notes")
                 .placeholder("Add notes…")
                 .width(None)
                 .auto_grow(4, 14)
                 .on_edit(|st: &mut AppState| &mut st.context.todo_edit.body)
-                .build(k),
-        );
+                .build(k)
+        } else {
+            text("Loading…").font(ty::ui_row()).color(c.text_muted)
+        });
     if !waiting.is_empty() {
         body = body.child(
             col()
@@ -1112,16 +1123,21 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             k,
         ));
 
-    let title = TextInput::new(&s.context.scratch_edit.title)
-        .plain()
-        .placeholder("Untitled")
-        .label("Title")
-        .width(None)
-        .text_style(TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4))
-        .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.title)
-        .build(k)
-        .key("scratch-doc-title")
-        .ml(-FIELD_PAD_X);
+    let title_style = TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4);
+    let title = if loaded {
+        TextInput::new(&s.context.scratch_edit.title)
+            .plain()
+            .placeholder("Untitled")
+            .label("Title")
+            .width(None)
+            .text_style(title_style)
+            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.title)
+            .build(k)
+            .ml(-FIELD_PAD_X)
+    } else {
+        text(pad.title.clone()).font(title_style).color(c.primary).truncate()
+    }
+    .key("scratch-doc-title");
 
     let body = if !loaded {
         text("Loading…").font(ty::ui_row()).color(c.text_muted)
