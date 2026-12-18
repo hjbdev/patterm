@@ -40,6 +40,7 @@ mod focus_tests;
 mod held;
 mod store;
 
+pub(super) use store::expose_interrupted;
 use store::{conflict, held, next_held, record, remove_submission, submission};
 
 /// Outcomes kept in full per agent; older ones keep only the id and hash.
@@ -266,16 +267,6 @@ impl Agents {
     /// The agent's send chain: prompts and turn commands go one at a time.
     pub(super) fn send_chain(&self, process_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.ledger.chain(process_id)
-    }
-
-    /// Waits for a process's prompts to settle and holds its chain, so a
-    /// replacement can move its held rows without a drain re-inserting one
-    /// behind the move. The guard is released when the caller drops it.
-    pub(crate) async fn hold_send_chain(
-        &self,
-        process_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
-        self.send_chain(process_id).lock_owned().await
     }
 
     /// Whether a prompt waits to go to the agent: held, or being flushed.

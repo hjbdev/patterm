@@ -2,9 +2,7 @@ use patterm_protocol::agents::{AgentSent, DeliveryState};
 use patterm_protocol::conversation::{QueueDelivery, QueuedMessage};
 use patterm_protocol::harness_host::Command;
 
-use super::store::{
-    Held, claim_held, held, held_select, next_held, record, release_held, remove_submission,
-};
+use super::store::{Held, Settled, claim_held, held, held_select, next_held, settle_held};
 use super::{Agents, Failed, Resolved, accepted, held_result, lock};
 use crate::app::App;
 use crate::database::Database;
@@ -100,68 +98,34 @@ impl Agents {
                 serde_json::from_str(&row.payload).map_err(AppError::internal)?;
             let hash = row.payload_hash.clone().unwrap_or_else(|| resolved.hash());
             // Claimed before the call, as a first send reserves its id.
-            claim_held(&app.db, process_id, &row, &hash).await?;
+            if !claim_held(&app.db, process_id, &row.message_id, &hash).await? {
+                continue;
+            }
             self.queue_changed(app, process_id).await;
-            match self
+            let result = self
                 .native_send(app, process_id, &row.message_id, &resolved)
-                .await
-            {
-                Ok(()) => {
-                    let sent = accepted(&row.message_id);
-                    record(
-                        &app.db,
-                        process_id,
-                        &row.message_id,
-                        &hash,
-                        "accepted",
-                        Some(&sent),
-                        None,
-                    )
-                    .await?;
-                    self.admitted(app, process_id, &resolved).await;
-                }
-                Err(Failed::Uncertain(error)) => {
-                    // It may be running: never sent again, shown unconfirmed.
-                    release_held(
-                        &app.db,
-                        process_id,
-                        &row,
-                        &hash,
-                        Some(&error),
-                        "unconfirmed",
-                    )
-                    .await?;
-                    self.queue_changed(app, process_id).await;
-                }
-                Err(Failed::Busy(_)) => {
-                    release_held(
-                        &app.db,
-                        process_id,
-                        &row,
-                        &hash,
-                        row.error.as_deref(),
-                        "held",
-                    )
-                    .await?;
-                    self.queue_changed(app, process_id).await;
-                    return Ok(());
-                }
+                .await;
+            let sent = accepted(&row.message_id);
+            let refused;
+            let outcome = match &result {
+                Ok(()) => Settled::Accepted(&sent),
+                Err(Failed::Uncertain(error)) => Settled::Unconfirmed(error),
+                Err(Failed::Busy(_)) => Settled::Held(row.error.as_deref()),
                 Err(Failed::Rejected(error)) => {
-                    release_held(
-                        &app.db,
-                        process_id,
-                        &row,
-                        &hash,
-                        Some(&error.to_string()),
-                        "held",
-                    )
-                    .await?;
+                    refused = error.to_string();
+                    Settled::Held(Some(&refused))
+                }
+                Err(Failed::Dropped) => Settled::Dropped,
+            };
+            settle_held(&app.db, process_id, &row.message_id, outcome).await?;
+            match result {
+                Ok(()) => self.admitted(app, process_id, &resolved).await,
+                Err(Failed::Uncertain(_) | Failed::Dropped) => {
+                    self.queue_changed(app, process_id).await;
+                }
+                Err(Failed::Busy(_) | Failed::Rejected(_)) => {
                     self.queue_changed(app, process_id).await;
                     return Ok(());
-                }
-                Err(Failed::Dropped) => {
-                    remove_submission(&app.db, process_id, &row.message_id).await?;
-                    self.queue_changed(app, process_id).await;
                 }
             }
         }
@@ -184,15 +148,20 @@ impl Agents {
                 }
                 return Ok(());
             }
-            sqlx::query(
-                "delete from integrated_held_prompts where process_id = ? and message_id = ?",
+            let withdrawn = sqlx::query(
+                "delete from integrated_held_prompts
+                 where process_id = ? and message_id = ? and (state = 'held' or error is not null)",
             )
             .bind(process_id)
             .bind(message_id)
             .execute(app.db.write())
-            .await?;
-            self.queue_changed(app, process_id).await;
-            return Ok(());
+            .await?
+            .rows_affected();
+            if withdrawn > 0 {
+                self.queue_changed(app, process_id).await;
+                return Ok(());
+            }
+            // It's already being sent: only the agent can drop it now.
         }
         self.command(
             app,
@@ -251,27 +220,8 @@ impl Agents {
         process_id: &str,
         message_id: &str,
     ) -> AppResult<()> {
-        let mut tx = app.db.begin().await?;
-        let removed = sqlx::query(
-            "delete from integrated_held_prompts
-             where process_id = ? and message_id = ? and state = 'unconfirmed'",
-        )
-        .bind(process_id)
-        .bind(message_id)
-        .execute(&mut *tx)
-        .await?;
-        if removed.rows_affected() > 0 {
-            sqlx::query(
-                "update integrated_submissions set state = 'accepted', error = null
-                 where process_id = ? and message_id = ?",
-            )
-            .bind(process_id)
-            .bind(message_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        if removed.rows_affected() > 0 {
+        let sent = accepted(message_id);
+        if settle_held(&app.db, process_id, message_id, Settled::Accepted(&sent)).await? {
             self.queue_changed(app, process_id).await;
         }
         Ok(())
@@ -281,7 +231,8 @@ impl Agents {
     /// move to its resumed process; an unconfirmed one's reservation moves
     /// with it, so it can never be sent again there. The target must be the
     /// same live, acknowledged session, and the earlier rows must share its
-    /// bot, role and project, all checked in the writer transaction.
+    /// bot, role and project, all checked in the writer transaction. A send
+    /// the earlier process has under way settles first.
     pub async fn adopt_held(&self, app: &App, session_id: &str, process_id: &str) -> AppResult<()> {
         macro_rules! earlier {
             () => {
@@ -293,6 +244,22 @@ impl Agents {
                    and earlier.bot_id is latest.bot_id
                    and earlier.process_id != latest.process_id and earlier.exited_at is not null"
             };
+        }
+        let holding: Vec<String> = sqlx::query_scalar(concat!(
+            "select distinct process_id from integrated_held_prompts where process_id in (",
+            earlier!(),
+            ")",
+        ))
+        .bind(session_id)
+        .bind(process_id)
+        .fetch_all(app.db.read())
+        .await?;
+        if holding.is_empty() {
+            return Ok(());
+        }
+        let mut settled = Vec::new();
+        for earlier in holding {
+            settled.push(self.send_chain(&earlier).lock_owned().await);
         }
         let mut tx = app.db.begin().await?;
         let target: Option<i64> = sqlx::query_scalar(
@@ -370,7 +337,7 @@ impl Agents {
     ) -> AppResult<Vec<QueuedMessage>> {
         let rows: Vec<Held> = sqlx::query_as(concat!(
             held_select!(),
-            " where process_id = ? order by seq"
+            " where process_id = ? and (state = 'held' or error is not null) order by seq"
         ))
         .bind(process_id)
         .fetch_all(db.read())
