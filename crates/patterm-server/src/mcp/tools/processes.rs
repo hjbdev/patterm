@@ -461,10 +461,6 @@ fn normalize(output: &Value, mode: &str) -> Map<String, Value> {
     fields.insert("content_bytes".to_owned(), json!(content.len()));
     fields.insert("content".to_owned(), json!(content));
     fields.insert("mode".to_owned(), json!(mode));
-    fields.insert(
-        "new_offset".to_owned(),
-        json!(output["new_offset"].as_f64().unwrap_or(0.0) as i64),
-    );
     for (key, keep) in [
         ("active_screen", output["active_screen"].is_string()),
         ("status", output["status"].is_string()),
