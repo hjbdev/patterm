@@ -515,11 +515,12 @@ impl Automations {
         };
 
         let now = now_iso();
-        sqlx::query(
+        // Starting a run moves it on, and this edit mustn't make that run due again.
+        let updated = sqlx::query(
             "update automations
              set name = ?, project_id = ?, status = ?, trigger_json = ?, timezone = ?,
                  expires_at = ?, action_json = ?, target_json = ?, next_run_at = ?, updated_at = ?
-             where id = ?",
+             where id = ? and status = ? and next_run_at is ?",
         )
         .bind(&name)
         .bind(project_id.as_deref())
@@ -532,8 +533,17 @@ impl Automations {
         .bind(next_run_at.as_deref())
         .bind(&now)
         .bind(id)
+        .bind(&existing.status)
+        .bind(existing.next_run_at.as_deref())
         .execute(app.db.write())
-        .await?;
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Err(AppError::http(
+                StatusCode::CONFLICT,
+                "This automation ran or changed while you were saving. Reload it and try again.",
+            ));
+        }
 
         self.wake();
         events::data_changed(app, &[ChangeTopic::Routines]).await;
@@ -842,8 +852,15 @@ async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
         };
         let scheduled_for = row.next_run_at.clone().unwrap_or_else(now_iso);
         let run_id = match claim_due(&app.db, &mut row, &scheduled_for).await {
-            Ok(Some(run_id)) => run_id,
-            Ok(None) => continue,
+            Ok(Claim::Started(run_id)) => run_id,
+            Ok(Claim::NotDue) => continue,
+            Ok(Claim::Paused(error)) => {
+                if let Ok(target) = serde_json::from_str(&row.target_json) {
+                    surface_failure(app, &row, &target, &error, false).await;
+                }
+                events::data_changed(app, &[ChangeTopic::Routines]).await;
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(automation = %row.id, %error, "an automation could not be started");
                 unclaimed = true;
@@ -892,14 +909,21 @@ async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
     Ok(secs.min(MAX_SCHEDULER_SLEEP))
 }
 
+enum Claim {
+    Started(String),
+    /// It changed since it was read, or expired while Patterm wasn't running.
+    NotDue,
+    /// Its next time can't be worked out, for this reason.
+    Paused(String),
+}
+
 /// Moves a due automation on to its next time and records the run, both before
-/// anything starts, so a crash can't start the same run twice. `None` when it
-/// changed since it was read, or expired while Patterm wasn't running.
+/// anything starts, so a crash can't start the same run twice.
 async fn claim_due(
     db: &Database,
     row: &mut AutomationRow,
     scheduled_for: &str,
-) -> AppResult<Option<String>> {
+) -> AppResult<Claim> {
     let now_ms = Timestamp::now().as_millisecond();
     // A run due right at the expiry still starts if only the scheduler was late.
     let late_ms = i64::try_from(MAX_SCHEDULER_SLEEP.as_millis()).unwrap_or(i64::MAX);
@@ -909,45 +933,61 @@ async fn claim_due(
         .and_then(parse_iso)
         .is_some_and(|expires| now_ms > expires.saturating_add(late_ms));
     let next = if expired {
-        None
+        Ok(None)
     } else {
-        next_run_at(
-            &serde_json::from_str(&row.trigger_json)?,
-            &row.timezone,
-            row.expires_at.as_deref(),
-            now_ms,
-        )?
+        next_time(row, now_ms)
     };
-    let status = match next {
-        Some(_) => AutomationStatus::Active,
-        None => AutomationStatus::Done,
+    let (status, next, error) = match next {
+        Ok(Some(next)) => (AutomationStatus::Active, Some(next), None),
+        Ok(None) => (AutomationStatus::Done, None, None),
+        Err(error) => (
+            AutomationStatus::Paused,
+            None,
+            Some(format!(
+                "Paused because its schedule can't be read: {error}. Edit the schedule to start it again."
+            )),
+        ),
     };
 
     let mut tx = db.begin().await?;
     let claimed = sqlx::query(
-        "update automations set status = ?, next_run_at = ?, updated_at = ?
+        "update automations
+         set status = ?, next_run_at = ?, updated_at = ?, last_output = coalesce(?, last_output),
+             last_outcome = iif(? is null, last_outcome, 'failed')
          where id = ? and status = 'active' and next_run_at = ?",
     )
     .bind(status.as_str())
     .bind(next.as_deref())
     .bind(now_iso())
+    .bind(error.as_deref())
+    .bind(error.as_deref())
     .bind(&row.id)
     .bind(scheduled_for)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    if claimed == 0 {
-        return Ok(None);
-    }
-    let run_id = if expired {
-        None
+    let claim = if claimed == 0 {
+        Claim::NotDue
+    } else if let Some(error) = error {
+        Claim::Paused(error)
+    } else if expired {
+        Claim::NotDue
     } else {
-        Some(start_run(&mut tx, row, scheduled_for).await?)
+        Claim::Started(start_run(&mut tx, row, scheduled_for).await?)
     };
     tx.commit().await?;
     row.status = status.as_str().to_owned();
     row.next_run_at = next;
-    Ok(run_id)
+    Ok(claim)
+}
+
+fn next_time(row: &AutomationRow, after_ms: i64) -> AppResult<Option<String>> {
+    next_run_at(
+        &serde_json::from_str(&row.trigger_json)?,
+        &row.timezone,
+        row.expires_at.as_deref(),
+        after_ms,
+    )
 }
 
 async fn start_run(
@@ -2282,12 +2322,13 @@ mod tests {
         sqlx::query(
             r#"insert into automations (id, name, trigger_json, timezone, expires_at, action_type,
                action_json, target_json, next_run_at, created_by_type, created_at, updated_at)
-             select value ->> 0, value ->> 0, value ->> 1, 'UTC', value ->> 2, 'prompt', '{}', '{}',
+             select value ->> 0, value ->> 0, value ->> 1, coalesce(value ->> 3, 'UTC'), value ->> 2, 'prompt', '{}', '{}',
                '2026-12-01T10:00:00.000Z', 'user', '', ''
              from json_each('[
                ["hourly", "{\"type\":\"every\",\"every\":\"1h\"}", null],
                ["once", "{\"type\":\"at\",\"at\":\"2026-12-01T10:00:00Z\"}", null],
-               ["expired", "{\"type\":\"every\",\"every\":\"1h\"}", "2026-12-01T10:30:00Z"]
+               ["expired", "{\"type\":\"every\",\"every\":\"1h\"}", "2026-12-01T10:30:00Z"],
+               ["unreadable", "{\"type\":\"cron\",\"cron\":\"0 10 * * *\"}", null, "PST"]
              ]')"#,
         )
         .execute(db.write())
@@ -2298,19 +2339,28 @@ mod tests {
             ("hourly", true, "active"),
             ("once", true, "done"),
             ("expired", false, "done"),
+            ("unreadable", false, "paused"),
         ] {
             let mut row = load_row(&db, id).await.expect("row");
             let mut again = row.clone();
-            let run = claim_due(&db, &mut row, DUE).await.expect("claim");
-            assert_eq!(run.is_some(), starts, "{id}");
+            let claim = claim_due(&db, &mut row, DUE).await.expect("claim");
+            assert_eq!(matches!(claim, Claim::Started(_)), starts, "{id}");
             // As after a crash: a second pass over the same row starts nothing.
             let second = claim_due(&db, &mut again, DUE).await.expect("claim");
-            assert!(second.is_none(), "{id}");
+            assert!(matches!(second, Claim::NotDue), "{id}");
             let saved = load_row(&db, id).await.expect("row");
             assert_eq!(saved.status, status, "{id}");
             assert_eq!(saved.next_run_at, row.next_run_at, "{id}");
             assert_ne!(saved.next_run_at.as_deref(), Some(DUE), "{id}");
         }
+
+        let unreadable = load_row(&db, "unreadable").await.expect("row");
+        assert_eq!(unreadable.last_outcome.as_deref(), Some("failed"));
+        assert!(
+            unreadable
+                .last_output
+                .is_some_and(|why| why.contains("PST"))
+        );
 
         fail_unfinished_runs(&db, None, "Patterm stopped.")
             .await
