@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If Patterm stops while sending a queued prompt, the prompt is no longer lost. It stays in the queue, marked as possibly not delivered, and is never sent twice.
 - Queued prompts now follow an agent you restart or resume, and are sent once it’s ready. They used to stay with the old process.
 - Cancelling a queued prompt just as it’s picked up no longer sends it anyway.
+- When a shell command in an automation script hits its time limit, the commands it started are stopped too, except any that moved to a process group of their own. Commands that print a lot are no longer cut off before they finish.
+- The values held by an automation script, or by code an agent runs through Patterm, can take up at most 256 MB of memory. A web page an automation fetches is no longer downloaded past the 256 KB it can read.
 - Agents started by an automation are told to report back when they finish, so their results reach you.
 - An automation run whose agent closed no longer shows as running for ever. If the agent never reported, the run shows as failed.
 - Deleting an automation made as a routine in an older version no longer brings it back at the next start.

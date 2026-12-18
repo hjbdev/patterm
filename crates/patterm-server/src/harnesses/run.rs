@@ -109,7 +109,7 @@ async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
 }
 
 /// Reads a pipe to its end, keeping at most `limit` bytes.
-async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {
+pub(crate) async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut overflowed = false;
     let mut chunk = [0_u8; 8192];
