@@ -70,10 +70,15 @@ test('Mac zip preserves a runnable app, bundled dependencies, and renderer', {
     }
     const port = fs.readFileSync(activePort, 'utf8').split('\n')[0];
     let page;
+    let lastError;
     while (!page) {
-      const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000) })).json();
+      // The port can be slow to answer while the app is still starting.
+      const wait = Math.min(5_000, Math.max(0, deadline - Date.now()));
+      const pages = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(wait) })
+        .then(response => response.json())
+        .catch(error => { lastError = error; return []; });
       page = pages.find(entry => entry.type === 'page' && entry.url.startsWith('file:') && entry.url.endsWith('/index.html'));
-      assert.ok(Date.now() < deadline, `packaged renderer never loaded: ${log}`);
+      assert.ok(Date.now() < deadline, `packaged renderer never loaded (${lastError ?? 'no page'}): ${log}`);
       if (!page) await delay(250);
     }
     console.log('Connecting to the packaged renderer');
