@@ -9,8 +9,8 @@
 //! it, so a later update is not mistaken for a retry of this one. The two
 //! newest sets are kept.
 //!
-//! `app.db` is backed up here, and `history.db` is copied by the history
-//! service (equivalent to TypeScript `completeHistoryBackup`).
+//! `history.db` isn't backed up. It can be many gigabytes, and the history
+//! service imports it again from the harnesses' own transcripts.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;

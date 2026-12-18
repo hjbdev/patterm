@@ -342,19 +342,20 @@ curl --fail http://127.0.0.1:8787/health
 
 ### Automatic backups
 
-When an update has database migrations to run, Patterm first saves both
-databases into a backup set, `backups/pre-migration-<time>/` in the data
-directory. `app.db` is copied at startup. `history.db` is large, so the history
-import worker adds it to the same set before it next writes to `history.db`,
-without delaying startup. A history import runs soon after launch, and only that
-worker imports into `history.db`, so the two copies match. Each copy is
-checked, and `manifest.json` records its SHA-256 hash with the migrations it has
-and the ones about to run. If an update fails partway and Patterm is started
-again, it keeps that first set rather than backing up the partly migrated
-databases. The last two sets are kept. A fresh data directory, or an update
-without migrations, makes no backup. If a backup fails, for example because the
-disk is full, the database is left unchanged: Patterm doesn't start, or the
-history import fails. Uploads and images aren't included.
+When an update has `app.db` migrations to run, Patterm first saves `app.db`
+into a backup set, `backups/pre-migration-<time>/` in the data directory. The
+copy is checked, and `manifest.json` records its SHA-256 hash with the
+migrations it has and the ones about to run. If an update fails partway and
+Patterm is started again, it keeps that first set rather than backing up the
+partly migrated database. The last two sets are kept. A fresh data directory, or
+an update without `app.db` migrations, makes no backup. If a backup fails, for
+example because the disk is full, the database is left unchanged and Patterm
+doesn't start. Uploads and images aren't included.
+
+`history.db` isn't backed up, because it can be many gigabytes. Patterm can
+import it again from the harnesses' own transcripts, except conversations whose
+transcripts have since been deleted. To keep those too, stop Patterm and copy
+`history.db` with its `-wal` and `-shm` files yourself before you update.
 
 Patterm refuses to open a database that a newer version has migrated, and names
 the migrations it doesn't know. `install.sh` keeps the build it replaced in
@@ -366,14 +367,13 @@ To roll back an update that migrated the databases:
 
 1. Use **Quit Patterm** and confirm the application and every `patterm-terminal@…`
    unit are inactive.
-2. Open the `backups/pre-migration-*` set that update made, normally the newest.
-3. Move `app.db`, `history.db` and their `-wal` and `-shm` files out of the data
-   directory, and keep them until the rollback is verified. Copy `app.db` and
-   `history.db` from the set into the data directory and check them against
-   `manifest.json` with `sha256sum`. If `manifest.json` lists `history.db` but
-   the set has no copy, no history import ran after the update, so put back the
-   `history.db` you moved out. If it doesn't list `history.db`, there was none
-   before the update, so leave it out.
+2. If the update made a `backups/pre-migration-*` set, normally the newest, move
+   `app.db` and its `-wal` and `-shm` files out of the data directory, and keep
+   them until the rollback is verified. Copy `app.db` from the set into the data
+   directory and check it against `manifest.json` with `sha256sum`.
+3. Leave `history.db` where it is. If the older build refuses to open it, stop
+   Patterm and move `history.db` and its `-wal` and `-shm` files out too. Put
+   your own copy back, or start without one and Patterm imports history again.
 4. Swap `~/.local/share/patterm-desktop.previous`, or the build `install.sh`
    named when it failed, back into place as
    `~/.local/share/patterm-desktop`, and start the service.
