@@ -168,17 +168,19 @@ fn centred_page(key: &str, max_w: f32, mobile: bool, content: El) -> El {
 }
 
 fn error_line(s: &AppState) -> Option<El> {
+    s.context.error.clone().map(|error| alert_line("project-error", error))
+}
+
+fn alert_line(key: &'static str, message: String) -> El {
     let c = theme::c();
-    s.context.error.clone().map(|error| {
-        text(error)
-            .key("project-error")
-            .role("alert")
-            .mt(8.0)
-            .px(8.0)
-            .font(ty::caption())
-            .color(c.danger)
-            .wrap()
-    })
+    text(message)
+        .key(key)
+        .role("alert")
+        .mt(8.0)
+        .px(8.0)
+        .font(ty::caption())
+        .color(c.danger)
+        .wrap()
 }
 
 /// `SearchField.vue`: a search icon, `h-8`/`h-9`, filling `width` (or the parent).
@@ -642,6 +644,8 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         })
         .collect();
 
+    let loaded = s.context.todo_edit.opened().is_some();
+    let title_style = TextStyle::new(20.0, 600.0).lh(27.5);
     let mut body = col()
         .key(format!("todo-detail-{}", todo.id))
         .w_full()
@@ -652,20 +656,27 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(8.0)
                 .items_start()
-                .child(
-                    TextInput::new(&s.context.todo_edit_title)
+                .child(if loaded {
+                    TextInput::new(&s.context.todo_edit.title)
                         .plain()
                         .placeholder("Untitled todo")
                         .label("Title")
                         .width(None)
-                        .text_style(TextStyle::new(20.0, 600.0).lh(27.5))
-                        .on_edit(|st: &mut AppState| &mut st.context.todo_edit_title)
+                        .text_style(title_style)
+                        .on_edit(|st: &mut AppState| &mut st.context.todo_edit.title)
                         .on_submit(|st: &mut AppState, _| st.save_todo_edits())
                         .build(k)
                         .grow(1.0)
                         .min_w(0.0)
-                        .ml(-FIELD_PAD_X),
-                )
+                        .ml(-FIELD_PAD_X)
+                } else {
+                    text(todo.title.clone())
+                        .font(title_style)
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                })
                 .child(components::icon_button(
                     "todo-detail-close",
                     &icons::CLOSE,
@@ -682,15 +693,17 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .child(property("Priority", priority))
                 .child(property("Assignees", assignees)),
         )
-        .child(
-            TextArea::new(&s.context.todo_edit_notes)
+        .child(if loaded {
+            TextArea::new(&s.context.todo_edit.body)
                 .label("Notes")
                 .placeholder("Add notes…")
                 .width(None)
                 .auto_grow(4, 14)
-                .on_edit(|st: &mut AppState| &mut st.context.todo_edit_notes)
-                .build(k),
-        );
+                .on_edit(|st: &mut AppState| &mut st.context.todo_edit.body)
+                .build(k)
+        } else {
+            text("Loading…").font(ty::ui_row()).color(c.text_muted)
+        });
     if !waiting.is_empty() {
         body = body.child(
             col()
@@ -700,19 +713,29 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .children(waiting),
         );
     }
-    body = body.children(error_line(s));
+    let edit = &s.context.todo_edit;
+    body = body
+        .children(error_line(s))
+        .children(edit.error.clone().map(|error| alert_line("todo-edit-error", error)));
 
     let footer = row()
         .gap(8.0)
         .center_y()
+        .children(edit.can_discard().then(|| {
+            components::forms::ghost_button(
+                "Discard edits",
+                |st: &mut AppState| st.discard_todo_edits(),
+                k,
+            )
+        }))
         .child(components::forms::ghost_button(
             "Close",
             |st: &mut AppState| st.close_todo(),
             k,
         ))
         .child(components::forms::compact_primary_button(
-            "Save",
-            false,
+            if edit.saving() { "Saving…" } else { "Save" },
+            !edit.dirty() || edit.saving(),
             |st: &mut AppState| st.save_todo_edits(),
             k,
         ));
@@ -1018,7 +1041,9 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
     };
     let id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
-    let body_text = s.context.scratch_edit_body.text.clone();
+    let body_text = s.context.scratch_edit.body.text.clone();
+    let edit = &s.context.scratch_edit;
+    let loaded = edit.opened().is_some();
     let editing = s.context.scratch_editing || body_text.trim().is_empty();
     let lines = if body_text.trim().is_empty() {
         0
@@ -1054,7 +1079,14 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .ml(-8.0),
         )
         .child(spacer())
-        .children(s.context.scratch_editing.then(|| {
+        .children(edit.can_discard().then(|| {
+            components::forms::xs_ghost_button(
+                if mobile { "Discard" } else { "Discard edits" },
+                |st: &mut AppState| st.discard_scratchpad_edits(),
+                k,
+            )
+        }))
+        .children((s.context.scratch_editing && !edit.dirty()).then(|| {
             text("Editing")
                 .font(ty::caption())
                 .color(c.text_muted.alpha(0.80))
@@ -1085,30 +1117,37 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             move |st: &mut AppState| st.set_scratchpad_archived(&id, !archived),
         ))
         .child(components::forms::xs_secondary_button(
-            "Save",
-            false,
+            if edit.saving() { "Saving…" } else { "Save" },
+            !edit.dirty() || edit.saving(),
             |st: &mut AppState| st.save_scratchpad(),
             k,
         ));
 
-    let title = TextInput::new(&s.context.scratch_edit_title)
-        .plain()
-        .placeholder("Untitled")
-        .label("Title")
-        .width(None)
-        .text_style(TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4))
-        .on_edit(|st: &mut AppState| &mut st.context.scratch_edit_title)
-        .build(k)
-        .key("scratch-doc-title")
-        .ml(-FIELD_PAD_X);
+    let title_style = TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4);
+    let title = if loaded {
+        TextInput::new(&s.context.scratch_edit.title)
+            .plain()
+            .placeholder("Untitled")
+            .label("Title")
+            .width(None)
+            .text_style(title_style)
+            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.title)
+            .build(k)
+            .ml(-FIELD_PAD_X)
+    } else {
+        text(pad.title.clone()).font(title_style).color(c.primary).truncate()
+    }
+    .key("scratch-doc-title");
 
-    let body = if editing {
-        TextArea::new(&s.context.scratch_edit_body)
+    let body = if !loaded {
+        text("Loading…").font(ty::ui_row()).color(c.text_muted)
+    } else if editing {
+        TextArea::new(&s.context.scratch_edit.body)
             .label("Content")
             .placeholder("Click to start writing…")
             .width(None)
             .auto_grow(12, 60)
-            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit_body)
+            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.body)
             .build(k)
     } else {
         crate::components::overlay::markdown(&body_text, mobile)
@@ -1153,7 +1192,10 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 ),
         );
     }
+    // Beside the Save button, not below text that can fill many screens.
     doc = doc
+        .children(error_line(s))
+        .children(edit.error.clone().map(|error| alert_line("scratch-edit-error", error)))
         .child(title.mt(if archived { 12.0 } else { 24.0 }))
         .child(
             text(format!(
@@ -1170,8 +1212,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .font(ty::caption())
             .color(c.text_muted),
         )
-        .child(col().key("scratch-doc-body").w_full().mt(32.0).child(body))
-        .children(error_line(s));
+        .child(col().key("scratch-doc-body").w_full().mt(32.0).child(body));
 
     centred_page("scratchpad-doc", SCRATCH_DOC_MAX_W, mobile, doc)
 }
