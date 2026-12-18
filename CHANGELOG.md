@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
 - A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead.
 - Terminals in Rune stay on screen while reconnecting instead of going blank, and no longer flash a notice that another window has control.
 - Rune no longer turns off sending, saving and other actions when refreshing the workspace fails once. It keeps working with the last lists it loaded and retries in the background.
