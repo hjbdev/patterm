@@ -1538,7 +1538,7 @@ impl AppState {
     }
 
     pub fn create_todo(&mut self, for_session: bool) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let title = self.context.todo_draft.text.trim().to_owned();
@@ -1599,7 +1599,7 @@ impl AppState {
     }
 
     pub fn set_todo_status(&mut self, id: &str, status: TodoStatus) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let record = self
@@ -1643,7 +1643,7 @@ impl AppState {
 
     /// Sets a todo's priority from its dialog (`todo_update`).
     pub fn set_todo_priority(&mut self, id: &str, priority: TodoPriority) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(todo) = self.context.todos.iter().find(|t| t.id == id).cloned() else {
@@ -1698,7 +1698,7 @@ impl AppState {
     }
 
     pub fn save_todo_edits(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(save) = self.context.todo_edit.begin_save() else {
@@ -1809,7 +1809,7 @@ impl AppState {
     }
 
     pub fn create_scratchpad(&mut self, for_session: bool) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let title = self.context.scratchpad_draft.text.trim().to_owned();
@@ -1960,7 +1960,7 @@ impl AppState {
     }
 
     pub fn save_scratchpad(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(save) = self.context.scratch_edit.begin_save() else {
@@ -2017,7 +2017,7 @@ impl AppState {
     }
 
     pub fn set_scratchpad_archived(&mut self, id: &str, archived: bool) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
@@ -2063,7 +2063,7 @@ impl AppState {
     }
 
     pub fn create_worktree(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let name = self.context.worktree_draft.text.trim().to_owned();
@@ -2119,7 +2119,7 @@ impl AppState {
     }
 
     pub fn attach_link(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let url = self.context.link_draft.text.trim().to_owned();
@@ -2171,7 +2171,7 @@ impl AppState {
     }
 
     pub fn detach_link(&mut self, id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -2220,7 +2220,7 @@ impl AppState {
 
     /// Submits the open worktree dialog.
     pub fn submit_worktree_form(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         match self.context.worktree_form {
@@ -2243,7 +2243,7 @@ impl AppState {
 
     /// Links an existing worktree directory (`POST /api/projects/{id}/worktrees/link`).
     pub fn link_worktree(&mut self) -> bool {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return false;
         }
         let path = self.context.worktree_path_draft.text.trim().to_owned();
@@ -2284,7 +2284,7 @@ impl AppState {
     /// Unlinks a worktree from the project (`DELETE /api/worktrees/{id}`). The directory and
     /// branch stay where they are.
     pub fn unlink_worktree(&mut self, id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         if self.conn == ConnState::Live {
@@ -2302,7 +2302,7 @@ impl AppState {
 
     /// `ProjectResourcesView.vue` `openShell`: a shell in the worktree, opened in the drawer.
     pub fn open_worktree_terminal(&mut self, worktree_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(project_id) = self.context_project_id() else {

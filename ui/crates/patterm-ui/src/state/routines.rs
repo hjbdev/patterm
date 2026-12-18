@@ -1463,7 +1463,7 @@ impl AppState {
     }
 
     pub fn save_routine(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let body = match self.draft_changes() {
@@ -1584,7 +1584,7 @@ impl AppState {
 
     /// The row switch: `active` ⇄ `paused`. A finished one-shot stays `done`.
     pub fn set_routine_enabled(&mut self, routine_id: &str, enabled: bool) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let now = self.routines.now();
@@ -1643,7 +1643,7 @@ impl AppState {
     /// One explicit Run now, pinned to the page's host. It is sent once: presses while it is
     /// in flight do nothing, and a failure is shown rather than retried.
     pub fn run_routine_now(&mut self, routine_id: &str) {
-        if !self.can_mutate() || self.routines.running_now.is_some() {
+        if !self.can_change() || self.routines.running_now.is_some() {
             return;
         }
         let Some(a) = self.routines.routine(routine_id) else {
@@ -1721,7 +1721,7 @@ impl AppState {
     }
 
     pub fn confirm_delete_routine(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(id) = self.routines.confirm_delete.take() else {
