@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An automation that expired while Patterm was stopped no longer runs once more at the next start.
 - A command that finishes the moment it starts no longer shows as running for ever.
 - Restarting a command just as it exits no longer marks the new one as exited.
+- When a shell command in an automation script hits its time limit, the commands it started are stopped too, except any that moved to a process group of their own. Commands that print a lot are no longer cut off before they finish.
+- The values held by an automation script, or by code an agent runs through Patterm, can take up at most 256 MB of memory. A web page an automation fetches is no longer downloaded past the 256 KB it can read.
 - Agents started by an automation are told to report back when they finish, so their results reach you.
 - An automation run whose agent closed no longer shows as running for ever. If the agent never reported, the run shows as failed.
 - Deleting an automation made as a routine in an older version no longer brings it back at the next start.

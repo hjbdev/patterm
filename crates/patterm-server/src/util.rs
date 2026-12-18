@@ -106,6 +106,16 @@ pub fn kill_pgid(pgid: Option<i32>) {
     let _ = pgid;
 }
 
+/// Kills a process group when dropped, such as when a command's caller stops
+/// waiting for it.
+pub struct GroupGuard(pub Option<i32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_pgid(self.0);
+    }
+}
+
 /// Sends `SIGKILL` to the process group led by `pid`. It may already be gone.
 pub fn kill_process_group(pid: Option<u32>) {
     kill_pgid(pid.and_then(|pid| i32::try_from(pid).ok()));
