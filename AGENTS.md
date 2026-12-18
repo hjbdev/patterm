@@ -216,12 +216,19 @@ pnpm run build:server
 node --test tests/serviceInstallerSmoke.mjs
 ```
 
-Use Rust checks directly when working only on the sidecar:
+For Rust changes, run the checks CI runs. The server crates and the Rune client
+(`ui/`) are separate workspaces:
 
 ```sh
-cargo check -p patterm-terminal
-cargo fmt -p patterm-terminal
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --locked --all-targets --manifest-path ui/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path ui/Cargo.toml
 ```
+
+A test fails when the TypeScript bindings in `resources/js/api/generated/` are out
+of date. Rewrite them with
+`UPDATE_BINDINGS=1 cargo test -p patterm-protocol -p patterm-history export_bindings`.
 
 ## Licences
 
