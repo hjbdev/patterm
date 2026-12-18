@@ -20,6 +20,7 @@ use patterm_protocol::routines::{
     RoutineCreator, RoutineCreatorType, RoutineDelivery, RoutineReportStatus, RoutineRunStatus,
 };
 use serde_json::{Value, json};
+use sqlx::SqliteConnection;
 use tokio::sync::{Notify, watch};
 
 use super::authorize::authorize_code;
@@ -112,11 +113,12 @@ impl Automations {
 
     pub fn ready(&self) {
         crate::util::lock(&self.state).ready = true;
-        self.wake.notify_waiters();
+        self.wake();
     }
 
+    /// Has the scheduler look again, after its current pass if it's in one.
     pub fn wake(&self) {
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     pub fn shut_down(&self) {
@@ -170,6 +172,11 @@ impl Automations {
             state: Arc::clone(&self.state),
             drained: Arc::clone(&self.drained),
         })
+    }
+
+    /// IDs of the automations with a run under way, as a JSON array.
+    fn running_ids(&self) -> String {
+        json!(crate::util::lock(&self.state).running).to_string()
     }
 
     /// Background scheduler loop checking due automations until `shut_down`.
@@ -642,11 +649,13 @@ impl Automations {
                 "Automation is already running or server is stopping",
             ));
         };
-        let run = execute_row(app, row, now_iso(), true).await;
+        let scheduled_for = now_iso();
+        let mut tx = app.db.begin().await?;
+        let run_id = start_run(&mut tx, &row, &scheduled_for).await?;
+        tx.commit().await?;
+        let run = execute(app, row, run_id, scheduled_for, true).await;
         drop(guard);
-        if run.is_ok() {
-            self.wake();
-        }
+        self.wake();
         run
     }
 
@@ -812,42 +821,59 @@ impl Automations {
 }
 
 async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
-    let now = now_iso();
     let due_rows: Vec<AutomationRow> = sqlx::query_as(
         "select a.*, p.name as project_name
          from automations a
          left join projects p on p.id = a.project_id
          where a.status = 'active' and a.next_run_at is not null and a.next_run_at <= ?
+           and a.id not in (select value from json_each(?))
          order by a.next_run_at asc
          limit 16",
     )
-    .bind(&now)
+    .bind(now_iso())
+    .bind(app.automations.running_ids())
     .fetch_all(app.db.read())
     .await?;
 
-    for row in due_rows {
+    let mut unclaimed = false;
+    for mut row in due_rows {
+        let Some(guard) = app.automations.try_claim(&row.id, true) else {
+            continue;
+        };
         let scheduled_for = row.next_run_at.clone().unwrap_or_else(now_iso);
-        let id = row.id.clone();
-        if let Some(guard) = app.automations.try_claim(&id, true) {
-            let task_app = app.clone();
-            tokio::spawn(async move {
-                let result = execute_row(&task_app, row, scheduled_for, false).await;
-                drop(guard);
-                match result {
-                    Ok(_) => task_app.automations.wake(),
-                    Err(error) => {
-                        tracing::warn!(automation = %id, %error, "scheduled automation tick failed");
-                    }
-                }
-            });
-        }
+        let run_id = match claim_due(&app.db, &mut row, &scheduled_for).await {
+            Ok(Some(run_id)) => run_id,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(automation = %row.id, %error, "an automation could not be started");
+                unclaimed = true;
+                continue;
+            }
+        };
+        let task_app = app.clone();
+        tokio::spawn(async move {
+            let id = row.id.clone();
+            let result = execute(&task_app, row, run_id, scheduled_for, false).await;
+            drop(guard);
+            if let Err(error) = result {
+                tracing::warn!(automation = %id, %error, "scheduled automation tick failed");
+            }
+            // It may have come due again while it ran.
+            task_app.automations.wake();
+        });
+    }
+    if unclaimed {
+        return Ok(MAX_SCHEDULER_SLEEP);
     }
 
+    // A running automation isn't waited for here: it wakes the scheduler when it ends.
     let next_at: Option<String> = sqlx::query_scalar(
         "select next_run_at from automations
          where status = 'active' and next_run_at is not null
+           and id not in (select value from json_each(?))
          order by next_run_at asc limit 1",
     )
+    .bind(app.automations.running_ids())
     .fetch_optional(app.db.read())
     .await?
     .flatten();
@@ -866,15 +892,132 @@ async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
     Ok(secs.min(MAX_SCHEDULER_SLEEP))
 }
 
+/// Moves a due automation on to its next time and records the run, both before
+/// anything starts, so a crash can't start the same run twice. `None` when it
+/// changed since it was read, or expired while Patterm wasn't running.
+async fn claim_due(
+    db: &Database,
+    row: &mut AutomationRow,
+    scheduled_for: &str,
+) -> AppResult<Option<String>> {
+    let now_ms = Timestamp::now().as_millisecond();
+    // A run due right at the expiry still starts if only the scheduler was late.
+    let late_ms = i64::try_from(MAX_SCHEDULER_SLEEP.as_millis()).unwrap_or(i64::MAX);
+    let expired = row
+        .expires_at
+        .as_deref()
+        .and_then(parse_iso)
+        .is_some_and(|expires| now_ms > expires.saturating_add(late_ms));
+    let next = if expired {
+        None
+    } else {
+        next_run_at(
+            &serde_json::from_str(&row.trigger_json)?,
+            &row.timezone,
+            row.expires_at.as_deref(),
+            now_ms,
+        )?
+    };
+    let status = match next {
+        Some(_) => AutomationStatus::Active,
+        None => AutomationStatus::Done,
+    };
+
+    let mut tx = db.begin().await?;
+    let claimed = sqlx::query(
+        "update automations set status = ?, next_run_at = ?, updated_at = ?
+         where id = ? and status = 'active' and next_run_at = ?",
+    )
+    .bind(status.as_str())
+    .bind(next.as_deref())
+    .bind(now_iso())
+    .bind(&row.id)
+    .bind(scheduled_for)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Ok(None);
+    }
+    let run_id = if expired {
+        None
+    } else {
+        Some(start_run(&mut tx, row, scheduled_for).await?)
+    };
+    tx.commit().await?;
+    row.status = status.as_str().to_owned();
+    row.next_run_at = next;
+    Ok(run_id)
+}
+
+async fn start_run(
+    tx: &mut SqliteConnection,
+    row: &AutomationRow,
+    scheduled_for: &str,
+) -> AppResult<String> {
+    let run_id = format!("run_{}", uuid::Uuid::new_v4());
+    let now = now_iso();
+    sqlx::query(
+        "insert into automation_runs (
+            id, automation_id, scheduled_for, started_at, project_id, status, created_at
+         ) values (?, ?, ?, ?, ?, 'running', ?)",
+    )
+    .bind(&run_id)
+    .bind(&row.id)
+    .bind(scheduled_for)
+    .bind(&now)
+    .bind(row.project_id.as_deref())
+    .bind(&now)
+    .execute(tx)
+    .await?;
+    Ok(run_id)
+}
+
+/// Fails runs that were cut short before their outcome was recorded: `run_id`,
+/// or every one of them at startup.
+pub async fn fail_unfinished_runs(
+    db: &Database,
+    run_id: Option<&str>,
+    message: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "update automation_runs
+         set status = 'failed', outcome = 'failed', finished_at = ?, output = ?, excerpt = ?
+         where status = 'running' and process_id is null and id = coalesce(?, id)",
+    )
+    .bind(now_iso())
+    .bind(message)
+    .bind(excerpt_of(message))
+    .bind(run_id)
+    .execute(db.write())
+    .await?;
+    Ok(())
+}
+
+async fn execute(
+    app: &App,
+    row: AutomationRow,
+    run_id: String,
+    scheduled_for: String,
+    manual: bool,
+) -> AppResult<AutomationRunRecord> {
+    let result = execute_row(app, row, run_id.clone(), scheduled_for, manual).await;
+    if let Err(error) = &result {
+        fail_unfinished_runs(&app.db, Some(&run_id), &error.to_string()).await?;
+        events::data_changed(app, &[ChangeTopic::Routines]).await;
+    }
+    result
+}
+
 async fn execute_row(
     app: &App,
     row: AutomationRow,
+    run_id: String,
     scheduled_for: String,
     manual: bool,
 ) -> AppResult<AutomationRunRecord> {
     let started = Instant::now();
     let started_at = now_iso();
-    let run_id = format!("run_{}", uuid::Uuid::new_v4());
 
     let action: AutomationAction = serde_json::from_str(&row.action_json)?;
     let target: AutomationTarget = serde_json::from_str(&row.target_json)?;
@@ -927,8 +1070,14 @@ async fn execute_row(
             }
             AutomationAction::Prompt { ref prompt } => {
                 let now_ms = Timestamp::now().as_millisecond();
-                let (previous_at, since_at) =
-                    prompt_cursors(&app.db, &row.id, &target, row.last_run_at.as_deref()).await?;
+                let (previous_at, since_at) = prompt_cursors(
+                    &app.db,
+                    &row.id,
+                    &run_id,
+                    &target,
+                    row.last_run_at.as_deref(),
+                )
+                .await?;
                 let rendered = render_prompt(
                     prompt,
                     PromptValues {
@@ -1203,23 +1352,17 @@ async fn execute_row(
     .await?;
 
     sqlx::query(
-        "insert into automation_runs (
-            id, automation_id, scheduled_for, started_at, finished_at, duration_ms,
-            project_id, session_id, process_id, status, outcome, output,
-            state_changed, excerpt, created_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "update automation_runs
+         set finished_at = ?, duration_ms = ?, session_id = ?, process_id = ?, status = ?,
+             outcome = ?, output = ?, state_changed = ?, excerpt = ?
+         where id = ?",
     )
-    .bind(&run_id)
-    .bind(&row.id)
-    .bind(&scheduled_for)
-    .bind(&started_at)
     .bind(if spawned_process.is_some() {
         None
     } else {
         Some(finished_at.as_str())
     })
     .bind(duration_ms)
-    .bind(row.project_id.as_deref())
     .bind(spawned_session.as_deref())
     .bind(spawned_process.as_deref())
     .bind(final_status.as_str())
@@ -1227,7 +1370,7 @@ async fn execute_row(
     .bind(final_output.as_deref())
     .bind(i64::from(state_changed))
     .bind(excerpt.as_deref())
-    .bind(&finished_at)
+    .bind(&run_id)
     .execute(&mut *tx)
     .await?;
 
@@ -1746,15 +1889,17 @@ async fn verify_bot_creator_access(
 async fn prompt_cursors(
     db: &Database,
     automation_id: &str,
+    run_id: &str,
     target: &AutomationTarget,
     fallback_last: Option<&str>,
 ) -> AppResult<(Option<String>, Option<String>)> {
     let previous: Option<String> = sqlx::query_scalar::<_, Option<String>>(
         "select started_at from automation_runs
-         where automation_id = ? and started_at is not null
+         where automation_id = ? and id != ? and started_at is not null
          order by started_at desc limit 1",
     )
     .bind(automation_id)
+    .bind(run_id)
     .fetch_optional(db.read())
     .await?
     .flatten()
@@ -2118,11 +2263,66 @@ mod tests {
             delivery: RoutineDelivery::Notification,
             delivery_bot_id: None,
         };
-        let (previous, since) = prompt_cursors(&db, "daily", &target, Some("2026-12-04T09:00:01Z"))
-            .await
-            .expect("cursors");
+        let (previous, since) =
+            prompt_cursors(&db, "daily", "next", &target, Some("2026-12-04T09:00:01Z"))
+                .await
+                .expect("cursors");
         assert_eq!(previous.as_deref(), Some("2026-12-04T09:00:01Z"));
         assert_eq!(since.as_deref(), Some("2026-12-03T09:05:00Z"));
+    }
+
+    #[tokio::test]
+    async fn a_due_run_is_claimed_once_and_only_if_it_has_not_expired() {
+        let dir = tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("app.db"))
+            .await
+            .expect("db");
+        db.migrate().await.expect("migrate");
+        const DUE: &str = "2026-12-01T10:00:00.000Z";
+        sqlx::query(
+            r#"insert into automations (id, name, trigger_json, timezone, expires_at, action_type,
+               action_json, target_json, next_run_at, created_by_type, created_at, updated_at)
+             select value ->> 0, value ->> 0, value ->> 1, 'UTC', value ->> 2, 'prompt', '{}', '{}',
+               '2026-12-01T10:00:00.000Z', 'user', '', ''
+             from json_each('[
+               ["hourly", "{\"type\":\"every\",\"every\":\"1h\"}", null],
+               ["once", "{\"type\":\"at\",\"at\":\"2026-12-01T10:00:00Z\"}", null],
+               ["expired", "{\"type\":\"every\",\"every\":\"1h\"}", "2026-12-01T10:30:00Z"]
+             ]')"#,
+        )
+        .execute(db.write())
+        .await
+        .expect("automations");
+
+        for (id, starts, status) in [
+            ("hourly", true, "active"),
+            ("once", true, "done"),
+            ("expired", false, "done"),
+        ] {
+            let mut row = load_row(&db, id).await.expect("row");
+            let mut again = row.clone();
+            let run = claim_due(&db, &mut row, DUE).await.expect("claim");
+            assert_eq!(run.is_some(), starts, "{id}");
+            // As after a crash: a second pass over the same row starts nothing.
+            let second = claim_due(&db, &mut again, DUE).await.expect("claim");
+            assert!(second.is_none(), "{id}");
+            let saved = load_row(&db, id).await.expect("row");
+            assert_eq!(saved.status, status, "{id}");
+            assert_eq!(saved.next_run_at, row.next_run_at, "{id}");
+            assert_ne!(saved.next_run_at.as_deref(), Some(DUE), "{id}");
+        }
+
+        fail_unfinished_runs(&db, None, "Patterm stopped.")
+            .await
+            .expect("fail runs");
+        let runs: Vec<(String, String, String)> = sqlx::query_as(
+            "select automation_id, status, output from automation_runs order by automation_id",
+        )
+        .fetch_all(db.read())
+        .await
+        .expect("runs");
+        let failed = |id: &str| (id.to_owned(), "failed".into(), "Patterm stopped.".into());
+        assert_eq!(runs, [failed("hourly"), failed("once")]);
     }
 
     #[tokio::test]

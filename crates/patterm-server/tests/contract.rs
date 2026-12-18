@@ -11428,6 +11428,8 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
 
 #[tokio::test]
 async fn automations_round_trip_psychoscript_and_creation_approvals() {
+    use std::time::Duration;
+
     use patterm_protocol::harness_host::PermissionReply;
     use patterm_protocol::mcp_servers::McpToolPolicy;
 
@@ -11633,6 +11635,68 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         .assert_ok()
         .assert_json_path("status", "done")
         .assert_json_path("next_run_at", json!(null));
+
+    // The scheduler runs overdue automations once each, and one that fails
+    // isn't retried until its next time.
+    let mut overdue = Vec::new();
+    for (name, code) in [
+        ("Broken", "throw new Error('broken');"),
+        ("Quiet", "return null;"),
+    ] {
+        let automation: serde_json::Value = send(
+            "POST",
+            "/api/automations".into(),
+            json!({
+                "name": name,
+                "trigger": { "type": "every", "every": "1h" },
+                "action": { "type": "code", "code": code },
+                "target": { "type": "wake_bot", "bot_id": "assistant" }
+            }),
+        )
+        .await
+        .assert_ok()
+        .json();
+        overdue.push(automation["id"].as_str().expect("id").to_owned());
+    }
+    sqlx::query("update automations set next_run_at = '2026-12-01T00:00:00.000Z' where name in ('Broken', 'Quiet')")
+        .execute(app.db.write())
+        .await
+        .expect("overdue");
+    let scheduler = tokio::spawn(patterm_server::automations::Automations::run(app.0.clone()));
+    app.automations.ready();
+    let finished = async {
+        loop {
+            let runs: Vec<(String, String)> = sqlx::query_as(
+                "select a.name, r.outcome from automation_runs r join automations a on a.id = r.automation_id
+                 where a.name in ('Broken', 'Quiet') and r.finished_at is not null order by a.name",
+            )
+            .fetch_all(app.db.read())
+            .await
+            .expect("runs");
+            if runs.len() >= 2 {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let runs = tokio::time::timeout(Duration::from_secs(20), finished)
+        .await
+        .expect("both ran");
+    // Long enough for the old 200 ms retry to have run them again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let total: i64 = sqlx::query_scalar("select count(*) from automation_runs r join automations a on a.id = r.automation_id where a.name in ('Broken', 'Quiet')")
+        .fetch_one(app.db.read())
+        .await
+        .expect("count");
+    scheduler.abort();
+    assert_eq!(total, 2);
+    assert_eq!(
+        runs,
+        [
+            ("Broken".to_owned(), "failed".to_owned()),
+            ("Quiet".to_owned(), "quiet".to_owned())
+        ]
+    );
 
     // Delete removes automation.
     send("DELETE", format!("/api/automations/{auto_id}"), json!({}))
