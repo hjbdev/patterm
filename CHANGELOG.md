@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune says when it can’t do something because it isn’t connected. Some buttons did nothing, and others, such as Stop, Restart and cancelling a queued message, looked as if they had worked.
 - Rune keeps a paired host’s terminal open, with its last screen, while that host is unavailable, instead of switching to another terminal.
 - A paired host’s agents and terminals stay on screen when its connection drops briefly, instead of vanishing until it returns. They go after 15 seconds without it.
 - Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.

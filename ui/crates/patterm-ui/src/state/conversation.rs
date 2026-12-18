@@ -1858,6 +1858,9 @@ impl AppState {
 
     /// Stop the running turn.
     pub fn interrupt_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if !self.agent_rpc(
             "agent_interrupt".into(),
             "patterm:agent:interrupt",
@@ -2060,6 +2063,9 @@ impl AppState {
 
     /// Wake a snoozed agent (`useSnooze.unsnooze`: `DELETE /api/processes/{id}/snooze`).
     pub fn wake_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_unsnooze".into(), "/snooze");
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -2071,6 +2077,9 @@ impl AppState {
     /// Dismiss the reminder a woken agent came back with (`useSnooze.dismissReminder`:
     /// `DELETE /api/processes/{id}/snooze/reminder`). The agent stays awake.
     pub fn dismiss_snooze_reminder(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -2113,7 +2122,7 @@ impl AppState {
 
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
     pub fn restart_agent(&mut self) {
-        if self.conversation.restarting {
+        if self.conversation.restarting || !self.can_change() {
             return;
         }
         self.conversation.recovery_error = None;
@@ -2127,7 +2136,7 @@ impl AppState {
         if sent {
             self.conversation.restarting = true;
         } else if let Some(session_id) = self.selected_session_id.clone() {
-            // Offline: there is no host to restart, so the agent comes back locally.
+            // Demo: there is no host to restart, so the agent comes back locally.
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.status = "running".into();
             }
@@ -2232,6 +2241,9 @@ impl AppState {
 
     /// Pause, resume or clear the agent's goal (`IntegratedGoalChip` actions).
     pub fn goal_action(&mut self, action: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.conversation.goal_open = false;
         self.agent_rpc(
             "agent_goal".into(),
@@ -2446,6 +2458,9 @@ impl AppState {
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_queue:{message_id}"),
             "patterm:agent:queue",
@@ -2464,6 +2479,9 @@ impl AppState {
     }
 
     pub fn stop_task(&mut self, task_id: &str) {
+        if !self.can_change() {
+            return;
+        }
         if self.conversation.native_agent.is_some() {
             self.interrupt_native_agent(task_id);
             return;
@@ -2482,6 +2500,9 @@ impl AppState {
     }
 
     pub fn configure_selector(&mut self, selector: &str, value: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_configure:{selector}"),
             "patterm:agent:configure",

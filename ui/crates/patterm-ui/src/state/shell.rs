@@ -1491,7 +1491,7 @@ impl AppState {
     }
 
     pub fn create_project(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         if self.shell.project_pending {
@@ -1711,7 +1711,7 @@ impl AppState {
     /// `submitRename`: trims the name, and leaves the folder's name alone. The new name shows
     /// at once and rolls back if the server refuses it.
     pub fn submit_project_rename(&mut self) {
-        if !self.can_mutate() || self.shell.pending_project_rename.is_some() {
+        if !self.can_change() || self.shell.pending_project_rename.is_some() {
             return;
         }
         let live = self.conn == ConnState::Live;
@@ -1820,7 +1820,7 @@ impl AppState {
             ..Default::default()
         };
         tx.pick_files(options, move |st: &mut AppState, files, _| {
-            if st.shell.project_dialog_id != dialog || !st.can_mutate() {
+            if st.shell.project_dialog_id != dialog || !st.can_change() {
                 return;
             }
             let file = match files {
@@ -1851,7 +1851,7 @@ impl AppState {
 
     #[cfg(target_arch = "wasm32")]
     fn prepare_logo(&mut self, source: crate::net::LogoSource) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
@@ -1868,7 +1868,7 @@ impl AppState {
     }
 
     pub fn submit_project_logo(&mut self, logo: Option<String>) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else {
@@ -1912,7 +1912,7 @@ impl AppState {
 
     /// `snoozeProjectUntil`.
     pub fn snooze_project_until(&mut self, until: jiff::Timestamp) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Snooze(form)) = self.shell.project_action.as_mut() else {
@@ -2000,7 +2000,7 @@ impl AppState {
 
     /// `wakeProject`: the project's held notifications return to the tray.
     pub fn wake_project(&mut self, project_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         if self.conn == ConnState::Live {
@@ -2026,7 +2026,7 @@ impl AppState {
 
     /// `submitRemove`: removes Patterm's records, stopping live agents first on the server.
     pub fn submit_project_remove(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Remove(form)) = self.shell.project_action.as_mut() else {
@@ -2688,7 +2688,7 @@ impl AppState {
         if !sess.is_snoozed() {
             return false;
         }
-        if self.sidebar_action_in_flight(SidebarRequestKind::Wake, target) {
+        if self.sidebar_action_in_flight(SidebarRequestKind::Wake, target) || !self.can_change() {
             return false;
         }
         match self.conn {
@@ -4082,7 +4082,7 @@ impl AppState {
 
     /// The drawer's `+`: open a shell in the active project (`spawnDrawerShell`).
     pub fn spawn_drawer_terminal(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {

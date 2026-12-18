@@ -4009,7 +4009,7 @@ impl AppState {
 
     /// Link a project worktree to the agent (`worktree_attach`).
     pub fn link_session_worktree(&mut self, worktree_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4037,7 +4037,7 @@ impl AppState {
 
     /// `ContextWorktreeRow` Unlink (`worktree_detach`). The agent's own worktree stays.
     pub fn unlink_session_worktree(&mut self, worktree_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4053,7 +4053,7 @@ impl AppState {
 
     /// Assign a project todo to the agent (`todo_assign`).
     pub fn assign_session_todo(&mut self, todo_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4076,7 +4076,7 @@ impl AppState {
 
     /// `ContextTodoRow` Unassign (`todo_unassign`).
     pub fn unassign_session_todo(&mut self, todo_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4095,7 +4095,7 @@ impl AppState {
 
     /// Attach a project scratchpad to the agent (`scratchpad_attach`).
     pub fn attach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
@@ -4116,7 +4116,7 @@ impl AppState {
 
     /// `ContextScratchpadRow` Detach (`scratchpad_detach`).
     pub fn detach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(session_id) = self.selected_session_id.clone() else {
