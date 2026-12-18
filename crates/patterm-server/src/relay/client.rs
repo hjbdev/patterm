@@ -310,11 +310,13 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         params["body"] = view.unqualify(body);
     }
     let timeout = client_timeout(route.method, route.path);
-    let reply = app
-        .peers
-        .request(host_id, "client.api", Some(params), timeout)
-        .await
-        .map_err(|error| error.for_owner(name))?;
+    let reply = {
+        let _lent = app.in_flight.lend_place();
+        app.peers
+            .request(host_id, "client.api", Some(params), timeout)
+            .await
+    }
+    .map_err(|error| error.for_owner(name))?;
     let mut response = axum::Json(client_reply(&view, route.path, reply)).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
