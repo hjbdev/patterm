@@ -73,7 +73,8 @@ test('Mac zip preserves a runnable app, bundled dependencies, and renderer', {
     let lastError;
     while (!page) {
       // The port can be slow to answer while the app is still starting.
-      const pages = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000) })
+      const wait = Math.min(5_000, Math.max(0, deadline - Date.now()));
+      const pages = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(wait) })
         .then(response => response.json())
         .catch(error => { lastError = error; return []; });
       page = pages.find(entry => entry.type === 'page' && entry.url.startsWith('file:') && entry.url.endsWith('/index.html'));
