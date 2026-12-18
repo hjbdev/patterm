@@ -153,7 +153,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             .fill(c.muted.alpha(0.40))
             .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
             .child(
-                text("Viewing shared terminal — another window has control.")
+                text("View only. Take control to type here.")
                     .font(ty::caption())
                     .color(c.text_muted)
                     .grow(1.0)
@@ -221,7 +221,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(canvas_frame);
     #[cfg(target_os = "android")]
     let pane = pane.children(
-        (!s.terminal_shared && active_pty.is_some() && !search_open)
+        (s.terminal_controlling && active_pty.is_some() && !search_open)
             .then(|| super::terminal_touch::bar(s, k)),
     );
     pane

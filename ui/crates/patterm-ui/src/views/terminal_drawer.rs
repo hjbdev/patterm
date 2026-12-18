@@ -233,7 +233,7 @@ pub fn view(s: &AppState) -> El {
         .child(body_inner);
     #[cfg(target_os = "android")]
     let body = body.children(
-        (!s.terminal_shared && active.is_some() && !search_open)
+        (s.terminal_controlling && active.is_some() && !search_open)
             .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())),
     );
 

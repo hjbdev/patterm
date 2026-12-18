@@ -266,7 +266,7 @@ pub struct AppState {
 
     pub terminal_grid: TerminalGrid,
     pub terminal_controlling: bool,
-    /// The server says another client has control. Unlike `!terminal_controlling`, this is
+    /// The server says this client doesn't have control. Unlike `!terminal_controlling`, this is
     /// false while that isn't known, such as during a reconnect.
     pub terminal_shared: bool,
     terminal_control_seen: bool,

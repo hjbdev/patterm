@@ -4331,7 +4331,7 @@ mod tests {
         s.select_pty("pty_a");
         assert!(s.terminal_subscribe_seq > resized);
         use crate::terminal::TerminalProvider;
-        // A drop keeps the screen, and doesn't claim another client has control.
+        // A drop keeps the screen, and doesn't claim control was lost.
         s.terminal_grid.cells[0].ch = 'A';
         s.set_terminal_control(false);
         assert!(s.terminal_shared);
