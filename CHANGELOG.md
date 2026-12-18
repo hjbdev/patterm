@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worktrees whose folders were deleted outside Patterm no longer fill the Worktrees page and agents’ worktree lists. Their records stay, so old conversations keep their project.
 - Rune keeps the line breaks in replies, reports and notes instead of running the lines together, and code blocks in conversations have a Copy button again.
 - Rune says when an action fails: stopping an agent or task, taking control, answering a request, changing the model, goal or queue, pasting into a terminal or running a palette command. It then shows the agent’s real state again.
 - Rune keeps trying to load a conversation after a failed read, so a thread opened while its host was restarting fills in by itself. It shows the error, under the last message, only after three tries.

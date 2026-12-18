@@ -849,10 +849,11 @@ impl AppState {
             }
             return;
         }
-        let Some(net) = self.net.clone() else { return };
+        if self.net.is_none() {
+            return;
+        }
 
         self.context.seq = self.context.seq.wrapping_add(1);
-        let seq = self.context.seq;
         self.context.loaded_key = Some(key);
         self.context.pending_lists.clear();
         self.context.more.clear();
@@ -870,12 +871,32 @@ impl AppState {
         for op in ["todo_list", "scratchpad_list"] {
             self.read_list(op, 0);
         }
-        net.send(NetCommand::HttpGet {
-            id: format!("ctx:{seq}:worktrees"),
-            path: format!("/api/projects/{}/worktrees", url_encode_component(&project_id)),
-        });
+        self.read_worktrees(&project_id);
         if history_visible {
             self.ensure_history_loaded();
+        }
+    }
+
+    fn read_worktrees(&self, project_id: &str) {
+        let Some(net) = self.net.as_ref().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        net.send(NetCommand::HttpGet {
+            id: format!("ctx:{}:worktrees", self.context.seq),
+            path: format!("/api/projects/{}/worktrees", url_encode_component(project_id)),
+        });
+    }
+
+    /// Folders deleted outside Patterm don't change the project's revision, so worktrees
+    /// already loaded are read again when their page opens.
+    pub(super) fn open_context_page(&mut self) {
+        let seq = self.context.seq;
+        self.ensure_context_loaded();
+        if self.context.page == ProjectPageKind::Worktrees
+            && self.context.seq == seq
+            && let Some(project_id) = self.context_project_id()
+        {
+            self.read_worktrees(&project_id);
         }
     }
 

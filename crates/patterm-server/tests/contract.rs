@@ -8362,6 +8362,27 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         .json();
     assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(2));
 
+    // One whose directory is gone isn't listed until it's back, unless its
+    // repository is missing too, as on a drive that isn't mounted. The main
+    // checkout is its own repository, so it goes either way.
+    let away = folders.path().join("away");
+    let main = linked["worktree"]["id"].as_str().expect("id");
+    for (from, shown) in [(&path, main), (&repo, worktree.as_str())] {
+        std::fs::rename(from, &away).expect("move away");
+        let listed: serde_json::Value = get(format!("/api/projects/{project}/worktrees"))
+            .await
+            .assert_ok()
+            .json();
+        let ids: Vec<_> = listed["worktrees"]
+            .as_array()
+            .expect("worktrees")
+            .iter()
+            .map(|row| &row["id"])
+            .collect();
+        assert_eq!(ids, [shown]);
+        std::fs::rename(&away, from).expect("move back");
+    }
+
     // Abandoning forgets the registration; the directory and branch stay.
     send("DELETE", format!("/api/worktrees/{worktree}"), json!({}))
         .await
