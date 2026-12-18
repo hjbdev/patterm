@@ -201,25 +201,26 @@ pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
     }
 }
 
-/// Puts a Copy button on each code block, shown on hover and always on touch screens. `key`
-/// names the text among those on screen. Text without a block keeps Rune's full Markdown cache.
+/// Puts a Copy button on each code or diff block, shown on hover and always where there's no
+/// hover (`touch`). `key` names the text among those on screen. Text without a block keeps
+/// Rune's full Markdown cache.
 pub fn with_code_copy(
     md: rune_kit::Markdown,
     source: &str,
     key: String,
     copied_key: Option<&str>,
-    mobile: bool,
+    touch: bool,
 ) -> rune_kit::Markdown {
     if !["```", "~~~", "    "].iter().any(|mark| source.contains(mark)) {
         return md;
     }
     let copied = copied_key.filter(|copied| copied.starts_with(&key)).map(str::to_owned);
-    md.code_frame_key((&key, &copied, mobile)).code_frame(move |card, code| {
-        let copy = format!("{key}-code-{}", code.index);
+    let cache_key = (key.clone(), copied.clone(), touch);
+    let framed = std::rc::Rc::new(move |card: El, copy: String, source: &str| {
         let button = super::transcript::copy_icon(
             copied.as_ref() == Some(&copy),
             copy.clone(),
-            code.source.trim_end_matches('\n').to_owned(),
+            source.to_owned(),
             "Copy code",
         )
         .fill(ds::c().surface)
@@ -230,12 +231,21 @@ pub fn with_code_copy(
             .min_w(0.0)
             .hover_group()
             .child(card)
-            .child(if mobile {
+            .child(if touch {
                 button
             } else {
                 button.group_opacity(0.0, 1.0)
             })
-    })
+    });
+    let (code_key, code_framed) = (key.clone(), framed.clone());
+    // Diff blocks are counted apart from code blocks.
+    md.code_frame_key(cache_key)
+        .code_frame(move |card, code| {
+            code_framed(card, format!("{code_key}-code-{}", code.index), code.source)
+        })
+        .diff_frame(move |card, diff| {
+            framed(card, format!("{key}-diff-{}", diff.index), diff.source)
+        })
 }
 
 /// User messages stay plain text. Mark standalone web addresses without parsing Markdown.

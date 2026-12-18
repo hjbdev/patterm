@@ -144,6 +144,13 @@ struct Ctx<'a> {
     session_id: Option<String>,
 }
 
+impl Ctx<'_> {
+    /// A phone, or a larger touch screen.
+    fn touch(&self) -> bool {
+        self.mobile || self.hooks.cx.is_some_and(|cx| cx.touch_controls())
+    }
+}
+
 /// One native child as the parent transcript needs it: identity for links, label for the
 /// compact delegation row, and the spawn rows that anchor its copied output.
 #[derive(Clone, Debug)]
@@ -3281,7 +3288,7 @@ fn render_agent_message(
             body,
             format!("{p}agent-{}", m.id),
             ctx.hooks.copied_key,
-            ctx.mobile,
+            ctx.touch(),
         )
         .selectable(true)
         .wrap_anywhere(true)
@@ -3392,7 +3399,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                 source,
                 format!("{p}reply-{}-{part}", m.id),
                 ctx.hooks.copied_key,
-                ctx.mobile,
+                ctx.touch(),
             );
             md.streaming(streaming)
                 .selectable(true)
@@ -4784,16 +4791,22 @@ mod tests {
             text: text.into(),
             ..ChatRow::default()
         };
-        let mut rt = runtime(vec![row("```sh\necho one\n```\n\n```sh\necho two\n```")]);
+        let mut rt = runtime(vec![row(
+            "```sh\necho one\n```\n\n```sh\necho two\n```\n\n```diff\n-old\n+new\n```",
+        )]);
         let clipboard = rune::clipboard::memory();
         rt.use_clipboard(&clipboard);
-        let key = "reply-r-0-code-1";
-        let [x, y, w, h] = rect(&rt, key);
-        rt.pointer_down(x + w / 2.0, y + h / 2.0);
-        rt.pointer_up(x + w / 2.0, y + h / 2.0);
-        settle(&mut rt);
-        assert_eq!(rt.state.shell.copied_key(), Some(key));
-        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("echo two"));
+        for (key, copied) in [
+            ("reply-r-0-code-1", "echo two"),
+            ("reply-r-0-diff-0", "-old\n+new"),
+        ] {
+            let [x, y, w, h] = rect(&rt, key);
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.shell.copied_key(), Some(key));
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(copied));
+        }
     }
 
     #[test]
