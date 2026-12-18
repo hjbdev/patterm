@@ -139,17 +139,6 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// Kills a command's whole process group when dropped: when the run ends,
-/// and when its caller stops waiting. Anything the command left running in
-/// the background holds the secrets too.
-struct Group(Option<i32>);
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        crate::util::kill_pgid(self.0);
-    }
-}
-
 async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
     // The owner's login-shell environment, as a terminal has it.
     let base = crate::shell_environment::resolved().await;
@@ -175,7 +164,9 @@ async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
         ))
     })?;
     let group = child.id().and_then(|pid| i32::try_from(pid).ok());
-    let _group = Group(group);
+    // Anything the command left running in the background holds the secrets
+    // too, so its group ends with the run.
+    let _group = crate::util::GroupGuard(group);
     let masks = mask_set(
         input
             .env

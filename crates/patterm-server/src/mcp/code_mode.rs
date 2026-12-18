@@ -37,6 +37,8 @@ pub const DEFAULT_TIMEOUT_SECONDS: u32 = 60;
 pub const MAX_TIMEOUT_SECONDS: u32 = 300;
 /// What a run may return and log before psychoscript truncates it.
 const MAX_OUTPUT_BYTES: usize = 128_000;
+/// What a script may hold in memory, so a runaway one can't exhaust the machine's.
+pub const MAX_HEAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Whether `help` answers this caller in code mode's shape. A session that
 /// hasn't recorded its harness gets code mode, as in the TypeScript server.
@@ -708,6 +710,7 @@ pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_OUTPUT_BYTES),
+            max_heap_bytes: Some(MAX_HEAP_BYTES),
             ..Limits::default()
         })
         .translate(Translate {
