@@ -169,7 +169,9 @@ patterm --headless  # http://localhost:8787 on that machine
 ```
 
 To reach it from your other devices over private HTTPS, choose **Tailscale** in
-Settings › Remote access.
+Settings › Remote access. If you use a custom `PATTERM_DATA_DIR`, set up
+Tailscale Serve yourself, as [running from source](docs/running-from-source.md)
+describes.
 
 Closing the browser stops nothing; agents, processes, timers and imports keep
 running. See [Linux server](https://patterm.com/docs/linux-server) and
