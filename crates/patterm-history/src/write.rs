@@ -3,19 +3,19 @@
 //! and indexes the new projection in one transaction, so the index always
 //! matches the rows.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::codec::{Dictionaries, Encoder, RAW_BELOW, Stored, train};
+use crate::codec::{Dictionaries, Encoder, Stored, train};
 use crate::link::OPENCODE_BACKING_REASON;
 use crate::{HEADER_DOCS, Result};
 
 /// Messages per transaction when appending, as the TypeScript importer did.
 const APPEND_CHUNK: usize = 500;
-/// Recent messages sampled when retraining the dictionary.
+/// Recent messages the first dictionary is trained on.
 const TRAINING_MESSAGES: i64 = 6000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -408,30 +408,40 @@ impl Writer {
         Ok(count as u64)
     }
 
-    /// Trains a dictionary on recent messages and writes new rows with it,
-    /// returning its ID, or `None` when there is too little text to train on.
-    /// Older rows keep theirs until [`Writer::prune_dictionaries`] finds it
-    /// unused.
-    pub async fn train_dictionary(&self) -> Result<Option<i64>> {
+    /// Trains the first dictionary once a new database holds enough messages
+    /// to learn from. Those stay plain text; later ones are compressed. A
+    /// database imported from TypeScript already has one.
+    pub(crate) async fn train_first_dictionary(&self) -> Result<()> {
+        if self.encoder().is_some() {
+            return Ok(());
+        }
+        let stored: i64 = sqlx::query_scalar(
+            "select count(*) from (select 1 from conversation_messages limit ?)",
+        )
+        .bind(TRAINING_MESSAGES)
+        .fetch_one(&self.pool)
+        .await?;
+        if stored < TRAINING_MESSAGES {
+            return Ok(());
+        }
         let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
-            "select history_text(text, dict_id), history_text(tool_input_summary, dict_id),
-              history_text(tool_output_summary, dict_id), history_text(metadata, dict_id)
+            "select text, tool_input_summary, tool_output_summary, metadata
             from conversation_messages order by doc_id desc limit ?",
         )
         .bind(TRAINING_MESSAGES)
         .fetch_all(&self.pool)
         .await?;
-        let samples: Vec<Vec<u8>> = rows
+        let samples = rows
             .into_iter()
             .flat_map(|(text, input, output, metadata)| [Some(text), input, output, Some(metadata)])
             .flatten()
-            .filter(|value| value.len() >= RAW_BELOW)
             .map(String::into_bytes)
             .collect();
-        match train(&samples) {
-            Some(dictionary) => Ok(Some(self.install_dictionary(&dictionary).await?)),
-            None => Ok(None),
+        let trained = tokio::task::spawn_blocking(move || train(samples)).await;
+        if let Ok(Some(dictionary)) = trained {
+            self.install_dictionary(&dictionary).await?;
         }
+        Ok(())
     }
 
     /// Stores a dictionary and makes it the one new rows use.
@@ -445,38 +455,18 @@ impl Writer {
         .await?;
         // Only after the commit: a rolled-back ID could be reused.
         self.dictionaries.insert(id, bytes);
-        *self
-            .encoder
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(Encoder::new(id, bytes));
+        *self.encoder() = Some(Encoder::new(id, bytes));
         Ok(id)
     }
 
-    /// Deletes dictionaries no row uses, other than the current one. Their
-    /// decoders stay cached: a reader's older snapshot may still need them,
-    /// and IDs are never reused.
-    pub async fn prune_dictionaries(&self) -> Result<u64> {
-        let current = self
-            .encoder
+    fn encoder(&self) -> MutexGuard<'_, Option<Encoder>> {
+        self.encoder
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .map(|e| e.id);
-        let deleted = sqlx::query(
-            "delete from history_dictionaries where id is not ?
-            and not exists (select 1 from conversation_messages where dict_id = history_dictionaries.id)",
-        )
-        .bind(current)
-        .execute(&self.pool)
-        .await?;
-        Ok(deleted.rows_affected())
     }
 
     pub(crate) fn encode(&self, message: &NewMessage) -> Result<Encoded> {
-        let mut guard = self
-            .encoder
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = self.encoder();
         let Some(encoder) = guard.as_mut() else {
             return Ok(Encoded {
                 dict_id: None,
