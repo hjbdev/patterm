@@ -1,6 +1,6 @@
 //! A project's Git worktrees: create one on a new branch, link one that
-//! exists, list them, and abandon one. Abandoning forgets the record only;
-//! the directory and branch stay.
+//! exists, list them, and abandon one. Abandoning forgets the record, and
+//! for an agent removes the directory too. The branch always stays.
 
 use std::path::{Path, PathBuf};
 
@@ -216,6 +216,132 @@ pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
                 format!("unknown worktree: {worktree_id}"),
             )
         })
+}
+
+/// Removes a finished worktree's directory, then forgets it. Refuses, and
+/// changes nothing, while a process runs there or Git would lose work. A main
+/// checkout, a path through a symlink, or a directory that's already gone is
+/// only forgotten.
+pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<AbandonedWorktree> {
+    let row = find(&app.db, worktree_id).await?;
+    let (app, actor) = (app.clone(), actor.clone());
+    // Closing the caller can drop its MCP request, which would stop Git
+    // partway through the directory.
+    tokio::spawn(async move {
+        let deleted = remove_directory(&app, Path::new(&row.worktree_path)).await?;
+        Ok(AbandonedWorktree {
+            deleted,
+            ..abandon(&app, &row.id, &actor).await?
+        })
+    })
+    .await
+    .map_err(AppError::internal)?
+}
+
+async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
+    let path = match tokio::fs::canonicalize(path).await {
+        Ok(real) if real == path => real,
+        // A symlink may lead to another checkout than when this was linked.
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let dirs = git::run(
+        &path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    let mut dirs = dirs.lines();
+    let (own, common) = (dirs.next(), dirs.next().unwrap_or_default());
+    if own == Some(common) {
+        return Ok(false);
+    }
+    let name = path.display();
+    if let Some(user) = user_of(app, &path).await? {
+        return Err(AppError::refused(format!(
+            "{name} is still in use by {user}. Stop it, then abandon the worktree again"
+        )));
+    }
+    // Git refuses for uncommitted changes itself, except in files it was told
+    // to assume unchanged (a lowercase tag) or skip (`S`).
+    let files = git::run(&path, &["ls-files", "-v"])
+        .await
+        .map_err(GitError::into_http)?;
+    if let Some(file) = files
+        .lines()
+        .find(|file| file.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase()))
+    {
+        return Err(AppError::refused(format!(
+            "Git ignores changes to {} in {name}. Clear its assume-unchanged or skip-worktree flag, then abandon the worktree again",
+            &file[2..]
+        )));
+    }
+    // Nor does it check for commits only HEAD has.
+    let kept = git::run(
+        &path,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            "HEAD",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    if kept.is_empty() {
+        return Err(AppError::refused(format!(
+            "{name} has commits that aren't on any branch. Put them on one, then abandon the worktree again"
+        )));
+    }
+    git::run(
+        Path::new(common),
+        &["worktree", "remove", "--", utf8(&path)?],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    Ok(true)
+}
+
+/// What still works in a directory: a live agent or command started there,
+/// asleep or not, or any other process of this user.
+async fn user_of(app: &App, directory: &Path) -> AppResult<Option<String>> {
+    let live: Vec<(String, String)> = sqlx::query_as(
+        "select processes.name, coalesce(sessions.cwd, processes.cwd) from processes
+         left join sessions on sessions.process_id = processes.id and sessions.exited_at is null
+         where processes.status = 'running' and coalesce(sessions.cwd, processes.cwd) is not null",
+    )
+    .fetch_all(app.db.read())
+    .await?;
+    if let Some((name, _)) = live
+        .into_iter()
+        .find(|(_, cwd)| std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(directory)))
+    {
+        return Ok(Some(name));
+    }
+    let directory = directory.to_owned();
+    tokio::task::spawn_blocking(move || {
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let process = entry.path();
+            if std::fs::read_link(process.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&directory))
+            {
+                let name = std::fs::read_to_string(process.join("comm")).unwrap_or_default();
+                let pid = entry.file_name();
+                return Ok(Some(format!("{} ({})", name.trim(), pid.display())));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(AppError::internal)?
 }
 
 /// Forgets a worktree. Sessions and processes that worked in it lose the

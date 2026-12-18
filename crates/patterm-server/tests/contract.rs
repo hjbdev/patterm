@@ -8310,6 +8310,58 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         .await
         .assert_status(404);
 
+    // An agent that abandons one deletes the directory too, unless work
+    // would be lost or something still runs there. A refusal changes nothing.
+    let linked_again: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": path }),
+    )
+    .await
+    .json();
+    let worktree = linked_again["worktree"]["id"].as_str().expect("id");
+    let remove = async || {
+        let actor = patterm_server::timeline::Actor::user();
+        patterm_server::worktrees::remove(app, worktree, &actor)
+            .await
+            .map(|removed| removed.deleted)
+            .map_err(|error| error.to_string())
+    };
+    let refused = remove().await.expect_err("untracked file");
+    assert!(refused.contains("untracked"), "{refused}");
+    git(&path, &["add", "b.txt"]);
+    git(&path, &["checkout", "-q", "--detach"]);
+    git(&path, &["commit", "-qm", "two"]);
+    std::fs::write(format!("{path}/b.txt"), "stashed\n").expect("write");
+    git(&path, &["stash", "-q"]);
+    let refused = remove().await.expect_err("a commit only a stash has");
+    assert!(refused.contains("any branch"), "{refused}");
+    git(&path, &["checkout", "-q", "-B", "patterm/feature-one"]);
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        git(&path, &["update-index", &format!("--{flag}"), "b.txt"]);
+        let refused = remove().await.expect_err(flag);
+        assert!(refused.contains("b.txt"), "{refused}");
+        git(&path, &["update-index", &format!("--no-{flag}"), "b.txt"]);
+    }
+    let mut running = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&path)
+        .spawn()
+        .expect("sleep");
+    let refused = remove().await.expect_err("a process in the directory");
+    running.kill().expect("kill");
+    running.wait().expect("wait");
+    assert!(refused.contains("in use by"), "{refused}");
+    get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_ok();
+    assert_eq!(remove().await, Ok(true));
+    assert!(!std::path::Path::new(&path).exists());
+    git(
+        &repo,
+        &["rev-parse", "--verify", "-q", "patterm/feature-one"],
+    );
+
     // Timers: a reminder with the default message. The owner is a real
     // process row so the registration guard accepts it.
     sqlx::query(

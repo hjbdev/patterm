@@ -88,7 +88,8 @@ pub struct WorktreeList {
     pub worktrees: Vec<Worktree>,
 }
 
-/// The registration is gone; the directory and branch never are.
+/// The registration is gone. `deleted` says whether the directory is too;
+/// the branch never is.
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "worktrees.ts")]
 pub struct AbandonedWorktree {
