@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rune stays interactive while reconnecting. You can switch threads, read saved previews and edit drafts. Send your draft when the connection returns.
 - Rune keeps the open conversation and draft visible when a paired host drops out. It resumes the thread when the same host returns unless you have switched threads.
 - A paired workspace stays visible during a full refresh. Delayed heartbeat checks no longer run back to back after a stall.
+- If Patterm stops while an automation is starting, the automation no longer runs twice. The interrupted run shows as failed in its history.
+- An automation that can’t run is no longer retried five times a second, and no longer holds up the others.
+- An automation that expired while Patterm was stopped no longer runs once more at the next start.
 
 ## [0.9.0-beta.9] - 2026-12-16
 
