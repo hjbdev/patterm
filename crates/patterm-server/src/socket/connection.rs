@@ -27,7 +27,7 @@ const MAX_CONCURRENT: usize = 4;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 /// Bytes sent between the pings that measure how far a client has read. Less
 /// than `CAUGHT_UP_BYTES`, as what follows the last ping isn't confirmed.
-pub const CONFIRM_BYTES: usize = 32 * 1024;
+pub const CONFIRM_BYTES: usize = 16 * 1024;
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 

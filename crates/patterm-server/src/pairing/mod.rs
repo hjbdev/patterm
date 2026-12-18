@@ -67,7 +67,7 @@ const EGRESS_REQUESTS: usize = 64;
 const EGRESS_BYTES: usize = 32 * 1024 * 1024;
 /// Bytes the other host may have left to read when more terminal output is
 /// put on the link. Replies and events wait behind what's already there.
-const TERMINAL_AHEAD_BYTES: usize = 256 * 1024;
+const TERMINAL_AHEAD_BYTES: usize = 64 * 1024;
 
 /// A request's deadline when it names none, and the bounds on one it names.
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
