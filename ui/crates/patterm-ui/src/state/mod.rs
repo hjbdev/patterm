@@ -1109,7 +1109,9 @@ impl AppState {
             Tab::Figure => {}
             Tab::ProjectPages => {
                 // Folders deleted outside Patterm don't change the revision this is keyed on.
-                if self.context.page == ProjectPageKind::Worktrees && self.conn == ConnState::Live {
+                if self.context.page == context::ProjectPageKind::Worktrees
+                    && self.conn == ConnState::Live
+                {
                     self.context.loaded_key = None;
                 }
                 self.ensure_context_loaded();
