@@ -33,11 +33,11 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events;
 use crate::mcp::Caller;
-use crate::notifications::{self, Dedupe, Raise};
 use crate::memory::ASSISTANT_PROJECT_ID;
+use crate::notifications::{self, Dedupe, Raise};
+use crate::routines::Reported;
 use crate::routines::launch::{self, Launch};
 use crate::routines::schedule::{PromptValues, parse_iso, render_prompt};
-use crate::routines::Reported;
 use crate::time::now_iso;
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 
@@ -289,8 +289,12 @@ impl Automations {
         validate_target(app, &target, input.project_id.as_deref()).await?;
 
         let trigger_summary = format_trigger(&trigger, &timezone);
-        let workdir =
-            resolve_workdir(&app.db, input.project_id.as_deref(), &app.automations.data_dir).await;
+        let workdir = resolve_workdir(
+            &app.db,
+            input.project_id.as_deref(),
+            &app.automations.data_dir,
+        )
+        .await;
         let workdir_str = workdir.to_string_lossy();
         let (action, script_hash, approved_capabilities) = match &input.action {
             AutomationAction::Code { code, args } => {
@@ -333,9 +337,7 @@ impl Automations {
             match next_run_at(&trigger, &timezone, expires_at.as_deref(), now_ms)? {
                 Some(next) => (AutomationStatus::Active, Some(next)),
                 None => {
-                    return Err(AppError::refused(
-                        "trigger has no future run before expiry",
-                    ));
+                    return Err(AppError::refused("trigger has no future run before expiry"));
                 }
             }
         } else {
@@ -354,10 +356,9 @@ impl Automations {
         let caps_json = serde_json::to_string(&approved_capabilities)?;
         let (created_by_type, created_by_id, created_by_process_id) = match &creator {
             Creator::User => ("user", None, None),
-            Creator::Bot {
-                bot_id,
-                process_id,
-            } => ("bot", Some(bot_id.as_str()), process_id.as_deref()),
+            Creator::Bot { bot_id, process_id } => {
+                ("bot", Some(bot_id.as_str()), process_id.as_deref())
+            }
             Creator::Agent {
                 session_id,
                 process_id,
@@ -440,31 +441,29 @@ impl Automations {
         }
 
         let next_action = match patch.action {
-            Some(AutomationAction::Code { code, args }) => {
-                match cur_action {
-                    AutomationAction::Code {
-                        code: existing_code,
-                        args: existing_args,
-                    } => {
-                        if code != existing_code {
-                            return Err(AppError::refused(
-                                "Automation scripts are immutable; delete and recreate the automation to change code",
-                            ));
-                        }
-                        if args_norm(args.as_ref()) != args_norm(existing_args.as_ref()) {
-                            return Err(AppError::refused(
-                                "Automation script args are immutable; delete and recreate the automation to change args",
-                            ));
-                        }
-                        AutomationAction::Code { code, args }
-                    }
-                    AutomationAction::Prompt { .. } => {
+            Some(AutomationAction::Code { code, args }) => match cur_action {
+                AutomationAction::Code {
+                    code: existing_code,
+                    args: existing_args,
+                } => {
+                    if code != existing_code {
                         return Err(AppError::refused(
-                            "Cannot convert a prompt automation into a script automation in place; delete and recreate it",
+                            "Automation scripts are immutable; delete and recreate the automation to change code",
                         ));
                     }
+                    if args_norm(args.as_ref()) != args_norm(existing_args.as_ref()) {
+                        return Err(AppError::refused(
+                            "Automation script args are immutable; delete and recreate the automation to change args",
+                        ));
+                    }
+                    AutomationAction::Code { code, args }
                 }
-            }
+                AutomationAction::Prompt { .. } => {
+                    return Err(AppError::refused(
+                        "Cannot convert a prompt automation into a script automation in place; delete and recreate it",
+                    ));
+                }
+            },
             Some(AutomationAction::Prompt { prompt }) => {
                 if matches!(cur_action, AutomationAction::Code { .. }) {
                     return Err(AppError::refused(
@@ -493,14 +492,15 @@ impl Automations {
         let next_target = patch.target.unwrap_or(cur_target);
         validate_target(app, &next_target, project_id.as_deref()).await?;
 
-        let cur_status = AutomationStatus::parse(&existing.status).unwrap_or(AutomationStatus::Paused);
+        let cur_status =
+            AutomationStatus::parse(&existing.status).unwrap_or(AutomationStatus::Paused);
         let req_status = patch.status.unwrap_or(cur_status);
         let (final_status, next_run_at) = match req_status {
             AutomationStatus::Active => {
                 let next = next_run_at(&next_trigger, &next_tz, next_expires.as_deref(), now_ms)?
                     .ok_or_else(|| {
-                        AppError::refused("trigger has no future run before expiry")
-                    })?;
+                    AppError::refused("trigger has no future run before expiry")
+                })?;
                 (AutomationStatus::Active, Some(next))
             }
             AutomationStatus::Paused => (AutomationStatus::Paused, None),
@@ -567,7 +567,10 @@ impl Automations {
         .bind(limit)
         .fetch_all(db.read())
         .await?;
-        Ok(rows.into_iter().map(AutomationRunRow::into_protocol).collect())
+        Ok(rows
+            .into_iter()
+            .map(AutomationRunRow::into_protocol)
+            .collect())
     }
 
     pub async fn get_run(&self, db: &Database, run_id: &str) -> AppResult<AutomationRunRecord> {
@@ -580,8 +583,12 @@ impl Automations {
         .bind(run_id)
         .fetch_optional(db.read())
         .await?;
-        row.map(AutomationRunRow::into_protocol)
-            .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, format!("unknown automation run: {run_id}")))
+        row.map(AutomationRunRow::into_protocol).ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                format!("unknown automation run: {run_id}"),
+            )
+        })
     }
 
     pub async fn log(
@@ -621,7 +628,10 @@ impl Automations {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(AutomationRunRow::into_protocol).collect())
+        Ok(rows
+            .into_iter()
+            .map(AutomationRunRow::into_protocol)
+            .collect())
     }
 
     pub async fn run_now(&self, app: &App, id: &str) -> AppResult<AutomationRunRecord> {
@@ -936,97 +946,106 @@ async fn execute_row(
     let finished_at = now_iso();
     let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
 
-    let (outcome_kind, run_status, output_text, next_state, state_changed, script_done, dispatch_prompt, policy_or_config, failed_msg) =
-        match step {
-            Step::Script(TickOutcome::Quiet {
-                next_state,
-                state_changed,
-                done,
-                logs,
-            }) => (
-                Some(AutomationOutcome::Quiet),
+    let (
+        outcome_kind,
+        run_status,
+        output_text,
+        next_state,
+        state_changed,
+        script_done,
+        dispatch_prompt,
+        policy_or_config,
+        failed_msg,
+    ) = match step {
+        Step::Script(TickOutcome::Quiet {
+            next_state,
+            state_changed,
+            done,
+            logs,
+        }) => (
+            Some(AutomationOutcome::Quiet),
+            RoutineRunStatus::Reported,
+            logs,
+            Some(next_state),
+            state_changed,
+            done,
+            None,
+            false,
+            None,
+        ),
+        Step::Script(TickOutcome::Fired {
+            prompt,
+            next_state,
+            state_changed,
+            done,
+            logs,
+        }) => {
+            let output = match logs {
+                Some(l) => Some(format!("{prompt}\n\n[logs]\n{l}")),
+                None => Some(prompt.clone()),
+            };
+            (
+                Some(AutomationOutcome::Fired),
                 RoutineRunStatus::Reported,
-                logs,
+                output,
                 Some(next_state),
                 state_changed,
                 done,
-                None,
-                false,
-                None,
-            ),
-            Step::Script(TickOutcome::Fired {
-                prompt,
-                next_state,
-                state_changed,
-                done,
-                logs,
-            }) => {
-                let output = match logs {
-                    Some(l) => Some(format!("{prompt}\n\n[logs]\n{l}")),
-                    None => Some(prompt.clone()),
-                };
-                (
-                    Some(AutomationOutcome::Fired),
-                    RoutineRunStatus::Reported,
-                    output,
-                    Some(next_state),
-                    state_changed,
-                    done,
-                    Some(prompt),
-                    false,
-                    None,
-                )
-            }
-            Step::Script(TickOutcome::Skipped { reason, logs }) => {
-                let output = match logs {
-                    Some(l) => Some(format!("{reason}\n\n[logs]\n{l}")),
-                    None => Some(reason),
-                };
-                (
-                    Some(AutomationOutcome::Skipped),
-                    RoutineRunStatus::Skipped,
-                    output,
-                    None,
-                    false,
-                    false,
-                    None,
-                    false,
-                    None,
-                )
-            }
-            Step::Script(TickOutcome::Failed {
-                error,
-                policy_or_config,
-                logs,
-            }) => {
-                let output = match logs {
-                    Some(l) => Some(format!("{error}\n\n[logs]\n{l}")),
-                    None => Some(error.clone()),
-                };
-                (
-                    Some(AutomationOutcome::Failed),
-                    RoutineRunStatus::Failed,
-                    output,
-                    None,
-                    false,
-                    false,
-                    None,
-                    policy_or_config,
-                    Some(error),
-                )
-            }
-            Step::DirectPrompt(prompt) => (
-                Some(AutomationOutcome::Fired),
-                RoutineRunStatus::Reported,
-                Some(prompt.clone()),
-                None,
-                false,
-                false,
                 Some(prompt),
                 false,
                 None,
-            ),
-        };
+            )
+        }
+        Step::Script(TickOutcome::Skipped { reason, logs }) => {
+            let output = match logs {
+                Some(l) => Some(format!("{reason}\n\n[logs]\n{l}")),
+                None => Some(reason),
+            };
+            (
+                Some(AutomationOutcome::Skipped),
+                RoutineRunStatus::Skipped,
+                output,
+                None,
+                false,
+                false,
+                None,
+                false,
+                None,
+            )
+        }
+        Step::Script(TickOutcome::Failed {
+            error,
+            policy_or_config,
+            logs,
+        }) => {
+            let output = match logs {
+                Some(l) => Some(format!("{error}\n\n[logs]\n{l}")),
+                None => Some(error.clone()),
+            };
+            (
+                Some(AutomationOutcome::Failed),
+                RoutineRunStatus::Failed,
+                output,
+                None,
+                false,
+                false,
+                None,
+                policy_or_config,
+                Some(error),
+            )
+        }
+        Step::DirectPrompt(prompt) => (
+            Some(AutomationOutcome::Fired),
+            RoutineRunStatus::Reported,
+            Some(prompt.clone()),
+            None,
+            false,
+            false,
+            Some(prompt),
+            false,
+            None,
+        ),
+    };
 
     // Execute prompt dispatch when Fired.
     let mut final_status = run_status;
@@ -1142,7 +1161,12 @@ async fn execute_row(
     } else if manual {
         (AutomationStatus::Active, live.next_run_at.clone())
     } else {
-        match next_run_at(&live_trigger, &live.timezone, live.expires_at.as_deref(), now_ms)? {
+        match next_run_at(
+            &live_trigger,
+            &live.timezone,
+            live.expires_at.as_deref(),
+            now_ms,
+        )? {
             Some(next) => (AutomationStatus::Active, Some(next)),
             None => (AutomationStatus::Done, None),
         }
@@ -1558,11 +1582,12 @@ fn default_target(creator: &Creator) -> AutomationTarget {
 }
 
 async fn ensure_project_exists(db: &Database, project_id: &str) -> AppResult<()> {
-    let exists: Option<i64> =
-        sqlx::query_scalar("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
-            .bind(project_id)
-            .fetch_optional(db.read())
-            .await?;
+    let exists: Option<i64> = sqlx::query_scalar(
+        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
+    )
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?;
     if exists.is_none() {
         return Err(AppError::refused(format!("unknown project: {project_id}")));
     }
@@ -1691,7 +1716,10 @@ fn args_norm(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
 }
 
-async fn verify_bot_creator_access(db: &Database, row: &AutomationRow) -> AppResult<Option<String>> {
+async fn verify_bot_creator_access(
+    db: &Database,
+    row: &AutomationRow,
+) -> AppResult<Option<String>> {
     if row.created_by_type != "bot" {
         return Ok(None);
     }
@@ -1766,13 +1794,12 @@ async fn build_script_caller(db: &Database, row: &AutomationRow) -> Caller {
         // Keep the bot's own hidden project so ContextActor/project_for always
         // enforce live bot.purview rather than implicitly trusting row.project_id.
         let project_id = crate::bots::project_id(bot_id);
-        let path: Option<String> =
-            sqlx::query_scalar("select path from projects where id = ?")
-                .bind(&project_id)
-                .fetch_optional(db.read())
-                .await
-                .ok()
-                .flatten();
+        let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
+            .bind(&project_id)
+            .fetch_optional(db.read())
+            .await
+            .ok()
+            .flatten();
         return Caller {
             session_id: String::new(),
             project_id,
@@ -1793,13 +1820,12 @@ async fn build_script_caller(db: &Database, row: &AutomationRow) -> Caller {
     }
 
     if let Some(pid) = row.project_id.as_deref() {
-        let path: Option<String> =
-            sqlx::query_scalar("select path from projects where id = ?")
-                .bind(pid)
-                .fetch_optional(db.read())
-                .await
-                .ok()
-                .flatten();
+        let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
+            .bind(pid)
+            .fetch_optional(db.read())
+            .await
+            .ok()
+            .flatten();
         return Caller {
             session_id: row.created_by_id.clone().unwrap_or_default(),
             project_id: pid.to_owned(),
@@ -2158,7 +2184,11 @@ mod tests {
         let actor_err = crate::context::ContextActor::of(&db, &caller, Some("project_alpha"))
             .await
             .expect_err("revoked purview must refuse project_alpha");
-        assert!(actor_err.to_string().contains("outside this bot's projects"));
+        assert!(
+            actor_err
+                .to_string()
+                .contains("outside this bot's projects")
+        );
 
         let default_actor = crate::context::ContextActor::of(&db, &caller, None)
             .await

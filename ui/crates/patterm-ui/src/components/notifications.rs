@@ -176,11 +176,9 @@ fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: b
             st.open_notification(&id);
         })
         .child(
-            col().pt(2.0).child(
-                icon(glyph, 16.0)
-                    .key(format!("{prefix}-icon-{}", item.id))
-                    .color(tone),
-            ),
+            col()
+                .pt(2.0)
+                .child(icon(glyph, 16.0).key(format!("{prefix}-icon-{}", item.id)).color(tone)),
         )
         .child(
             col()
@@ -277,8 +275,16 @@ fn list_note(key: String, label: &str, loading: bool) -> El {
         .children(loading.then(|| icon(&icons::LOADER_CIRCLE, 14.0).color(c.text_muted)))
         .child(
             text(label.to_owned())
-                .font(if loading { ty::phone_tab(false) } else { ty::micro() })
-                .color(if loading { c.text_muted } else { c.text_muted.alpha(0.6) })
+                .font(if loading {
+                    ty::phone_tab(false)
+                } else {
+                    ty::micro()
+                })
+                .color(if loading {
+                    c.text_muted
+                } else {
+                    c.text_muted.alpha(0.6)
+                })
                 .single_line(),
         )
 }
@@ -301,12 +307,8 @@ pub fn tray_items_prefixed(s: &AppState, _compact: bool, prefix: &str) -> Vec<El
                 .wrap(),
         ];
     }
-    let items: Vec<&NotificationItem> = s
-        .shell
-        .notifications
-        .iter()
-        .filter(|n| !unread_only || n.unread())
-        .collect();
+    let items: Vec<&NotificationItem> =
+        s.shell.notifications.iter().filter(|n| !unread_only || n.unread()).collect();
     let loading = s.shell.notifications_loading();
     if items.is_empty() && !s.shell.notifications_more() {
         return vec![
@@ -440,20 +442,14 @@ pub fn list_header(s: &AppState, show_title: bool) -> El {
         .center()
         .opacity(if any_unread { 1.0 } else { 0.5 })
         .child(icon(&icons::CHECK_CHECK, 14.0).color(c.text_muted))
-        .child(
-            text("Mark all read")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        .child(text("Mark all read").font(ty::caption()).color(c.text_muted).single_line());
     if any_unread {
-        mark =
-            mark.hover_fill(c.row_hover)
-                .press_scale(0.97)
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    st.mark_all_notifications_read();
-                });
+        mark = mark.hover_fill(c.row_hover).press_scale(0.97).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.mark_all_notifications_read();
+            },
+        );
     }
     row()
         .key("notif-panel-header")
@@ -462,12 +458,11 @@ pub fn list_header(s: &AppState, show_title: bool) -> El {
         .py(8.0)
         .gap(8.0)
         .center_y()
-        .children(show_title.then(|| {
-            text("Notifications")
-                .font(ty::ui_control())
-                .color(c.primary)
-                .single_line()
-        }))
+        .children(
+            show_title.then(|| {
+                text("Notifications").font(ty::ui_control()).color(c.primary).single_line()
+            }),
+        )
         .child(tabs)
         .child(spacer())
         .child(mark)
@@ -483,7 +478,8 @@ const BELL_BOTTOM_INSET: f32 = 8.0 + 3.0 * 36.0 + 3.0 * 4.0;
 /// rail bell with its bottom edge level with the bell's.
 pub fn desktop_panel(s: &AppState) -> El {
     let c = ds::c();
-    let list = tray_list(s, "notif-panel-list", "notif").border_sides([1.0, 0.0, 0.0, 0.0], c.border_60);
+    let list =
+        tray_list(s, "notif-panel-list", "notif").border_sides([1.0, 0.0, 0.0, 0.0], c.border_60);
 
     col()
         .key("notif-panel-slot")
@@ -491,21 +487,24 @@ pub fn desktop_panel(s: &AppState) -> El {
         .w(sz::NOTIF_POPOVER_W)
         .justify_end()
         .child(
-            popover_card("notif-panel", vec![
-                rune_kit::headless::dialog_focus_shield(),
-                list_header(s, true),
-                list,
-            ])
-                .on_any_press(|st: &mut AppState, _, p, _| {
-                    if p.x < 0.0 || p.y < 0.0 || p.x >= p.w || p.y >= p.h {
-                        st.shell.notification_tray_open = false;
-                    }
-                })
-                .h(NOTIF_PANEL_H)
-                .shrink()
-                .min_h(0.0)
-                .padding(0.0)
-                .gap(0.0),
+            popover_card(
+                "notif-panel",
+                vec![
+                    rune_kit::headless::dialog_focus_shield(),
+                    list_header(s, true),
+                    list,
+                ],
+            )
+            .on_any_press(|st: &mut AppState, _, p, _| {
+                if p.x < 0.0 || p.y < 0.0 || p.x >= p.w || p.y >= p.h {
+                    st.shell.notification_tray_open = false;
+                }
+            })
+            .h(NOTIF_PANEL_H)
+            .shrink()
+            .min_h(0.0)
+            .padding(0.0)
+            .gap(0.0),
         )
 }
 
@@ -522,20 +521,13 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn open_tray() -> Runtime<AppState> {
         let mut state = AppState::demo();
         state.shell.notification_tray_open = true;
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
     }
@@ -566,9 +558,7 @@ mod tests {
             "Mark all read sits at the right edge"
         );
         assert!(
-            rt.elements()
-                .iter()
-                .all(|e| e.label.as_deref() != Some("Close notifications")),
+            rt.elements().iter().all(|e| e.label.as_deref() != Some("Close notifications")),
             "no close button on the desktop popover"
         );
 
@@ -649,12 +639,7 @@ mod tests {
                 ..template.clone()
             })
             .collect();
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         let badge = rt
             .elements()

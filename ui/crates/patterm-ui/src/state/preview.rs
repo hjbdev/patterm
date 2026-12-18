@@ -156,12 +156,7 @@ impl AppState {
     pub(super) fn restore_tab_preview(&mut self, process: &str) {
         // An authoritative subscription supersedes read-ahead, even if the
         // user leaves the thread again before the HTTP response arrives.
-        if self
-            .intent
-            .reading
-            .as_ref()
-            .is_some_and(|(_, _, id)| id == process)
-        {
+        if self.intent.reading.as_ref().is_some_and(|(_, _, id)| id == process) {
             self.intent.reading = None;
         }
         self.intent.pending = None;
@@ -170,10 +165,7 @@ impl AppState {
         };
         if !eligible(s)
             || s.process_id != process
-            || self
-                .previews
-                .iter()
-                .any(|p| p.session == s.id && p.process == process)
+            || self.previews.iter().any(|p| p.session == s.id && p.process == process)
             || !allowed(false)
         {
             return;
@@ -206,12 +198,7 @@ impl AppState {
         {
             self.intent.pending = Some((id.into(), js_sys::Date::now() + 100.));
             tx.wake_after(std::time::Duration::from_millis(100));
-        } else if self
-            .intent
-            .pending
-            .as_ref()
-            .is_some_and(|(sid, _)| sid == id)
-        {
+        } else if self.intent.pending.as_ref().is_some_and(|(sid, _)| sid == id) {
             self.intent.pending = None;
         }
     }
@@ -222,9 +209,7 @@ impl AppState {
         };
         let left = due - js_sys::Date::now();
         if left > 0. {
-            tx.wake_after(std::time::Duration::from_millis(
-                left.min(100.).ceil() as u64
-            ));
+            tx.wake_after(std::time::Duration::from_millis(left.min(100.).ceil() as u64));
             return;
         }
         let s = self.sessions.iter().find(|s| s.id == *id);
@@ -246,20 +231,12 @@ impl AppState {
         self.intent.reading = Some((request.clone(), s.id.clone(), s.process_id.clone()));
         net.send(NetCommand::HttpGet {
             id: request,
-            path: format!(
-                "/api/agents/{}/preview",
-                url_encode_component(&s.process_id)
-            ),
+            path: format!("/api/agents/{}/preview", url_encode_component(&s.process_id)),
         });
     }
 
     pub(super) fn complete_intent(&mut self, id: &str, value: Option<serde_json::Value>) {
-        if self
-            .intent
-            .reading
-            .as_ref()
-            .is_none_or(|(request, _, _)| request != id)
-        {
+        if self.intent.reading.as_ref().is_none_or(|(request, _, _)| request != id) {
             return;
         }
         let Some((_, session, process)) = self.intent.reading.take() else {

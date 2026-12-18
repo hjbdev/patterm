@@ -5973,10 +5973,22 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
         assert_eq!(plan["label"], json!("Weekly limit"));
         assert_eq!(plan["currency"], json!("EUR"));
         assert!(close(&plan["monthlyPrice"], price), "{harness} price");
-        assert!(close(&plan["valuePerPointUsd"], per_point), "{harness} per point");
-        assert!(close(&plan["weeklyCapacityUsd"], weekly), "{harness} weekly");
-        assert!(close(&plan["monthlyCapacity"], monthly), "{harness} monthly");
-        assert!(close(&plan["valuePerUnit"], monthly / price), "{harness} value");
+        assert!(
+            close(&plan["valuePerPointUsd"], per_point),
+            "{harness} per point"
+        );
+        assert!(
+            close(&plan["weeklyCapacityUsd"], weekly),
+            "{harness} weekly"
+        );
+        assert!(
+            close(&plan["monthlyCapacity"], monthly),
+            "{harness} monthly"
+        );
+        assert!(
+            close(&plan["valuePerUnit"], monthly / price),
+            "{harness} value"
+        );
     }
     // Last week's Codex peak was 35%, leaving 65% unused at reset.
     let unused = &plan("codex")["unusedAtLastReset"];
@@ -5992,9 +6004,10 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
         plan("claude")["unusedAtLastReset"].is_null()
             || close(
                 &plan("claude")["unusedAtLastReset"]["percent"],
-                100.0 - claude_week["history"]["previousPeak"]
-                    .as_f64()
-                    .unwrap_or(100.0)
+                100.0
+                    - claude_week["history"]["previousPeak"]
+                        .as_f64()
+                        .unwrap_or(100.0)
             )
     );
 
@@ -6450,7 +6463,10 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert_eq!(template_figure["result"]["ok"], true, "{template_figure}");
-    assert_eq!(template_figure["result"]["ref"], "[patterm_figure:card_one]");
+    assert_eq!(
+        template_figure["result"]["ref"],
+        "[patterm_figure:card_one]"
+    );
     assert_eq!(template_figure["result"]["template"]["version"], 1);
     let template_sha = template_figure["result"]["sha256"]
         .as_str()
@@ -6468,7 +6484,11 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert_eq!(direct["result"]["ok"], true, "{direct}");
-    assert!(direct["result"]["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert!(
+        direct["result"]["sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.len() == 64)
+    );
     let direct_sha = direct["result"]["sha256"].as_str().unwrap().to_owned();
 
     let rejected = mcp_request(
@@ -6481,7 +6501,9 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert!(
-        rejected["error"].as_str().is_some_and(|error| error.contains("figure_render"))
+        rejected["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("figure_render"))
             || rejected.to_string().contains("html"),
         "legacy HTML key is rejected by figure_render: {rejected}"
     );
@@ -6518,7 +6540,9 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
         .expect("execute figures");
     assert_eq!(run_figures.len(), 1, "{executed}");
     assert_eq!(run_figures[0]["kind"], "native");
-    let execute_sha = run_figures[0]["sha256"].as_str().expect("execute figure sha");
+    let execute_sha = run_figures[0]["sha256"]
+        .as_str()
+        .expect("execute figure sha");
     let executed_stored = server
         .app
         .get(format!("/api/native-figures/{execute_sha}"))
@@ -6574,7 +6598,10 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     assert_eq!(history["versions"].as_array().map(Vec::len), Some(2));
     assert_eq!(history["versions"][0]["version"], 2);
     assert_eq!(history["versions"][0]["published_by"]["role"], "agent");
-    assert_eq!(history["versions"][0]["published_by"]["name"], "Orchestrator");
+    assert_eq!(
+        history["versions"][0]["published_by"]["name"],
+        "Orchestrator"
+    );
     let example = server
         .app
         .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=1")
@@ -6585,7 +6612,11 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     assert_eq!(example["name"], "cards/verdict");
     assert_eq!(example["version"], 1);
     assert_eq!(example["script"], script);
-    assert!(example["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert!(
+        example["sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.len() == 64)
+    );
     assert_eq!(example["data"]["title"], "Example 1");
     server
         .app
@@ -6621,9 +6652,11 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
         .header("host", HOST)
         .await;
     legacy_stored.assert_ok();
-    assert!(legacy_stored.json()["page"]["html"]
-        .as_str()
-        .is_some_and(|html| html.contains("Still here")));
+    assert!(
+        legacy_stored.json()["page"]["html"]
+            .as_str()
+            .is_some_and(|html| html.contains("Still here"))
+    );
 
     // Turning figures off hides and refuses both HTML and native tools.
     server
@@ -6637,7 +6670,12 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     patterm_server::figures::enabled(&server.app.db)
         .await
         .expect("reload figures switch");
-    for tool in ["figure_render", "html_render", "figure_template_list", "template_list"] {
+    for tool in [
+        "figure_render",
+        "html_render",
+        "figure_template_list",
+        "template_list",
+    ] {
         let reply = mcp_request(
             &socket,
             &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),
@@ -8793,11 +8831,17 @@ async fn agent_files_search_and_resolve_prompt_files() {
         assert_eq!(archive.name, "Bundle.zip");
         assert_eq!(archive.mime, "application/zip");
         assert_eq!(archive.size, length);
-        assert_eq!(archive.path, std::fs::canonicalize(path).unwrap().display().to_string());
+        assert_eq!(
+            archive.path,
+            std::fs::canonicalize(path).unwrap().display().to_string()
+        );
         assert!(!std::path::Path::new(&format!("{}.txt", archive.path)).exists());
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive.path).unwrap()).unwrap();
         let mut contents = Vec::new();
-        zip.by_name("source.bin").unwrap().read_to_end(&mut contents).unwrap();
+        zip.by_name("source.bin")
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
         assert_eq!(contents, original);
     }
     // Other ISO media and Matroska files are not videos here.
@@ -9497,7 +9541,12 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
 
     // A retry of a message that was stored returns it and delivers nothing:
     // this bot has no live host, so a delivery would fail.
-    let retried = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01")).await;
+    let retried = first
+        .call(
+            "patterm:bot:send",
+            send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01"),
+        )
+        .await;
     assert_eq!(
         retried["result"]["message"]["id"], "msg_stored",
         "{retried}"
@@ -9511,7 +9560,12 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
 
     // A new message really is delivered; failing, it stores nothing, so the
     // client can retry it.
-    let failed = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a02")).await;
+    let failed = first
+        .call(
+            "patterm:bot:send",
+            send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a02"),
+        )
+        .await;
     assert!(failed["error"].is_string(), "{failed}");
     assert_eq!(count().await, 1);
     let not_uuid = first.call("patterm:bot:send", send("client_3")).await;
@@ -11223,9 +11277,8 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         parent_process_id: None,
         project_path: None,
     };
-    let listed = |c: Option<&Caller>| -> Vec<&'static str> {
-        tools.listed(c).map(|t| t.name).collect()
-    };
+    let listed =
+        |c: Option<&Caller>| -> Vec<&'static str> { tools.listed(c).map(|t| t.name).collect() };
     assert!(!listed(None).contains(&"timer_set"));
     for timer_tool in [
         "timer_fire_when_reported_any",
@@ -11253,7 +11306,10 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         "automation_run_now",
         "automation_runs",
     ] {
-        assert!(!CORE_TOOLS.contains(&auto_tool), "{auto_tool} must not be core");
+        assert!(
+            !CORE_TOOLS.contains(&auto_tool),
+            "{auto_tool} must not be core"
+        );
         assert!(listed(None).contains(&auto_tool), "missing {auto_tool}");
     }
 
@@ -11324,17 +11380,18 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         .await
         .assert_ok()
         .json();
-    let has_turn_finished = notices["items"]
-        .as_array()
-        .is_some_and(|items| {
-            items.iter().any(|n| {
-                n["kind"] == "turn_finished"
-                    && n["body"]
-                        .as_str()
-                        .is_some_and(|b| b.contains("Second bot reply"))
-            })
-        });
-    assert!(has_turn_finished, "expected TurnFinished notification: {notices}");
+    let has_turn_finished = notices["items"].as_array().is_some_and(|items| {
+        items.iter().any(|n| {
+            n["kind"] == "turn_finished"
+                && n["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("Second bot reply"))
+        })
+    });
+    assert!(
+        has_turn_finished,
+        "expected TurnFinished notification: {notices}"
+    );
 
     let page1: serde_json::Value = server
         .app
@@ -11352,7 +11409,9 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
     let cursor = page1["nextBefore"].as_str().expect("nextBefore");
     let page2: serde_json::Value = server
         .app
-        .get(format!("/api/bots/assistant/messages?limit=2&before={cursor}"))
+        .get(format!(
+            "/api/bots/assistant/messages?limit=2&before={cursor}"
+        ))
         .header("host", HOST)
         .await
         .assert_ok()
@@ -11492,14 +11551,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     assert!(resumed["next_run_at"].as_str().is_some());
 
     // Run 1 -> quiet, state.count = 1.
-    let run1: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{auto_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let run1: serde_json::Value =
+        send("POST", format!("/api/automations/{auto_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     assert_eq!(run1["outcome"], json!("quiet"));
     assert_eq!(run1["state_changed"], json!(true));
     get(&format!("/api/automations/{auto_id}"))
@@ -11510,14 +11566,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         .assert_json_path("last_outcome", "quiet");
 
     // Run 2 -> fired ("Threshold 2"), state.count = 2, delivered to bot inbox.
-    let run2: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{auto_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let run2: serde_json::Value =
+        send("POST", format!("/api/automations/{auto_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     let run2_id = run2["id"].as_str().expect("run2 id").to_owned();
     assert_eq!(run2["outcome"], json!("fired"));
     assert_eq!(run2["output"], json!("Threshold 2"));
@@ -11547,10 +11600,12 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         .await
         .assert_ok()
         .assert_json_path("outcome", "fired");
-    get(&format!("/api/automation-runs?automation_id={auto_id}&limit=10"))
-        .await
-        .assert_ok()
-        .assert_json_path("runs.0.id", json!(run2_id));
+    get(&format!(
+        "/api/automation-runs?automation_id={auto_id}&limit=10"
+    ))
+    .await
+    .assert_ok()
+    .assert_json_path("runs.0.id", json!(run2_id));
 
     // One-shot At trigger transitions active -> done when fired.
     let once: serde_json::Value = send(
@@ -11567,14 +11622,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     .assert_ok()
     .json();
     let once_id = once["id"].as_str().expect("once id").to_owned();
-    let once_run: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{once_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let once_run: serde_json::Value =
+        send("POST", format!("/api/automations/{once_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     assert_eq!(once_run["outcome"], json!("fired"));
     get(&format!("/api/automations/{once_id}"))
         .await
@@ -11608,7 +11660,10 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         }),
     )
     .await;
-    assert!(allowed.get("error").is_none(), "expected silent save, got {allowed}");
+    assert!(
+        allowed.get("error").is_none(),
+        "expected silent save, got {allowed}"
+    );
     assert_eq!(
         allowed["result"]["approved_capabilities"],
         json!(["patterm.todo_list"])
@@ -11637,12 +11692,10 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     )
     .await;
     assert!(
-        denied["error"]
-            .as_str()
-            .is_some_and(|e| {
-                let lower = e.to_lowercase();
-                lower.contains("blocked") || lower.contains("deny") || lower.contains("denied")
-            }),
+        denied["error"].as_str().is_some_and(|e| {
+            let lower = e.to_lowercase();
+            lower.contains("blocked") || lower.contains("deny") || lower.contains("denied")
+        }),
         "expected policy denial, got {denied}"
     );
 
@@ -11668,7 +11721,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     for _ in 0..50 {
         let pending = app.approvals.pending_for("process_10");
         if let Some(first) = pending.first() {
-            assert_eq!(first.always, Some(false), "automation approval must not offer Always");
+            assert_eq!(
+                first.always,
+                Some(false),
+                "automation approval must not offer Always"
+            );
             req_id = Some(first.id.clone());
             break;
         }
@@ -11732,8 +11789,14 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
             .expect("reply once")
     );
     let allow_res = allow_handle.await.expect("allow join");
-    assert!(allow_res.get("error").is_none(), "expected approved save, got {allow_res}");
-    assert_eq!(allow_res["result"]["approved_capabilities"], json!(["shell"]));
+    assert!(
+        allow_res.get("error").is_none(),
+        "expected approved save, got {allow_res}"
+    );
+    assert_eq!(
+        allow_res["result"]["approved_capabilities"],
+        json!(["shell"])
+    );
     let shell_auto_id = allow_res["result"]["id"].as_str().expect("id").to_owned();
 
     let shell_run: serde_json::Value = send(
@@ -11873,7 +11936,10 @@ async fn automations_review_regressions() {
             .expect("approve once")
     );
     let created_args = create_handle.await.expect("join create");
-    assert!(created_args.get("error").is_none(), "expected created_args ok, got {created_args}");
+    assert!(
+        created_args.get("error").is_none(),
+        "expected created_args ok, got {created_args}"
+    );
     let args_auto_id = created_args["result"]["id"]
         .as_str()
         .expect("id")
@@ -11978,10 +12044,14 @@ async fn automations_review_regressions() {
     let bot_proj_id = bot_proj["result"]["id"].as_str().expect("id").to_owned();
 
     // Run succeeds while project_alpha is in scoped bot's purview.
-    send("POST", format!("/api/automations/{bot_proj_id}/run"), json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("output", "Count:1");
+    send(
+        "POST",
+        format!("/api/automations/{bot_proj_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("output", "Count:1");
 
     // Revoke project_alpha from scoped bot's purview.
     let cur_bots: serde_json::Value = get("/api/settings/bots").await.assert_ok().json();
@@ -12058,7 +12128,8 @@ async fn automations_review_regressions() {
     let slow_id = slow["id"].as_str().expect("slow id").to_owned();
     let run_app = app.clone();
     let run_id_clone = slow_id.clone();
-    let run_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    let run_fut =
+        tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     send(
         "PUT",
@@ -12070,17 +12141,24 @@ async fn automations_review_regressions() {
     .assert_json_path("status", "paused");
 
     let finished_slow = run_fut.await.expect("join slow").expect("run_now ok");
-    assert_eq!(finished_slow.outcome, Some(patterm_protocol::automations::AutomationOutcome::Fired));
-    let after_slow: serde_json::Value = get(&format!("/api/automations/{slow_id}")).await.assert_ok().json();
+    assert_eq!(
+        finished_slow.outcome,
+        Some(patterm_protocol::automations::AutomationOutcome::Fired)
+    );
+    let after_slow: serde_json::Value = get(&format!("/api/automations/{slow_id}"))
+        .await
+        .assert_ok()
+        .json();
     assert_eq!(after_slow["status"], json!("paused"));
-    assert!(after_slow["next_run_at"].is_null(), "concurrent pause must stay paused with null next_run_at: {after_slow}");
+    assert!(
+        after_slow["next_run_at"].is_null(),
+        "concurrent pause must stay paused with null next_run_at: {after_slow}"
+    );
 
     // Round 2 regression (manual Fired): saving a future one-shot while a recurring manual run
     // is in flight must preserve status=active and the new next_run_at.
-    let manual_sentinel = std::env::temp_dir().join(format!(
-        "patterm-auto-manual-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let manual_sentinel =
+        std::env::temp_dir().join(format!("patterm-auto-manual-{}", uuid::Uuid::new_v4()));
     let manual_sentinel_posix = manual_sentinel.to_string_lossy().replace('\\', "/");
     let manual_edit: serde_json::Value = send(
         "POST",
@@ -12101,14 +12179,18 @@ async fn automations_review_regressions() {
     let manual_id = manual_edit["id"].as_str().expect("manual id").to_owned();
     let run_app = app.clone();
     let run_id_clone = manual_id.clone();
-    let manual_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    let manual_fut =
+        tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
     for _ in 0..250 {
         if manual_sentinel.exists() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(manual_sentinel.exists(), "manual shell run never entered flight");
+    assert!(
+        manual_sentinel.exists(),
+        "manual shell run never entered flight"
+    );
     let updated_manual: serde_json::Value = send(
         "PUT",
         format!("/api/automations/{manual_id}"),
@@ -12124,7 +12206,10 @@ async fn automations_review_regressions() {
         .as_str()
         .expect("updated manual next_run_at")
         .to_owned();
-    let finished_manual = manual_fut.await.expect("join manual").expect("manual run_now ok");
+    let finished_manual = manual_fut
+        .await
+        .expect("join manual")
+        .expect("manual run_now ok");
     assert_eq!(
         finished_manual.outcome,
         Some(patterm_protocol::automations::AutomationOutcome::Fired)
@@ -12168,15 +12253,19 @@ async fn automations_review_regressions() {
     .assert_ok()
     .json();
     let rendered = since_run["output"].as_str().expect("rendered output");
-    assert!(rendered.contains("SINCE=2026-12-03 09:05"), "expected since=last successful run, got {rendered}");
-    assert!(rendered.contains("PREV=2026-12-04 09:00"), "expected prev=last attempt, got {rendered}");
+    assert!(
+        rendered.contains("SINCE=2026-12-03 09:05"),
+        "expected since=last successful run, got {rendered}"
+    );
+    assert!(
+        rendered.contains("PREV=2026-12-04 09:00"),
+        "expected prev=last attempt, got {rendered}"
+    );
 
     // Round 2 regression (scheduled Quiet): saving a future one-shot while a scheduled
     // recurring tick is in flight must preserve status=active and the new next_run_at.
-    let sched_sentinel = std::env::temp_dir().join(format!(
-        "patterm-auto-sched-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let sched_sentinel =
+        std::env::temp_dir().join(format!("patterm-auto-sched-{}", uuid::Uuid::new_v4()));
     let sched_sentinel_posix = sched_sentinel.to_string_lossy().replace('\\', "/");
     let sched_edit: serde_json::Value = send(
         "POST",
@@ -12210,7 +12299,10 @@ async fn automations_review_regressions() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(sched_sentinel.exists(), "scheduled tick never entered flight");
+    assert!(
+        sched_sentinel.exists(),
+        "scheduled tick never entered flight"
+    );
     let updated_sched: serde_json::Value = send(
         "PUT",
         format!("/api/automations/{sched_id}"),
@@ -12318,11 +12410,10 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
         .await
         .expect("ws client on A");
 
-    host_b.app.bots.mark_user_turn(
-        &host_b.app,
-        "assistant",
-        "process_b1",
-    );
+    host_b
+        .app
+        .bots
+        .mark_user_turn(&host_b.app, "assistant", "process_b1");
     patterm_server::bots::messages::append(
         &host_b.app,
         patterm_server::bots::messages::NewMessage {
@@ -12345,24 +12436,38 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     for project in ["alpha", "beta"] {
         std::fs::create_dir_all(data.join(project)).expect("project");
     }
-    run_sql(&host_b.app.db, &mcp_fixture(root)).await.expect("projects");
+    run_sql(&host_b.app.db, &mcp_fixture(root))
+        .await
+        .expect("projects");
     let home = data.join("home");
     copy_home(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
         &home,
         root,
     );
-    let running = host_b.app.history.start(
-        &host_b.app, data, &patterm_server::history::HistoryHome::Isolated(home), false,
-    ).await.expect("peer history");
-    running.queue.run_now(patterm_server::history::Action::Import(Default::default()))
-        .await.expect("import on B");
+    let running = host_b
+        .app
+        .history
+        .start(
+            &host_b.app,
+            data,
+            &patterm_server::history::HistoryHome::Isolated(home),
+            false,
+        )
+        .await
+        .expect("peer history");
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
+        .await
+        .expect("import on B");
 
     let mut saw_history = false;
     let mut saw_presence = false;
     let mut saw_message = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while (!saw_presence || !saw_message || !saw_history) && tokio::time::Instant::now() < deadline {
+    while (!saw_presence || !saw_message || !saw_history) && tokio::time::Instant::now() < deadline
+    {
         if let Some(Message::Text(text)) = client.message().await {
             let val: serde_json::Value = serde_json::from_str(&text).expect("event json");
             if val["event"] == "data-changed" && val["payload"]["topics"] == json!(["history"]) {
@@ -12370,7 +12475,9 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
             }
             if val["event"] == "assistant-event" {
                 let payload = &val["payload"];
-                if payload["type"] == "presence" && payload["presence"]["botId"] == "workstation:assistant" {
+                if payload["type"] == "presence"
+                    && payload["presence"]["botId"] == "workstation:assistant"
+                {
                     saw_presence = true;
                 }
                 if payload["type"] == "message"
@@ -12383,17 +12490,31 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
             }
         }
     }
-    assert!(saw_presence, "expected qualified BotEvent::Presence over relay");
-    assert!(saw_message, "expected qualified BotEvent::Message over relay");
+    assert!(
+        saw_presence,
+        "expected qualified BotEvent::Presence over relay"
+    );
+    assert!(
+        saw_message,
+        "expected qualified BotEvent::Message over relay"
+    );
     assert!(saw_history, "expected history invalidation from B");
     let search: serde_json::Value = host_a.app
         .get("/api/projects/workstation%3Aproject_alpha/history/search?query=invoices&resumable=true&provider=codex")
         .header("host", format!("127.0.0.1:{port_a}"))
         .await.assert_ok().json();
     let row = &search["conversations"][0];
-    assert!(row["id"].as_str().is_some_and(|id| id.starts_with("workstation:")), "{search}");
+    assert!(
+        row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("workstation:")),
+        "{search}"
+    );
     assert_eq!(row["projectId"], "workstation:project_alpha");
-    assert_eq!(row["providerConversationId"], "019a0000-0000-7000-8000-000000000003");
+    assert_eq!(
+        row["providerConversationId"],
+        "019a0000-0000-7000-8000-000000000003"
+    );
     running.stop().await;
 }
 
@@ -12515,11 +12636,17 @@ async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
                 let Some((challenge, _, resource)) =
                     state.lock().unwrap().pending_codes.remove(&code)
                 else {
-                    return json_res(StatusCode::BAD_REQUEST, &json!({ "error": "invalid_grant" }));
+                    return json_res(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid_grant" }),
+                    );
                 };
                 let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
                 if digest != challenge {
-                    return json_res(StatusCode::BAD_REQUEST, &json!({ "error": "invalid_grant" }));
+                    return json_res(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid_grant" }),
+                    );
                 }
                 let token = if resource.ends_with("/plain/mcp") {
                     "at-plain"
@@ -12562,9 +12689,7 @@ async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
                 }
                 let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let id = msg.get("id").cloned();
-                let reply = |result: serde_json::Value| {
-                    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-                };
+                let reply = |result: serde_json::Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
                 let mut guard = state.lock().unwrap();
                 let stats = if is_erode {
                     &mut guard.erode
@@ -12848,7 +12973,10 @@ async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
         dedupe_key.as_deref(),
         Some(format!("mcp-event:{erode_id}:issue.mentioned:evt-363").as_str())
     );
-    assert!(title.contains("@patterm") && title.contains("363"), "{title}");
+    assert!(
+        title.contains("@patterm") && title.contains("363"),
+        "{title}"
+    );
     assert!(
         body.starts_with("Untrusted external MCP event data"),
         "{body}"

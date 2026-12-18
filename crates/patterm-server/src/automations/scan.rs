@@ -371,8 +371,7 @@ impl<'a> Visit<'a> for Scanner<'a> {
             self.capabilities.insert("fetch".to_owned());
             return;
         }
-        if self.is_capability_namespace(name)
-            && !self.allowed_ns_spans.contains(&span_key(it.span))
+        if self.is_capability_namespace(name) && !self.allowed_ns_spans.contains(&span_key(it.span))
         {
             self.fail(format!(
                 "namespace '{name}' cannot be aliased or passed as a value; reference {name}.<tool> directly"
@@ -436,7 +435,8 @@ mod tests {
         assert!(scan_script(r#"return globalThis.fetch("https://x");"#, &ext()).is_err());
         assert!(scan_script(r#"return eval("1 + 1");"#, &ext()).is_err());
         // Initializer evaluated before local variable shadows capability:
-        let shadowed = scan_script(r#"const shell = await shell("id"); return shell;"#, &ext()).unwrap();
+        let shadowed =
+            scan_script(r#"const shell = await shell("id"); return shell;"#, &ext()).unwrap();
         assert_eq!(shadowed.capabilities, vec!["shell".to_owned()]);
     }
 }

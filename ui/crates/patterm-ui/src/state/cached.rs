@@ -25,9 +25,7 @@ impl super::SavedThread {
     pub(crate) fn parse_index(json: &str) -> Option<Vec<Self>> {
         let rows: Vec<Self> = serde_json::from_str(json).ok()?;
         (rows.len() <= 20
-            && rows
-                .iter()
-                .all(|r| r.valid() && r.project.len() <= 320 && r.title.len() <= 480))
+            && rows.iter().all(|r| r.valid() && r.project.len() <= 320 && r.title.len() <= 480))
         .then_some(rows)
     }
 }
@@ -208,10 +206,7 @@ impl AppState {
         let preview = TranscriptPreview {
             session: s.id.clone(),
             process: s.process_id.clone(),
-            rows: messages
-                .into_iter()
-                .map(|m| chat_row::from_message(m, false))
-                .collect(),
+            rows: messages.into_iter().map(|m| chat_row::from_message(m, false)).collect(),
         };
         if self.previews.len() >= 4 {
             // This read is for an explicit visit. Prefer a speculative slot,
@@ -255,11 +250,7 @@ impl AppState {
         let Some((project, thread)) = self.startup.location.take() else {
             return;
         };
-        if !self
-            .projects
-            .iter()
-            .any(|p| p.id == project && p.host.is_none())
-        {
+        if !self.projects.iter().any(|p| p.id == project && p.host.is_none()) {
             return;
         }
         self.selected_project_id = Some(project.clone());

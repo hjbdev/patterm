@@ -79,7 +79,6 @@ struct FiguresInner {
     stored: HashMap<String, Fetch<StoredNativeFigure>>,
     instances: VecDeque<(String, Rc<NativeFigureHost>)>,
     staged: Option<StagedFigureAnswer>,
-
 }
 
 impl FiguresInner {
@@ -152,10 +151,7 @@ pub(crate) fn stored_hash(value: &str) -> bool {
             rest
         }
     });
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn local_hash(value: &str) -> &str {
@@ -163,9 +159,7 @@ fn local_hash(value: &str) -> &str {
         Some((prefix, rest))
             if !prefix.is_empty()
                 && rest.len() == 64
-                && rest
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+                && rest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
         {
             rest
         }
@@ -227,13 +221,7 @@ impl AppState {
 
     pub(crate) fn figure_answers(&self) -> HashMap<String, String> {
         let mut answers = HashMap::new();
-        for row in self
-            .conversation
-            .older
-            .rows
-            .iter()
-            .chain(self.messages.iter())
-        {
+        for row in self.conversation.older.rows.iter().chain(self.messages.iter()) {
             if self.conversation.send_failure(&row.id).is_some() {
                 continue;
             }
@@ -374,10 +362,7 @@ impl AppState {
             self.figures_can_answer()
                 && self.figures_identity().as_ref() == Some(&staged.identity)
                 && !self.figure_answers().contains_key(&staged.answer_id)
-                && inner
-                    .instances
-                    .iter()
-                    .any(|(_, host)| Rc::ptr_eq(host, &staged.host))
+                && inner.instances.iter().any(|(_, host)| Rc::ptr_eq(host, &staged.host))
         };
         if keep {
             return false;
@@ -387,24 +372,27 @@ impl AppState {
     }
 
     pub(crate) fn html_figure_ids(&self) -> impl Iterator<Item = &str> {
-        self.conversation.older.rows.iter().chain(&self.messages)
+        self.conversation
+            .older
+            .rows
+            .iter()
+            .chain(&self.messages)
             .filter(|row| !row.tool_failed && !row.tool_running)
-            .flat_map(|row| row.html_figure_id.as_deref().into_iter().chain(
-                row.execute_figures.iter().filter(|entry| !entry.native).map(|entry| entry.id.as_str())
-            ))
+            .flat_map(|row| {
+                row.html_figure_id.as_deref().into_iter().chain(
+                    row.execute_figures
+                        .iter()
+                        .filter(|entry| !entry.native)
+                        .map(|entry| entry.id.as_str()),
+                )
+            })
     }
 
     /// Every native figure defined in this transcript by id, latest row
     /// winning (an inline `figure_render` or a code-mode stored hash).
     pub(crate) fn figure_registry(&self) -> HashMap<String, FigureDef> {
         let mut out = HashMap::new();
-        for row in self
-            .conversation
-            .older
-            .rows
-            .iter()
-            .chain(self.messages.iter())
-        {
+        for row in self.conversation.older.rows.iter().chain(self.messages.iter()) {
             if let Some(id) = &row.html_figure_id {
                 out.remove(id);
             }
@@ -440,9 +428,7 @@ impl AppState {
                     if self.conn == ConnState::Live && self.net.is_some() {
                         inner.templates.insert(key.clone(), Fetch::Loading);
                         let id = inner.request_id();
-                        inner
-                            .pending
-                            .insert(id.clone(), Pending::Template(key.clone()));
+                        inner.pending.insert(id.clone(), Pending::Template(key.clone()));
                         let path = template_page_path(host, name, version);
                         command = Some(NetCommand::HttpGet { id, path });
                         Resource::Loading
@@ -478,9 +464,7 @@ impl AppState {
                     if self.conn == ConnState::Live && self.net.is_some() {
                         inner.stored.insert(key.clone(), Fetch::Loading);
                         let id = inner.request_id();
-                        inner
-                            .pending
-                            .insert(id.clone(), Pending::Stored(key.clone()));
+                        inner.pending.insert(id.clone(), Pending::Stored(key.clone()));
                         let path = stored_figure_path(host, sha256);
                         command = Some(NetCommand::HttpGet { id, path });
                         Resource::Loading
@@ -512,9 +496,7 @@ impl AppState {
         title.hash(&mut hasher);
         script.hash(&mut hasher);
         source_text.hash(&mut hasher);
-        serde_json::to_string(data)
-            .unwrap_or_default()
-            .hash(&mut hasher);
+        serde_json::to_string(data).unwrap_or_default().hash(&mut hasher);
         can_answer.hash(&mut hasher);
         let mut answers: Vec<_> = answers.iter().collect();
         answers.sort_by(|left, right| left.0.cmp(right.0));
@@ -525,11 +507,7 @@ impl AppState {
         let key = format!("{:016x}", hasher.finish());
         {
             let inner = self.figures.inner.borrow();
-            if let Some((_, host)) = inner
-                .instances
-                .iter()
-                .find(|(existing, _)| *existing == key)
-            {
+            if let Some((_, host)) = inner.instances.iter().find(|(existing, _)| *existing == key) {
                 return FigureCardData::Ready(host.clone());
             }
         }
@@ -538,10 +516,7 @@ impl AppState {
             script,
             data,
             source_text,
-            answers
-                .into_iter()
-                .map(|(id, text)| (id.clone(), text.clone()))
-                .collect(),
+            answers.into_iter().map(|(id, text)| (id.clone(), text.clone())).collect(),
             can_answer,
         );
         if let Some(waker) = self.figures.waker.borrow().clone() {
@@ -589,9 +564,8 @@ impl AppState {
                 data,
                 ..
             } => {
-                let Some(reference) = stored
-                    .template
-                    .filter(|reference| reference.name == template)
+                let Some(reference) =
+                    stored.template.filter(|reference| reference.name == template)
                 else {
                     return FigureCardData::Error(
                         "This page's template version was not recorded, so it cannot be shown."
@@ -785,10 +759,7 @@ mod tests {
     #[test]
     fn native_figure_paths_encode_template_names_and_follow_the_host() {
         let hash = "a".repeat(64);
-        assert_eq!(
-            stored_figure_path(None, &hash),
-            format!("/api/native-figures/{hash}")
-        );
+        assert_eq!(stored_figure_path(None, &hash), format!("/api/native-figures/{hash}"));
         assert_eq!(
             stored_figure_path(Some("mac-studio"), &hash),
             format!("/api/native-figures/{hash}?host=mac-studio")
@@ -854,8 +825,7 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         s.selected_project_id = Some("proj_rune".into());
         s.selected_session_id = Some("sess_mobile".into());
         assert_eq!(
-            s.active_session()
-                .and_then(|session| session.host.as_deref()),
+            s.active_session().and_then(|session| session.host.as_deref()),
             Some("mac-studio")
         );
         let hash = "c".repeat(64);
@@ -949,19 +919,24 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         html.result = Some(serde_json::json!({"ref": "[patterm_figure:html_1]"}));
         html.state = Some(serde_json::json!("completed"));
         state.conversation.older.rows.push(crate::state::chat_row::from_message(
-            Message { tool: Some(html.clone()), ..Message::new("old", Role::Assistant, MessageKind::Tool, "") }, false,
+            Message {
+                tool: Some(html.clone()),
+                ..Message::new("old", Role::Assistant, MessageKind::Tool, "")
+            },
+            false,
         ));
         html.state = Some(serde_json::json!("failed"));
         state.messages.push(crate::state::chat_row::from_message(
-            Message { tool: Some(html), ..Message::new("failed", Role::Assistant, MessageKind::Tool, "") }, false,
+            Message {
+                tool: Some(html),
+                ..Message::new("failed", Role::Assistant, MessageKind::Tool, "")
+            },
+            false,
         ));
         assert_eq!(state.html_figure_ids().collect::<Vec<_>>(), ["html_1", "html_2"]);
         let registry = state.figure_registry();
         assert!(matches!(registry.get("fig_1"), Some(FigureDef::Inline(_))));
-        assert!(matches!(
-            registry.get("fig_2"),
-            Some(FigureDef::Stored { .. })
-        ));
+        assert!(matches!(registry.get("fig_2"), Some(FigureDef::Stored { .. })));
     }
 
     #[test]
@@ -994,14 +969,9 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
 
         let h = host();
         assert!(s.figure_stage_answer(h.clone(), request()));
-        let confirmation = s
-            .figure_answer_confirmation(&h)
-            .expect("staged for its host");
+        let confirmation = s.figure_answer_confirmation(&h).expect("staged for its host");
         assert_eq!(confirmation.text, "Answer to pick: Yes (yes)");
-        assert!(
-            no_user_message(&s),
-            "staging never sends before confirmation"
-        );
+        assert!(no_user_message(&s), "staging never sends before confirmation");
         assert!(!s.figure_confirm_answer(confirmation.token + 1));
         assert!(s.figure_answer_confirmation(&h).is_some());
 
@@ -1075,10 +1045,14 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             match blocked {
                 0 => s.conversation.restarting = true,
                 1 => s.conversation.starting_new = true,
-                2 => s.conversation.uncertain = Some(crate::state::conversation::UncertainSend {
-                    message_id: "pending".into(), text: "prompt".into(),
-                    message: "Delivery unknown".into(), command: None,
-                }),
+                2 => {
+                    s.conversation.uncertain = Some(crate::state::conversation::UncertainSend {
+                        message_id: "pending".into(),
+                        text: "prompt".into(),
+                        message: "Delivery unknown".into(),
+                        command: None,
+                    })
+                }
                 _ => s.conn = crate::state::ConnState::Live,
             }
             assert!(!s.figure_confirm_answer(token));
@@ -1134,10 +1108,7 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             ..ChatRow::default()
         });
         assert!(state.figure_answers().contains_key("share_format"));
-        state
-            .conversation
-            .optimistic
-            .insert("answer_row".into(), Some("failed".into()));
+        state.conversation.optimistic.insert("answer_row".into(), Some("failed".into()));
         assert!(!state.figure_answers().contains_key("share_format"));
     }
 }

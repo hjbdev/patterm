@@ -203,10 +203,7 @@ pub async fn run_script(app: &App, input: ExecutionInput<'_>) -> AppResult<TickO
     let meta = std::mem::take(&mut *crate::util::lock(&run_meta));
     let Some(run_result) = finished else {
         return Ok(TickOutcome::Failed {
-            error: format!(
-                "Automation timed out after {} seconds",
-                timeout.as_secs()
-            ),
+            error: format!("Automation timed out after {} seconds", timeout.as_secs()),
             policy_or_config: false,
             logs: None,
         });
@@ -293,7 +290,11 @@ fn build_wrapped_program(
     ))
 }
 
-fn interpret_output(data: Data, initial_state: &Value, logs: Option<String>) -> AppResult<TickOutcome> {
+fn interpret_output(
+    data: Data,
+    initial_state: &Value,
+    logs: Option<String>,
+) -> AppResult<TickOutcome> {
     let json_val: Value = serde_json::from_str(&data.to_json_string())?;
     let envelope = json_val.as_object();
     let result = envelope
@@ -447,9 +448,11 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
                 .first()
                 .and_then(HostValue::to_json)
                 .and_then(|v| {
-                    v.get("timeoutMs")
-                        .and_then(Value::as_u64)
-                        .or_else(|| v.get("timeoutSeconds").and_then(Value::as_u64).map(|s| s * 1000))
+                    v.get("timeoutMs").and_then(Value::as_u64).or_else(|| {
+                        v.get("timeoutSeconds")
+                            .and_then(Value::as_u64)
+                            .map(|s| s * 1000)
+                    })
                 })
                 .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
                 .clamp(1_000, MAX_SHELL_TIMEOUT_MS);
@@ -457,7 +460,9 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
         }
         [obj @ HostValue::Object(_), ..] => {
             let Some(Value::Object(map)) = obj.to_json() else {
-                return Err(Failure::new("InvalidArguments", "shell expects command string").into());
+                return Err(
+                    Failure::new("InvalidArguments", "shell expects command string").into(),
+                );
             };
             let cmd = map
                 .get("command")
@@ -580,9 +585,11 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
     let parsed = url::Url::parse(&url)
         .map_err(|err| Failure::new("InvalidArguments", format!("Invalid URL: {err}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(
-            Failure::new("InvalidArguments", "fetch only supports http and https URLs").into(),
-        );
+        return Err(Failure::new(
+            "InvalidArguments",
+            "fetch only supports http and https URLs",
+        )
+        .into());
     }
 
     let opts = args
@@ -596,8 +603,12 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
         .and_then(Value::as_str)
         .unwrap_or("GET")
         .to_ascii_uppercase();
-    let method = Method::from_bytes(method_str.as_bytes())
-        .map_err(|_| Failure::new("InvalidArguments", format!("Invalid HTTP method: {method_str}")))?;
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+        Failure::new(
+            "InvalidArguments",
+            format!("Invalid HTTP method: {method_str}"),
+        )
+    })?;
     let timeout_ms = opts
         .get("timeoutMs")
         .and_then(Value::as_u64)
@@ -696,8 +707,11 @@ fn approved_patterm_namespace(
             let first = segments.first().map_or("", String::as_str);
             if segments.len() != 1 {
                 return Resolved::from(
-                    Failure::missing(format!("{PATTERM_SERVER}.{} is not a tool", segments.join(".")))
-                        .suggestions(suggestions(first, &allowed_tools)),
+                    Failure::missing(format!(
+                        "{PATTERM_SERVER}.{} is not a tool",
+                        segments.join(".")
+                    ))
+                    .suggestions(suggestions(first, &allowed_tools)),
                 );
             }
             if !allowed_tools.iter().any(|name| name == first) {
@@ -773,8 +787,12 @@ fn approved_external_namespace(
             let first = segments.first().map_or("", String::as_str);
             if segments.len() != 1 {
                 return Resolved::from(
-                    Failure::missing(format!("{}.{} is not a tool", entry.namespace, segments.join(".")))
-                        .suggestions(suggestions(first, &allowed_tools)),
+                    Failure::missing(format!(
+                        "{}.{} is not a tool",
+                        entry.namespace,
+                        segments.join(".")
+                    ))
+                    .suggestions(suggestions(first, &allowed_tools)),
                 );
             }
             if !allowed_tools.iter().any(|name| name == first) {
@@ -787,7 +805,8 @@ fn approved_external_namespace(
                 );
             }
             let tool = first.to_owned();
-            let (app, entry, hub, meta) = (app.clone(), entry.clone(), hub.clone(), Arc::clone(&meta));
+            let (app, entry, hub, meta) =
+                (app.clone(), entry.clone(), hub.clone(), Arc::clone(&meta));
             HostFunction::new_async(move |args, _| {
                 let (app, entry, hub, tool, meta) =
                     (app.clone(), entry.clone(), hub.clone(), tool.clone(), Arc::clone(&meta));
@@ -811,7 +830,9 @@ async fn run_approved_external_tool(
     let prepared = match hub.prepare_call(&entry.id, tool).await {
         Ok(prepared) => prepared,
         Err(
-            err @ (McpClientError::Connect(_) | McpClientError::Disabled(_) | McpClientError::UnknownServer(_)),
+            err @ (McpClientError::Connect(_)
+            | McpClientError::Disabled(_)
+            | McpClientError::UnknownServer(_)),
         ) => {
             let reason = format!("MCP server {} is unavailable: {err}", entry.name);
             crate::util::lock(&meta).skip_reason = Some(reason.clone());

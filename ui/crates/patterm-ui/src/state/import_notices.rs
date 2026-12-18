@@ -9,9 +9,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::AppState;
 use super::shell::Feedback;
 use super::types::ConnState;
-use super::AppState;
 use crate::net::NetCommand;
 
 const IDLE_SECS: f64 = 15.0;
@@ -74,8 +74,16 @@ impl AppState {
         {
             return;
         }
-        let every = if notices.active { ACTIVE_SECS } else { IDLE_SECS };
-        let at = *notices.next_at.get_or_insert(if notices.seen.is_some() { now + every } else { now });
+        let every = if notices.active {
+            ACTIVE_SECS
+        } else {
+            IDLE_SECS
+        };
+        let at = *notices.next_at.get_or_insert(if notices.seen.is_some() {
+            now + every
+        } else {
+            now
+        });
         if now < at {
             tx.wake_after(Duration::from_secs_f64(at - now));
             return;
@@ -99,7 +107,12 @@ impl AppState {
     }
 
     /// Takes the status reply; `false` when `id` is someone else's.
-    pub(super) fn import_notices_on_reply(&mut self, id: &str, ok: bool, result: Option<&Value>) -> bool {
+    pub(super) fn import_notices_on_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<&Value>,
+    ) -> bool {
         let Some(generation) = id.strip_prefix(READ) else {
             return false;
         };
@@ -126,7 +139,9 @@ impl AppState {
         let failed: Vec<&Job> = queue
             .recent
             .iter()
-            .filter(|job| matches!(job.status.as_str(), "failed" | "stale") && !seen.contains(&job.id))
+            .filter(|job| {
+                matches!(job.status.as_str(), "failed" | "stale") && !seen.contains(&job.id)
+            })
             .collect();
         if let Some(notice) = failure(&failed) {
             self.shell.feedback = Some((Feedback::ImportFailed(notice), None));
@@ -143,7 +158,11 @@ fn failure(failed: &[&Job]) -> Option<String> {
     };
     let detail = job.error.as_deref().or(job.provider.as_deref()).unwrap_or_default();
     let line = detail.lines().next().unwrap_or_default().trim();
-    let title = if job.status == "stale" { "History import stopped responding" } else { "History import failed" };
+    let title = if job.status == "stale" {
+        "History import stopped responding"
+    } else {
+        "History import failed"
+    };
     if line.is_empty() {
         return Some(title.to_owned());
     }

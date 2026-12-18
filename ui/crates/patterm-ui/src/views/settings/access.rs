@@ -158,13 +158,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         .on_submit(|st: &mut AppState, _| st.access_save_name())
         .build(k)
         .key("settings-hosts-name");
-    content = content.child(settings_row(
-        "Name",
-        Some(name_desc),
-        name_input,
-        false,
-        fit,
-    ));
+    content = content.child(settings_row("Name", Some(name_desc), name_input, false, fit));
     if let Some(error) = &a.host_name_error {
         content = content.child(
             text(error.clone())
@@ -178,11 +172,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
 
     if let Some(h) = h
         && !h.peers.is_empty()
-        && let Some(assistant) = s
-            .settings
-            .bots
-            .iter()
-            .find(|bot| bot.id == ASSISTANT_BOT_ID)
+        && let Some(assistant) = s.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID)
     {
         let toggle = Switch::new(assistant.enabled)
             .flat()
@@ -660,14 +650,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
         row()
     };
     password_content = password_content.child(
-        settings_row(
-            "Password",
-            Some(password_desc.into()),
-            password_controls,
-            false,
-            fit,
-        )
-        .key("settings-remote-password"),
+        settings_row("Password", Some(password_desc.into()), password_controls, false, fit)
+            .key("settings-remote-password"),
     );
     if a.editing_password {
         password_content = password_content.child(password_form(s, fit, k));
@@ -859,9 +843,5 @@ fn bind_trigger(label: &str, placeholder: bool, width: f32) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(
-            icon(&icons::CHEVRON_DOWN, 14.0)
-                .color(c.text_muted)
-                .a11y_hidden(),
-        )
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted).a11y_hidden())
 }

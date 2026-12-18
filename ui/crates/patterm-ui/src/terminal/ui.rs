@@ -259,9 +259,7 @@ impl TerminalGrid {
                 if chars[at..at + needle.len()] == needle[..] {
                     let col = columns[at];
                     let last = columns[at + needle.len() - 1];
-                    let wide = self
-                        .cell(last, row)
-                        .is_some_and(|cell| cell.flags & FLAG_WIDE != 0);
+                    let wide = self.cell(last, row).is_some_and(|cell| cell.flags & FLAG_WIDE != 0);
                     let end = last.saturating_add(if wide { 2 } else { 1 }).min(self.cols);
                     matches.push(TermMatch {
                         row,
@@ -321,12 +319,8 @@ impl TerminalGrid {
         }
         // Compositing calls this for every cell. Hits are ordered and disjoint.
         let hits = &self.ui.search.matches;
-        let index = hits
-            .partition_point(|hit| (hit.row, hit.col) <= (row, col))
-            .checked_sub(1)?;
-        hits[index]
-            .contains(row, col)
-            .then_some(index == self.ui.search.current)
+        let index = hits.partition_point(|hit| (hit.row, hit.col) <= (row, col)).checked_sub(1)?;
+        hits[index].contains(row, col).then_some(index == self.ui.search.current)
     }
 }
 
@@ -338,9 +332,8 @@ mod tests {
         let cols = grid.cols;
         for (i, ch) in text.chars().enumerate() {
             let col = col + i as u16;
-            if let Some(cell) = grid
-                .cells
-                .get_mut(usize::from(row) * usize::from(cols) + usize::from(col))
+            if let Some(cell) =
+                grid.cells.get_mut(usize::from(row) * usize::from(cols) + usize::from(col))
             {
                 cell.ch = ch;
             }
@@ -376,13 +369,7 @@ mod tests {
         grid.ui.search.open = true;
         grid.ui.search.edit.text = "vite".into();
         grid.refresh_search();
-        let hits: Vec<_> = grid
-            .ui
-            .search
-            .matches
-            .iter()
-            .map(|hit| (hit.row, hit.col))
-            .collect();
+        let hits: Vec<_> = grid.ui.search.matches.iter().map(|hit| (hit.row, hit.col)).collect();
         assert_eq!(hits, vec![(0, 0), (0, 9), (1, 0)]);
         assert_eq!(grid.search_hit(0, 0), Some(true));
         grid.step_search(true);

@@ -247,11 +247,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/automations", "automation_list"),
     route("POST", "/api/automations", "automation_create"),
     route("GET", "/api/automations/{automation}", "automation_get"),
-    route(
-        "PUT",
-        "/api/automations/{automation}",
-        "automation_update",
-    ),
+    route("PUT", "/api/automations/{automation}", "automation_update"),
     route(
         "DELETE",
         "/api/automations/{automation}",

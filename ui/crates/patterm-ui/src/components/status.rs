@@ -18,12 +18,7 @@ use super::chips::status_dot;
 pub fn status_label_pill(label: &StatusLabelEntry, compact: bool) -> El {
     let pal = status_label_palette(label.color);
     if compact {
-        return el()
-            .w(8.0)
-            .h(8.0)
-            .radius(4.0)
-            .fill(pal.dot)
-            .help(label.name.clone());
+        return el().w(8.0).h(8.0).radius(4.0).fill(pal.dot).help(label.name.clone());
     }
     row()
         .h(20.0)
@@ -49,23 +44,16 @@ pub fn status_label_pill(label: &StatusLabelEntry, compact: bool) -> El {
 pub fn unread_badge(count: u32, high: bool) -> El {
     let c = ds::c();
     let fill = if high { c.amber_badge } else { c.primary };
-    row()
-        .h(14.0)
-        .min_w(14.0)
-        .px(3.5)
-        .radius(r::FULL)
-        .center()
-        .fill(fill)
-        .child(
-            text(if count > 99 {
-                "99+".to_owned()
-            } else {
-                count.to_string()
-            })
-            .font(ty::badge_9())
-            .color(c.surface)
-            .single_line(),
-        )
+    row().h(14.0).min_w(14.0).px(3.5).radius(r::FULL).center().fill(fill).child(
+        text(if count > 99 {
+            "99+".to_owned()
+        } else {
+            count.to_string()
+        })
+        .font(ty::badge_9())
+        .color(c.surface)
+        .single_line(),
+    )
 }
 
 /// Plain unread dot (`UnreadDot.vue`: `amber-400` high, `primary` normal).
@@ -126,7 +114,11 @@ pub fn tab_wash(activity: &str, side: WashSide) -> Option<El> {
             .radius(r::TAB)
             .linear_gradient(
                 angle,
-                [(0.0, tone.alpha(strength)), (reach, tone.alpha(0.0)), (1.0, tone.alpha(0.0))],
+                [
+                    (0.0, tone.alpha(strength)),
+                    (reach, tone.alpha(0.0)),
+                    (1.0, tone.alpha(0.0)),
+                ],
             )
             .a11y_hidden(),
     )
@@ -161,12 +153,7 @@ pub fn waiting_chip() -> El {
         .center_y()
         .fill(c.amber_badge.alpha(0.15))
         .child(el().w(6.0).h(6.0).radius(3.0).fill(c.amber_badge))
-        .child(
-            text("waiting")
-                .font(ty::compact())
-                .color(c.amber_badge)
-                .single_line(),
-        )
+        .child(text("waiting").font(ty::compact()).color(c.amber_badge).single_line())
 }
 
 /// Up to two initials for a project or bot tile.
@@ -248,10 +235,8 @@ pub fn project_logo(s: &AppState, project: &ProjectEntry, size: f32) -> El {
     let c = ds::c();
     let radius = size * 0.22;
     let name = project.name.as_str();
-    if let Some(img) = project
-        .logo
-        .as_deref()
-        .and_then(|url| s.decode_data_url(url, size.max(32.0)))
+    if let Some(img) =
+        project.logo.as_deref().and_then(|url| s.decode_data_url(url, size.max(32.0)))
     {
         return el()
             .w(size)

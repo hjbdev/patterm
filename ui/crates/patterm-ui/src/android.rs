@@ -140,77 +140,75 @@ pub(crate) fn start_reader(handle: rune::AppHandle<crate::state::AppState>) {
         let config = lock();
         (config.origin.clone(), config.launch)
     };
-    let _ = std::thread::Builder::new()
-        .name("saved-library".into())
-        .spawn(move || {
-            let Some(cookie) = load_cookie(&origin) else {
-                return;
-            };
-            let Some(threads) = load_startup(&origin, &cookie, activity)
-                .and_then(|json| SavedThread::parse_index(&json))
-                .filter(|threads| !threads.is_empty())
-            else {
-                if let Some(rows) =
-                    load_preview(&origin).and_then(|json| serde_json::from_str(&json).ok())
-                {
-                    handle.update(move |st, tx| {
-                        if launch() == activity {
-                            st.on_net_event(NetEvent::ProjectPreview(rows), tx);
-                        }
-                    });
-                }
-                return;
-            };
-            let (reader, rx) = std::sync::mpsc::sync_channel(4);
-            handle.update(move |st, tx| {
-                if launch() == activity {
-                    st.on_net_event(NetEvent::SavedLibrary { threads, reader }, tx);
-                    tx.instant();
-                }
-            });
-            // Authentication failure and live hydration both drop the sender.
-            loop {
-                let mut thread = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok(thread) => thread,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if launch() == activity => {
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                if launch() != activity {
-                    break;
-                }
-                for newer in rx.try_iter() {
-                    thread = newer;
-                }
-                let Some(messages) = thread
-                    .key()
-                    .and_then(|key| cache(&origin, &cookie, &key, None))
-                    .zip(thread.identity())
-                    .and_then(|(json, identity)| patterm_sync::cache::decode(&json, &identity))
-                else {
-                    continue;
-                };
-                let skip = messages.len().saturating_sub(6);
-                let rows = messages
-                    .into_iter()
-                    .skip(skip)
-                    .map(|m| {
-                        let mut text: String = m.text.chars().take(1200).collect();
-                        if text.len() < m.text.len() {
-                            text.push('…');
-                        }
-                        (m.role == patterm_protocol::conversation::Role::User, text)
-                    })
-                    .collect();
+    let _ = std::thread::Builder::new().name("saved-library".into()).spawn(move || {
+        let Some(cookie) = load_cookie(&origin) else {
+            return;
+        };
+        let Some(threads) = load_startup(&origin, &cookie, activity)
+            .and_then(|json| SavedThread::parse_index(&json))
+            .filter(|threads| !threads.is_empty())
+        else {
+            if let Some(rows) =
+                load_preview(&origin).and_then(|json| serde_json::from_str(&json).ok())
+            {
                 handle.update(move |st, tx| {
                     if launch() == activity {
-                        st.on_net_event(NetEvent::SavedExcerpt(thread, rows), tx);
-                        tx.instant();
+                        st.on_net_event(NetEvent::ProjectPreview(rows), tx);
                     }
                 });
             }
+            return;
+        };
+        let (reader, rx) = std::sync::mpsc::sync_channel(4);
+        handle.update(move |st, tx| {
+            if launch() == activity {
+                st.on_net_event(NetEvent::SavedLibrary { threads, reader }, tx);
+                tx.instant();
+            }
         });
+        // Authentication failure and live hydration both drop the sender.
+        loop {
+            let mut thread = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(thread) => thread,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if launch() == activity => {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if launch() != activity {
+                break;
+            }
+            for newer in rx.try_iter() {
+                thread = newer;
+            }
+            let Some(messages) = thread
+                .key()
+                .and_then(|key| cache(&origin, &cookie, &key, None))
+                .zip(thread.identity())
+                .and_then(|(json, identity)| patterm_sync::cache::decode(&json, &identity))
+            else {
+                continue;
+            };
+            let skip = messages.len().saturating_sub(6);
+            let rows = messages
+                .into_iter()
+                .skip(skip)
+                .map(|m| {
+                    let mut text: String = m.text.chars().take(1200).collect();
+                    if text.len() < m.text.len() {
+                        text.push('…');
+                    }
+                    (m.role == patterm_protocol::conversation::Role::User, text)
+                })
+                .collect();
+            handle.update(move |st, tx| {
+                if launch() == activity {
+                    st.on_net_event(NetEvent::SavedExcerpt(thread, rows), tx);
+                    tx.instant();
+                }
+            });
+        }
+    });
 }
 
 fn load_startup(origin: &str, cookie: &str, launch: i64) -> Option<String> {
@@ -247,12 +245,7 @@ fn read_at(env: &mut JNIEnv, store: &GlobalRef, origin: &str, method: &str) -> O
     let origin = env.new_string(origin).ok()?;
     let args = [JValue::Object(origin.as_ref())];
     let result = env
-        .call_static_method(
-            store,
-            method,
-            "(Ljava/lang/String;)Ljava/lang/String;",
-            &args,
-        )
+        .call_static_method(store, method, "(Ljava/lang/String;)Ljava/lang/String;", &args)
         .ok()?;
     match result {
         JValueOwned::Object(object) if !object.is_null() => {
@@ -323,9 +316,7 @@ fn with_env<R>(call: impl FnOnce(&mut JNIEnv, &GlobalRef) -> R) -> Option<R> {
     let mut env = bridge.vm.attach_current_thread().ok()?;
     // The net thread never returns to Java, so bound the local references it creates.
     let result = env
-        .with_local_frame(16, |env| {
-            Ok::<_, jni::errors::Error>(call(env, &bridge.store))
-        })
+        .with_local_frame(16, |env| Ok::<_, jni::errors::Error>(call(env, &bridge.store)))
         .ok();
     // Any failed JNI call may leave a Java exception pending; never carry it onto the next call.
     if env.exception_check().unwrap_or(false) {

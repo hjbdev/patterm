@@ -58,12 +58,7 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
                     bytes => st.send_terminal_bytes(bytes),
                 }
             })
-            .child(
-                text(label)
-                    .font(ty::ui_control())
-                    .color(c.primary)
-                    .single_line(),
-            )
+            .child(text(label).font(ty::ui_control()).color(c.primary).single_line())
     };
     let keys = [
         ("Esc", "\x1b"),
@@ -98,10 +93,9 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
         )
         .child(
             col().w_full().min_w(0.0).scroll_x().child(
-                row().gap(4.0).children(
-                    keys.into_iter()
-                        .map(|(label, action)| button(label, action)),
-                ),
+                row()
+                    .gap(4.0)
+                    .children(keys.into_iter().map(|(label, action)| button(label, action))),
             ),
         )
 }

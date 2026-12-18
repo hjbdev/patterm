@@ -197,7 +197,9 @@ fn delivery_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
     content = content.child(
         settings_row(
             "Work starts at",
-            Some("Snoozing a project until tomorrow holds its notifications until this time.".into()),
+            Some(
+                "Snoozing a project until tomorrow holds its notifications until this time.".into(),
+            ),
             workday,
             false,
             fit,
@@ -232,14 +234,8 @@ fn notification_toggle(
         )
     }
     .key(format!("settings-notifications-{key}"));
-    settings_row(
-        label,
-        Some(description.to_owned()),
-        switch,
-        true,
-        fit,
-    )
-    .key(format!("settings-notifications-{key}-row"))
+    settings_row(label, Some(description.to_owned()), switch, true, fit)
+        .key(format!("settings-notifications-{key}-row"))
 }
 
 fn device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
@@ -338,14 +334,8 @@ fn browser_device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         .key("settings-notifications-enable-push")
     };
     let mut content = col().w_full().gap(20.0).child(
-        settings_row(
-            label,
-            Some(description.to_owned()),
-            button,
-            false,
-            fit,
-        )
-        .key("settings-notifications-device-current"),
+        settings_row(label, Some(description.to_owned()), button, false, fit)
+            .key("settings-notifications-device-current"),
     );
     for device in &push.devices {
         let current = push.current_endpoint.as_deref() == Some(device.endpoint.as_str());
@@ -373,14 +363,7 @@ fn browser_device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         );
     }
     let hint = push.hint();
-    settings_section(
-        "device",
-        "This device",
-        Some(hint),
-        None,
-        content,
-        fit,
-    )
+    settings_section("device", "This device", Some(hint), None, content, fit)
 }
 
 fn format_delivered(value: &str) -> String {
@@ -388,10 +371,5 @@ fn format_delivered(value: &str) -> String {
         return value.to_owned();
     };
     let local = jiff::tz::TimeZone::system().to_datetime(timestamp);
-    format!(
-        "{} at {:02}:{:02}",
-        local.date(),
-        local.hour(),
-        local.minute()
-    )
+    format!("{} at {:02}:{:02}", local.date(), local.hour(), local.minute())
 }

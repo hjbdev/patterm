@@ -16,35 +16,27 @@ const IMPORT_REMOTE_NOTE: &str = "History imports are managed directly on that h
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) -> Vec<El> {
     if s.settings.host.selected().is_some() {
         let note = |key: &'static str, message: &'static str| -> El {
-            col().w_full().child(
-                text(message)
-                    .key(key)
-                    .font(ty::caption())
-                    .color(ds::c().text_muted)
-                    .wrap(),
-            )
+            col()
+                .w_full()
+                .child(text(message).key(key).font(ty::caption()).color(ds::c().text_muted).wrap())
         };
-        return vec![
-            settings_section(
-                "history-import",
-                "Import",
-                None,
-                None,
-                note("settings-history-remote-import-note", IMPORT_REMOTE_NOTE),
-                fit,
-            ),
-        ];
-    }
-    vec![
-        settings_section(
+        return vec![settings_section(
             "history-import",
             "Import",
             None,
             None,
-            import_content(s, k, fit),
+            note("settings-history-remote-import-note", IMPORT_REMOTE_NOTE),
             fit,
-        ),
-    ]
+        )];
+    }
+    vec![settings_section(
+        "history-import",
+        "Import",
+        None,
+        None,
+        import_content(s, k, fit),
+        fit,
+    )]
 }
 
 fn alert(key: &str, message: &str) -> El {

@@ -34,7 +34,10 @@ pub fn routes() -> ApiRouter {
         .get("/api/settings/native-figure-templates", native_history)
         .get("/api/native-figures/{sha256}", native_stored)
         .get("/api/native-figure-templates/page", native_template_page)
-        .get("/api/native-figure-templates/example", native_template_example)
+        .get(
+            "/api/native-figure-templates/example",
+            native_template_example,
+        )
 }
 
 async fn settings(State(app): State<App>) -> AppResult<Json<FigureSettings>> {

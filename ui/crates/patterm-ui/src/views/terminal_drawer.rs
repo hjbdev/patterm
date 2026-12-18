@@ -18,10 +18,7 @@ pub fn view(s: &AppState) -> El {
     let c = theme::c();
     let procs = s.project_processes();
     let active_pty = s.selected_pty_id.as_deref();
-    let active = procs
-        .iter()
-        .find(|p| active_pty == Some(p.pty_process_id.as_str()))
-        .copied();
+    let active = procs.iter().find(|p| active_pty == Some(p.pty_process_id.as_str())).copied();
 
     let tabs = row()
         .key("term-drawer-tabs")
@@ -55,8 +52,16 @@ pub fn view(s: &AppState) -> El {
                 .gap(6.0)
                 .radius(r::TAB)
                 .center_y()
-                .fill(if selected { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
-                .hover_fill(if selected { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .fill(if selected {
+                    c.primary.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    c.primary.alpha(0.10)
+                } else {
+                    c.muted.alpha(0.50)
+                })
                 .on_secondary_press_local(move |st: &mut AppState, ev, _| {
                     st.open_sidebar_process_menu(&menu_id, ev.window(), ev.touch());
                 })
@@ -112,9 +117,15 @@ pub fn view(s: &AppState) -> El {
                         .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
                 )
         }))
-        .child(drawer_btn("term-drawer-new", &icons::PLUS, "New terminal", 14.0, |st| {
-            st.spawn_drawer_terminal();
-        }));
+        .child(drawer_btn(
+            "term-drawer-new",
+            &icons::PLUS,
+            "New terminal",
+            14.0,
+            |st| {
+                st.spawn_drawer_terminal();
+            },
+        ));
 
     let header = row()
         .key("term-drawer-header")
@@ -126,16 +137,10 @@ pub fn view(s: &AppState) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
         .child(tabs)
         .children(active.map(|_| {
-            drawer_btn(
-                "term-drawer-find",
-                &icons::SEARCH,
-                "Find in terminal",
-                14.0,
-                |st| {
-                    let open = !st.terminal_grid.ui.search.open;
-                    st.terminal_grid.toggle_search(open);
-                },
-            )
+            drawer_btn("term-drawer-find", &icons::SEARCH, "Find in terminal", 14.0, |st| {
+                let open = !st.terminal_grid.ui.search.open;
+                st.terminal_grid.toggle_search(open);
+            })
         }))
         .children(active.map(|_| {
             drawer_btn(
@@ -213,10 +218,7 @@ pub fn view(s: &AppState) -> El {
                     })
                     .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(c.primary))
                     .child(
-                        text("Open a terminal")
-                            .font(ty::compact())
-                            .color(c.primary)
-                            .single_line(),
+                        text("Open a terminal").font(ty::compact()).color(c.primary).single_line(),
                     )
             }))
     };
@@ -230,8 +232,10 @@ pub fn view(s: &AppState) -> El {
         .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
         .child(body_inner);
     #[cfg(target_os = "android")]
-    let body = body.children((s.terminal_controlling && active.is_some() && !search_open)
-        .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())));
+    let body = body.children(
+        (s.terminal_controlling && active.is_some() && !search_open)
+            .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())),
+    );
 
     col()
         .key("terminal-drawer")

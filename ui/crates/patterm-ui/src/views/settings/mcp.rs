@@ -42,14 +42,7 @@ pub(super) fn panel_actions(s: &AppState, k: &Kit) -> Option<El> {
         k,
     )
     .key("settings-mcp-add");
-    Some(
-        row()
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(import)
-            .child(add),
-    )
+    Some(row().gap(8.0).center_y().flex_wrap().child(import).child(add))
 }
 
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -65,11 +58,7 @@ fn servers_section(s: &AppState, k: &Kit, fit: Fit) -> El {
     if let Some(result) = &st.import_result {
         content = content.child(import_result_card(result, k));
     }
-    let items: Vec<El> = st
-        .servers
-        .iter()
-        .map(|server| server_item(s, server, k, fit))
-        .collect();
+    let items: Vec<El> = st.servers.iter().map(|server| server_item(s, server, k, fit)).collect();
     let empty = if !st.loaded && st.servers.is_empty() {
         "Loading MCP servers…"
     } else {
@@ -138,11 +127,8 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
     if !result.added.is_empty() {
         let mut list = col().w_full().gap(4.0);
         for item in &result.added {
-            let from: Vec<String> = item
-                .from
-                .iter()
-                .map(|harness| harness_label_for_import(harness))
-                .collect();
+            let from: Vec<String> =
+                item.from.iter().map(|harness| harness_label_for_import(harness)).collect();
             list = list.child(
                 row()
                     .w_full()
@@ -150,10 +136,7 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
                     .gap(6.0)
                     .flex_wrap()
                     .child(
-                        text(item.name.clone())
-                            .font(ty::compact())
-                            .color(c.primary)
-                            .single_line(),
+                        text(item.name.clone()).font(ty::compact()).color(c.primary).single_line(),
                     )
                     .child(
                         text(format!("from {}", from.join(", ")))
@@ -166,12 +149,10 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
         card = card.child(list);
     }
     if !result.skipped.is_empty() {
-        let mut skipped = col().w_full().gap(4.0).child(
-            text("Skipped")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        let mut skipped = col()
+            .w_full()
+            .gap(4.0)
+            .child(text("Skipped").font(ty::caption()).color(c.text_muted).single_line());
         for item in &result.skipped {
             let harness = item
                 .harness
@@ -232,14 +213,7 @@ fn row_item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, 
             .px(14.0)
             .py(12.0)
             .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .center_y()
-                    .child(main)
-                    .children(control),
-            )
+            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
             .children(actions_row.map(|actions| actions.ml(-8.0)))
     };
     col().key(key).w_full().min_w(0.0).child(header)
@@ -279,12 +253,7 @@ fn xs_danger(
         .radius(r::MD)
         .center()
         .opacity(if disabled { 0.5 } else { 1.0 })
-        .child(
-            text(label)
-                .font(ty::compact())
-                .color(c.danger)
-                .single_line(),
-        );
+        .child(text(label).font(ty::compact()).color(c.danger).single_line());
     if !disabled {
         button = button
             .hover_fill(c.danger.alpha(0.10))
@@ -326,20 +295,10 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
         title = title.child(text(label).font(ty::meta_11()).color(color).single_line());
     }
     if server.delivery == McpDelivery::Direct {
-        title = title.child(
-            text("Direct")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        title = title.child(text("Direct").font(ty::meta_11()).color(c.text_muted).single_line());
     }
     if !server.enabled {
-        title = title.child(
-            text("Disabled")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        title = title.child(text("Disabled").font(ty::meta_11()).color(c.text_muted).single_line());
     }
 
     let summary = transport_summary(&server.transport);
@@ -445,18 +404,8 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
         Some(control),
         fit,
     );
-    if server
-        .sign_in
-        .as_ref()
-        .is_some_and(|state| state.pending.is_some())
-    {
-        item = item.child(
-            col()
-                .w_full()
-                .px(14.0)
-                .pb(12.0)
-                .child(sign_in_panel(s, server, k)),
-        );
+    if server.sign_in.as_ref().is_some_and(|state| state.pending.is_some()) {
+        item = item.child(col().w_full().px(14.0).pb(12.0).child(sign_in_panel(s, server, k)));
     }
     item
 }
@@ -490,11 +439,7 @@ fn underline_action(
 
 fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
     let c = ds::c();
-    let Some(pending) = server
-        .sign_in
-        .as_ref()
-        .and_then(|state| state.pending.as_ref())
-    else {
+    let Some(pending) = server.sign_in.as_ref().and_then(|state| state.pending.as_ref()) else {
         return col();
     };
     let st = &s.settings.mcp;
@@ -553,12 +498,7 @@ fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
         busy,
         move |st: &mut AppState| st.mcp_cancel_sign_in(&cancel_id),
     );
-    let mut footer = row()
-        .w_full()
-        .gap(12.0)
-        .flex_wrap()
-        .center_y()
-        .child(cancel);
+    let mut footer = row().w_full().gap(12.0).flex_wrap().center_y().child(cancel);
     if st.redirect == McpRedirect::Origin && !pending.loopback {
         let loop_id = server.id.clone();
         footer = footer.child(underline_action(
@@ -582,12 +522,7 @@ fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(2.0)
-                .child(
-                    text(explanation)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .wrap(),
-                )
+                .child(text(explanation).font(ty::caption()).color(c.text_muted).wrap())
                 .child(open_row),
         )
         .child(
@@ -619,12 +554,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text("Patterm tools")
-                .font(ty::tool_row_medium())
-                .color(c.primary)
-                .truncate(),
-        )
+        .child(text("Patterm tools").font(ty::tool_row_medium()).color(c.primary).truncate())
         .child(
             text("Peripheral Patterm tools invoked via code mode")
                 .font(ty::caption())
@@ -638,13 +568,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         |st: &mut AppState| st.mcp_open_permissions("patterm", "Patterm"),
         k,
     );
-    let item = row_item_shell(
-        "settings-mcp-patterm-tools".into(),
-        main,
-        vec![action],
-        None,
-        fit,
-    );
+    let item = row_item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
     let content = settings_list("mcp-patterm-tools", vec![item], "");
     super::settings_section(
         "mcp-permissions",
@@ -687,10 +611,7 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let mut picker_layer = Vec::new();
     let editing = ed.original.is_some();
     let name_for_title = if ed.name.text.trim().is_empty() {
-        ed.original
-            .as_ref()
-            .map(|server| server.name.clone())
-            .unwrap_or_default()
+        ed.original.as_ref().map(|server| server.name.clone()).unwrap_or_default()
     } else {
         ed.name.text.trim().to_owned()
     };
@@ -705,12 +626,11 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     };
 
     let body = if ed.loading {
-        col().key("mcp-editor").w_full().gap(12.0).child(
-            text("Loading server details…")
-                .font(ty::body())
-                .color(c.text_muted)
-                .wrap(),
-        )
+        col()
+            .key("mcp-editor")
+            .w_full()
+            .gap(12.0)
+            .child(text("Loading server details…").font(ty::body()).color(c.text_muted).wrap())
     } else if !ed.loaded {
         col()
             .key("mcp-editor")
@@ -778,8 +698,7 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 }
 
 fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone()
-        .map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
+    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
 }
 
 fn editor_body(
@@ -870,13 +789,7 @@ fn editor_body(
                 &ed.auth_select,
                 &options,
                 |st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .mcp
-                        .editor
-                        .as_mut()
-                        .expect("mcp editor")
-                        .auth_select
+                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
                 },
                 Some(current),
                 "Authentication",
@@ -892,13 +805,7 @@ fn editor_body(
                 &ed.auth_select,
                 &options,
                 |st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .mcp
-                        .editor
-                        .as_mut()
-                        .expect("mcp editor")
-                        .auth_select
+                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
                 },
                 Some(current),
                 "Authentication",
@@ -942,12 +849,7 @@ fn editor_body(
                         })
                         .rotate_motion(crate::motion::ACCORDION),
                 )
-                .child(
-                    text("Advanced")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
+                .child(text("Advanced").font(ty::caption()).color(c.text_muted).single_line());
             let mut advanced = col().w_full().gap(10.0).child(toggle);
             if ed.advanced_open {
                 let client_id = TextInput::new(&ed.oauth_client_id)
@@ -1039,14 +941,10 @@ fn editor_body(
             })
             .build(k)
             .key("mcp-server-args");
-        body = body.child(
-            super::field("Arguments", args).child(
-                text("One argument per line.")
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .wrap(),
-            ),
-        );
+        body =
+            body.child(super::field("Arguments", args).child(
+                text("One argument per line.").font(ty::caption()).color(c.text_muted).wrap(),
+            ));
         body = body.child(key_value_editor(
             ed,
             RowKind::Env,
@@ -1183,12 +1081,11 @@ fn key_value_editor(
 ) -> El {
     let c = ds::c();
     let rows = kind.rows(ed);
-    let mut editor = col().w_full().min_w(0.0).gap(8.0).child(
-        text(label.to_owned())
-            .font(ty::caption())
-            .color(c.text_muted)
-            .single_line(),
-    );
+    let mut editor = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(text(label.to_owned()).font(ty::caption()).color(c.text_muted).single_line());
     let mut row_elements = col().w_full().gap(8.0);
     for (index, row_state) in rows.iter().enumerate() {
         let key_edit = kind.key(row_state);
@@ -1338,26 +1235,11 @@ fn policy_wire(policy: McpToolPolicy) -> &'static str {
 
 fn tool_annotation(tool: &McpToolPermission) -> (&'static str, Color) {
     let c = ds::c();
-    if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.destructive_hint)
-        == Some(true)
-    {
+    if tool.annotations.as_ref().and_then(|hints| hints.destructive_hint) == Some(true) {
         ("Destructive", c.danger)
-    } else if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.read_only_hint)
-        == Some(true)
-    {
+    } else if tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(true) {
         ("Read-only", c.success)
-    } else if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.read_only_hint)
-        == Some(false)
-    {
+    } else if tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(false) {
         ("Write", c.text_muted)
     } else {
         ("Unannotated", c.text_muted)
@@ -1376,13 +1258,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         .width(None)
         .height(32.0)
         .on_edit(|st: &mut AppState| {
-            &mut st
-                .settings
-                .mcp
-                .permissions
-                .as_mut()
-                .expect("mcp permissions")
-                .filter
+            &mut st.settings.mcp.permissions.as_mut().expect("mcp permissions").filter
         })
         .build(k)
         .key("mcp-permissions-filter");
@@ -1450,12 +1326,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                 .wrap(),
         );
     } else {
-        let mut list = col()
-            .w_full()
-            .min_w(0.0)
-            .gap(0.0)
-            .radius(r::MD)
-            .border(1.0, c.border_shell);
+        let mut list = col().w_full().min_w(0.0).gap(0.0).radius(r::MD).border(1.0, c.border_shell);
         let count = tools.len();
         for (index, tool) in tools.iter().enumerate() {
             let saving = perms.saving.as_deref() == Some(tool.name.as_str());
@@ -1531,10 +1402,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                     .center_y()
                     .flex_wrap()
                     .child(
-                        text(tool.name.clone())
-                            .font(ty::mono_sm())
-                            .color(c.primary)
-                            .single_line(),
+                        text(tool.name.clone()).font(ty::mono_sm()).color(c.primary).single_line(),
                     )
                     .child(
                         text(annotation)
@@ -1551,10 +1419,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                 left
             } else {
                 left.child(
-                    text(tool.description.clone())
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .wrap(),
+                    text(tool.description.clone()).font(ty::caption()).color(c.text_muted).wrap(),
                 )
             };
             let mut entry = row()

@@ -42,18 +42,13 @@ const THUMBNAIL_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "ima
 
 pub(crate) fn thumbnail_mime(mime: &str) -> bool {
     let essence = mime.split(';').next().unwrap_or("").trim();
-    THUMBNAIL_MIMES
-        .iter()
-        .any(|allowed| essence.eq_ignore_ascii_case(allowed))
+    THUMBNAIL_MIMES.iter().any(|allowed| essence.eq_ignore_ascii_case(allowed))
 }
 
 impl AppState {
     /// Build a thumbnail from image bytes already in memory (a clipboard paste or shell paste).
     pub(crate) fn thumbnail_from_bytes(&self, mime: &str, bytes: Vec<u8>) -> Option<Image> {
-        if !thumbnail_mime(mime)
-            || bytes.is_empty()
-            || bytes.len() as u64 > MAX_THUMBNAIL_BYTES
-        {
+        if !thumbnail_mime(mime) || bytes.is_empty() || bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
             return None;
         }
         Some(self.images.load_scaled_with_limits(
@@ -193,10 +188,7 @@ fn read_preview_bytes(handle: &rune::FileHandle) -> Option<Vec<u8>> {
     }
     let reader = handle.reader().ok()?;
     let mut bytes = Vec::new();
-    reader
-        .take(MAX_THUMBNAIL_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    reader.take(MAX_THUMBNAIL_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
         return None;
     }

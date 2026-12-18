@@ -114,21 +114,13 @@ pub(super) fn auto_summary_patch(
     if before.reasoning.claude != after.reasoning.claude {
         reasoning.insert(
             "claude".into(),
-            after
-                .reasoning
-                .claude
-                .as_ref()
-                .map_or(Value::Null, |level| json!(level)),
+            after.reasoning.claude.as_ref().map_or(Value::Null, |level| json!(level)),
         );
     }
     if before.reasoning.codex != after.reasoning.codex {
         reasoning.insert(
             "codex".into(),
-            after
-                .reasoning
-                .codex
-                .as_ref()
-                .map_or(Value::Null, |level| json!(level)),
+            after.reasoning.codex.as_ref().map_or(Value::Null, |level| json!(level)),
         );
     }
     if !reasoning.is_empty() {
@@ -168,10 +160,7 @@ impl AppState {
         &self,
         provider: SummaryProvider,
     ) -> Option<&SummaryProviderState> {
-        self.settings
-            .summary_providers
-            .iter()
-            .find(|state| state.provider == provider)
+        self.settings.summary_providers.iter().find(|state| state.provider == provider)
     }
 
     pub fn summary_selected_available(&self) -> bool {
@@ -202,11 +191,7 @@ impl AppState {
     }
 
     pub fn summary_model_options(&self) -> Vec<ComboboxOption> {
-        let current = self
-            .settings
-            .auto_summaries
-            .models
-            .of(self.settings.auto_summaries.provider);
+        let current = self.settings.auto_summaries.models.of(self.settings.auto_summaries.provider);
         let models = self.summary_models();
         let mut choices: Vec<ComboboxOption> = models
             .iter()
@@ -222,11 +207,7 @@ impl AppState {
     }
 
     pub fn summary_model_label(&self) -> String {
-        let current = self
-            .settings
-            .auto_summaries
-            .models
-            .of(self.settings.auto_summaries.provider);
+        let current = self.settings.auto_summaries.models.of(self.settings.auto_summaries.provider);
         self.summary_models()
             .into_iter()
             .find(|model| model.id == current)
@@ -234,14 +215,8 @@ impl AppState {
     }
 
     pub fn summary_selected_model(&self) -> Option<SummaryModelOption> {
-        let current = self
-            .settings
-            .auto_summaries
-            .models
-            .of(self.settings.auto_summaries.provider);
-        self.summary_models()
-            .into_iter()
-            .find(|model| model.id == current)
+        let current = self.settings.auto_summaries.models.of(self.settings.auto_summaries.provider);
+        self.summary_models().into_iter().find(|model| model.id == current)
     }
 
     pub fn summary_reasoning_value(&self) -> Option<&str> {
@@ -253,9 +228,7 @@ impl AppState {
     }
 
     pub fn summary_reasoning_levels(&self) -> Vec<String> {
-        self.summary_selected_model()
-            .map(|model| model.reasoning)
-            .unwrap_or_default()
+        self.summary_selected_model().map(|model| model.reasoning).unwrap_or_default()
     }
 
     pub fn summary_reasoning_choices(&self) -> Vec<ComboboxOption> {
@@ -268,11 +241,8 @@ impl AppState {
             .map(|level| format!(" ({level})"))
             .unwrap_or_default();
         let mut choices = vec![ComboboxOption::new("", format!("Model default{fallback}"))];
-        choices.extend(
-            levels
-                .iter()
-                .map(|level| ComboboxOption::new(level.clone(), level.clone())),
-        );
+        choices
+            .extend(levels.iter().map(|level| ComboboxOption::new(level.clone(), level.clone())));
         if let Some(current) = current.filter(|level| !levels.iter().any(|known| known == level)) {
             choices.push(ComboboxOption::new(current.clone(), current));
         }
@@ -345,8 +315,7 @@ impl AppState {
             return true;
         }
         let pin = self.settings.host.pin();
-        self.summary_write_path(&pin, "/api/settings/auto-summaries")
-            .is_some()
+        self.summary_write_path(&pin, "/api/settings/auto-summaries").is_some()
     }
 
     fn finish_summary_change(&mut self, before: &AutoSummarySettings) {
@@ -386,10 +355,7 @@ impl AppState {
         self.settings.summary_ui.save_revision = revision;
         self.settings.summary_ui.sent_pin = Some(pin);
         self.settings_send(NetCommand::HttpPut {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:auto_summaries_save:{revision}")),
+            id: self.settings.host.fence(&format!("settings:auto_summaries_save:{revision}")),
             path,
             body: Some(patch),
         });
@@ -595,10 +561,7 @@ impl AppState {
         self.settings.summary_ui.test_token = Some(token.clone());
         self.settings.summary_ui.test_pin = Some(pin);
         self.settings_send(NetCommand::HttpPost {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:auto_summaries_test:{token}")),
+            id: self.settings.host.fence(&format!("settings:auto_summaries_test:{token}")),
             path,
             body,
         });
@@ -620,10 +583,7 @@ impl AppState {
         self.settings.auto_summaries = merged;
         if initial || !self.settings.summary_model.focused {
             self.settings.summary_model = TextEdit::new(
-                self.settings
-                    .auto_summaries
-                    .models
-                    .of(self.settings.auto_summaries.provider),
+                self.settings.auto_summaries.models.of(self.settings.auto_summaries.provider),
             );
         }
         self.settings.summary_providers = read.providers;
@@ -670,10 +630,7 @@ impl AppState {
             if !fenced
                 || !ui.saving
                 || revision.parse::<u64>().ok() != Some(ui.save_revision)
-                || !ui
-                    .sent_pin
-                    .as_ref()
-                    .is_some_and(|pin| self.settings.host.holds(pin))
+                || !ui.sent_pin.as_ref().is_some_and(|pin| self.settings.host.holds(pin))
             {
                 return true;
             }
@@ -719,10 +676,7 @@ impl AppState {
             self.settings.auto_summaries_loaded = true;
             if !self.settings.summary_model.focused {
                 self.settings.summary_model = TextEdit::new(
-                    self.settings
-                        .auto_summaries
-                        .models
-                        .of(self.settings.auto_summaries.provider),
+                    self.settings.auto_summaries.models.of(self.settings.auto_summaries.provider),
                 );
             }
             if self.tab == Tab::Settings {

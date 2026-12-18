@@ -203,20 +203,13 @@ impl Workflow {
                 key: format!("phase-{}", phase.index),
                 title: format!("Phase {} · {}", phase.index, phase.title),
                 status: status_word(phase.status.as_deref().unwrap_or("pending")),
-                agents: self
-                    .agents
-                    .iter()
-                    .filter(|a| a.phase_index == Some(phase.index))
-                    .collect(),
+                agents: self.agents.iter().filter(|a| a.phase_index == Some(phase.index)).collect(),
             })
             .collect();
         let unphased: Vec<&WorkflowAgent> = self
             .agents
             .iter()
-            .filter(|a| {
-                a.phase_index
-                    .is_none_or(|i| !self.phases.iter().any(|p| p.index == i))
-            })
+            .filter(|a| a.phase_index.is_none_or(|i| !self.phases.iter().any(|p| p.index == i)))
             .collect();
         if !unphased.is_empty() {
             let status = if unphased.iter().any(|a| a.state == "failed") {
@@ -230,7 +223,12 @@ impl Workflow {
             };
             groups.push(PhaseGroup {
                 key: "phase-unphased".into(),
-                title: if groups.is_empty() { "Agents" } else { "Other agents" }.into(),
+                title: if groups.is_empty() {
+                    "Agents"
+                } else {
+                    "Other agents"
+                }
+                .into(),
                 status,
                 agents: unphased,
             });
@@ -280,10 +278,7 @@ impl BoardMember {
             id: id.clone(),
             label: self.name.clone(),
             kind: Some(
-                self.role
-                    .clone()
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| "Worker".into()),
+                self.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| "Worker".into()),
             ),
             status: Some(member_status(&self.status)),
             terminal: self.status == "killed",
@@ -366,10 +361,8 @@ pub fn strip_ansi(value: &str) -> String {
 /// `mergeTranscriptWindows`: the older rows the newer window does not hold, then the newer.
 fn merge_rows(older: Vec<ChatRow>, newer: Vec<ChatRow>) -> Vec<ChatRow> {
     let ids: std::collections::HashSet<&str> = newer.iter().map(|r| r.id.as_str()).collect();
-    let mut rows: Vec<ChatRow> = older
-        .into_iter()
-        .filter(|r| !ids.contains(r.id.as_str()))
-        .collect();
+    let mut rows: Vec<ChatRow> =
+        older.into_iter().filter(|r| !ids.contains(r.id.as_str())).collect();
     rows.extend(newer);
     rows
 }
@@ -384,8 +377,7 @@ impl AppState {
             return None;
         }
         let session = self.sessions.iter().find(|s| {
-            s.id == selection.session_id
-                && Some(&s.project_id) == self.selected_project_id.as_ref()
+            s.id == selection.session_id && Some(&s.project_id) == self.selected_project_id.as_ref()
         })?;
         if session.process_id != selection.process_id {
             return None;
@@ -412,9 +404,8 @@ impl AppState {
 
     /// Whether the selected native child is listed, active and safe to interrupt alone.
     pub fn native_agent_can_interrupt(&self, task_id: &str) -> bool {
-        self.native_agent_listed_task(task_id).is_some_and(|task| {
-            task.stoppable && !task.stops_all && task_active(task.status)
-        })
+        self.native_agent_listed_task(task_id)
+            .is_some_and(|task| task.stoppable && !task.stops_all && task_active(task.status))
     }
 
     /// Vue `canOpenTasks`: the harness's `taskOutput` capability, else any loaded
@@ -426,37 +417,44 @@ impl AppState {
         {
             return agent.readable;
         }
-        self.conversation
-            .task_output
-            .unwrap_or(self.conversation.snapshot.is_some())
+        self.conversation.task_output.unwrap_or(self.conversation.snapshot.is_some())
     }
 
     /// The open drawer's root task: the snapshot's while it lists it, else the last seen.
     pub fn task_drawer_root(&self) -> Option<&Task> {
         if let Some((session, selection)) = self.native_agent_session() {
-            if let Some(task) = session.native_agents.iter().find(|task| {
-                task.id == selection.task_id && task.native_agent.is_some()
-            }) {
+            if let Some(task) = session
+                .native_agents
+                .iter()
+                .find(|task| task.id == selection.task_id && task.native_agent.is_some())
+            {
                 return Some(task);
             }
-            if let Some(snapshot_task) = self.conversation.tasks().iter().find(|task| {
-                task.id == selection.task_id && task.native_agent.is_some()
-            }) {
+            if let Some(snapshot_task) = self
+                .conversation
+                .tasks()
+                .iter()
+                .find(|task| task.id == selection.task_id && task.native_agent.is_some())
+            {
                 return Some(snapshot_task);
             }
-            return self.conversation.task_drawer.task.as_ref().filter(|task| {
-                task.id == selection.task_id && task.native_agent.is_some()
-            });
+            return self
+                .conversation
+                .task_drawer
+                .task
+                .as_ref()
+                .filter(|task| task.id == selection.task_id && task.native_agent.is_some());
         }
         if self.conversation.native_agent.is_some() {
             return None;
         }
         let id = self.conversation.task_open.as_deref()?;
-        self.conversation
-            .tasks()
-            .iter()
-            .find(|t| t.id == id)
-            .or(self.conversation.task_drawer.task.as_ref().filter(|t| t.id == id))
+        self.conversation.tasks().iter().find(|t| t.id == id).or(self
+            .conversation
+            .task_drawer
+            .task
+            .as_ref()
+            .filter(|t| t.id == id))
     }
 
     /// Vue `active`: the root runs and the drilled leaf, if any, has not finished.
@@ -499,12 +497,7 @@ impl AppState {
     }
 
     pub(super) fn task_drawer_open(&mut self, task_id: &str) {
-        let task = self
-            .conversation
-            .tasks()
-            .iter()
-            .find(|t| t.id == task_id)
-            .cloned();
+        let task = self.conversation.tasks().iter().find(|t| t.id == task_id).cloned();
         self.conversation.native_agent = None;
         self.conversation.task_open = Some(task_id.to_owned());
         self.conversation.task_drawer = TaskDrawer {
@@ -517,11 +510,8 @@ impl AppState {
     /// Open a harness-owned native child read-only over its parent conversation. Only a real
     /// native agent listed on the owning session can be selected; anything else is ignored.
     pub fn open_native_agent(&mut self, session_id: &str, task_id: &str) {
-        let Some((project_id, process_id, listed_task)) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| {
+        let Some((project_id, process_id, listed_task)) =
+            self.sessions.iter().find(|session| session.id == session_id).map(|session| {
                 let listed = session
                     .native_agents
                     .iter()
@@ -534,9 +524,9 @@ impl AppState {
         };
         // A fresh conversation snapshot can report a native child before the workbench
         // session list catches up. Trust it only while it belongs to the active owner.
-        let owner_active = self.active_session().is_some_and(|session| {
-            session.id == session_id && session.process_id == process_id
-        });
+        let owner_active = self
+            .active_session()
+            .is_some_and(|session| session.id == session_id && session.process_id == process_id);
         let fallback_task = (listed_task.is_none() && owner_active)
             .then(|| {
                 self.conversation
@@ -570,8 +560,7 @@ impl AppState {
         {
             return;
         }
-        let Some(session) = self.sessions.iter().find(|session| session.id == session_id)
-        else {
+        let Some(session) = self.sessions.iter().find(|session| session.id == session_id) else {
             return;
         };
         if session.process_id != process_id {
@@ -615,24 +604,15 @@ impl AppState {
                 }),
             });
         }
-        if let Some(session) = self
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == selection.session_id)
-            && let Some(task) = session
-                .native_agents
-                .iter_mut()
-                .find(|task| task.id == task_id)
+        if let Some(session) =
+            self.sessions.iter_mut().find(|session| session.id == selection.session_id)
+            && let Some(task) = session.native_agents.iter_mut().find(|task| task.id == task_id)
         {
             task.status = TaskStatus::Stopped;
             task.stoppable = false;
         }
-        if let Some(task) = self
-            .conversation
-            .task_drawer
-            .task
-            .as_mut()
-            .filter(|task| task.id == task_id)
+        if let Some(task) =
+            self.conversation.task_drawer.task.as_mut().filter(|task| task.id == task_id)
         {
             task.status = TaskStatus::Stopped;
             task.stoppable = false;
@@ -812,10 +792,8 @@ impl AppState {
                 if drawer.format != Some(OutputFormat::Transcript) {
                     drawer.older_cursor = cursor.filter(|c| !c.is_empty());
                 }
-                let page = messages
-                    .into_iter()
-                    .map(|m| super::chat_row::from_message(m, false))
-                    .collect();
+                let page =
+                    messages.into_iter().map(|m| super::chat_row::from_message(m, false)).collect();
                 drawer.rows = merge_rows(std::mem::take(&mut drawer.rows), page);
                 drawer.format = Some(OutputFormat::Transcript);
             }

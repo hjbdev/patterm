@@ -48,8 +48,8 @@ pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation
 pub use prose::label as prose_label;
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
-    ImportFile, ImportStatus, ListQuery, Media, Message, ProseConversation,
-    ProseMessage, ProseQuery, Provider, Reader, SessionState, Tail, TailView,
+    ImportFile, ImportStatus, ListQuery, Media, Message, ProseConversation, ProseMessage,
+    ProseQuery, Provider, Reader, SessionState, Tail, TailView,
 };
 pub use search::{
     ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,

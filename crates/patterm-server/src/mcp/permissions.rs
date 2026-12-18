@@ -290,7 +290,8 @@ impl Approvals {
         let (decide, decision) = oneshot::channel();
         let command = match args.filter(|value| !value.is_null()) {
             Some(args) => {
-                let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+                let pretty =
+                    serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
                 format!("// args:\n{pretty}\n\n{script}")
             }
             None => script.to_owned(),

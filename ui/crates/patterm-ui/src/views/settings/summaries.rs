@@ -26,12 +26,7 @@ fn summary_row(
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text(label.to_owned())
-                .font(ty::tool_row())
-                .color(c.primary)
-                .wrap(),
-        )
+        .child(text(label.to_owned()).font(ty::tool_row()).color(c.primary).wrap())
         .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()))
         .children(below);
     if toggle || fit.roomy {
@@ -249,9 +244,7 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
         let reasoning_disabled = s.summary_reasoning_disabled();
         let reasoning_trigger = field_trigger(&reasoning_label, trigger_w);
         let reasoning_control = if reasoning_disabled {
-            field_trigger(&reasoning_label, trigger_w)
-                .disabled(true)
-                .opacity(0.5)
+            field_trigger(&reasoning_label, trigger_w).disabled(true).opacity(0.5)
         } else if fit.mobile {
             components::searchable_select_mobile(
                 "settings-summary-reasoning-select",
@@ -302,9 +295,7 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
             _ => "1 minute",
         })
         .collect();
-    let interval_idx = SUMMARY_INTERVALS
-        .iter()
-        .position(|seconds| *seconds == a.interval_seconds);
+    let interval_idx = SUMMARY_INTERVALS.iter().position(|seconds| *seconds == a.interval_seconds);
     let interval_control = if controls_disabled {
         forms::segmented_disabled(&interval_labels, interval_idx, "Minimum interval", k)
             .key("settings-summary-interval")

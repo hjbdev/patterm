@@ -554,10 +554,7 @@ impl Import<'_> {
         Ok(())
     }
 
-    async fn copy_conversation(
-        &mut self,
-        row: &SqliteRow,
-    ) -> Result<()> {
+    async fn copy_conversation(&mut self, row: &SqliteRow) -> Result<()> {
         let id: String = row.try_get("id")?;
         let provider: String = row.try_get("provider")?;
         let raw_title: Option<String> = row.try_get("title")?;

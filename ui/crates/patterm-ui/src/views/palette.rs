@@ -213,11 +213,7 @@ fn palette_row(
             st.palette_run_index(index);
             flush_copy(st, tx);
         })
-        .children(
-            layout
-                .show_icons
-                .then(|| col().w(16.0).h(16.0).center().children(glyph)),
-        )
+        .children(layout.show_icons.then(|| col().w(16.0).h(16.0).center().children(glyph)))
         .child(body);
 
     if !armed {
@@ -235,10 +231,7 @@ fn palette_row(
             // `row.command.primary` on the highlighted row, such as Switch or Restart.
             if let Some(primary) = &row_data.primary {
                 r = r.child(
-                    text(primary.clone())
-                        .font(ty::meta_11())
-                        .color(c.text_muted)
-                        .single_line(),
+                    text(primary.clone()).font(ty::meta_11()).color(c.text_muted).single_line(),
                 );
             }
         }
@@ -290,10 +283,7 @@ fn group_el(
     let mut g = col().key(format!("palette-group-{gi}")).w_full().gap(0.0);
     if group.divider {
         // `mt-1 border-t border-border/60 pt-1`.
-        g = g
-            .mt(4.0)
-            .pt(4.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], c.border.alpha(0.60));
+        g = g.mt(4.0).pt(4.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border.alpha(0.60));
     }
     if let Some(title) = group.title {
         g = g.child(
@@ -368,27 +358,13 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
             .child(icon(&icons::CHEVRON_LEFT, 14.0).color(c.primary));
         if let Some(parent) = parent {
             chip = chip
-                .child(
-                    text(parent)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+                .child(text(parent).font(ty::caption()).color(c.text_muted).min_w(0.0).truncate())
                 .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(c.text_muted.alpha(0.60)));
         }
-        chip.child(
-            text(title)
-                .font(ty::caption())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-        )
+        chip.child(text(title).font(ty::caption()).color(c.primary).min_w(0.0).truncate())
     } else {
         // The row is `text-muted-foreground`, so the search glyph is full muted, not dimmed.
-        icon(&icons::SEARCH, 16.0)
-            .key("palette-search-icon")
-            .color(c.text_muted)
+        icon(&icons::SEARCH, 16.0).key("palette-search-icon").color(c.text_muted)
     };
     let placeholder = match page {
         PalettePage::Root => "Search or jump to…".to_owned(),
@@ -450,13 +426,7 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         } else {
             "No matching commands."
         };
-        list = list.child(
-            text(msg)
-                .font(ty::ui_row())
-                .color(c.text_muted)
-                .padding(16.0)
-                .wrap(),
-        );
+        list = list.child(text(msg).font(ty::ui_row()).color(c.text_muted).padding(16.0).wrap());
     } else {
         list = list.children(
             groups
@@ -475,15 +445,8 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
     } else {
         "Select"
     };
-    let row_actions = visible
-        .get(highlighted)
-        .is_some_and(|row| row.actions && armed.is_none());
-    let hint = |label: String| {
-        text(label)
-            .font(ty::meta_11())
-            .color(c.text_muted_80)
-            .single_line()
-    };
+    let row_actions = visible.get(highlighted).is_some_and(|row| row.actions && armed.is_none());
+    let hint = |label: String| text(label).font(ty::meta_11()).color(c.text_muted_80).single_line();
     let mut footer = row()
         .key("palette-footer")
         .w_full()
@@ -545,10 +508,7 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
     headless::Dialog::new("palette")
         .open(true)
         .label("Search or jump to")
-        .scrim(
-            el().fill(Color::BLACK.alpha(0.65))
-                .token_motion(k.motion.overlay),
-        )
+        .scrim(el().fill(Color::BLACK.alpha(0.65)).token_motion(k.motion.overlay))
         .layer_box(col().items_center().px(12.0).pt(top).pb(12.0))
         .content(panel)
         .on_close(|st: &mut AppState| st.close_palette())
@@ -588,12 +548,7 @@ mod tests {
             });
         }
         state.open_palette();
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
     }
@@ -615,9 +570,7 @@ mod tests {
     }
 
     fn shown(rt: &Runtime<AppState>, text: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+        rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some(text))
     }
 
     #[test]
@@ -645,23 +598,11 @@ mod tests {
         assert_eq!(model.hint.as_deref(), Some("gpt-5.4"));
         let mode = rows.iter().find(|r| r.label == "Mode").expect("mode row");
         assert_eq!(mode.hint.as_deref(), Some("Ask first"));
-        let close = rows
-            .iter()
-            .find(|r| r.label == "Close agent")
-            .expect("close row");
-        assert_eq!(
-            close.action,
-            PaletteAction::CloseAgent("sess_rune_spike".into())
-        );
+        let close = rows.iter().find(|r| r.label == "Close agent").expect("close row");
+        assert_eq!(close.action, PaletteAction::CloseAgent("sess_rune_spike".into()));
         let pos = |l: &str| current.iter().position(|x| *x == l).unwrap();
-        assert!(
-            pos("Model") < pos("Rename agent…"),
-            "selectors sit before Rename"
-        );
-        assert!(
-            pos("Copy process ID") < pos("Close agent"),
-            "Close comes last"
-        );
+        assert!(pos("Model") < pos("Rename agent…"), "selectors sit before Rename");
+        assert!(pos("Copy process ID") < pos("Close agent"), "Close comes last");
 
         // The selectors and Close sit behind `border-border/60` dividers.
         let groups = rt.state.palette_groups();
@@ -797,10 +738,7 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.nav.palette.page(), &PalettePage::Root);
         assert!(rt.state.nav.palette.open);
-        assert_eq!(
-            rt.state.nav.palette.highlighted, model,
-            "the row keeps focus"
-        );
+        assert_eq!(rt.state.nav.palette.highlighted, model, "the row keeps focus");
 
         // Tab on an ordinary row leaves the page alone.
         let ordinary = row_index(&rt, "Open session context");
@@ -855,9 +793,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     #[test]
@@ -865,12 +801,7 @@ mod tests {
         let mut state = AppState::demo();
         state.mobile_screen = MobileScreen::Detail;
         state.open_palette();
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         let c = ds::c();
         let panel = find(&rt, "palette-dialog").expect("palette panel");
@@ -971,12 +902,7 @@ mod tests {
         rt.state.nav.palette.highlighted = row_index(&rt, "Launch Codex");
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.shell.launch_prompt.text, "separate composer draft");
-        assert!(
-            rt.state
-                .sessions
-                .iter()
-                .any(|s| s.title == "port the palette")
-        );
+        assert!(rt.state.sessions.iter().any(|s| s.title == "port the palette"));
     }
 
     #[test]
@@ -1015,10 +941,7 @@ mod tests {
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.nav.palette.page(), &PalettePage::Conversations);
         let rows = rt.state.palette_visible();
-        assert!(
-            !rows.is_empty(),
-            "the demo project's history has conversations"
-        );
+        assert!(!rows.is_empty(), "the demo project's history has conversations");
         assert!(
             rows.iter()
                 .all(|row| matches!(&row.action, PaletteAction::ResumeConversation(_))),
@@ -1104,10 +1027,7 @@ mod tests {
         settle(&mut rt);
         rt.state.nav.palette.highlighted = row_index(&rt, "Close process");
         press(&mut rt, Key::Enter);
-        assert_eq!(
-            rt.state.nav.palette.armed.as_deref(),
-            Some("process:close:proc_dev")
-        );
+        assert_eq!(rt.state.nav.palette.armed.as_deref(), Some("process:close:proc_dev"));
         assert!(rt.state.nav.palette.open);
         assert!(shown(
             &rt,

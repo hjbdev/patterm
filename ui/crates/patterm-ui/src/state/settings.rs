@@ -6,11 +6,10 @@
 //! demo the local change is the whole story. Demo fixtures exist only in
 //! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
 
-pub mod history;
-pub mod usage;
-pub mod notifications;
 pub mod figures;
-
+pub mod history;
+pub mod notifications;
+pub mod usage;
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
@@ -47,16 +46,16 @@ use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
 
 pub mod bots;
+use crate::net::NetCommand;
 pub use bots::{
     AddBotDialog, BotConfirm, BotEditor, BotProject, BotPurviewDraft, BotsUi, FacePart, ModelDraft,
     RestartNeed, RestartOffer,
 };
-use crate::net::NetCommand;
 
-pub mod telemetry;
-pub mod updates;
 pub mod access;
 pub mod mcp;
+pub mod telemetry;
+pub mod updates;
 pub use mcp::{McpEditor, McpKind, McpTestState};
 
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
@@ -163,7 +162,8 @@ impl SettingsSection {
             | Self::Bots
             | Self::AutoSummaries
             | Self::IdleCompaction
-            | Self::StatusLabels | Self::Figures => "Agents",
+            | Self::StatusLabels
+            | Self::Figures => "Agents",
             Self::Notifications | Self::History | Self::Usage => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
             Self::About | Self::Telemetry => "System",
@@ -222,9 +222,7 @@ impl SettingsSection {
             Self::Notifications => {
                 "alerts push toasts urgency subagent quiet routine turns sources permission bells"
             }
-            Self::History => {
-                "import resume imports reset re-import"
-            }
+            Self::History => "import resume imports reset re-import",
             Self::Usage => {
                 "quota plans subscription price pricing currency exchange rate usd dollar runaway alerts threads"
             }
@@ -236,7 +234,9 @@ impl SettingsSection {
             Self::About => {
                 "updates version licence license notices mit check automatically prerelease pre-release restart apply"
             }
-            Self::Telemetry => "posthog usage analytics opt in opt out feedback project api key region",
+            Self::Telemetry => {
+                "posthog usage analytics opt in opt out feedback project api key region"
+            }
         }
     }
 
@@ -244,16 +244,27 @@ impl SettingsSection {
     /// chosen, only these pages are offered (Vue hides `remote: false` pages; a page Rune has not
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
-        matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage | Self::Figures)
+        matches!(
+            self,
+            Self::McpServers
+                | Self::Harnesses
+                | Self::Bots
+                | Self::StatusLabels
+                | Self::Notifications
+                | Self::AutoSummaries
+                | Self::IdleCompaction
+                | Self::History
+                | Self::About
+                | Self::Telemetry
+                | Self::Usage
+                | Self::Figures
+        )
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
     pub fn matches(self, query: &str) -> bool {
         let hay = format!("{} {} {}", self.label(), self.group(), self.keywords()).to_lowercase();
-        search_terms(query)
-            .iter()
-            .all(|term| hay.contains(term.as_str()))
+        search_terms(query).iter().all(|term| hay.contains(term.as_str()))
     }
 }
 
@@ -264,10 +275,7 @@ pub fn search_terms(query: &str) -> Vec<String> {
 
 /// The rail sections a search leaves showing, in rail order; all of them when it is empty.
 pub fn visible_sections(query: &str) -> Vec<SettingsSection> {
-    SettingsSection::ALL
-        .into_iter()
-        .filter(|s| s.matches(query))
-        .collect()
+    SettingsSection::ALL.into_iter().filter(|s| s.matches(query)).collect()
 }
 
 /// [`visible_sections`] for the host Settings shows: on a paired host, only pages that follow it.
@@ -413,10 +421,22 @@ pub struct PresetEditor {
 /// A destructive action waiting on the owner's confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsConfirm {
-    DeletePreset { id: String, name: String },
-    Unpair { host_id: String, name: String },
-    RemoveMcp { id: String, name: String, pin: HostPin },
-    ResetHistoryImports { pin: HostPin },
+    DeletePreset {
+        id: String,
+        name: String,
+    },
+    Unpair {
+        host_id: String,
+        name: String,
+    },
+    RemoveMcp {
+        id: String,
+        name: String,
+        pin: HostPin,
+    },
+    ResetHistoryImports {
+        pin: HostPin,
+    },
 }
 
 /// One summary provider's availability (`GET /api/settings/auto-summaries` `providers`).
@@ -566,18 +586,34 @@ struct LocalRuntime {
 }
 
 fn scoped_setting(kind: &str) -> bool {
-    matches!(kind, "labels" | "label_save" | "label_delete" | "bots" | "bots_save"
-        | "harnesses" | "presets" | "presets_save" | "models" | "models_refresh"
-        | "notifications" | "notifications_save" | "auto_summaries"
-        | "idle_compaction" | "idle_compaction_save")
+    matches!(
+        kind,
+        "labels"
+            | "label_save"
+            | "label_delete"
+            | "bots"
+            | "bots_save"
+            | "harnesses"
+            | "presets"
+            | "presets_save"
+            | "models"
+            | "models_refresh"
+            | "notifications"
+            | "notifications_save"
+            | "auto_summaries"
+            | "idle_compaction"
+            | "idle_compaction_save"
+    )
 }
 
 /// Route reads and writes together. Even local replies carry a fence so a
 /// request that spans a round trip through another host cannot overwrite it.
 fn scope_setting(cmd: &mut NetCommand, scope: &HostScope) {
     let (id, path) = match cmd {
-        NetCommand::HttpGet { id, path } | NetCommand::HttpDelete { id, path }
-        | NetCommand::HttpPost { id, path, .. } | NetCommand::HttpPut { id, path, .. } => (id, path),
+        NetCommand::HttpGet { id, path }
+        | NetCommand::HttpDelete { id, path }
+        | NetCommand::HttpPost { id, path, .. }
+        | NetCommand::HttpPut { id, path, .. } => (id, path),
         _ => return,
     };
     if id.strip_prefix("settings:").is_some_and(scoped_setting) {
@@ -772,9 +808,13 @@ impl SettingsUiState {
     fn reset_owner(&mut self) {
         if self.host.selected().is_some() {
             let previous = LocalRuntime {
-                presets: std::mem::replace(&mut self.presets, HarnessPresetSettings {
-                    presets: Vec::new(), default_preset_id_by_harness: Default::default(),
-                }),
+                presets: std::mem::replace(
+                    &mut self.presets,
+                    HarnessPresetSettings {
+                        presets: Vec::new(),
+                        default_preset_id_by_harness: Default::default(),
+                    },
+                ),
                 catalog: std::mem::take(&mut self.catalog),
                 notifications: std::mem::take(&mut self.notifications),
             };
@@ -1534,8 +1574,11 @@ impl AppState {
     }
 
     fn settings_observe_peer(&mut self, peers: &[PeerHost]) -> bool {
-        let Some(name) = self.settings.host.selected() else { return false };
-        let connected = peers.iter().any(|p| p.name == name && p.link.state == PeerLinkState::Connected);
+        let Some(name) = self.settings.host.selected() else {
+            return false;
+        };
+        let connected =
+            peers.iter().any(|p| p.name == name && p.link.state == PeerLinkState::Connected);
         let changed = self.host_connected(HostList::Connected, name) != connected;
         if self.settings.host.observe(peers) || changed {
             self.settings.host.refence();
@@ -1774,9 +1817,9 @@ impl AppState {
             || st.bot_editor.as_ref().is_some_and(BotEditor::text_focused)
             || st.bots_ui.text_focused()
             || st.peer_edit.peers.values().any(|ui| {
-                ui.link_form.as_ref().is_some_and(|form| {
-                    form.local_combo.is_open() || form.remote_combo.is_open()
-                })
+                ui.link_form
+                    .as_ref()
+                    .is_some_and(|form| form.local_combo.is_open() || form.remote_combo.is_open())
             })
     }
 
@@ -1948,8 +1991,15 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("bot_restart:") || kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
-            || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
+        } else if kind.starts_with("bot_restart:")
+            || kind.starts_with("mcp")
+            || kind.starts_with("figure")
+            || kind.starts_with("history_")
+            || kind.starts_with("usage_plans")
+            || kind.starts_with("telemetry:")
+            || kind.starts_with("updates:")
+            || (self.settings.host.selected().is_some() && scoped_setting(kind))
+        {
             return;
         } else {
             kind
@@ -2029,8 +2079,8 @@ impl AppState {
             // A failed write reloads the page's records so local state matches the server.
             // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
-                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models"
-                | "hosts" | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
+                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models" | "hosts"
+                | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
                     self.settings.loaded = false;
                 }
                 "models_refresh" => {
@@ -2059,10 +2109,13 @@ impl AppState {
         let val = result.unwrap_or(Value::Null);
         let mut models_updated = false;
         let mut hosts_changed = false;
-        if self.settings.host.selected().is_some() && matches!(kind, "presets_save" | "models_refresh") {
+        if self.settings.host.selected().is_some()
+            && matches!(kind, "presets_save" | "models_refresh")
+        {
             self.reset_mention_presets();
         }
-        let local_launch = self.settings.host.selected().is_none() && self.launch_target_host().is_none();
+        let local_launch =
+            self.settings.host.selected().is_none() && self.launch_target_host().is_none();
         let mut host_observation: Option<(Option<HostOverview>, HostOverview)> = None;
         let mut remote_observation: Option<RemoteAccessView> = None;
         let st = &mut self.settings;
@@ -2095,10 +2148,7 @@ impl AppState {
                 if let Ok(p) = serde_json::from_value::<HarnessPresetSettings>(val) {
                     let harness = self.shell.launch_harness;
                     let selected = local_launch
-                        .then(|| {
-                            st.selected_launch_profile(harness, self.shell.launch_preset)
-                                .id
-                        })
+                        .then(|| st.selected_launch_profile(harness, self.shell.launch_preset).id)
                         .flatten();
                     st.presets = p;
                     if let Some(id) = selected {
@@ -2238,10 +2288,7 @@ impl AppState {
         self.settings.appearance_generation = self.settings.appearance_generation.wrapping_add(1);
         let body = serde_json::to_value(&self.settings.appearance).ok();
         self.settings_send(NetCommand::HttpPut {
-            id: format!(
-                "settings:appearance_save:{}",
-                self.settings.appearance_generation
-            ),
+            id: format!("settings:appearance_save:{}", self.settings.appearance_generation),
             path: "/api/settings/appearance".into(),
             body,
         });
@@ -2470,7 +2517,6 @@ impl AppState {
         });
     }
 
-
     /// The presets the launch menu offers for one harness on the active project's host,
     /// default first. A paired host never borrows this host's presets.
     pub fn launch_profiles(&self, harness: HarnessId) -> Vec<LaunchProfile> {
@@ -2488,13 +2534,12 @@ impl AppState {
 
     fn launch_host_preset_is_real(&self, harness: HarnessId, id: &str) -> bool {
         let host = self.launch_target_host();
-        self.launch_host_presets(host.as_deref())
-            .is_some_and(|presets| {
-                presets
-                    .presets
-                    .iter()
-                    .any(|preset| preset.harness == harness && preset.id == id)
-            })
+        self.launch_host_presets(host.as_deref()).is_some_and(|presets| {
+            presets
+                .presets
+                .iter()
+                .any(|preset| preset.harness == harness && preset.id == id)
+        })
     }
 
     /// The target host's model catalogue; empty until a paired host's read lands.
@@ -2567,11 +2612,7 @@ impl AppState {
             .as_deref()
             .is_some_and(|id| self.launch_host_preset_is_real(harness, id));
         LaunchSelection {
-            preset_id: if real_preset {
-                profile.id
-            } else {
-                None
-            },
+            preset_id: if real_preset { profile.id } else { None },
             model: profile.model,
             reasoning: profile.reasoning,
             service_tier: if real_preset {
@@ -2591,11 +2632,7 @@ impl AppState {
             self.nav.launcher.overrides = None;
             return;
         }
-        let model = self
-            .launch_models_for(harness)
-            .iter()
-            .find(|model| model.id == id)
-            .cloned();
+        let model = self.launch_models_for(harness).iter().find(|model| model.id == id).cloned();
         let Some(model) = model else {
             return;
         };
@@ -2690,17 +2727,17 @@ impl AppState {
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::mcp::{
+        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, is_mcp_callback_paste,
+        mcp_callback_paste_command, mcp_list_command, mcp_test_command, mcp_test_path, redact_mcp,
+    };
+    use super::*;
     use patterm_protocol::mcp_servers::{
         McpAuth, McpDelivery, McpImportAdded, McpImportResult, McpImportSkipped, McpRedirect,
         McpServerList, McpServerView, McpSignInPending, McpSignInStart, McpSignInState,
         McpSignInVia, McpSignedIn, McpTestResult, McpToolAnnotations, McpToolPermission,
         McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpTransport,
     };
-    use super::mcp::{
-        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, is_mcp_callback_paste,
-        mcp_callback_paste_command, mcp_list_command, mcp_test_command, mcp_test_path, redact_mcp,
-    };
-    use super::*;
 
     #[test]
     fn mcp_test_posts_to_the_server_and_shows_tools_or_the_error() {
@@ -2716,16 +2753,10 @@ mod tests {
 
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
-        s.settings
-            .mcp
-            .tests
-            .insert("mcp_linear".into(), McpTestState::Running);
+        s.settings.mcp.tests.insert("mcp_linear".into(), McpTestState::Running);
         // While running, a second press sends nothing new and keeps the state.
         s.settings_test_mcp("mcp_linear");
-        assert_eq!(
-            s.settings.mcp.tests.get("mcp_linear"),
-            Some(&McpTestState::Running)
-        );
+        assert_eq!(s.settings.mcp.tests.get("mcp_linear"), Some(&McpTestState::Running));
 
         s.settings_on_net_reply(
             "settings:mcp_test:mcp_linear#h0",
@@ -2790,7 +2821,9 @@ mod tests {
             body: Some(data.clone()),
         };
         scope_setting(&mut save, &s.settings.host);
-        let NetCommand::HttpPut { id, path, .. } = save else { unreachable!() };
+        let NetCommand::HttpPut { id, path, .. } = save else {
+            unreachable!()
+        };
         assert_eq!(path, "/api/settings/harness-presets?host=mac-studio");
         let mut peer = data;
         peer["presets"][0]["id"] = json!("peer");
@@ -2820,21 +2853,13 @@ mod tests {
         s.mcp_reload_list();
         assert_eq!(s.settings.mcp.list_seq, 1);
         assert_eq!(s.settings.mcp.list_in_flight, Some(1));
-        s.settings_on_net_reply(
-            "settings:mcp:list:1#h0",
-            true,
-            Some(list("local_srv")),
-            None,
-        );
+        s.settings_on_net_reply("settings:mcp:list:1#h0", true, Some(list("local_srv")), None);
         assert_eq!(s.settings.mcp.servers.len(), 1);
         assert_eq!(s.settings.mcp.list_in_flight, None);
 
         // Choosing a paired host drops this host's servers, tests and MCP dialogs, clears the
         // search and leaves a page that doesn't follow the host.
-        s.settings
-            .mcp
-            .tests
-            .insert("local_srv".into(), McpTestState::Running);
+        s.settings.mcp.tests.insert("local_srv".into(), McpTestState::Running);
         s.settings_add_mcp();
         s.settings.section = SettingsSection::LookAndFeel;
         s.settings.search = TextEdit::new("font");
@@ -2861,18 +2886,8 @@ mod tests {
         assert_eq!(sections_for_host("", false), SettingsSection::ALL.to_vec());
 
         // A late reply for this host, fenced or not, never lands on the paired host's page.
-        s.settings_on_net_reply(
-            "settings:mcp:list:1#h0",
-            true,
-            Some(list("local_srv")),
-            None,
-        );
-        s.settings_on_net_reply(
-            "settings:mcp",
-            true,
-            Some(list("local_srv")),
-            None,
-        );
+        s.settings_on_net_reply("settings:mcp:list:1#h0", true, Some(list("local_srv")), None);
+        s.settings_on_net_reply("settings:mcp", true, Some(list("local_srv")), None);
         s.settings_on_net_reply("settings:mcp_test:local_srv#h0", true, None, None);
         assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
         s.settings_on_net_reply(
@@ -2897,10 +2912,7 @@ mod tests {
         s.settings_on_net_reply(&list_id, true, Some(list("mac_srv")), None);
         s.settings_add_mcp();
         assert!(!s.settings.mcp.servers.is_empty());
-        assert!(
-            !s.settings_left_behind(),
-            "nothing to drop while Settings shows"
-        );
+        assert!(!s.settings_left_behind(), "nothing to drop while Settings shows");
         s.tab = Tab::Conversation;
         assert!(s.settings_left_behind());
         assert_eq!(s.settings.host.selected(), None);
@@ -2923,10 +2935,7 @@ mod tests {
         });
         let stale = s.settings.confirm.clone();
         s.settings_choose_host(Some("mac-studio".into()));
-        assert!(
-            s.settings.confirm.is_none(),
-            "a host change closes the dialog"
-        );
+        assert!(s.settings.confirm.is_none(), "a host change closes the dialog");
         s.settings.mcp.servers = vec![server("mac_srv")];
         s.settings.confirm = stale;
         s.settings_run_confirm();
@@ -2952,10 +2961,7 @@ mod tests {
         s.settings_choose_host(Some("travel-laptop".into()));
         s.settings.mcp.servers = vec![server("laptop_srv")];
         s.settings_toggle_mcp("laptop_srv");
-        assert!(
-            s.settings.mcp.servers[0].enabled,
-            "the toggle is not applied"
-        );
+        assert!(s.settings.mcp.servers[0].enabled, "the toggle is not applied");
         assert!(s.settings.mcp.busy.is_empty());
         s.settings_test_mcp("laptop_srv");
         assert!(s.settings.mcp.tests.is_empty());
@@ -3009,10 +3015,7 @@ mod tests {
             Some(PendingEdit::Loading { token }) => token.clone(),
             _ => panic!("edit opens by loading fresh credentials"),
         };
-        let load_id = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:edit_load:{token}"));
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
         assert!(load_id.ends_with("#h1"), "oped on the chosen paired host");
         assert!(s.settings.mcp.editor.as_ref().unwrap().loading);
         let list = serde_json::to_value(McpServerList {
@@ -3056,10 +3059,7 @@ mod tests {
         };
         assert!(s.settings.mcp.editor.as_ref().unwrap().busy);
         assert!(s.settings.mcp.pending_edit_save.is_none());
-        let verify_id = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        let verify_id = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
         s.settings_on_net_reply(&verify_id, true, Some(list), None);
         let post_token = s
             .settings
@@ -3077,10 +3077,7 @@ mod tests {
         saved.name = "renamed".into();
         saved.delivery = McpDelivery::Direct;
         saved.updated_at = "t1".into();
-        let save_id = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:edit_save:{post_token}"));
+        let save_id = s.settings.host.fence(&format!("settings:mcp:edit_save:{post_token}"));
         s.settings_on_net_reply(&save_id, true, Some(serde_json::to_value(saved).unwrap()), None);
         assert!(s.settings.mcp.editor.is_none());
         assert_eq!(s.settings.mcp.servers[0].name, "renamed");
@@ -3169,7 +3166,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(url, "https://new.example/mcp");
-                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer sk-secret")
+                );
                 assert_eq!(oauth_client_id.as_deref(), Some("client"));
                 assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
                 assert_eq!(oauth_scopes.as_deref(), Some("read write"));
@@ -3281,11 +3281,14 @@ mod tests {
         s.settings_on_net_reply(
             &old_verify,
             true,
-            Some(serde_json::to_value(McpServerList {
-                servers: vec![changed.clone()],
-                patterm_override_count: 0,
-                redirect: McpRedirect::Origin,
-            }).unwrap()),
+            Some(
+                serde_json::to_value(McpServerList {
+                    servers: vec![changed.clone()],
+                    patterm_override_count: 0,
+                    redirect: McpRedirect::Origin,
+                })
+                .unwrap(),
+            ),
             None,
         );
         let ed = s.settings.mcp.editor.as_ref().unwrap();
@@ -3295,7 +3298,10 @@ mod tests {
 
         // A reconnect closes the editor, drops callback codes and permissions, and invalidates
         // replies owed by the old connection. An old verify reply cannot trigger a save.
-        s.settings.mcp.pasted.insert("local_srv".into(), TextEdit::new("http://127.0.0.1/cb?code=old"));
+        s.settings
+            .mcp
+            .pasted
+            .insert("local_srv".into(), TextEdit::new("http://127.0.0.1/cb?code=old"));
         s.settings.mcp.tests.insert("local_srv".into(), McpTestState::Running);
         s.mcp_open_permissions("local_srv", "local");
         let before = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
@@ -3320,7 +3326,9 @@ mod tests {
         assert!(s.settings.mcp.editor.is_none() && s.settings.mcp.permissions.is_none());
         assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.import_result.is_none());
         assert!(!s.settings.mcp.import_busy && s.settings.mcp.busy.is_empty());
-        assert!(s.settings.mcp.pending_actions.is_empty() && s.settings.mcp.pending_toggles.is_empty());
+        assert!(
+            s.settings.mcp.pending_actions.is_empty() && s.settings.mcp.pending_toggles.is_empty()
+        );
         assert!(s.settings.mcp.pending_perm_sets.is_empty() && s.settings.mcp.actions.is_empty());
         assert!(!s.settings.loaded);
     }
@@ -3369,10 +3377,7 @@ mod tests {
             None,
         );
         let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
-        assert!(
-            !kept.contains("sk-secret") && !kept.contains("shh-client"),
-            "{kept}"
-        );
+        assert!(!kept.contains("sk-secret") && !kept.contains("shh-client"), "{kept}");
         assert_eq!(s.settings.mcp.servers.len(), 2);
 
         // A toggle shows at once; its fresh read carries secrets to the save intact.
@@ -3450,7 +3455,10 @@ mod tests {
         s.mcp_start_sign_in("http_srv", McpSignInVia::Auto);
         assert!(s.settings.mcp.busy.contains("http_srv"));
         let action_token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
-        assert_eq!(s.settings.mcp.pending_actions[&action_token].kind, ServerActionKind::SignIn);
+        assert_eq!(
+            s.settings.mcp.pending_actions[&action_token].kind,
+            ServerActionKind::SignIn
+        );
         s.settings.error = None;
         let start = serde_json::to_value(McpSignInStart {
             server_id: "http_srv".into(),
@@ -3469,12 +3477,8 @@ mod tests {
         ));
         let seq = s.settings.mcp.list_seq;
         assert!(s.settings.mcp.list_in_flight == Some(seq));
-        let mut rt = rune::Runtime::new(
-            s,
-            crate::views::view,
-            (1280.0, 800.0),
-            rune::Env::new(true, 1.0),
-        );
+        let mut rt =
+            rune::Runtime::new(s, crate::views::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         rt.update(|st, tx| st.mcp_flush_actions(tx));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.take_url_requests(), vec![auth_url.to_owned()]);
@@ -3495,11 +3499,14 @@ mod tests {
         s.settings_on_net_reply(
             &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
             true,
-            Some(serde_json::to_value(McpServerList {
-                servers: vec![pending.clone()],
-                patterm_override_count: 0,
-                redirect: McpRedirect::Origin,
-            }).unwrap()),
+            Some(
+                serde_json::to_value(McpServerList {
+                    servers: vec![pending.clone()],
+                    patterm_override_count: 0,
+                    redirect: McpRedirect::Origin,
+                })
+                .unwrap(),
+            ),
             None,
         );
         assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().pending.is_some());
@@ -3531,11 +3538,14 @@ mod tests {
         s.settings_on_net_reply(
             &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
             true,
-            Some(serde_json::to_value(McpServerList {
-                servers: vec![signed],
-                patterm_override_count: 0,
-                redirect: McpRedirect::Origin,
-            }).unwrap()),
+            Some(
+                serde_json::to_value(McpServerList {
+                    servers: vec![signed],
+                    patterm_override_count: 0,
+                    redirect: McpRedirect::Origin,
+                })
+                .unwrap(),
+            ),
             None,
         );
         assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().signed_in);
@@ -3544,14 +3554,27 @@ mod tests {
         s.mcp_sign_out("http_srv");
         let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
         assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::SignOut);
-        s.settings_on_net_reply(&format!("settings:mcp:sign_out:{token}#h0"), true, Some(json!({})), None);
+        s.settings_on_net_reply(
+            &format!("settings:mcp:sign_out:{token}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
         assert!(s.settings.mcp.busy.is_empty());
 
         s.settings.mcp.pasted.insert("http_srv".into(), TextEdit::new("code=xyz"));
         s.mcp_cancel_sign_in("http_srv");
         let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
-        assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::CancelSignIn);
-        s.settings_on_net_reply(&format!("settings:mcp:cancel_sign_in:{token}#h0"), true, Some(json!({})), None);
+        assert_eq!(
+            s.settings.mcp.pending_actions[&token].kind,
+            ServerActionKind::CancelSignIn
+        );
+        s.settings_on_net_reply(
+            &format!("settings:mcp:cancel_sign_in:{token}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
         assert!(s.settings.mcp.pasted.is_empty());
         assert!(s.settings.mcp.busy.is_empty());
     }
@@ -3576,7 +3599,12 @@ mod tests {
             }],
         };
         let reply_id = format!("settings:mcp:import:{token}#h0");
-        s.settings_on_net_reply(&reply_id, true, Some(serde_json::to_value(&result).unwrap()), None);
+        s.settings_on_net_reply(
+            &reply_id,
+            true,
+            Some(serde_json::to_value(&result).unwrap()),
+            None,
+        );
         assert!(!s.settings.mcp.import_busy);
         let imported = s.settings.mcp.import_result.as_ref().unwrap();
         assert_eq!(imported.added[0].name, "linear");
@@ -3595,10 +3623,7 @@ mod tests {
             Some("No home directory to import from".into()),
         );
         assert!(!s.settings.mcp.import_busy);
-        assert_eq!(
-            s.settings.error.as_deref(),
-            Some("No home directory to import from")
-        );
+        assert_eq!(s.settings.error.as_deref(), Some("No home directory to import from"));
 
         // Tool permissions load, refresh, filter client-side, and save one tool policy.
         s.settings.error = None;
@@ -3662,14 +3687,20 @@ mod tests {
             None,
         );
         assert!(!s.settings.mcp.permissions.as_ref().unwrap().loading);
-        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].description, "Refreshed");
+        assert_eq!(
+            s.settings.mcp.permissions.as_ref().unwrap().tools[0].description,
+            "Refreshed"
+        );
 
         // Same policy sends nothing.
         s.mcp_set_tool_policy("search", "default");
         assert!(s.settings.mcp.pending_perm_sets.is_empty());
         // Saving a policy waits for the PUT and refreshes list counts on success.
         s.mcp_set_tool_policy("write_tool", "deny");
-        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().saving.as_deref(), Some("write_tool"));
+        assert_eq!(
+            s.settings.mcp.permissions.as_ref().unwrap().saving.as_deref(),
+            Some("write_tool")
+        );
         assert_eq!(s.settings.mcp.pending_perm_sets.len(), 1);
         let token = s.settings.mcp.pending_perm_sets[0].token.clone();
         s.settings_on_net_reply(
@@ -3722,7 +3753,10 @@ mod tests {
             Some(serde_json::to_value(patterm).unwrap()),
             None,
         );
-        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].name, "todo_list");
+        assert_eq!(
+            s.settings.mcp.permissions.as_ref().unwrap().tools[0].name,
+            "todo_list"
+        );
         let before = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone();
         s.mcp_refresh_permissions();
         assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().load_token, before);
@@ -3749,11 +3783,14 @@ mod tests {
         s.settings_on_net_reply(
             &load_id,
             true,
-            Some(serde_json::to_value(McpServerList {
-                servers: vec![server],
-                patterm_override_count: 0,
-                redirect: McpRedirect::Origin,
-            }).unwrap()),
+            Some(
+                serde_json::to_value(McpServerList {
+                    servers: vec![server],
+                    patterm_override_count: 0,
+                    redirect: McpRedirect::Origin,
+                })
+                .unwrap(),
+            ),
             None,
         );
         {
@@ -3815,11 +3852,14 @@ mod tests {
         s.settings_on_net_reply(
             &load_id,
             true,
-            Some(serde_json::to_value(McpServerList {
-                servers: vec![http],
-                patterm_override_count: 0,
-                redirect: McpRedirect::Origin,
-            }).unwrap()),
+            Some(
+                serde_json::to_value(McpServerList {
+                    servers: vec![http],
+                    patterm_override_count: 0,
+                    redirect: McpRedirect::Origin,
+                })
+                .unwrap(),
+            ),
             None,
         );
         s.settings_mcp_editor_set_auth("none");
@@ -3833,7 +3873,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(auth, McpAuth::None);
-                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer sk-secret")
+                );
                 assert_eq!(oauth_client_id, None);
                 assert_eq!(oauth_client_secret, None);
                 assert_eq!(oauth_scopes, None);
@@ -3842,7 +3885,10 @@ mod tests {
         }
         s.settings_mcp_editor_set_auth("oauth");
         match editor_payload(s.settings.mcp.editor.as_ref().unwrap()).transport {
-            SaveMcpTransport::Http { oauth_client_secret, .. } => {
+            SaveMcpTransport::Http {
+                oauth_client_secret,
+                ..
+            } => {
                 assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
             }
             other => panic!("expected http, got {other:?}"),
@@ -3859,10 +3905,7 @@ mod tests {
         ] {
             assert!(is_mcp_callback_paste(valid), "{valid}");
         }
-        let too_long = format!(
-            "http://127.0.0.1:80/cb?code=a&state={}",
-            "x".repeat(8200)
-        );
+        let too_long = format!("http://127.0.0.1:80/cb?code=a&state={}", "x".repeat(8200));
         for invalid in [
             "ordinary pasted text",
             "https://127.0.0.1:1234/cb?code=a&state=b",
@@ -3900,18 +3943,8 @@ mod tests {
         assert!(s.mcp_intercept_callback_paste(callback));
         assert_eq!(s.composer.text, "draft", "a callback never enters the composer");
         assert_eq!(s.settings.mcp.pending_callback_pastes.len(), 1);
-        let token = s
-            .settings
-            .mcp
-            .pending_callback_pastes
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let reply = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        let token = s.settings.mcp.pending_callback_pastes.iter().next().unwrap().clone();
+        let reply = s.settings.host.fence(&format!("settings:mcp:callback_paste:{token}"));
         s.composer = TextEdit::new("other thread draft");
         s.settings_on_net_reply(
             &reply,
@@ -3932,18 +3965,8 @@ mod tests {
         // Ambiguous failure is consumed and explained, never replayed into a draft or shell.
         s.shell.feedback = None;
         assert!(s.mcp_intercept_callback_paste(callback));
-        let token = s
-            .settings
-            .mcp
-            .pending_callback_pastes
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let reply = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        let token = s.settings.mcp.pending_callback_pastes.iter().next().unwrap().clone();
+        let reply = s.settings.host.fence(&format!("settings:mcp:callback_paste:{token}"));
         s.settings_on_net_reply(&reply, false, None, Some("HTTP 502".into()));
         assert!(s.settings.mcp.pending_callback_pastes.is_empty());
         assert_eq!(s.composer.text, "other thread draft");
@@ -3959,18 +3982,8 @@ mod tests {
         s.shell.feedback = None;
         s.settings.host.select(None);
         assert!(s.mcp_intercept_callback_paste(callback));
-        let token = s
-            .settings
-            .mcp
-            .pending_callback_pastes
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let reply = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        let token = s.settings.mcp.pending_callback_pastes.iter().next().unwrap().clone();
+        let reply = s.settings.host.fence(&format!("settings:mcp:callback_paste:{token}"));
         s.settings_on_net_reply(
             &reply,
             true,
@@ -3991,18 +4004,8 @@ mod tests {
         // success from the old connection cannot land or insert text.
         s.shell.feedback = None;
         assert!(s.mcp_intercept_callback_paste(callback));
-        let token = s
-            .settings
-            .mcp
-            .pending_callback_pastes
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let old_reply = s
-            .settings
-            .host
-            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        let token = s.settings.mcp.pending_callback_pastes.iter().next().unwrap().clone();
+        let old_reply = s.settings.host.fence(&format!("settings:mcp:callback_paste:{token}"));
         s.settings_on_connected();
         assert!(s.settings.mcp.pending_callback_pastes.is_empty());
         match &s.shell.feedback {
@@ -4070,12 +4073,8 @@ mod tests {
             }),
         });
         s.settings.mcp.servers = vec![redact_mcp(server.clone())];
-        let mut rt = rune::Runtime::new(
-            s,
-            crate::views::view,
-            (1280.0, 800.0),
-            rune::Env::new(true, 1.0),
-        );
+        let mut rt =
+            rune::Runtime::new(s, crate::views::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         rt.update(|st, tx| {
             st.settings.mcp.list_in_flight = None;
             let seq = st.settings.mcp.list_seq;
@@ -4138,19 +4137,12 @@ mod tests {
 
         let demo = SettingsUiState::demo();
         assert_eq!(demo.labels.len(), 3);
-        assert!(
-            demo.labels
-                .iter()
-                .any(|l| l.created_by == StatusLabelCreator::Agent)
-        );
+        assert!(demo.labels.iter().any(|l| l.created_by == StatusLabelCreator::Agent));
         assert!(!demo.bots.is_empty() && !demo.mcp.servers.is_empty());
         assert!(demo.hosts.as_ref().is_some_and(|h| !h.peers.is_empty()));
-        assert!(
-            demo.updates
-                .state
-                .as_ref()
-                .is_some_and(|state| state.status == patterm_protocol::updates::UpdateStatus::Available)
-        );
+        assert!(demo.updates.state.as_ref().is_some_and(
+            |state| state.status == patterm_protocol::updates::UpdateStatus::Available
+        ));
         assert!(demo.telemetry.loaded && demo.telemetry.saved.enabled);
         assert!(demo.usage.loaded && demo.usage.currency.text == "GBP");
 
@@ -4233,11 +4225,7 @@ mod tests {
     #[test]
     fn search_filters_sections_by_title_group_and_keyword() {
         let shown = |q: &str| visible_sections(q);
-        assert_eq!(
-            shown(""),
-            SettingsSection::ALL.to_vec(),
-            "empty search shows all"
-        );
+        assert_eq!(shown(""), SettingsSection::ALL.to_vec(), "empty search shows all");
         assert_eq!(shown("   "), SettingsSection::ALL.to_vec());
 
         let font = shown("font");
@@ -4289,10 +4277,7 @@ mod tests {
             ]
         );
         assert_eq!(group("Activity"), vec![S::Notifications, S::History, S::Usage]);
-        assert_eq!(
-            group("Connections"),
-            vec![S::McpServers, S::Hosts, S::RemoteAccess]
-        );
+        assert_eq!(group("Connections"), vec![S::McpServers, S::Hosts, S::RemoteAccess]);
         assert_eq!(group("System"), vec![S::About, S::Telemetry]);
         assert_eq!(S::Telemetry.label(), "Usage telemetry");
         assert_eq!(S::Telemetry.slug(), "telemetry");
@@ -4322,26 +4307,15 @@ mod tests {
         let first = serde_json::to_value(&s.settings.appearance).unwrap();
         s.settings_set_conversation_width(ConversationWidth::Wide);
         assert!(s.settings.appearance_dirty);
-        s.settings_on_net_reply(
-            "settings:appearance_save:1",
-            true,
-            Some(first.clone()),
-            None,
-        );
+        s.settings_on_net_reply("settings:appearance_save:1", true, Some(first.clone()), None);
         assert!(s.settings.appearance_saving);
         assert_eq!(s.settings.appearance_generation, 2);
-        assert_eq!(
-            s.settings.appearance.conversation_width,
-            ConversationWidth::Wide
-        );
+        assert_eq!(s.settings.appearance.conversation_width, ConversationWidth::Wide);
         let second = serde_json::to_value(&s.settings.appearance).unwrap();
         s.settings_on_net_reply("settings:appearance_save:2", true, Some(second), None);
         assert!(!s.settings.appearance_saving);
         s.settings_on_net_reply("settings:appearance:0", true, Some(first), None);
-        assert_eq!(
-            s.settings.appearance.conversation_width,
-            ConversationWidth::Wide
-        );
+        assert_eq!(s.settings.appearance.conversation_width, ConversationWidth::Wide);
     }
 
     #[test]
@@ -4366,22 +4340,10 @@ mod tests {
             s.settings.idle_compaction.claude,
             "idle compaction unchanged before its GET"
         );
-        assert!(
-            s.settings
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("idle compaction")
-        );
+        assert!(s.settings.error.as_deref().unwrap().contains("idle compaction"));
         s.settings.error = None;
         s.settings_toggle_auto_summaries();
-        assert!(
-            s.settings
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("auto-summary")
-        );
+        assert!(s.settings.error.as_deref().unwrap().contains("auto-summary"));
         s.settings.error = None;
         s.settings_set_conversation_width(ConversationWidth::Wide);
         assert!(s.settings.error.as_deref().unwrap().contains("appearance"));
@@ -4457,10 +4419,7 @@ mod tests {
         remote.workday_start = "17:30".into();
         let body = serde_json::to_value(&remote).unwrap();
         let seq = s.settings.notifications_ui.load_seq;
-        let current = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_load:{seq}"));
+        let current = s.settings.host.fence(&format!("settings:notifications_load:{seq}"));
 
         // An old host's reply, a stale sequence, and an unfenced reply are all dropped.
         s.settings_on_net_reply(
@@ -4488,10 +4447,7 @@ mod tests {
         s.settings_on_net_reply(&current, true, Some(body), None);
         assert!(s.settings.notifications_loaded);
         assert!(!s.settings.notifications_ui.load_pending);
-        assert_eq!(
-            s.settings.notifications.sources.agent_requests,
-            DeliveryLevel::Off
-        );
+        assert_eq!(s.settings.notifications.sources.agent_requests, DeliveryLevel::Off);
         let time = s.settings.notifications_ui.workday.value().unwrap();
         assert_eq!((time.hour(), time.minute()), (17, 30));
 
@@ -4499,10 +4455,7 @@ mod tests {
         s.settings.notifications_loaded = false;
         s.settings_read_notifications();
         let seq = s.settings.notifications_ui.load_seq;
-        let id = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_load:{seq}"));
+        let id = s.settings.host.fence(&format!("settings:notifications_load:{seq}"));
         s.settings_on_net_reply(&id, false, None, Some("boom".into()));
         assert!(!s.settings.notifications_loaded);
         assert_eq!(
@@ -4577,43 +4530,29 @@ mod tests {
         let second = s.settings.notifications_ui.save_seq;
         assert!(second > first);
 
-        let stale = NotificationSettings { toasts: false, ..Default::default() };
-        let first_id = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_save:{first}"));
-        s.settings_on_net_reply(
-            &first_id,
-            true,
-            Some(serde_json::to_value(&stale).unwrap()),
-            None,
-        );
-        assert_eq!(
-            s.settings.notifications.sources.agent_requests,
-            DeliveryLevel::Off
-        );
-        assert_eq!(
-            s.settings.notifications.minimum_urgency,
-            NotificationUrgency::High
-        );
+        let stale = NotificationSettings {
+            toasts: false,
+            ..Default::default()
+        };
+        let first_id = s.settings.host.fence(&format!("settings:notifications_save:{first}"));
+        s.settings_on_net_reply(&first_id, true, Some(serde_json::to_value(&stale).unwrap()), None);
+        assert_eq!(s.settings.notifications.sources.agent_requests, DeliveryLevel::Off);
+        assert_eq!(s.settings.notifications.minimum_urgency, NotificationUrgency::High);
         assert!(s.settings.notifications.toasts, "older save reply ignored");
 
         let latest = serde_json::to_value(&s.settings.notifications).unwrap();
-        let second_id = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_save:{second}"));
+        let second_id = s.settings.host.fence(&format!("settings:notifications_save:{second}"));
         s.settings_on_net_reply(&second_id, true, Some(latest), None);
-        assert_eq!(
-            s.settings.notifications.minimum_urgency,
-            NotificationUrgency::High
-        );
+        assert_eq!(s.settings.notifications.minimum_urgency, NotificationUrgency::High);
 
         // Unfenced replies are dropped even with the latest sequence.
         s.settings_notifications_toggle("toasts");
         assert!(!s.settings.notifications.toasts);
         let latest_seq = s.settings.notifications_ui.save_seq;
-        let spoof = NotificationSettings { toasts: true, ..Default::default() };
+        let spoof = NotificationSettings {
+            toasts: true,
+            ..Default::default()
+        };
         s.settings_on_net_reply(
             &format!("settings:notifications_save:{latest_seq}"),
             true,
@@ -4635,7 +4574,10 @@ mod tests {
         s.settings.notifications_loaded = false;
         s.settings.notifications_ui.error = None;
         s.settings_notifications_toggle("toasts");
-        assert!(!s.settings.notifications.toasts, "preserve local choice while loading");
+        assert!(
+            !s.settings.notifications.toasts,
+            "preserve local choice while loading"
+        );
         let error = s.settings.notifications_ui.error.as_deref().unwrap_or_default();
         assert!(error.contains("Still loading"), "{error}");
         assert!(s.settings.notifications_ui.load_pending);
@@ -4667,12 +4609,12 @@ mod tests {
         s.settings_notifications_test();
         assert!(s.settings.notifications_ui.test_pending);
         let first = s.settings.notifications_ui.test_seq;
-        let first_id = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_test:{first}"));
+        let first_id = s.settings.host.fence(&format!("settings:notifications_test:{first}"));
         s.settings_notifications_test();
-        assert_eq!(s.settings.notifications_ui.test_seq, first, "a second press is ignored while pending");
+        assert_eq!(
+            s.settings.notifications_ui.test_seq, first,
+            "a second press is ignored while pending"
+        );
         s.settings_on_net_reply(&first_id, true, Some(json!({ "raised": true })), None);
         assert!(s.settings.notifications_ui.test_sent);
         assert!(!s.settings.notifications_ui.test_pending);
@@ -4681,10 +4623,7 @@ mod tests {
         let latest = s.settings.notifications_ui.test_seq;
         s.settings_on_net_reply(&first_id, false, None, Some("old".into()));
         assert!(s.settings.notifications_ui.test_pending, "stale test reply ignored");
-        let latest_id = s
-            .settings
-            .host
-            .fence(&format!("settings:notifications_test:{latest}"));
+        let latest_id = s.settings.host.fence(&format!("settings:notifications_test:{latest}"));
         s.settings_on_net_reply(&latest_id, false, None, Some("boom".into()));
         assert!(!s.settings.notifications_ui.test_pending);
         assert!(!s.settings.notifications_ui.test_sent);
@@ -4732,15 +4671,9 @@ mod tests {
         s.settings_notifications_disable_push();
         let latest = s.settings.notifications_ui.push_seq;
         assert!(latest > old_seq);
-        assert!(s.settings_notifications_apply_push_result(
-            latest,
-            Err("push failed".into())
-        ));
+        assert!(s.settings_notifications_apply_push_result(latest, Err("push failed".into())));
         assert!(!s.settings.notifications_ui.push.busy);
-        assert_eq!(
-            s.settings.notifications_ui.error.as_deref(),
-            Some("push failed")
-        );
+        assert_eq!(s.settings.notifications_ui.error.as_deref(), Some("push failed"));
         assert_eq!(s.settings.notifications_ui.push.devices.len(), 1);
 
         s.settings_choose_host(Some("mac-studio".into()));
@@ -4748,10 +4681,7 @@ mod tests {
         assert!(push.devices.is_empty());
         assert!(push.current_endpoint.is_none());
         assert!(!push.devices_loaded && !push.busy);
-        assert!(!s.settings_notifications_apply_push_result(
-            old_seq,
-            Ok(PushSnapshot::default())
-        ));
+        assert!(!s.settings_notifications_apply_push_result(old_seq, Ok(PushSnapshot::default())));
         {
             let push = &mut s.settings.notifications_ui.push;
             push.permission = PushPermission::Denied;
@@ -4814,8 +4744,18 @@ mod tests {
                 }
             });
             rt.frame(1.0 / 60.0);
-            assert_eq!(rt.state.typefaces.interface().unwrap(), &fonts::Pick { family: family.into(), missing: None });
-            let expected = if family == "Inter" { "Inter".to_owned() } else { format!("\"{family}\", Inter") };
+            assert_eq!(
+                rt.state.typefaces.interface().unwrap(),
+                &fonts::Pick {
+                    family: family.into(),
+                    missing: None
+                }
+            );
+            let expected = if family == "Inter" {
+                "Inter".to_owned()
+            } else {
+                format!("\"{family}\", Inter")
+            };
             assert_eq!(rt.font_families(), (expected.as_str(), "IBM Plex Mono"));
         }
 
@@ -4834,11 +4774,24 @@ mod tests {
                 s.settings.appearance.terminal_font.preset = preset;
                 s.typefaces_poll(tx);
             });
-            assert_eq!(rt.state.typefaces.terminal().unwrap(), &fonts::Pick { family: family.into(), missing: None });
+            assert_eq!(
+                rt.state.typefaces.terminal().unwrap(),
+                &fonts::Pick {
+                    family: family.into(),
+                    missing: None
+                }
+            );
             let cell = cell_metrics_pt(rt.state.terminal_size(false)).0;
-            assert_eq!(rt.state.terminal_cols_rows.0, (1000.0 / cell) as u16, "{family} refits the pane");
+            assert_eq!(
+                rt.state.terminal_cols_rows.0,
+                (1000.0 / cell) as u16,
+                "{family} refits the pane"
+            );
             let faces = fonts::terminal_faces();
-            assert!(seen.insert(faces.rasterize('g', 32.0).1), "{family} draws its own glyphs");
+            assert!(
+                seen.insert(faces.rasterize('g', 32.0).1),
+                "{family} draws its own glyphs"
+            );
             let cell = cell_metrics_pt(32.0).0;
             // Latin, accents, and the box drawing a bundled subset may leave to IBM Plex Mono.
             for ch in ['M', 'é', 'ł', '─', '│', '█'] {
@@ -4857,9 +4810,15 @@ mod tests {
             a.terminal_font.custom_family = font_family("No Such Mono");
             s.typefaces_poll(tx);
         });
-        let pick = |family: &str, missing: &str| fonts::Pick { family: family.into(), missing: Some(missing.into()) };
+        let pick = |family: &str, missing: &str| fonts::Pick {
+            family: family.into(),
+            missing: Some(missing.into()),
+        };
         assert_eq!(rt.state.typefaces.interface().unwrap(), &pick("Inter", "/etc/passwd"));
-        assert_eq!(rt.state.typefaces.terminal().unwrap(), &pick("JetBrains Mono", "No Such Mono"));
+        assert_eq!(
+            rt.state.typefaces.terminal().unwrap(),
+            &pick("JetBrains Mono", "No Such Mono")
+        );
         rt.update(|s, tx| {
             s.settings.appearance.ui_font.custom_family = font_family("No Such Sans, geist");
             s.typefaces_poll(tx);
@@ -4893,7 +4852,9 @@ mod tests {
         assert_eq!(read(&mut s, &[("old", "failed")]), None);
         assert_eq!(
             read(&mut s, &[("new", "failed"), ("fine", "succeeded"), ("old", "failed")]),
-            Some(Feedback::ImportFailed("History import failed: Codex history is locked".into()))
+            Some(Feedback::ImportFailed(
+                "History import failed: Codex history is locked".into()
+            ))
         );
         assert_eq!(read(&mut s, &[("new", "failed"), ("old", "failed")]), None);
         assert_eq!(
@@ -4912,34 +4873,17 @@ mod tests {
     fn conversation_and_terminal_sizes_stay_in_range() {
         let mut s = AppState::demo();
         s.settings_set_conversation_font_size(false, 18);
-        assert_eq!(
-            bounded_value(&s.settings.appearance.conversation_font_size_px),
-            18
-        );
+        assert_eq!(bounded_value(&s.settings.appearance.conversation_font_size_px), 18);
         s.settings_set_conversation_font_size(false, 40);
-        assert_eq!(
-            bounded_value(&s.settings.appearance.conversation_font_size_px),
-            18
-        );
+        assert_eq!(bounded_value(&s.settings.appearance.conversation_font_size_px), 18);
         s.settings_set_terminal_font_size(true, 11);
-        assert_eq!(
-            bounded_value(&s.settings.appearance.mobile_terminal_font_size_px),
-            11
-        );
-        assert_eq!(
-            bounded_value(&s.settings.appearance.terminal_font_size_px),
-            14
-        );
+        assert_eq!(bounded_value(&s.settings.appearance.mobile_terminal_font_size_px), 11);
+        assert_eq!(bounded_value(&s.settings.appearance.terminal_font_size_px), 14);
     }
 
     #[test]
     fn version_reads_from_package_json() {
-        assert!(
-            patterm_version()
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
-        );
+        assert!(patterm_version().chars().next().is_some_and(|c| c.is_ascii_digit()));
         assert!(LICENCE_TEXT.contains("MIT"));
     }
 
@@ -4951,10 +4895,7 @@ mod tests {
         assert_eq!(ed.model_choice, "gpt-5.4");
         assert_eq!(ed.reasoning, "low");
         assert_eq!(ed.service_tier, "priority");
-        assert_eq!(
-            s.settings.model_display(HarnessId::Codex, Some("gpt-5.4")),
-            "GPT-5.4"
-        );
+        assert_eq!(s.settings.model_display(HarnessId::Codex, Some("gpt-5.4")), "GPT-5.4");
         assert_eq!(s.settings.speed_label(HarnessId::Codex, "priority"), "Fast");
 
         s.settings_apply_preset_editor();
@@ -4979,8 +4920,12 @@ mod tests {
         let models: Vec<HarnessModel> = serde_json::from_value(serde_json::json!([
             {"id":"gpt-6.3-astra","label":"Astra","reasoning":["ultra","persistent"]},
             {"id":"other","label":"Other","reasoning":[]}
-        ])).unwrap();
-        assert_eq!(reasoning_levels_from(&models, Some("gpt-6.3-astra")), ["ultra", "persistent"]);
+        ]))
+        .unwrap();
+        assert_eq!(
+            reasoning_levels_from(&models, Some("gpt-6.3-astra")),
+            ["ultra", "persistent"]
+        );
         assert!(reasoning_levels_from(&models, Some("other")).is_empty());
         assert_eq!(reasoning_levels_from(&models, None), ["ultra"]);
 
@@ -5007,13 +4952,8 @@ mod tests {
 
         s.settings_preset_reasoning_chosen("high");
         s.settings_apply_preset_editor();
-        let preset = s
-            .settings
-            .presets
-            .presets
-            .iter()
-            .find(|preset| preset.name == "Deep")
-            .unwrap();
+        let preset =
+            s.settings.presets.presets.iter().find(|preset| preset.name == "Deep").unwrap();
         assert_eq!(preset.model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(preset.reasoning.as_deref(), Some("high"));
         assert_eq!(preset.service_tier, None);
@@ -5053,7 +4993,10 @@ mod tests {
         let mut s = AppState::demo();
         let preset = &s.settings.presets.presets[0];
         let id = preset.id.clone();
-        let action = SettingsConfirm::DeletePreset { id: id.clone(), name: preset.name.clone() };
+        let action = SettingsConfirm::DeletePreset {
+            id: id.clone(),
+            name: preset.name.clone(),
+        };
         s.settings_ask(action.clone());
         s.settings_cancel_confirm();
         assert!(s.settings.presets.presets.iter().any(|p| p.id == id));
@@ -5067,14 +5010,8 @@ mod tests {
         let mut s = AppState::demo();
         let profiles = s.launch_profiles(HarnessId::Claude);
         assert_eq!(profiles[0].name, "Opus deep");
-        assert_eq!(
-            s.launch_selection().preset_id.as_deref(),
-            Some("preset_opus_high")
-        );
-        assert_eq!(
-            s.launch_selection().model.as_deref(),
-            Some("claude-opus-4-6")
-        );
+        assert_eq!(s.launch_selection().preset_id.as_deref(), Some("preset_opus_high"));
+        assert_eq!(s.launch_selection().model.as_deref(), Some("claude-opus-4-6"));
 
         s.shell.launch_preset = usize::MAX;
         let last = profiles.last().unwrap();
@@ -5150,10 +5087,7 @@ mod tests {
             Some("preset_default_agy"),
             "the seeded local preset is real and still offered"
         );
-        assert_eq!(
-            s.launch_selection().preset_id.as_deref(),
-            Some("preset_default_agy")
-        );
+        assert_eq!(s.launch_selection().preset_id.as_deref(), Some("preset_default_agy"));
         let preset_payload = crate::state::shell::launch_agent_payload(
             HarnessId::Agy,
             s.launch_selection(),
@@ -5170,7 +5104,10 @@ mod tests {
         let selection = s.launch_selection();
         assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(selection.reasoning.as_deref(), Some("high"));
-        assert_eq!(selection.preset_id, None, "a direct model launch needs no seeded preset id");
+        assert_eq!(
+            selection.preset_id, None,
+            "a direct model launch needs no seeded preset id"
+        );
         assert_eq!(selection.service_tier, None);
         let payload = crate::state::shell::launch_agent_payload(
             HarnessId::Agy,
@@ -5188,17 +5125,11 @@ mod tests {
 
         // Clearing the model returns to the real preset; an unknown model changes nothing.
         s.choose_launch_model("");
-        assert_eq!(
-            s.launch_selection().preset_id.as_deref(),
-            Some("preset_default_agy")
-        );
+        assert_eq!(s.launch_selection().preset_id.as_deref(), Some("preset_default_agy"));
         s.choose_launch_model("gemini-4-neon");
         s.choose_launch_reasoning("high");
         s.choose_launch_model("missing-model");
-        assert_eq!(
-            s.launch_selection().model.as_deref(),
-            Some("gemini-4-neon")
-        );
+        assert_eq!(s.launch_selection().model.as_deref(), Some("gemini-4-neon"));
 
         // A later preset list change must not silently replace the explicit model.
         s.settings_on_net_reply(
@@ -5279,20 +5210,14 @@ mod tests {
         s.open_new_conversation();
         s.shell.launch_prompt = TextEdit::new("First message while the CLI boots");
         s.shell.launch_pending = true;
-        s.shell.launch_origin = Some((
-            project,
-            "First message while the CLI boots".into(),
-            Vec::new(),
-        ));
+        s.shell.launch_origin =
+            Some((project, "First message while the CLI boots".into(), Vec::new()));
 
         // The launch holds the hero's queued message while the user reads another thread.
         s.select_session(&other);
         s.composer = TextEdit::new("keep this draft for the open thread");
         s.open_tab(Tab::NewConversation);
-        assert_eq!(
-            s.shell.launch_prompt.text,
-            "First message while the CLI boots"
-        );
+        assert_eq!(s.shell.launch_prompt.text, "First message while the CLI boots");
         assert!(s.shell.launch_pending);
 
         // Returning to the open thread and letting the launch finish late must not
@@ -5330,8 +5255,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            s.settings
-                .model_display(HarnessId::OpenCode, Some("zen/opus")),
+            s.settings.model_display(HarnessId::OpenCode, Some("zen/opus")),
             "Opus via Zen (Zen)"
         );
         assert_eq!(
@@ -5343,8 +5267,7 @@ mod tests {
             "the reply is the whole catalogue, not a merge"
         );
         assert_eq!(
-            s.settings
-                .reasoning_levels(HarnessId::OpenCode, Some("zen/opus")),
+            s.settings.reasoning_levels(HarnessId::OpenCode, Some("zen/opus")),
             vec!["low".to_owned(), "high".to_owned()]
         );
     }
@@ -5459,7 +5382,10 @@ mod tests {
             Some(json!({ "batches": [], "files": [{ "id": "late" }] })),
             None,
         );
-        assert!(s.settings.history.status.files.is_empty(), "late reply dropped on paired page");
+        assert!(
+            s.settings.history.status.files.is_empty(),
+            "late reply dropped on paired page"
+        );
         s.settings.confirm = Some(SettingsConfirm::ResetHistoryImports { pin: local_pin });
         s.settings_run_confirm();
         assert!(
@@ -5545,10 +5471,7 @@ mod tests {
             updates::update_status_line(Some(state), None, 0),
             "Patterm 1.3.0 is available."
         );
-        assert_eq!(
-            updates::version_text(Some(state), false),
-            "1.2.0"
-        );
+        assert_eq!(updates::version_text(Some(state), false), "1.2.0");
 
         // Saving is optimistic and sends the whole update settings record.
         s.settings_update_toggle_auto_check();
@@ -5567,10 +5490,7 @@ mod tests {
             NetCommand::HttpPut { id, path, body } => {
                 assert_eq!(id, "settings:updates:0:settings#h0");
                 assert_eq!(path, "/api/settings/updates");
-                assert_eq!(
-                    body,
-                    Some(json!({ "autoCheck": false, "channel": "stable" }))
-                );
+                assert_eq!(body, Some(json!({ "autoCheck": false, "channel": "stable" })));
             }
             other => panic!("expected PUT, got {other:?}"),
         }
@@ -5609,14 +5529,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            s.settings.updates
-                .state
-                .as_ref()
-                .unwrap()
-                .latest
-                .as_ref()
-                .unwrap()
-                .version,
+            s.settings.updates.state.as_ref().unwrap().latest.as_ref().unwrap().version,
             "1.3.0"
         );
 
@@ -5696,11 +5609,7 @@ mod tests {
             Some(available("1.3.0", "a")),
             None,
         );
-        match updates::updates_check_command(
-            &s.settings.host,
-            0,
-            "/api/updates/check".into(),
-        ) {
+        match updates::updates_check_command(&s.settings.host, 0, "/api/updates/check".into()) {
             NetCommand::HttpPost { id, path, body } => {
                 assert_eq!(id, "settings:updates:0:check#h0");
                 assert_eq!(path, "/api/updates/check");
@@ -6042,10 +5951,7 @@ mod tests {
             None,
         );
         assert!(!s.settings.telemetry.sending_feedback);
-        assert_eq!(
-            s.settings.telemetry.feedback_status.as_deref(),
-            Some("Sent.")
-        );
+        assert_eq!(s.settings.telemetry.feedback_status.as_deref(), Some("Sent."));
         assert!(s.settings.telemetry.note.text.is_empty());
 
         s.settings.telemetry.note = TextEdit::new("Sent after opting out");
@@ -6080,8 +5986,8 @@ mod tests {
 
     #[test]
     fn usage_plan_settings_follow_the_host_and_save_only_pinned_drafts() {
-        use patterm_protocol::usage::UsagePlanSettings;
         use super::usage::{usage_read_command, usage_save_command};
+        use patterm_protocol::usage::UsagePlanSettings;
 
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
@@ -6121,12 +6027,12 @@ mod tests {
         assert_eq!(body.currency, "GBP");
         assert_eq!(body.plans.claude, Some(90.0));
         assert_eq!(body.plans.agy, Some(12.5));
-        match usage_save_command(
-            &s.settings.host,
-            "/api/settings/usage-plans".into(),
-            &body,
-        ) {
-            NetCommand::HttpPut { id, path, body: Some(v) } => {
+        match usage_save_command(&s.settings.host, "/api/settings/usage-plans".into(), &body) {
+            NetCommand::HttpPut {
+                id,
+                path,
+                body: Some(v),
+            } => {
                 assert_eq!(id, "settings:usage_plans_save#h0");
                 assert_eq!(path, "/api/settings/usage-plans");
                 assert_eq!(v["currency"], json!("GBP"));
@@ -6155,7 +6061,10 @@ mod tests {
         );
         assert_eq!(s.usage.loaded_days, None, "plan settings invalidate usage");
         assert_eq!(
-            s.shell.feedback.as_ref().map(|(f, _)| matches!(f, crate::state::shell::Feedback::Saved)),
+            s.shell
+                .feedback
+                .as_ref()
+                .map(|(f, _)| matches!(f, crate::state::shell::Feedback::Saved)),
             Some(true)
         );
         assert!(s.settings.usage.has_unsaved_edits(), "newer draft waits");
@@ -6179,12 +6088,7 @@ mod tests {
         assert_eq!(s.settings.section, SettingsSection::Usage);
         assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
         assert!(s.settings.usage.currency.text.is_empty());
-        s.settings_on_net_reply(
-            &old_read,
-            true,
-            Some(json!(UsagePlanSettings::default())),
-            None,
-        );
+        s.settings_on_net_reply(&old_read, true, Some(json!(UsagePlanSettings::default())), None);
         assert!(!s.settings.usage.loaded, "old host's read is dropped");
         let remote_read = s.settings.host.fence("settings:usage_plans");
         assert_eq!(remote_read, "settings:usage_plans#h1");
@@ -6211,11 +6115,7 @@ mod tests {
             )
             .expect("connected peer write path");
         assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
-        match usage_save_command(
-            &s.settings.host,
-            path,
-            &s.settings.usage.draft().unwrap(),
-        ) {
+        match usage_save_command(&s.settings.host, path, &s.settings.usage.draft().unwrap()) {
             NetCommand::HttpPut { id, path, .. } => {
                 assert_eq!(id, "settings:usage_plans_save#h1");
                 assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
@@ -6228,24 +6128,14 @@ mod tests {
         let old_save = s.settings.host.fence("settings:usage_plans_save");
         s.settings_choose_host(None);
         assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
-        s.settings_on_net_reply(
-            &old_save,
-            true,
-            Some(json!(UsagePlanSettings::default())),
-            None,
-        );
+        s.settings_on_net_reply(&old_save, true, Some(json!(UsagePlanSettings::default())), None);
         assert!(!s.settings.usage.has_unsaved_edits(), "old host save dropped");
 
         // An offline paired host refuses the alert toggle without falling back
         // here; a reconnect resets drafts and drops the old read.
         s.settings_choose_host(Some("travel-laptop".into()));
         let off_read = s.settings.host.fence("settings:usage_plans");
-        s.settings_on_net_reply(
-            &off_read,
-            true,
-            Some(json!(UsagePlanSettings::default())),
-            None,
-        );
+        s.settings_on_net_reply(&off_read, true, Some(json!(UsagePlanSettings::default())), None);
         let before = s.settings.usage.runaway_alerts;
         s.settings_usage_toggle_alerts();
         assert_eq!(s.settings.usage.runaway_alerts, before);
@@ -6302,7 +6192,10 @@ mod tests {
         match access::pair_command("id".into(), "https://other.ts.net", "ABCD-EFGH") {
             NetCommand::HttpPost { path, body, .. } => {
                 assert_eq!(path, "/api/hosts/pair");
-                assert_eq!(body, Some(json!({ "url": "https://other.ts.net", "code": "ABCD-EFGH" })));
+                assert_eq!(
+                    body,
+                    Some(json!({ "url": "https://other.ts.net", "code": "ABCD-EFGH" }))
+                );
             }
             other => panic!("expected pair POST, got {other:?}"),
         }
@@ -6345,7 +6238,12 @@ mod tests {
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.access.pending.is_empty());
         assert!(s.settings.access.host_name.text.is_empty());
-        s.settings_on_net_reply(&first_id, true, Some(serde_json::to_value(&renamed).unwrap()), None);
+        s.settings_on_net_reply(
+            &first_id,
+            true,
+            Some(serde_json::to_value(&renamed).unwrap()),
+            None,
+        );
         assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "workstation");
 
         // A fresh edit on this host applies by host_id, then a failed edit stays typed.
@@ -6363,7 +6261,12 @@ mod tests {
         s.access_save_name();
         let seq = *s.settings.access.pending.keys().next().unwrap();
         let id = s.settings.host.fence(&format!("settings:access:{seq}"));
-        s.settings_on_net_reply(&id, false, None, Some("Host names use 1–32 lowercase letters".into()));
+        s.settings_on_net_reply(
+            &id,
+            false,
+            None,
+            Some("Host names use 1–32 lowercase letters".into()),
+        );
         assert!(s.settings.access.host_name_error.as_deref().unwrap().contains("Host names"));
         assert_eq!(s.settings.access.host_name.text, "Bad Name");
 
@@ -6397,7 +6300,7 @@ mod tests {
     #[test]
     fn hosts_pairing_code_pair_and_local_assistant_are_fenced() {
         use crate::state::settings::access;
-        use patterm_protocol::hosts::{PeerDirection, PeerLinkState, PeerLinkStatus, PeerHost};
+        use patterm_protocol::hosts::{PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus};
         let mut s = live_connected();
         let demo = AppState::demo();
         s.settings = demo.settings;
@@ -6434,7 +6337,10 @@ mod tests {
         let seq = *s.settings.access.pending.keys().next().unwrap();
         let first = s.settings.host.fence(&format!("settings:access:{seq}"));
         s.settings_on_net_reply(&first, false, None, Some("The pairing code is incorrect.".into()));
-        assert_eq!(s.settings.access.pair_error.as_deref(), Some("The pairing code is incorrect."));
+        assert_eq!(
+            s.settings.access.pair_error.as_deref(),
+            Some("The pairing code is incorrect.")
+        );
         assert!(s.settings.access.pairing_open);
         assert!(s.settings.access.pending.is_empty());
 
@@ -6460,15 +6366,30 @@ mod tests {
             created_at: "2026-12-16T00:00:00Z".into(),
             last_connected_at: None,
             last_error: None,
-            link: PeerLinkStatus { state: PeerLinkState::Connecting, error: None, since: "2026-12-16T00:00:00Z".into() },
+            link: PeerLinkStatus {
+                state: PeerLinkState::Connecting,
+                error: None,
+                since: "2026-12-16T00:00:00Z".into(),
+            },
             projects: Vec::new(),
         });
         s.settings_on_net_reply(&second, true, Some(serde_json::to_value(&paired).unwrap()), None);
         assert!(!s.settings.access.pairing_pending && !s.settings.access.pairing_open);
-        assert!(s.settings.access.pair_url.text.is_empty() && s.settings.access.pair_code.text.is_empty());
+        assert!(
+            s.settings.access.pair_url.text.is_empty()
+                && s.settings.access.pair_code.text.is_empty()
+        );
         assert!(s.settings.access.pair_error.is_none() && s.settings.access.pending.is_empty());
         assert!(s.settings.access.code.is_none(), "a new paired host hides the code");
-        assert!(s.settings.hosts.as_ref().unwrap().peers.iter().any(|peer| peer.host_id == "host_new"));
+        assert!(
+            s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.host_id == "host_new")
+        );
 
         // Local assistant optimistically saves the full bot list and reverts on failure.
         let assistant = |s: &AppState| {
@@ -6482,7 +6403,10 @@ mod tests {
         let id = s.settings.host.fence(&format!("settings:access:{seq}"));
         s.settings_on_net_reply(&id, false, None, Some("Revision conflict".into()));
         assert_eq!(assistant(&s), before);
-        assert_eq!(s.settings.access.assistant_error.as_deref(), Some("Revision conflict"));
+        assert_eq!(
+            s.settings.access.assistant_error.as_deref(),
+            Some("Revision conflict")
+        );
         assert!(!s.settings.access.assistant_pending && s.settings.access.pending.is_empty());
 
         s.access_toggle_local_assistant();
@@ -6496,7 +6420,9 @@ mod tests {
         s.settings_on_net_reply(&id, true, Some(saved), None);
         assert_eq!(s.settings.bots_revision.as_deref(), Some("rev2"));
         assert_eq!(assistant(&s), !before);
-        assert!(!s.settings.access.assistant_pending && s.settings.access.assistant_error.is_none());
+        assert!(
+            !s.settings.access.assistant_pending && s.settings.access.assistant_error.is_none()
+        );
 
         // Switching host forgets a pending assistant save and ignores its late reply.
         s.access_toggle_local_assistant();
@@ -6505,7 +6431,12 @@ mod tests {
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.access.pending.is_empty() && !s.settings.access.assistant_pending);
         assert!(s.settings.bots.is_empty(), "local bots cleared on host switch");
-        s.settings_on_net_reply(&late, true, Some(json!({ "bots": [], "userName": null, "revision": "old" })), None);
+        s.settings_on_net_reply(
+            &late,
+            true,
+            Some(json!({ "bots": [], "userName": null, "revision": "old" })),
+            None,
+        );
         assert!(s.settings.bots.is_empty());
         assert_ne!(s.settings.bots_revision.as_deref(), Some("old"));
     }
@@ -6549,7 +6480,10 @@ mod tests {
         assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
         assert!(s.settings.access.remote_applicable(Some(&view)));
         s.settings.access.session.as_mut().unwrap().password_set = false;
-        assert!(!s.settings.access.remote_applicable(Some(&view)), "network needs a password");
+        assert!(
+            !s.settings.access.remote_applicable(Some(&view)),
+            "network needs a password"
+        );
         s.settings.access.session.as_mut().unwrap().password_set = true;
         let with_bind = s.settings.access.draft.clone();
         assert!(leaves_host("192.0.2.4", &with_bind));
@@ -6563,8 +6497,16 @@ mod tests {
         assert!(s.settings.access.applying_remote);
         let seq = *s.settings.access.pending.keys().next().unwrap();
         let first = s.settings.host.fence(&format!("settings:access:{seq}"));
-        s.settings_on_net_reply(&first, false, None, Some("Choose one of this machine's addresses".into()));
-        assert_eq!(s.settings.access.remote_error.as_deref(), Some("Choose one of this machine's addresses"));
+        s.settings_on_net_reply(
+            &first,
+            false,
+            None,
+            Some("Choose one of this machine's addresses".into()),
+        );
+        assert_eq!(
+            s.settings.access.remote_error.as_deref(),
+            Some("Choose one of this machine's addresses")
+        );
         assert!(!s.settings.access.applying_remote && s.settings.access.pending.is_empty());
         assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
 
@@ -6583,8 +6525,14 @@ mod tests {
         assert!(!s.settings.access.applying_remote && s.settings.access.pending.is_empty());
         assert!(s.settings.access.remote_error.is_none());
         assert!(s.settings.access.remote_notice.as_deref().unwrap().contains("Restarting"));
-        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
-        assert_eq!(s.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().bind.as_deref(), Some("100.64.0.7"));
+        assert_eq!(
+            s.settings.access.draft.mode,
+            patterm_protocol::remote::RemoteAccessMode::Network
+        );
+        assert_eq!(
+            s.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().bind.as_deref(),
+            Some("100.64.0.7")
+        );
 
         // A background remote refresh keeps a dirty mode draft.
         s.access_set_remote_mode(patterm_protocol::remote::RemoteAccessMode::Local);
@@ -6592,7 +6540,10 @@ mod tests {
         let seq = *s.settings.access.pending.keys().next().unwrap();
         let refresh = s.settings.host.fence(&format!("settings:access:{seq}"));
         s.settings_on_net_reply(&refresh, true, Some(serde_json::to_value(&view).unwrap()), None);
-        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Local);
+        assert_eq!(
+            s.settings.access.draft.mode,
+            patterm_protocol::remote::RemoteAccessMode::Local
+        );
 
         // A host switch clears pending apply and remote editor state.
         s.access_apply_remote();
@@ -6601,23 +6552,38 @@ mod tests {
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.access.pending.is_empty() && !s.settings.access.applying_remote);
         assert!(s.settings.access.session.is_none() && s.settings.access.remote_notice.is_none());
-        assert!(s.settings.remote.is_none(), "a host switch drops the local access view");
+        assert!(
+            s.settings.remote.is_none(),
+            "a host switch drops the local access view"
+        );
         let mut late_view = view.clone();
         late_view.saved = Some(RemoteAccess {
             mode: patterm_protocol::remote::RemoteAccessMode::Local,
             bind: None,
             owner_login: None,
         });
-        s.settings_on_net_reply(&stale, true, Some(serde_json::to_value(&late_view).unwrap()), None);
+        s.settings_on_net_reply(
+            &stale,
+            true,
+            Some(serde_json::to_value(&late_view).unwrap()),
+            None,
+        );
         assert!(s.settings.remote.is_none());
         s.settings_choose_host(None);
         s.settings.remote = Some(view.clone());
-        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+        s.settings.access.session = Some(SessionState {
+            password_set: true,
+            signed_in: true,
+            tailnet: true,
+        });
 
         // Password mismatch is caught locally; the request id never carries a secret.
         match access::change_password_command(
             "settings:access:9#h0".into(),
-            &PasswordChange { current: Some("old-secret".into()), password: None },
+            &PasswordChange {
+                current: Some("old-secret".into()),
+                password: None,
+            },
         ) {
             NetCommand::HttpPost { path, body, .. } => {
                 assert_eq!(path, "/api/access/password");
@@ -6629,7 +6595,10 @@ mod tests {
         s.settings.access.new_password = TextEdit::new("first-password");
         s.settings.access.repeat_password = TextEdit::new("second-password");
         s.access_save_password();
-        assert_eq!(s.settings.access.password_error.as_deref(), Some("The new passwords are different"));
+        assert_eq!(
+            s.settings.access.password_error.as_deref(),
+            Some("The new passwords are different")
+        );
         assert!(s.settings.access.pending.is_empty());
 
         s.settings.access.current_password = TextEdit::new("old-secret");
@@ -6643,7 +6612,10 @@ mod tests {
         assert_eq!(pending.op, AccessOp::ChangePassword);
         assert!(pending.pin.host.is_none());
         s.settings_on_net_reply(&id, false, None, Some("The current password is wrong".into()));
-        assert_eq!(s.settings.access.password_error.as_deref(), Some("The current password is wrong"));
+        assert_eq!(
+            s.settings.access.password_error.as_deref(),
+            Some("The current password is wrong")
+        );
         assert!(s.settings.access.editing_password && !s.settings.access.password_pending);
         assert_eq!(s.settings.access.current_password.text, "old-secret");
 
@@ -6660,7 +6632,12 @@ mod tests {
         let seq = *s.settings.access.pending.keys().next().unwrap();
         assert!(matches!(s.settings.access.pending[&seq].op, AccessOp::LoadSession));
         let id = s.settings.host.fence(&format!("settings:access:{seq}"));
-        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        s.settings_on_net_reply(
+            &id,
+            true,
+            Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })),
+            None,
+        );
         assert!(s.settings.access.pending.is_empty());
 
         // Removing needs the current password and signs out the browser.
@@ -6669,10 +6646,13 @@ mod tests {
         s.access_save_password();
         let seq = *s.settings.access.pending.keys().next().unwrap();
         let id = s.settings.host.fence(&format!("settings:access:{seq}"));
-        let body = match access::change_password_command("id".into(), &PasswordChange {
-            current: Some("first-password".into()),
-            password: None,
-        }) {
+        let body = match access::change_password_command(
+            "id".into(),
+            &PasswordChange {
+                current: Some("first-password".into()),
+                password: None,
+            },
+        ) {
             NetCommand::HttpPost { body, .. } => body,
             other => panic!("expected password POST, got {other:?}"),
         };
@@ -6689,11 +6669,17 @@ mod tests {
         assert!(!s.settings.access.pending.is_empty());
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.access.pending.is_empty());
-        assert!(s.settings.access.new_password.text.is_empty() && !s.settings.access.editing_password);
+        assert!(
+            s.settings.access.new_password.text.is_empty() && !s.settings.access.editing_password
+        );
 
         // Signing out clears every secret/editor and returns to the sign-in gate.
         s.settings_choose_host(None);
-        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+        s.settings.access.session = Some(SessionState {
+            password_set: true,
+            signed_in: true,
+            tailnet: true,
+        });
         s.access_start_password_edit();
         s.settings.access.new_password = TextEdit::new("another-secret");
         s.access_sign_out();
@@ -6721,7 +6707,10 @@ mod tests {
         s.open_settings(SettingsSection::RemoteAccess);
         let ops: Vec<AccessOp> = s.settings.access.pending.values().map(|p| p.op.clone()).collect();
         assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadSession)).count(), 1);
-        assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadRemote { .. })).count(), 1);
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, AccessOp::LoadRemote { .. })).count(),
+            1
+        );
         assert_eq!(ops.len(), 2);
 
         let mut view = s.settings.remote.clone().unwrap();
@@ -6735,7 +6724,9 @@ mod tests {
             .access
             .pending
             .iter()
-            .find_map(|(seq, pending)| matches!(pending.op, AccessOp::LoadRemote { .. }).then_some(seq))
+            .find_map(|(seq, pending)| {
+                matches!(pending.op, AccessOp::LoadRemote { .. }).then_some(seq)
+            })
             .unwrap();
         let remote_id = s.settings.host.fence(&format!("settings:access:{seq}"));
         let seq = *s
@@ -6757,7 +6748,12 @@ mod tests {
         assert!(s.settings.access.pending.is_empty());
         s.tab = Tab::Conversation;
         s.settings_left_behind();
-        s.settings_on_net_reply(&session_id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        s.settings_on_net_reply(
+            &session_id,
+            true,
+            Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })),
+            None,
+        );
         assert!(s.settings.access.session.is_none());
 
         // Settle the initial reads on entering Remote access.
@@ -6774,7 +6770,9 @@ mod tests {
             let id = s.settings.host.fence(&format!("settings:access:{seq}"));
             let result = match op {
                 AccessOp::LoadRemote { .. } => serde_json::to_value(&view).unwrap(),
-                AccessOp::LoadSession => json!({ "password_set": true, "signed_in": true, "tailnet": true }),
+                AccessOp::LoadSession => {
+                    json!({ "password_set": true, "signed_in": true, "tailnet": true })
+                }
                 other => panic!("unexpected access load {other:?}"),
             };
             s.settings_on_net_reply(&id, true, Some(result), None);
@@ -6864,7 +6862,10 @@ mod tests {
         s.settings_bot_save_name();
         assert!(s.settings.bot_editor.as_ref().unwrap().name_error.is_none());
         let id = nova.id.clone();
-        assert_eq!(s.settings.bots.iter().find(|b| b.id == id).unwrap().name, "Nova Prime");
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == id).unwrap().name,
+            "Nova Prime"
+        );
         s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Looks after deploys.");
         s.settings_bot_save_about();
         assert_eq!(
@@ -6902,7 +6903,9 @@ mod tests {
         assert!(s.settings.bot_editor.as_ref().unwrap().avatar_error.is_none());
         s.settings_bot_choose_avatar_kind(BotAvatarKind::Face);
         assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Face);
-        s.settings_bot_update_look(|look| look.color = patterm_protocol::harnesses::FaceColor::Violet);
+        s.settings_bot_update_look(|look| {
+            look.color = patterm_protocol::harnesses::FaceColor::Violet
+        });
         assert_eq!(
             bot(&s).avatar.look.color,
             patterm_protocol::harnesses::FaceColor::Violet
@@ -7006,7 +7009,10 @@ mod tests {
         s.settings_bot_set_voice_acknowledgements(
             patterm_protocol::bots::BotVoiceAcknowledgements::On,
         );
-        assert_eq!(bot(&s).voice.profile, patterm_protocol::bots::BotVoiceProfile::Patterm);
+        assert_eq!(
+            bot(&s).voice.profile,
+            patterm_protocol::bots::BotVoiceProfile::Patterm
+        );
         assert_eq!(
             bot(&s).voice.acknowledgements,
             patterm_protocol::bots::BotVoiceAcknowledgements::On
@@ -7039,8 +7045,7 @@ mod tests {
         );
         s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("super-secret-token");
         assert!(
-            !format!("{:?}", s.settings.bot_editor)
-                .contains("super-secret-token"),
+            !format!("{:?}", s.settings.bot_editor).contains("super-secret-token"),
             "the token draft is redacted from debug output"
         );
         s.settings_bot_save_discord_token();
@@ -7076,7 +7081,10 @@ mod tests {
         assert!(s.settings.bots_ui.confirm.is_some());
         s.settings_bot_run_confirm();
         assert!(s.settings.bots.iter().all(|b| b.id != id));
-        assert_eq!(s.settings.bot_editor.as_ref().map(|e| e.bot_id.as_str()), Some("assistant"));
+        assert_eq!(
+            s.settings.bot_editor.as_ref().map(|e| e.bot_id.as_str()),
+            Some("assistant")
+        );
     }
 
     #[test]
@@ -7095,19 +7103,25 @@ mod tests {
         // Two changes while the first full-list save is in flight.
         s.settings_bot_toggle_pinned("bot_scout");
         s.settings_bot_set_digests(true);
-        let scout = |s: &AppState| s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().clone();
+        let scout =
+            |s: &AppState| s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().clone();
         assert!(scout(&s).pinned && scout(&s).digests);
 
         // First save answer is older than the queued second change: it supplies the
         // new revision but never overwrites the newer local fields.
-        let first_server = s.settings.bots.iter().map(|b| {
-            let mut b = b.clone();
-            if b.id == "bot_scout" {
-                b.pinned = false;
-                b.digests = false;
-            }
-            b
-        }).collect::<Vec<_>>();
+        let first_server = s
+            .settings
+            .bots
+            .iter()
+            .map(|b| {
+                let mut b = b.clone();
+                if b.id == "bot_scout" {
+                    b.pinned = false;
+                    b.digests = false;
+                }
+                b
+            })
+            .collect::<Vec<_>>();
         s.settings_on_net_reply(
             "settings:bots_save",
             true,
@@ -7154,12 +7168,8 @@ mod tests {
         s.settings.section = SettingsSection::Bots;
         s.settings.bots_loaded = true;
         s.settings.bots = demo.settings.bots.clone();
-        s.settings
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "bot_scout")
-            .unwrap()
-            .purview = BotPurview::None;
+        s.settings.bots.iter_mut().find(|b| b.id == "bot_scout").unwrap().purview =
+            BotPurview::None;
         s.settings.bots_revision = Some("r1".into());
         s.settings_edit_bot("bot_scout");
         let ed = s.settings.bot_editor.as_ref().expect("editor");
@@ -7189,8 +7199,14 @@ mod tests {
         assert_eq!(
             choices,
             vec![
-                super::bots::BotProject { id: "remote_docs".into(), name: "Docs".into() },
-                super::bots::BotProject { id: "remote_app".into(), name: "App".into() }
+                super::bots::BotProject {
+                    id: "remote_docs".into(),
+                    name: "Docs".into()
+                },
+                super::bots::BotProject {
+                    id: "remote_app".into(),
+                    name: "App".into()
+                }
             ]
         );
         assert!(
@@ -7206,7 +7222,9 @@ mod tests {
         s.settings_bot_toggle_project("remote_docs", true);
         assert_eq!(
             s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().purview,
-            BotPurview::Projects { project_ids: vec!["remote_docs".into()] }
+            BotPurview::Projects {
+                project_ids: vec!["remote_docs".into()]
+            }
         );
 
         // Host switch resets the page, projects, drafts and pending requests.
@@ -7412,11 +7430,18 @@ mod tests {
 
         let mut s = live_connected();
         // Nothing counts before the local server has confirmed consent.
-        s.usage_telemetry
-            .observe_click("root-desktop/settings-root/x", Some("settings-nav"), "settings");
+        s.usage_telemetry.observe_click(
+            "root-desktop/settings-root/x",
+            Some("settings-nav"),
+            "settings",
+        );
         s.usage_telemetry.observe_key(&KeyEvent {
             key: Key::Text("k".into()),
-            mods: Mods { ctrl: true, cmd: true, ..Mods::default() },
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
         });
         assert!(s.usage_telemetry.clicks.is_empty());
 
@@ -7459,7 +7484,10 @@ mod tests {
         assert!(s.usage_telemetry.active());
         assert_eq!(s.usage_telemetry.epoch.as_deref(), Some(epoch1));
 
-        assert_eq!(usage_telemetry::command_kind("spawn:agent:private-name"), "spawn:agent");
+        assert_eq!(
+            usage_telemetry::command_kind("spawn:agent:private-name"),
+            "spawn:agent"
+        );
         assert_eq!(usage_telemetry::command_kind("custom:private-name"), "unknown");
         // Page view, page time, clicks, shortcuts and commands count only safe identifiers.
         s.tab = Tab::Conversation;
@@ -7479,45 +7507,44 @@ mod tests {
             "settings",
         );
         assert_eq!(s.usage_telemetry.clicks.get("Composer:button"), Some(&1));
-        assert_eq!(
-            s.usage_telemetry.clicks.get("SettingsPage:control"),
-            Some(&1)
-        );
+        assert_eq!(s.usage_telemetry.clicks.get("SettingsPage:control"), Some(&1));
         usage_telemetry::observe_key(
             &mut s,
             &KeyEvent {
                 key: Key::Text("K".into()),
-                mods: Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() },
+                mods: Mods {
+                    shift: true,
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::default()
+                },
             },
         );
-        assert_eq!(
-            s.usage_telemetry.clicks.get("key:ctrl+shift+k"),
-            Some(&1)
-        );
+        assert_eq!(s.usage_telemetry.clicks.get("key:ctrl+shift+k"), Some(&1));
         usage_telemetry::observe_key(
             &mut s,
             &KeyEvent {
                 key: Key::Command('p'),
-                mods: Mods { shift: true, logo: true, ..Mods::default() },
+                mods: Mods {
+                    shift: true,
+                    logo: true,
+                    ..Mods::default()
+                },
             },
         );
-        assert_eq!(
-            s.usage_telemetry.clicks.get("key:meta+shift+p"),
-            Some(&1)
-        );
+        assert_eq!(s.usage_telemetry.clicks.get("key:meta+shift+p"), Some(&1));
         usage_telemetry::observe_key(
             &mut s,
-            &KeyEvent { key: Key::Text("x".into()), mods: Mods::default() },
+            &KeyEvent {
+                key: Key::Text("x".into()),
+                mods: Mods::default(),
+            },
         );
         assert!(!s.usage_telemetry.clicks.contains_key("key:x"));
-        s.usage_telemetry
-            .record_command("navigate:agent:proj_secret:sess_secret");
+        s.usage_telemetry.record_command("navigate:agent:proj_secret:sess_secret");
         s.usage_telemetry.record_command("spawn:agent:claude");
         assert_eq!(s.usage_telemetry.commands.get("navigate:agent"), Some(&1));
-        assert_eq!(
-            s.usage_telemetry.commands.get("spawn:agent:claude"),
-            Some(&1)
-        );
+        assert_eq!(s.usage_telemetry.commands.get("spawn:agent:claude"), Some(&1));
 
         let report = s.usage_telemetry.take_report(110.0, true).expect("report");
         let (report_id, body) = match report {
@@ -7551,9 +7578,7 @@ mod tests {
             for key in body[map].as_object().expect("map").keys() {
                 assert!(
                     (1..=120).contains(&key.len())
-                        && key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.:/+-".contains(&b)),
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:/+-".contains(&b)),
                     "{map} key is not an identifier: {key:?}"
                 );
             }
@@ -7562,12 +7587,7 @@ mod tests {
         assert!(s.usage_telemetry.seconds.is_empty());
 
         // Accepted reply marks the inventory sent; the next report has no components.
-        s.usage_telemetry_on_reply(
-            &report_id,
-            true,
-            Some(json!({ "accepted": true })),
-            None,
-        );
+        s.usage_telemetry_on_reply(&report_id, true, Some(json!({ "accepted": true })), None);
         assert!(s.usage_telemetry.inventory_sent);
         let next = s.usage_telemetry.take_report(140.0, true).expect("next");
         let next_body = match next {
@@ -7613,12 +7633,7 @@ mod tests {
             epoch: Some(epoch1.into()),
         });
         let read_before = s.usage_telemetry.read_generation;
-        s.usage_telemetry_on_reply(
-            &old_id,
-            true,
-            Some(json!({ "accepted": true })),
-            None,
-        );
+        s.usage_telemetry_on_reply(&old_id, true, Some(json!({ "accepted": true })), None);
         assert_eq!(s.usage_telemetry.read_generation, read_before);
         assert!(!s.usage_telemetry.inventory_sent);
 
@@ -7636,12 +7651,7 @@ mod tests {
         s.usage_telemetry_on_reply(&refused_id, false, None, Some("offline".into()));
         assert_eq!(s.usage_telemetry.read_generation, read_before);
         assert!(s.usage_telemetry.commands.is_empty());
-        s.usage_telemetry_on_reply(
-            &refused_id,
-            true,
-            Some(json!({ "accepted": false })),
-            None,
-        );
+        s.usage_telemetry_on_reply(&refused_id, true, Some(json!({ "accepted": false })), None);
         assert!(s.usage_telemetry.read_generation > read_before);
     }
 
@@ -7660,10 +7670,7 @@ mod tests {
         let mut s = live_connected();
         s.tab = Tab::Settings;
         s.settings_select(SettingsSection::Telemetry);
-        let read = telemetry::telemetry_read_command(
-            &s.settings.host,
-            s.settings.telemetry.epoch,
-        );
+        let read = telemetry::telemetry_read_command(&s.settings.host, s.settings.telemetry.epoch);
         let read_id = match read {
             NetCommand::HttpGet { id, path } => {
                 assert_eq!(path, "/api/settings/telemetry");
@@ -7708,10 +7715,8 @@ mod tests {
         // A paired host's read or save answer never enables this window's local telemetry.
         s.settings_choose_host(Some("mac-studio".into()));
         s.settings_select(SettingsSection::Telemetry);
-        let remote_read = telemetry::telemetry_read_command(
-            &s.settings.host,
-            s.settings.telemetry.epoch,
-        );
+        let remote_read =
+            telemetry::telemetry_read_command(&s.settings.host, s.settings.telemetry.epoch);
         let remote_read_id = match remote_read {
             NetCommand::HttpGet { id, path } => {
                 assert!(path.contains("host=mac-studio"));
@@ -7845,8 +7850,11 @@ mod tests {
         let png_bytes = base64::engine::general_purpose::STANDARD
             .decode(png.strip_prefix("data:image/png;base64,").unwrap())
             .unwrap();
-        let pick = |_session: u64, bytes: Vec<u8>, name: &str, mime: Option<&str>|
-            -> Result<Option<Vec<rune::FileHandle>>, rune::FileDialogError> {
+        let pick = |_session: u64,
+                    bytes: Vec<u8>,
+                    name: &str,
+                    mime: Option<&str>|
+         -> Result<Option<Vec<rune::FileHandle>>, rune::FileDialogError> {
             let mut file = rune::FileHandle::from_bytes(name, bytes);
             if let Some(mime) = mime {
                 file = file.with_mime(mime);
@@ -7906,13 +7914,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            s.settings
-                .bots
-                .iter()
-                .find(|b| b.id == "bot_scout")
-                .unwrap()
-                .avatar
-                .picture,
+            s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().avatar.picture,
             before
         );
         assert!(!s.settings.bot_editor.as_ref().unwrap().picture_busy);
@@ -7933,12 +7935,7 @@ mod tests {
             Some(json!(png)),
             None,
         );
-        let bot = s
-            .settings
-            .bots
-            .iter()
-            .find(|b| b.id == "bot_scout")
-            .unwrap();
+        let bot = s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap();
         assert_eq!(bot.avatar.kind, BotAvatarKind::Picture);
         assert_eq!(bot.avatar.picture.as_deref(), Some(png));
         let ed = s.settings.bot_editor.as_ref().unwrap();
@@ -7966,12 +7963,7 @@ mod tests {
             pick(session2, png_bytes, "broken.png", Some("image/png")),
         );
         let seq3 = s.settings.bots_ui.picture_request_seq().unwrap();
-        s.settings_on_net_reply(
-            &format!("settings:bot_picture:{seq3}"),
-            false,
-            None,
-            None,
-        );
+        s.settings_on_net_reply(&format!("settings:bot_picture:{seq3}"), false, None, None);
         let ed = s.settings.bot_editor.as_ref().unwrap();
         assert!(!ed.picture_busy);
         assert_eq!(ed.avatar_error.as_deref(), Some("That picture could not be read."));
@@ -8124,10 +8116,7 @@ mod tests {
 
         s.settings_set_summary_provider(SummaryProvider::Opencode);
         assert_eq!(
-            s.summary_models()
-                .into_iter()
-                .map(|model| model.id)
-                .collect::<Vec<_>>(),
+            s.summary_models().into_iter().map(|model| model.id).collect::<Vec<_>>(),
             vec!["gpt-x".to_owned(), "gpt-y".to_owned()]
         );
         assert_eq!(s.summary_reasoning_value(), None);
@@ -8235,10 +8224,7 @@ mod tests {
         s.settings.preset_editor.as_mut().unwrap().make_default = false;
         s.settings_apply_preset_editor();
         assert_eq!(
-            s.settings
-                .presets
-                .default_preset_id_by_harness
-                .get(HarnessId::Claude),
+            s.settings.presets.default_preset_id_by_harness.get(HarnessId::Claude),
             None,
             "unchecking Default clears the harness default"
         );
@@ -8251,10 +8237,7 @@ mod tests {
         s.settings_apply_preset_editor();
         let solo = s.settings.presets.presets.iter().find(|p| p.name == "Solo").unwrap();
         assert_eq!(
-            s.settings
-                .presets
-                .default_preset_id_by_harness
-                .get(HarnessId::Claude),
+            s.settings.presets.default_preset_id_by_harness.get(HarnessId::Claude),
             Some(solo.id.as_str())
         );
 
@@ -8310,10 +8293,7 @@ mod tests {
         s.settings_choose_host(Some("travel-laptop".into()));
         s.settings.presets = HarnessPresetSettings::seeded();
         s.settings.presets_loaded = true;
-        s.settings
-            .presets
-            .default_preset_id_by_harness
-            .set(HarnessId::Codex, None);
+        s.settings.presets.default_preset_id_by_harness.set(HarnessId::Codex, None);
         let codex_id = "preset_default_codex";
         s.settings_delete_preset(codex_id);
         assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
@@ -8337,23 +8317,12 @@ mod tests {
         s.settings_make_default_preset(codex_id);
         let second = s.settings.preset_ui.revision;
         assert!(second > first);
-        let stale_id = s
-            .settings
-            .host
-            .fence(&format!("settings:presets_save:{first}"));
+        let stale_id = s.settings.host.fence(&format!("settings:presets_save:{first}"));
         let mut older = HarnessPresetSettings::seeded();
         older.presets.retain(|p| p.id != codex_id);
-        s.settings_on_net_reply(
-            &stale_id,
-            true,
-            Some(serde_json::to_value(&older).unwrap()),
-            None,
-        );
+        s.settings_on_net_reply(&stale_id, true, Some(serde_json::to_value(&older).unwrap()), None);
         assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
-        let current_id = s
-            .settings
-            .host
-            .fence(&format!("settings:presets_save:{second}"));
+        let current_id = s.settings.host.fence(&format!("settings:presets_save:{second}"));
         let mut current = HarnessPresetSettings::seeded();
         current.presets[0].name = "Peer patched".into();
         s.settings_on_net_reply(

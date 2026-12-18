@@ -12,7 +12,9 @@ use patterm_protocol::notifications::{
     NotificationState, NotificationUnread, NotificationUrgency,
 };
 use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
-use patterm_protocol::snooze::{AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject};
+use patterm_protocol::snooze::{
+    AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject,
+};
 use patterm_protocol::timers::Timer;
 use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
@@ -123,10 +125,7 @@ impl NotificationItem {
 
     /// `meta` in `NotificationHistory.vue`: origin, project, host, audience and handled.
     pub fn meta(&self) -> String {
-        let origin = self
-            .process_name
-            .as_deref()
-            .filter(|name| *name != self.title);
+        let origin = self.process_name.as_deref().filter(|name| *name != self.title);
         [
             origin,
             self.project_name.as_deref(),
@@ -163,8 +162,14 @@ pub enum NotificationTarget {
     },
     Settings(Option<String>),
     Bot(String),
-    Agent { project: String, session: String },
-    Process { project: String, process: String },
+    Agent {
+        project: String,
+        session: String,
+    },
+    Process {
+        project: String,
+        process: String,
+    },
     Project(String),
     Projects,
 }
@@ -387,15 +392,17 @@ pub enum SidebarMenuTarget {
 impl SidebarMenuTarget {
     pub fn label(&self) -> &str {
         match self {
-            Self::Session { label, .. } | Self::Process { label, .. } | Self::Project { label, .. } => label,
+            Self::Session { label, .. }
+            | Self::Process { label, .. }
+            | Self::Project { label, .. } => label,
         }
     }
 
     pub fn host(&self) -> Option<&str> {
         match self {
-            Self::Session { host, .. } | Self::Process { host, .. } | Self::Project { host, .. } => {
-                host.as_deref()
-            }
+            Self::Session { host, .. }
+            | Self::Process { host, .. }
+            | Self::Project { host, .. } => host.as_deref(),
         }
     }
 }
@@ -937,11 +944,9 @@ impl ShellUiState {
     /// counts arrive.
     pub fn unread_total(&self) -> u32 {
         match &self.notif.unread {
-            Some(rows) => rows
-                .iter()
-                .filter(|row| !row.snoozed)
-                .map(|row| row.count.max(0) as u32)
-                .sum(),
+            Some(rows) => {
+                rows.iter().filter(|row| !row.snoozed).map(|row| row.count.max(0) as u32).sum()
+            }
             None => self.notifications.iter().filter(|n| n.unread()).count() as u32,
         }
     }
@@ -961,12 +966,7 @@ impl ShellUiState {
                 .filter(|row| !row.snoozed && row.count > 0)
                 .map(|row| row.urgency)
                 .max(),
-            None => self
-                .notifications
-                .iter()
-                .filter(|n| n.unread())
-                .map(|n| n.urgency)
-                .max(),
+            None => self.notifications.iter().filter(|n| n.unread()).map(|n| n.urgency).max(),
         }
     }
 
@@ -985,7 +985,9 @@ impl ShellUiState {
 
     /// Take one read off the server's counts until they are read again.
     fn count_read(&mut self, item: &NotificationItem) {
-        let Some(rows) = &mut self.notif.unread else { return };
+        let Some(rows) = &mut self.notif.unread else {
+            return;
+        };
         let row = rows.iter_mut().find(|row| match &item.process_id {
             Some(pid) => row.process_id.as_deref() == Some(pid.as_str()),
             None => row.process_id.is_none() && row.project_id == item.project_id,
@@ -1067,10 +1069,8 @@ impl ShellUiState {
         let (items, cursor) = self.page_items(value);
         let old = std::mem::take(&mut self.notifications);
         let fresh: HashSet<&str> = items.iter().map(|n| n.id.as_str()).collect();
-        let rest: Vec<NotificationItem> = old
-            .into_iter()
-            .filter(|n| !fresh.contains(n.id.as_str()))
-            .collect();
+        let rest: Vec<NotificationItem> =
+            old.into_iter().filter(|n| !fresh.contains(n.id.as_str())).collect();
         self.notifications = items;
         self.notifications.extend(rest);
         if self.notif.cursor.is_none() && self.notif.more {
@@ -1263,11 +1263,7 @@ impl AppState {
         self.shell.launch_worktree = self
             .selected_worktree_id
             .clone()
-            .filter(|id| {
-                self.launch_worktrees()
-                    .iter()
-                    .any(|worktree| &worktree.id == id)
-            });
+            .filter(|id| self.launch_worktrees().iter().any(|worktree| &worktree.id == id));
         self.shell.launch_prompt = TextEdit::new("");
         self.reroute_launch_attachments(false);
     }
@@ -1318,10 +1314,7 @@ impl AppState {
         };
         let worktree_id = self.shell.launch_worktree.clone();
         if let Some(id) = worktree_id.as_deref()
-            && !self
-                .launch_worktrees()
-                .iter()
-                .any(|worktree| worktree.id == id)
+            && !self.launch_worktrees().iter().any(|worktree| worktree.id == id)
         {
             self.shell.launch_error = Some(
                 "The chosen worktree is no longer available on this machine. Choose another or launch in the project directory."
@@ -1351,10 +1344,7 @@ impl AppState {
                 (
                     target.project_id.clone(),
                     self.shell.launch_prompt.text.clone(),
-                    self.composer_files()
-                        .iter()
-                        .map(|file| file.id.clone())
-                        .collect(),
+                    self.composer_files().iter().map(|file| file.id.clone()).collect(),
                 )
             });
             let files = if hero { self.ready_files() } else { Vec::new() };
@@ -1463,9 +1453,8 @@ impl AppState {
         }
         let host = host.filter(|host| !host.is_empty());
         self.shell.project_host.select(host.clone());
-        self.shell.project_host_id = host
-            .as_deref()
-            .and_then(|name| self.project_peer_host_id(name));
+        self.shell.project_host_id =
+            host.as_deref().and_then(|name| self.project_peer_host_id(name));
         self.shell.project_path = TextEdit::new("");
         self.shell.project_error = None;
     }
@@ -1488,9 +1477,7 @@ impl AppState {
         if let Some(expected) = self.shell.project_host_id.as_deref()
             && peer.host_id != expected
         {
-            return Err(format!(
-                "The paired host {name} was replaced. Choose the host again."
-            ));
+            return Err(format!("The paired host {name} was replaced. Choose the host again."));
         }
         if peer.link.state != patterm_protocol::hosts::PeerLinkState::Connected {
             return Err(format!(
@@ -1680,7 +1667,11 @@ impl AppState {
         let Some(pending) = self.shell.pending_project_rename.take() else {
             return;
         };
-        self.restore_project_name(pending.project_id, &pending.requested_name, pending.previous_name);
+        self.restore_project_name(
+            pending.project_id,
+            &pending.requested_name,
+            pending.previous_name,
+        );
     }
 
     /// The held workbench's name for a project, or none before the first snapshot.
@@ -1700,10 +1691,7 @@ impl AppState {
         if self.authoritative_project_name(&project_id) == Some(requested) {
             return;
         }
-        if let Some(project) = self
-            .projects
-            .iter_mut()
-            .find(|project| project.id == project_id)
+        if let Some(project) = self.projects.iter_mut().find(|project| project.id == project_id)
             && project.name == requested
         {
             project.name = previous;
@@ -1746,10 +1734,7 @@ impl AppState {
                 return;
             }
             form.error = None;
-            let Some(project) = self
-                .projects
-                .iter()
-                .find(|project| project.id == project_id)
+            let Some(project) = self.projects.iter().find(|project| project.id == project_id)
             else {
                 form.error = Some("This project is no longer available.".into());
                 return;
@@ -1853,7 +1838,8 @@ impl AppState {
             st.prepare_logo(crate::net::LogoSource::Upload(file));
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut()
-                && !form.busy && !form.loading
+                && !form.busy
+                && !form.loading
                 && let Some(net) = &st.net
             {
                 form.error = None;
@@ -1877,10 +1863,7 @@ impl AppState {
         if let Some(net) = &self.net {
             form.busy = true;
             form.error = None;
-            net.prepare_logo(
-                format!("project_raster:{}", self.shell.project_dialog_id),
-                source,
-            );
+            net.prepare_logo(format!("project_raster:{}", self.shell.project_dialog_id), source);
         }
     }
 
@@ -1888,12 +1871,15 @@ impl AppState {
         if !self.can_mutate() {
             return;
         }
-        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else { return };
+        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else {
+            return;
+        };
         if !self.host_identity_matches(target.host.as_deref(), target.host_id.as_deref())
             || !self.projects.iter().any(|p| p.id == target.project_id && p.host == target.host)
         {
             if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
-                form.error = Some("The project or its host changed. Reopen the logo picker.".into());
+                form.error =
+                    Some("The project or its host changed. Reopen the logo picker.".into());
             }
             return;
         }
@@ -1913,10 +1899,7 @@ impl AppState {
             form.busy = true;
             net.send(NetCommand::HttpPut {
                 id: format!("project_logo:{}", self.shell.project_dialog_id),
-                path: format!(
-                    "/api/projects/{}/logo",
-                    super::url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/logo", super::url_encode_component(&project_id)),
                 body: Some(json!({ "logo": logo })),
             });
             return;
@@ -1953,10 +1936,7 @@ impl AppState {
             form.busy = true;
             net.send(NetCommand::HttpPut {
                 id: format!("project_snooze:{}", self.shell.project_dialog_id),
-                path: format!(
-                    "/api/projects/{}/snooze",
-                    super::url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/snooze", super::url_encode_component(&project_id)),
                 body: Some(body),
             });
             return;
@@ -2029,9 +2009,7 @@ impl AppState {
                     return;
                 }
                 let attempt = super::uuid::new_v4();
-                self.shell
-                    .waking
-                    .insert(project_id.to_owned(), attempt.clone());
+                self.shell.waking.insert(project_id.to_owned(), attempt.clone());
                 self.shell.wake_error = None;
                 net.send(NetCommand::HttpDelete {
                     id: format!("project_wake:{attempt}:{project_id}"),
@@ -2097,10 +2075,7 @@ impl AppState {
     /// Mirror a typed `Project` from a rename or logo response. A paired host's reply omits
     /// `host`, so keep the project's peer identity unless the response names one.
     fn apply_project_update(&mut self, project: &Project) {
-        let next_host_id = project
-            .host
-            .as_deref()
-            .and_then(|host| self.project_peer_host_id(host));
+        let next_host_id = project.host.as_deref().and_then(|host| self.project_peer_host_id(host));
         if let Some(entry) = self.projects.iter_mut().find(|p| p.id == project.id) {
             entry.name = project.name.clone();
             entry.path = project.path.clone();
@@ -2174,7 +2149,11 @@ impl AppState {
             members,
             members_shown: self.nav.sidebar.folded_families.contains(&sess.id),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+        });
         true
     }
 
@@ -2196,7 +2175,11 @@ impl AppState {
             host_id,
             label: process.name.clone(),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+        });
         true
     }
 
@@ -2221,7 +2204,11 @@ impl AppState {
             personal: project.kind == ProjectKind::Personal,
             snoozed: self.project_snoozed(&project.id),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+        });
         true
     }
 
@@ -2234,10 +2221,8 @@ impl AppState {
         let mut stack = vec![parent.to_owned()];
         let mut seen = HashSet::new();
         while let Some(id) = stack.pop() {
-            for child in self
-                .sessions
-                .iter()
-                .filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
+            for child in
+                self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
             {
                 if seen.insert(child.id.clone()) {
                     count += 1;
@@ -2315,7 +2300,10 @@ impl AppState {
         }
     }
 
-    pub(crate) fn sidebar_target_session(&self, target: &SidebarMenuTarget) -> Option<&SessionEntry> {
+    pub(crate) fn sidebar_target_session(
+        &self,
+        target: &SidebarMenuTarget,
+    ) -> Option<&SessionEntry> {
         let SidebarMenuTarget::Session {
             session_id,
             process_id,
@@ -2334,7 +2322,10 @@ impl AppState {
             .find(|s| &s.id == session_id && &s.process_id == process_id && &s.host == host)
     }
 
-    pub(crate) fn sidebar_target_process(&self, target: &SidebarMenuTarget) -> Option<&ProcessEntry> {
+    pub(crate) fn sidebar_target_process(
+        &self,
+        target: &SidebarMenuTarget,
+    ) -> Option<&ProcessEntry> {
         let SidebarMenuTarget::Process {
             process_id,
             host,
@@ -2347,9 +2338,7 @@ impl AppState {
         if !self.host_identity_matches(host.as_deref(), host_id.as_deref()) {
             return None;
         }
-        self.processes
-            .iter()
-            .find(|p| &p.id == process_id && &p.host == host)
+        self.processes.iter().find(|p| &p.id == process_id && &p.host == host)
     }
 
     fn sidebar_target_invalid_message(&self, target: &SidebarMenuTarget) -> String {
@@ -2392,7 +2381,11 @@ impl AppState {
         format!("{SIDEBAR_ACTION_ID}{}:{token}", kind.tag())
     }
 
-    fn sidebar_action_in_flight(&self, kind: SidebarRequestKind, target: &SidebarMenuTarget) -> bool {
+    fn sidebar_action_in_flight(
+        &self,
+        kind: SidebarRequestKind,
+        target: &SidebarMenuTarget,
+    ) -> bool {
         self.shell
             .sidebar_pending
             .values()
@@ -2497,7 +2490,8 @@ impl AppState {
         if pending.kind != kind {
             return;
         }
-        let unknown = self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
         let target_valid = self.sidebar_target_valid(&pending.target);
         let refusal = error
             .as_deref()
@@ -2518,7 +2512,9 @@ impl AppState {
                             ..
                         } = &pending.target
                             && let Some(sess) = self.sessions.iter_mut().find(|s| {
-                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                                &s.id == session_id
+                                    && &s.process_id == process_id
+                                    && &s.host == host
                             })
                         {
                             sess.snooze = None;
@@ -2561,7 +2557,9 @@ impl AppState {
                             .is_some_and(|answer| answer.snoozed),
                         SidebarRequestKind::Timer => {
                             let expected = match &pending.target {
-                                SidebarMenuTarget::Session { process_id, .. } => process_id.as_str(),
+                                SidebarMenuTarget::Session { process_id, .. } => {
+                                    process_id.as_str()
+                                }
                                 _ => "",
                             };
                             result
@@ -2581,7 +2579,9 @@ impl AppState {
                                 ..
                             } = &pending.target
                             && let Some(sess) = self.sessions.iter_mut().find(|s| {
-                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                                &s.id == session_id
+                                    && &s.process_id == process_id
+                                    && &s.host == host
                             })
                         {
                             sess.snooze = Some(AgentSnooze {
@@ -2738,7 +2738,8 @@ impl AppState {
             return false;
         };
         let session_label = label.clone();
-        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target)
+        {
             return false;
         }
         if self
@@ -2828,10 +2829,7 @@ impl AppState {
             .unwrap_or_else(|_| json!({}));
             net.send(NetCommand::HttpPost {
                 id: Self::sidebar_action_id(SidebarRequestKind::Snooze, token),
-                path: format!(
-                    "/api/processes/{}/snooze",
-                    super::url_encode_component(process_id)
-                ),
+                path: format!("/api/processes/{}/snooze", super::url_encode_component(process_id)),
                 body: Some(body),
             });
             return;
@@ -2867,10 +2865,9 @@ impl AppState {
         if process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
             return false;
         }
-        if self
-            .sidebar_target_session(&target)
-            .is_some_and(|s| s.process_id.is_empty() || super::conversation::session_ended(&s.status))
-        {
+        if self.sidebar_target_session(&target).is_some_and(|s| {
+            s.process_id.is_empty() || super::conversation::session_ended(&s.status)
+        }) {
             return false;
         }
         self.close_project_action();
@@ -3036,10 +3033,9 @@ impl AppState {
                     && self.net.is_some()
                     && !process_id.is_empty()
                     && self.host_identity_matches(host.as_deref(), host_id.as_deref())
-                    && self
-                        .sessions
-                        .iter()
-                        .any(|s| s.id == session_id && s.process_id == process_id && s.host == host);
+                    && self.sessions.iter().any(|s| {
+                        s.id == session_id && s.process_id == process_id && s.host == host
+                    });
                 if !valid {
                     return;
                 }
@@ -3076,10 +3072,7 @@ impl AppState {
                     && self.net.is_some()
                     && !process_id.is_empty()
                     && self.host_identity_matches(host.as_deref(), host_id.as_deref())
-                    && self
-                        .processes
-                        .iter()
-                        .any(|p| p.id == process_id && p.host == host);
+                    && self.processes.iter().any(|p| p.id == process_id && p.host == host);
                 if !valid {
                     return;
                 }
@@ -3156,10 +3149,7 @@ impl AppState {
         loop {
             let before = hidden.len();
             for s in &self.sessions {
-                if s.parent_id
-                    .as_deref()
-                    .is_some_and(|parent| hidden.contains(parent))
-                {
+                if s.parent_id.as_deref().is_some_and(|parent| hidden.contains(parent)) {
                     hidden.insert(s.id.clone());
                 }
             }
@@ -3220,12 +3210,7 @@ impl AppState {
     /// unknown outcome clears the guesses and asks for the authoritative read rather
     /// than retrying the write.
     pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
-        let Some(index) = self
-            .shell
-            .pending_closes
-            .iter()
-            .position(|p| p.token == token)
-        else {
+        let Some(index) = self.shell.pending_closes.iter().position(|p| p.token == token) else {
             return;
         };
         if ok {
@@ -3267,11 +3252,8 @@ impl AppState {
         if !hidden.contains(&original) {
             return;
         }
-        let Some(project_id) = self
-            .sessions
-            .iter()
-            .find(|s| s.id == original)
-            .map(|s| s.project_id.clone())
+        let Some(project_id) =
+            self.sessions.iter().find(|s| s.id == original).map(|s| s.project_id.clone())
         else {
             return;
         };
@@ -3368,7 +3350,8 @@ impl AppState {
     }
 
     fn notification_page_path(&self, cursor: Option<&str>) -> String {
-        let mut path = format!("/api/notifications?include_resolved=true&limit={NOTIFICATION_PAGE}");
+        let mut path =
+            format!("/api/notifications?include_resolved=true&limit={NOTIFICATION_PAGE}");
         if self.shell.notif.unread_only {
             path.push_str("&unread_only=true");
         }
@@ -3572,11 +3555,8 @@ impl AppState {
         let Some(process_id) = process_id else {
             return;
         };
-        if let Some(session_id) = self
-            .sessions
-            .iter()
-            .find(|s| s.process_id == process_id)
-            .map(|s| s.id.clone())
+        if let Some(session_id) =
+            self.sessions.iter().find(|s| s.process_id == process_id).map(|s| s.id.clone())
         {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
@@ -3607,12 +3587,7 @@ impl AppState {
             .runs
             .values()
             .flatten()
-            .chain(
-                self.routines
-                    .routines
-                    .iter()
-                    .filter_map(|r| r.record.last_run.as_ref()),
-            )
+            .chain(self.routines.routines.iter().filter_map(|r| r.record.last_run.as_ref()))
             .find(|r| matches(r))
             .cloned()
     }
@@ -3656,11 +3631,8 @@ impl AppState {
                 }
             }
             NotificationTarget::Process { project, process } => {
-                if let Some(session) = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.process_id == process)
-                    .map(|s| s.id.clone())
+                if let Some(session) =
+                    self.sessions.iter().find(|s| s.process_id == process).map(|s| s.id.clone())
                 {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
@@ -3713,10 +3685,7 @@ impl AppState {
                 // A paired host's link opens that host's automations (`?host=`).
                 let switched = self.select_routines_host(host.clone());
                 if let Some(report) = report {
-                    match self
-                        .notification_run(|r| r.id == report)
-                        .filter(|_| host.is_none())
-                    {
+                    match self.notification_run(|r| r.id == report).filter(|_| host.is_none()) {
                         Some(run) => self.open_routine_report(run),
                         None => self.fetch_notification_report(report, host.as_deref()),
                     }
@@ -3771,8 +3740,12 @@ impl AppState {
         let project = self.selected_project_id.as_deref().unwrap_or_default();
         let enc = super::url_encode_component;
         match self.viewed_target() {
-            Some(ViewedTarget::Session(id)) => format!("/projects/{}/agents/{}", enc(project), enc(&id)),
-            Some(ViewedTarget::Process(id)) => format!("/projects/{}/processes/{}", enc(project), enc(&id)),
+            Some(ViewedTarget::Session(id)) => {
+                format!("/projects/{}/agents/{}", enc(project), enc(&id))
+            }
+            Some(ViewedTarget::Process(id)) => {
+                format!("/projects/{}/processes/{}", enc(project), enc(&id))
+            }
             None => "/".to_owned(),
         }
     }
@@ -3897,11 +3870,9 @@ impl AppState {
         match &self.shell.notif.in_view {
             Some(ViewedTarget::Session(id)) => {
                 record.session_id.as_deref() == Some(id.as_str())
-                    || self
-                        .sessions
-                        .iter()
-                        .find(|s| &s.id == id)
-                        .is_some_and(|s| record.process_id.as_deref() == Some(s.process_id.as_str()))
+                    || self.sessions.iter().find(|s| &s.id == id).is_some_and(|s| {
+                        record.process_id.as_deref() == Some(s.process_id.as_str())
+                    })
             }
             Some(ViewedTarget::Process(id)) => record.process_id.as_deref() == Some(id.as_str()),
             None => false,
@@ -3909,16 +3880,11 @@ impl AppState {
     }
 
     pub fn next_waiting_session(&self) -> Option<&SessionEntry> {
-        let current = self
-            .selected_session_id
-            .as_deref()
-            .map(|id| self.family_root_id(id));
+        let current = self.selected_session_id.as_deref().map(|id| self.family_root_id(id));
         self.sidebar_scope().into_iter().find(|sess| {
             matches!(sess.activity.as_str(), "permission" | "question")
                 && !super::conversation::session_ended(&sess.status)
-                && current
-                    .as_ref()
-                    .is_none_or(|id| self.family_root_id(&sess.id) != *id)
+                && current.as_ref().is_none_or(|id| self.family_root_id(&sess.id) != *id)
         })
     }
 
@@ -3956,7 +3922,8 @@ impl AppState {
                     self.release_visible_agent();
                 }
                 self.ensure_bots_loaded();
-                if already || (self.bots.selected().is_none() && self.shell.active_bot().is_none()) {
+                if already || (self.bots.selected().is_none() && self.shell.active_bot().is_none())
+                {
                     self.shell.bot_picker_open = true;
                 } else {
                     self.bots.picker_open = false;
@@ -4052,9 +4019,7 @@ impl AppState {
                 let mut stack = vec![root.id.as_str()];
                 let mut family_waiting = session_attention(root);
                 while let Some(id) = stack.pop() {
-                    for member in scope
-                        .iter()
-                        .filter(|sess| sess.parent_id.as_deref() == Some(id))
+                    for member in scope.iter().filter(|sess| sess.parent_id.as_deref() == Some(id))
                     {
                         family_waiting |= session_attention(member);
                         stack.push(&member.id);
@@ -4076,11 +4041,7 @@ impl AppState {
             return Some(true);
         }
         enabled()
-            .any(|b| {
-                b.process_id
-                    .as_deref()
-                    .is_some_and(|pid| self.shell.unread_for(pid) > 0)
-            })
+            .any(|b| b.process_id.as_deref().is_some_and(|pid| self.shell.unread_for(pid) > 0))
             .then_some(false)
     }
 
@@ -4102,7 +4063,9 @@ impl AppState {
                 .as_deref()
                 .is_none_or(|id| !self.project_processes().iter().any(|p| p.pty_process_id == id))
             {
-                if let Some(first) = self.project_processes().first().map(|p| p.pty_process_id.clone()) {
+                if let Some(first) =
+                    self.project_processes().first().map(|p| p.pty_process_id.clone())
+                {
                     self.bind_drawer_pty(&first);
                     return;
                 }
@@ -4171,7 +4134,11 @@ impl AppState {
             return false;
         }
         let back = self.shell.last_workbench_tab;
-        self.open_tab(if back.is_standalone() { Tab::Conversation } else { back });
+        self.open_tab(if back.is_standalone() {
+            Tab::Conversation
+        } else {
+            back
+        });
         true
     }
 
@@ -4213,7 +4180,9 @@ impl AppState {
             "notification_read" => {
                 // The optimistic mark did not commit (or delivery is unknown): show it
                 // unread again. Either way the server's counts settle the truth.
-                let Some((epoch, tag)) = tag.split_once(':') else { return true };
+                let Some((epoch, tag)) = tag.split_once(':') else {
+                    return true;
+                };
                 if epoch.parse().ok() != Some(self.shell.notif.epoch) {
                     return true;
                 }
@@ -4237,7 +4206,8 @@ impl AppState {
                         if !self.shell.notif.read_locally.remove(&id) {
                             continue;
                         }
-                        if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id) {
+                        if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id)
+                        {
                             item.read = false;
                         }
                     }
@@ -4274,8 +4244,7 @@ impl AppState {
                                 .filter(|t| t.host.is_some() && t.host == host)
                                 .and_then(|t| t.host_id.clone())
                                 .or_else(|| {
-                                    host.as_deref()
-                                        .and_then(|name| self.project_peer_host_id(name))
+                                    host.as_deref().and_then(|name| self.project_peer_host_id(name))
                                 });
                             if !self.projects.iter().any(|p| p.id == project.id) {
                                 self.projects.push(ProjectEntry {
@@ -4427,12 +4396,7 @@ impl AppState {
                 let Some((attempt, tag)) = tag.split_once(':') else {
                     return true;
                 };
-                if !self
-                    .shell
-                    .waking
-                    .get(tag)
-                    .is_some_and(|active| active == attempt)
-                {
+                if !self.shell.waking.get(tag).is_some_and(|active| active == attempt) {
                     return true;
                 }
                 let woke = result
@@ -4458,11 +4422,8 @@ impl AppState {
             }
             "project_remove" => {
                 if ok {
-                    if let Some(id) = self
-                        .shell
-                        .project_action
-                        .as_ref()
-                        .map(|a| a.project_id().to_owned())
+                    if let Some(id) =
+                        self.shell.project_action.as_ref().map(|a| a.project_id().to_owned())
                     {
                         self.remove_project_local(&id);
                     } else {
@@ -4556,11 +4517,8 @@ impl AppState {
                 }
             }
             "report" => {
-                let Some((_, report)) = self
-                    .shell
-                    .notif
-                    .report
-                    .take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
+                let Some((_, report)) =
+                    self.shell.notif.report.take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
                 else {
                     return;
                 };
@@ -4686,9 +4644,7 @@ pub fn next_workday_start(start: &str) -> jiff::Timestamp {
     let now = project_now();
     let today = zone.to_datetime(now).date();
     let at = |date: jiff::civil::Date| {
-        zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0))
-            .compatible()
-            .ok()
+        zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0)).compatible().ok()
     };
     at(today)
         .filter(|time| *time > now)
@@ -4742,16 +4698,8 @@ mod project_tests {
         state.close_project_action();
         state.open_project_rename("proj_rune");
         state.apply_shell_rpc(&reply, true, None, None);
-        assert!(
-            state
-                .projects
-                .iter()
-                .any(|project| project.id == "proj_rune")
-        );
-        assert!(matches!(
-            state.shell.project_action,
-            Some(ProjectAction::Rename(_))
-        ));
+        assert!(state.projects.iter().any(|project| project.id == "proj_rune"));
+        assert!(matches!(state.shell.project_action, Some(ProjectAction::Rename(_))));
     }
 
     #[test]
@@ -4911,10 +4859,7 @@ mod project_tests {
         );
         assert_eq!(state.projects[0].name, "Newer");
         assert_eq!(state.projects[0].path, "/new");
-        state
-            .shell
-            .waking
-            .insert("proj_rune".into(), "older".into());
+        state.shell.waking.insert("proj_rune".into(), "older".into());
         state
             .shell
             .project_snoozes
@@ -4943,7 +4888,11 @@ mod project_tests {
                       audience: &str,
                       read: bool,
                       host: Option<&str>| {
-            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            let read_at = if read {
+                json!("2026-12-14T10:01:00Z")
+            } else {
+                Value::Null
+            };
             json!({
                 "id": id, "project_id": "proj_p", "process_id": "proc_p", "session_id": null,
                 "source": source, "kind": "attention", "urgency": urgency,
@@ -4963,7 +4912,17 @@ mod project_tests {
 
         raised(
             &mut state,
-            record("id1", "all", false, "normal", "integrated", "Hello", "user", false, Some("work")),
+            record(
+                "id1",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Hello",
+                "user",
+                false,
+                Some("work"),
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(4.9, false).is_empty());
         let due = state.settings_notifications_take_desktop_due(5.0, false);
@@ -4976,7 +4935,17 @@ mod project_tests {
         // A focused window swallows a due notice instead of showing it later.
         raised(
             &mut state,
-            record("id2", "all", false, "normal", "integrated", "Focused", "user", false, None),
+            record(
+                "id2",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Focused",
+                "user",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(10.0, true).is_empty());
         assert!(state.settings_notifications_take_desktop_due(20.0, false).is_empty());
@@ -4991,7 +4960,17 @@ mod project_tests {
         assert_eq!(due[0].urgency, NotificationUrgency::High);
         raised(
             &mut state,
-            record("id4", "all", false, "high", "system", "Test notification", "user", false, None),
+            record(
+                "id4",
+                "all",
+                false,
+                "high",
+                "system",
+                "Test notification",
+                "user",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(24.9, false).is_empty());
         let due = state.settings_notifications_take_desktop_due(25.0, false);
@@ -5001,19 +4980,59 @@ mod project_tests {
         // In-app, held, read, parent-only and low urgency rules.
         raised(
             &mut state,
-            record("in_app", "in_app", false, "normal", "integrated", "In app", "user", false, None),
+            record(
+                "in_app",
+                "in_app",
+                false,
+                "normal",
+                "integrated",
+                "In app",
+                "user",
+                false,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("held", "all", true, "normal", "integrated", "Held", "user", false, None),
+            record(
+                "held",
+                "all",
+                true,
+                "normal",
+                "integrated",
+                "Held",
+                "user",
+                false,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("read", "all", false, "normal", "integrated", "Read", "user", true, None),
+            record(
+                "read",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Read",
+                "user",
+                true,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("parent", "all", false, "normal", "integrated", "Parent", "parent", false, None),
+            record(
+                "parent",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Parent",
+                "parent",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(100.0, false).is_empty());
         raised(
@@ -5027,16 +5046,33 @@ mod project_tests {
         // Read, resolved and held updates cancel pending notices.
         raised(
             &mut state,
-            record("id7", "all", false, "normal", "integrated", "Cancel", "user", false, None),
+            record(
+                "id7",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Cancel",
+                "user",
+                false,
+                None,
+            ),
         );
-        state.apply_shell_push(
-            "notifications-changed",
-            json!({ "type": "read", "ids": ["id7"] }),
-        );
+        state.apply_shell_push("notifications-changed", json!({ "type": "read", "ids": ["id7"] }));
         assert!(state.settings_notifications_take_desktop_due(120.0, false).is_empty());
         raised(
             &mut state,
-            record("id8", "all", false, "normal", "integrated", "Holding", "user", false, None),
+            record(
+                "id8",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Holding",
+                "user",
+                false,
+                None,
+            ),
         );
         state.apply_shell_push(
             "notifications-changed",
@@ -5050,14 +5086,34 @@ mod project_tests {
         // Disconnect/auth and reset clear pending notices; nothing is replayed.
         raised(
             &mut state,
-            record("id9", "all", false, "normal", "integrated", "Disconnect", "user", false, None),
+            record(
+                "id9",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Disconnect",
+                "user",
+                false,
+                None,
+            ),
         );
         state.notifications_on_disconnect();
         assert!(state.settings_notifications_take_desktop_due(140.0, false).is_empty());
         state.conn = ConnState::Live;
         raised(
             &mut state,
-            record("id10", "all", false, "normal", "integrated", "Reset", "user", false, None),
+            record(
+                "id10",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Reset",
+                "user",
+                false,
+                None,
+            ),
         );
         state.apply_shell_push("notifications-changed", json!({ "type": "reset" }));
         assert!(state.settings_notifications_take_desktop_due(150.0, false).is_empty());
@@ -5074,7 +5130,11 @@ mod project_tests {
         ));
         state.conn = ConnState::Live;
         let record = |id: &str, process: &str, read: bool| {
-            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            let read_at = if read {
+                json!("2026-12-14T10:01:00Z")
+            } else {
+                Value::Null
+            };
             let url = format!("/projects/proj_p/processes/{process}");
             json!({
                 "id": id, "project_id": "proj_p", "process_id": process, "session_id": null,
@@ -5100,10 +5160,20 @@ mod project_tests {
             { "process_id": "proc_a", "project_id": "proj_p", "count": 45, "urgency": "normal", "snoozed": false, "preview": null },
             { "process_id": "proc_b", "project_id": "proj_q", "count": 4, "urgency": "high", "snoozed": true, "preview": null },
         ] });
-        state.apply_shell_rpc(&format!("notifications:state:{fetch}"), true, Some(counts.clone()), None);
+        state.apply_shell_rpc(
+            &format!("notifications:state:{fetch}"),
+            true,
+            Some(counts.clone()),
+            None,
+        );
         assert!(state.shell.notif.unread.is_none());
         assert_eq!(state.shell.notif.state_fetch, fetch + 1);
-        state.apply_shell_rpc(&format!("notifications:state:{}", fetch + 1), true, Some(counts), None);
+        state.apply_shell_rpc(
+            &format!("notifications:state:{}", fetch + 1),
+            true,
+            Some(counts),
+            None,
+        );
         // Server counts beyond the first page; a snoozed project stays out of the badge
         // but keeps Mark all read and its tab dot.
         assert_eq!(state.shell.unread_total(), 45);
@@ -5114,7 +5184,8 @@ mod project_tests {
         // Cursor paging: an older list's reply is dropped, pages append without repeats.
         let generation = state.shell.notif.generation;
         assert!(state.shell.notif.loading);
-        let first: Vec<Value> = (0..30).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
+        let first: Vec<Value> =
+            (0..30).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
         state.apply_shell_rpc(
             &format!("notifications:more:{}", generation.wrapping_sub(1)),
             true,
@@ -5133,7 +5204,8 @@ mod project_tests {
         state.shell.notification_tray_open = true;
         state.notifications_near_end(true);
         assert!(state.shell.notifications_loading());
-        let second: Vec<Value> = (29..45).map(|i| record(&format!("n{i}"), "proc_a", i == 44)).collect();
+        let second: Vec<Value> =
+            (29..45).map(|i| record(&format!("n{i}"), "proc_a", i == 44)).collect();
         state.apply_shell_rpc(
             &format!("notifications:more:{generation}"),
             true,
@@ -5150,8 +5222,13 @@ mod project_tests {
         state.read_notification("n0");
         assert_eq!(state.shell.unread_total(), 44, "a read record is not written again");
         state.apply_shell_push("notifications-changed", json!({ "type": "read", "ids": ["n1"] }));
-        state.apply_shell_push("notifications-changed", json!({ "type": "resolved", "ids": ["n2"] }));
-        let item = |s: &AppState, id: &str| s.shell.notifications.iter().find(|n| n.id == id).cloned().unwrap();
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({ "type": "resolved", "ids": ["n2"] }),
+        );
+        let item = |s: &AppState, id: &str| {
+            s.shell.notifications.iter().find(|n| n.id == id).cloned().unwrap()
+        };
         assert!(!item(&state, "n1").unread());
         assert!(item(&state, "n2").resolved);
         assert!(item(&state, "n2").meta().ends_with("Handled"));
@@ -5220,7 +5297,11 @@ mod project_tests {
         let mut tx = rune::Tx::default();
         state.notifications_on_focus(false, &mut tx);
         state.notifications_attention(100.0, true);
-        assert_eq!(state.shell.notif.presence, Some((true, false)), "visible, not focused");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, false)),
+            "visible, not focused"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 0, "unfocused reads nothing");
         assert!(state.shell.notif.in_view.is_none());
         state.notifications_on_focus(true, &mut tx);
@@ -5235,23 +5316,41 @@ mod project_tests {
         state.notifications_attention(101.6, true);
         state.notifications_on_focus(true, &mut tx);
         state.notifications_attention(101.8, true);
-        assert_eq!(state.shell.notif.presence_at, sent, "a transient blur sends no presence");
+        assert_eq!(
+            state.shell.notif.presence_at, sent,
+            "a transient blur sends no presence"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 1, "nor reads the page again");
         state.notifications_on_focus(false, &mut tx);
         state.notifications_attention(110.0, true);
         state.notifications_attention(111.5, true);
-        assert_eq!(state.shell.notif.presence, Some((true, false)), "a lasting blur is reported");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, false)),
+            "a lasting blur is reported"
+        );
         let away = state.shell.notif.presence_at;
         state.notifications_attention(200.0, true);
         assert_eq!(state.shell.notif.presence_at, away, "no heartbeat while unfocused");
         state.notifications_on_focus(true, &mut tx);
         state.notifications_attention(201.0, false);
-        assert_eq!(state.shell.notif.presence, Some((false, false)), "hidden is never focused");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((false, false)),
+            "hidden is never focused"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 1, "hidden reads nothing");
         state.notifications_on_disconnect();
         state.notifications_attention(202.0, true);
-        assert_eq!(state.shell.notif.presence, Some((true, true)), "reported again after reconnect");
-        assert_eq!(state.shell.notif.viewed_reads, 2, "the page is read on the new socket");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, true)),
+            "reported again after reconnect"
+        );
+        assert_eq!(
+            state.shell.notif.viewed_reads, 2,
+            "the page is read on the new socket"
+        );
 
         use NotificationTarget as T;
         // A report older than the cached page is fetched by id on its host, and nothing
@@ -5272,7 +5371,12 @@ mod project_tests {
             let runs = state.routines.runs_of(automation);
             runs.iter().find(|r| picked == Some(r.id.as_str())).map(|r| r.id.clone())
         };
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         state.open_notification_page(T::Routines {
             host: Some("work".into()),
             report: Some("run_old".into()),
@@ -5285,15 +5389,41 @@ mod project_tests {
         );
         assert_eq!(state.routines.awaiting_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_run, None, "no other report while it loads");
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
-        assert_eq!(state.routines.selected_run, None, "a refreshed list does not stand in");
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
+        assert_eq!(
+            state.routines.selected_run, None,
+            "a refreshed list does not stand in"
+        );
         let report = state.shell.notif.report_fetch;
-        state.apply_shell_rpc(&format!("notifications:report:{}", report - 1), true, Some(run("run_x")), None);
-        assert_eq!(state.routines.selected_run, None, "a stale request's reply is dropped");
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_old")), None);
+        state.apply_shell_rpc(
+            &format!("notifications:report:{}", report - 1),
+            true,
+            Some(run("run_x")),
+            None,
+        );
+        assert_eq!(
+            state.routines.selected_run, None,
+            "a stale request's reply is dropped"
+        );
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            true,
+            Some(run("run_old")),
+            None,
+        );
         assert_eq!(state.routines.selected_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
-        state.on_routines_reply(&state.routines.host.fence("routines:runs:auto_a"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:runs:auto_a"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         assert_eq!(
             held(&state, "auto_a").as_deref(),
             Some("run_old"),
@@ -5307,9 +5437,17 @@ mod project_tests {
             automation: None,
         });
         let report = state.shell.notif.report_fetch;
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), false, None, Some("404".into()));
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            false,
+            None,
+            Some("404".into()),
+        );
         assert_eq!(state.routines.selected_run, None);
-        assert!(state.routines.error.is_some() && state.routines.report_missing, "the failure is shown");
+        assert!(
+            state.routines.error.is_some() && state.routines.report_missing,
+            "the failure is shown"
+        );
         state.open_notification_page(T::Routines {
             host: None,
             report: Some("run_late".into()),
@@ -5318,7 +5456,12 @@ mod project_tests {
         });
         let report = state.shell.notif.report_fetch;
         state.open_routines_list();
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_late")), None);
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            true,
+            Some(run("run_late")),
+            None,
+        );
         assert_eq!(state.routines.selected_run, None, "the list stays open");
         assert_eq!(state.routines.selected_routine, None);
         // A run known only as an automation's `last_run`, with 30 newer runs filling the
@@ -5330,7 +5473,12 @@ mod project_tests {
         let automation = routine.record.id.clone();
         state.routines.routines = vec![routine];
         state.routines.runs.clear();
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         let fetch = state.shell.notif.report_fetch;
         state.open_notification_page(T::Routines {
             host: None,
@@ -5341,8 +5489,18 @@ mod project_tests {
         assert_eq!(state.shell.notif.report_fetch, fetch, "a run in hand needs no fetch");
         assert_eq!(held(&state, &automation).as_deref(), Some("run_last"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some(automation.as_str()));
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
-        state.on_routines_reply(&state.routines.host.fence(&format!("routines:runs:{automation}")), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
+        state.on_routines_reply(
+            &state.routines.host.fence(&format!("routines:runs:{automation}")),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         assert_eq!(
             held(&state, &automation).as_deref(),
             Some("run_last"),
@@ -5359,19 +5517,37 @@ mod project_tests {
                 automation: None,
             })
         );
-        assert_eq!(notification_target("/settings?tab=about"), Some(T::Settings(Some("about".into()))));
-        assert_eq!(notification_target("/bots/work%3Aassistant"), Some(T::Bot("work:assistant".into())));
+        assert_eq!(
+            notification_target("/settings?tab=about"),
+            Some(T::Settings(Some("about".into())))
+        );
+        assert_eq!(
+            notification_target("/bots/work%3Aassistant"),
+            Some(T::Bot("work:assistant".into()))
+        );
         assert_eq!(
             notification_target("/projects/p/agents/s"),
-            Some(T::Agent { project: "p".into(), session: "s".into() })
+            Some(T::Agent {
+                project: "p".into(),
+                session: "s".into()
+            })
         );
         assert_eq!(
             notification_target("/projects/p/processes/x"),
-            Some(T::Process { project: "p".into(), process: "x".into() })
+            Some(T::Process {
+                project: "p".into(),
+                process: "x".into()
+            })
         );
         assert_eq!(notification_target("/projects/p"), Some(T::Project("p".into())));
         assert_eq!(notification_target("/projects"), Some(T::Projects));
-        for refused in ["https://example.test/", "//example.test/x", "javascript:alert(1)", "/logout", "/projects/%zz"] {
+        for refused in [
+            "https://example.test/",
+            "//example.test/x",
+            "javascript:alert(1)",
+            "/logout",
+            "/projects/%zz",
+        ] {
             assert_eq!(notification_target(refused), None, "{refused}");
         }
     }
@@ -5382,10 +5558,7 @@ mod project_tests {
         state.open_project_snooze("proj_patterm");
         state.snooze_project_for(1);
         state.nav.sidebar.all_agents = true;
-        state
-            .shell
-            .waking
-            .insert("proj_patterm".into(), "first".into());
+        state.shell.waking.insert("proj_patterm".into(), "first".into());
         state.apply_shell_rpc(
             "project_wake:first:proj_patterm",
             false,
@@ -5393,16 +5566,8 @@ mod project_tests {
             Some("offline".into()),
         );
         assert!(state.project_snoozed("proj_patterm"));
-        assert!(
-            state
-                .sidebar_scope()
-                .iter()
-                .all(|s| s.project_id != "proj_patterm")
-        );
-        state
-            .shell
-            .waking
-            .insert("proj_patterm".into(), "second".into());
+        assert!(state.sidebar_scope().iter().all(|s| s.project_id != "proj_patterm"));
+        state.shell.waking.insert("proj_patterm".into(), "second".into());
         state.apply_shell_rpc(
             "project_wake:first:proj_patterm",
             true,
@@ -5417,12 +5582,7 @@ mod project_tests {
             Some(json!({"woke":true,"held":0})),
             None,
         );
-        assert!(
-            state
-                .sidebar_scope()
-                .iter()
-                .any(|s| s.project_id == "proj_patterm")
-        );
+        assert!(state.sidebar_scope().iter().any(|s| s.project_id == "proj_patterm"));
     }
 
     #[test]
@@ -5459,14 +5619,7 @@ mod project_tests {
         state.shell.project_name = TextEdit::new("New");
         state.create_project();
         assert!(!state.shell.project_pending);
-        assert!(
-            state
-                .shell
-                .project_error
-                .as_deref()
-                .unwrap()
-                .contains("replaced")
-        );
+        assert!(state.shell.project_error.as_deref().unwrap().contains("replaced"));
         assert!(state.shell.pending_project_create.is_none());
 
         // Choosing it again pins the current permanent id and sends the create.
@@ -5513,10 +5666,7 @@ mod project_tests {
             .expect("created project");
         assert_eq!(project.host.as_deref(), Some("mac-studio"));
         assert_eq!(project.host_id.as_deref(), Some("host_other"));
-        assert_eq!(
-            state.selected_project_id.as_deref(),
-            Some("mac-studio:project_new")
-        );
+        assert_eq!(state.selected_project_id.as_deref(), Some("mac-studio:project_new"));
 
         // The delayed authoritative workbench record replaces the provisional row and keeps
         // its peer identity and selection.
@@ -5556,10 +5706,7 @@ mod project_tests {
         assert_eq!(project.name, "New authoritative");
         assert_eq!(project.host.as_deref(), Some("mac-studio"));
         assert_eq!(project.host_id.as_deref(), Some("host_other"));
-        assert_eq!(
-            state.selected_project_id.as_deref(),
-            Some("mac-studio:project_new")
-        );
+        assert_eq!(state.selected_project_id.as_deref(), Some("mac-studio:project_new"));
     }
 
     #[test]
@@ -5694,10 +5841,8 @@ mod project_tests {
         assert!(state.shell.project_action.is_none());
         assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
         assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
-        state.held_workbench.as_mut().unwrap().snapshot.projects[0]
-            .project
-            .project
-            .logo = Some(logo.into());
+        state.held_workbench.as_mut().unwrap().snapshot.projects[0].project.project.logo =
+            Some(logo.into());
         state.sync_from_held_workbench();
         assert_eq!(state.projects[0].logo.as_deref(), Some(logo));
         assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
@@ -5739,7 +5884,12 @@ mod close_tests {
 
         let mut state = live_demo();
         state.ask_close_session("sess_rune_spike");
-        state.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap().process_id = "agent_replaced".into();
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_rune_spike")
+            .unwrap()
+            .process_id = "agent_replaced".into();
         state.accept_confirm();
         assert_eq!(state.shell.next_close_token, 0, "replaced process sends no command");
         assert!(state.shell.pending_closes.is_empty());
@@ -5750,7 +5900,10 @@ mod close_tests {
         state.ask_close_session("sess_rune_spike");
         state.conn = ConnState::Disconnected;
         state.accept_confirm();
-        assert_eq!(state.shell.next_close_token, 0, "disconnected confirmation sends no command");
+        assert_eq!(
+            state.shell.next_close_token, 0,
+            "disconnected confirmation sends no command"
+        );
         assert!(state.shell.pending_closes.is_empty());
         assert!(state.closing_sessions().is_empty());
         assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
@@ -5766,7 +5919,10 @@ mod close_tests {
         state.ask_close_process("proc_watch");
         state.accept_confirm();
         assert_eq!(state.shell.next_close_token, 1, "valid process close dispatches once");
-        assert!(state.shell.pending_closes.is_empty(), "closing a process does not hide an agent row");
+        assert!(
+            state.shell.pending_closes.is_empty(),
+            "closing a process does not hide an agent row"
+        );
         assert!(state.closing_sessions().is_empty());
         assert_eq!(state.sessions.len(), 6);
 
@@ -5797,7 +5953,11 @@ mod close_tests {
         state.accept_confirm();
         assert_eq!(state.sessions.len(), 6, "authoritative sessions are untouched");
         let hidden = state.closing_sessions();
-        assert!(hidden.contains("sess_rune_spike") && hidden.contains("sess_review") && hidden.contains("sess_snap"));
+        assert!(
+            hidden.contains("sess_rune_spike")
+                && hidden.contains("sess_review")
+                && hidden.contains("sess_snap")
+        );
         assert!(!hidden.contains("sess_protocol") && !hidden.contains("sess_tokens"));
         assert_eq!(
             state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
@@ -5823,7 +5983,11 @@ mod close_tests {
         let second = format!("close_process:{}", state.shell.pending_closes[0].token);
         state.select_session("sess_tokens");
         state.apply_shell_rpc(&second, false, None, Some("refused".into()));
-        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"), "newer selection is kept");
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some("sess_tokens"),
+            "newer selection is kept"
+        );
         assert!(state.closing_sessions().is_empty());
 
         state.ask_close_session("sess_review");
@@ -5839,24 +6003,26 @@ mod close_tests {
 
     #[test]
     fn stopped_ancestor_and_failed_agent_optimistic_close_follow_hierarchy() {
-        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| SessionEntry {
-            native_agents: Vec::new(),
-            id: id.into(),
-            project_id: "proj_a".into(),
-            title: id.into(),
-            process_id: process.into(),
-            status: status.into(),
-            activity: activity.into(),
-            harness: "claude".into(),
-            model: None,
-            host: None,
-            status_label: None,
-            asking: None,
-            close_request: None,
-            snooze: None,
-            parent_id: parent.map(str::to_owned),
-            activity_at: Some("2026-12-14T09:00:00Z".into()),
-            goal: None,
+        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| {
+            SessionEntry {
+                native_agents: Vec::new(),
+                id: id.into(),
+                project_id: "proj_a".into(),
+                title: id.into(),
+                process_id: process.into(),
+                status: status.into(),
+                activity: activity.into(),
+                harness: "claude".into(),
+                model: None,
+                host: None,
+                status_label: None,
+                asking: None,
+                close_request: None,
+                snooze: None,
+                parent_id: parent.map(str::to_owned),
+                activity_at: Some("2026-12-14T09:00:00Z".into()),
+                goal: None,
+            }
         };
         let mut state = AppState::live();
         state.attach_net(crate::net::NetClient::connect(
@@ -5878,24 +6044,39 @@ mod close_tests {
         state.ask_close_session("c1");
         state.accept_confirm();
         let c1 = format!("close_process:{}", state.shell.pending_closes[0].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c2", "f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c2", "f", "q", "q1"]
+        );
         state.ask_close_session("c2");
         state.accept_confirm();
         let c2 = format!("close_process:{}", state.shell.pending_closes[1].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["f", "q", "q1"]
+        );
         state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "f", "q", "q1"]
+        );
         state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
         assert!(state.closing_sessions().is_empty());
 
         state.ask_close_session("q");
         state.accept_confirm();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "f"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "c2", "f"]
+        );
         state.clear_pending_closes();
         assert_eq!(state.sidebar_scope().len(), 6);
         state.ask_close_session("f");
         state.accept_confirm();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "c2", "q", "q1"]
+        );
         let failed = format!("close_process:{}", state.shell.pending_closes[0].token);
         state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
         assert_eq!(state.sidebar_scope().len(), 6);
@@ -5903,31 +6084,36 @@ mod close_tests {
 
     #[test]
     fn close_reconciles_reply_and_workbench_events_in_either_order_ignoring_stale_snapshots() {
-        let session = |id: &str| serde_json::json!({
-            "id": id,
-            "parentId": null,
-            "processId": format!("proc_{id}"),
-            "processStatus": "running",
-            "sessionRole": "agent",
-            "resumeStatus": "resumable",
-            "activity": "idle",
-            "backgroundTasks": 0,
-            "startedAt": "2026-12-14T09:00:00Z",
-            "exitedAt": null,
-            "title": id
-        });
+        let session = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "parentId": null,
+                "processId": format!("proc_{id}"),
+                "processStatus": "running",
+                "sessionRole": "agent",
+                "resumeStatus": "resumable",
+                "activity": "idle",
+                "backgroundTasks": 0,
+                "startedAt": "2026-12-14T09:00:00Z",
+                "exitedAt": null,
+                "title": id
+            })
+        };
         let held = |version: u64, ids: &[&str]| HeldWorkbench {
             epoch: "e".into(),
             version,
             snapshot: WorkbenchSnapshot {
-                projects: vec![serde_json::from_value(serde_json::json!({
-                    "project": {
-                        "id": "proj_a", "name": "A", "path": "/a",
-                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
-                    },
-                    "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
-                    "processes": [], "worktrees": [], "timers": []
-                })).unwrap()],
+                projects: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "project": {
+                            "id": "proj_a", "name": "A", "path": "/a",
+                            "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                        },
+                        "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
+                        "processes": [], "worktrees": [], "timers": []
+                    }))
+                    .unwrap(),
+                ],
                 harnesses: Vec::new(),
                 sidebar_state: Default::default(),
                 terminal_available: false,
@@ -5951,20 +6137,30 @@ mod close_tests {
         state.ask_close_session("a");
         state.accept_confirm();
         let first = format!("close_process:{}", state.shell.pending_closes[0].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
         state.apply_shell_rpc(&first, true, Some(json!({"closed": ["proc_a"]})), None);
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert!(state.shell.pending_closes[0].acked);
         state.held_workbench = Some(held(2, &["a", "b", "c"]));
         state.sync_from_held_workbench();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"], "stale snapshot keeps the hide");
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"],
+            "stale snapshot keeps the hide"
+        );
         assert_eq!(state.shell.pending_closes.len(), 1);
         state.held_workbench = Some(held(3, &["b", "c"]));
         state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
         assert_eq!(state.selected_session_id.as_deref(), Some("b"));
         state.apply_shell_rpc(&first, false, None, Some("delivery unknown".into()));
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
 
         let mut state = live(held(1, &["a", "b", "c"]));
         state.select_session("b");
@@ -5975,19 +6171,32 @@ mod close_tests {
         state.accept_confirm();
         let c = format!("close_process:{}", state.shell.pending_closes[1].token);
         assert_ne!(b, c, "simultaneous closes have distinct reply ids");
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         state.held_workbench = Some(held(2, &["a", "c"]));
         state.sync_from_held_workbench();
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert_eq!(state.shell.pending_closes[0].session_id, "c");
         state.apply_shell_rpc(&b, false, None, Some("delivery unknown".into()));
-        assert_eq!(state.shell.pending_closes.len(), 1, "settled attempt's late error is ignored");
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.shell.pending_closes.len(),
+            1,
+            "settled attempt's late error is ignored"
+        );
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         state.apply_shell_rpc(&c, true, None, None);
         state.held_workbench = Some(held(3, &["a"]));
         state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
     }
 
     #[test]
@@ -6011,11 +6220,26 @@ mod close_tests {
         state.ask_close_session("sess_protocol");
         state.accept_confirm();
         let b = format!("close_process:{}", state.shell.pending_closes[1].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sess_tokens"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["sess_tokens"]
+        );
         state.workbench_fetch_in_flight = false;
-        state.apply_shell_rpc(&a, false, None, Some("Connection lost. Delivery unknown. Check before retrying.".into()));
-        assert!(state.workbench_fetch_in_flight, "unknown outcome reconciles via a read");
-        assert_eq!(state.shell.pending_closes.len(), 2, "unrelated close is still tracked");
+        state.apply_shell_rpc(
+            &a,
+            false,
+            None,
+            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        );
+        assert!(
+            state.workbench_fetch_in_flight,
+            "unknown outcome reconciles via a read"
+        );
+        assert_eq!(
+            state.shell.pending_closes.len(),
+            2,
+            "unrelated close is still tracked"
+        );
         assert!(!state.shell.pending_closes[0].hiding);
         assert!(state.shell.pending_closes[1].hiding);
         let hidden = state.closing_sessions();
@@ -6025,16 +6249,28 @@ mod close_tests {
         let token = state.shell.next_close_token;
         state.ask_close_session("sess_rune_spike");
         state.accept_confirm();
-        assert_eq!(state.shell.next_close_token, token, "unknown target cannot dispatch a duplicate");
+        assert_eq!(
+            state.shell.next_close_token, token,
+            "unknown target cannot dispatch a duplicate"
+        );
         assert_eq!(state.shell.pending_closes.len(), 2);
 
         state.apply_shell_rpc(&b, false, None, Some("refused".into()));
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert!(!state.shell.pending_closes[0].hiding);
-        assert_eq!(state.sidebar_scope().len(), 5, "refused b and unknown a are both visible");
-        state.sessions.retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
+        assert_eq!(
+            state.sidebar_scope().len(),
+            5,
+            "refused b and unknown a are both visible"
+        );
+        state
+            .sessions
+            .retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
         state.reconcile_pending_closes();
-        assert!(state.shell.pending_closes.is_empty(), "authoritative removal clears the guard");
+        assert!(
+            state.shell.pending_closes.is_empty(),
+            "authoritative removal clears the guard"
+        );
     }
 
     #[test]
@@ -6047,7 +6283,8 @@ mod close_tests {
         state.conn = ConnState::Live;
         state.nav.sidebar.all_agents = true;
         state.peers.insert("mac-studio".into(), "host_a".into());
-        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id = "mac-studio:sess_mobile".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id =
+            "mac-studio:sess_mobile".into();
         state.ask_close_session("mac-studio:sess_mobile");
         state.accept_confirm();
         assert_eq!(state.shell.pending_closes[0].process_id, "mac-studio:agent_9");
@@ -6060,7 +6297,6 @@ mod close_tests {
         assert_eq!(state.sessions.len(), 6);
     }
 }
-
 
 #[cfg(test)]
 mod sidebar_action_tests {
@@ -6127,7 +6363,11 @@ mod sidebar_action_tests {
         let first = form_attempt(&state);
         assert!(matches!(
             state.shell.project_action,
-            Some(ProjectAction::AgentTimer(AgentTimerUi { busy: true, error: None, .. }))
+            Some(ProjectAction::AgentTimer(AgentTimerUi {
+                busy: true,
+                error: None,
+                ..
+            }))
         ));
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         // A duplicate submit while in flight is refused, not dispatched.
@@ -6243,7 +6483,10 @@ mod sidebar_action_tests {
         assert!(state.shell.project_action.is_none());
         let review = state.sessions.iter().find(|s| s.id == "sess_review").unwrap();
         assert!(review.is_snoozed());
-        assert_eq!(review.snooze.as_ref().and_then(|s| s.reminder.as_deref()), Some("After lunch"));
+        assert_eq!(
+            review.snooze.as_ref().and_then(|s| s.reminder.as_deref()),
+            Some("After lunch")
+        );
     }
 
     #[test]
@@ -6314,12 +6557,8 @@ mod sidebar_action_tests {
     fn sidebar_targets_revalidate_permanent_host_id_and_wake_replies_report_failures() {
         let mut state = live_demo();
         // An absent remote peer mapping refuses remote actions and confirmations.
-        state
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_mobile")
-            .unwrap()
-            .status = "running".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().status =
+            "running".into();
         let unmapped = open_session_menu(&mut state, "sess_mobile");
         assert!(matches!(
             &unmapped,
@@ -6338,11 +6577,17 @@ mod sidebar_action_tests {
         };
         assert!(!state.sidebar_target_valid(&unmapped_project));
         let local = open_session_menu(&mut state, "sess_review");
-        assert!(state.sidebar_target_valid(&local), "local actions need no peer mapping");
+        assert!(
+            state.sidebar_target_valid(&local),
+            "local actions need no peer mapping"
+        );
         state.ask_close_session("sess_mobile");
         assert!(matches!(
             state.shell.confirm.as_ref(),
-            Some(ConfirmDialog { action: ConfirmAction::CloseSession { host_id: None, .. }, .. })
+            Some(ConfirmDialog {
+                action: ConfirmAction::CloseSession { host_id: None, .. },
+                ..
+            })
         ));
         state.accept_confirm();
         assert!(state.shell.confirm.is_none());
@@ -6350,12 +6595,8 @@ mod sidebar_action_tests {
         assert!(state.shell.pending_closes.is_empty());
 
         state.peers.insert("mac-studio".into(), "host_a".into());
-        state
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_mobile")
-            .unwrap()
-            .status = "running".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().status =
+            "running".into();
         let target = open_session_menu(&mut state, "sess_mobile");
         assert!(matches!(
             &target,
@@ -6427,13 +6668,12 @@ mod sidebar_action_tests {
         // Wake uses the server's reply and surfaces refusal without clearing the snooze.
         let mut state = live_demo();
         let target = open_session_menu(&mut state, "sess_protocol");
-        assert!(matches!(
-            &target,
-            SidebarMenuTarget::Session { snoozed: true, .. }
-        ));
+        assert!(matches!(&target, SidebarMenuTarget::Session { snoozed: true, .. }));
         assert!(state.wake_sidebar_session(&target));
-        assert!(state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed(),
-            "wake waits for its reply");
+        assert!(
+            state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed(),
+            "wake waits for its reply"
+        );
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         assert!(!state.wake_sidebar_session(&target), "a duplicate wake is not sent");
         let token = *state.shell.sidebar_pending.keys().next().unwrap();

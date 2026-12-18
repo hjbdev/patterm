@@ -22,12 +22,7 @@ use crate::views::conversation_cards::{Tone, button, task_preview, task_status_i
 
 /// The `max-w-[var(--patterm-conversation-max-width)]` reading column.
 fn column() -> El {
-    col()
-        .w_full()
-        .min_w(0.0)
-        .max_w(sz::CONVERSATION_MAX_W)
-        .self_center()
-        .px(16.0)
+    col().w_full().min_w(0.0).max_w(sz::CONVERSATION_MAX_W).self_center().px(16.0)
 }
 
 /// The drawer's header icon: Vue spins while `active`, then X, a check or a small circle.
@@ -67,28 +62,18 @@ fn crumb(key: String, label: &str, length: usize) -> El {
         .shrink()
         .center_y()
         .on_press(move |st: &mut AppState| st.task_drawer_drill_to(length))
-        .child(
-            text(task_preview(label))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .truncate(),
-        )
+        .child(text(task_preview(label)).font(ty::caption()).color(c.text_muted).truncate())
 }
 
 /// A shadcn `Badge`: `outline` bordered, `secondary` on muted.
 fn badge(label: impl Into<String>, outline: bool, h: f32) -> El {
     let c = theme::c();
-    let b = row()
-        .h(h)
-        .px(6.0)
-        .radius(r::MD)
-        .center()
-        .child(
-            text(label.into())
-                .font(TextStyle::new(if h > 16.0 { 11.0 } else { 10.0 }, 400.0).lh(h - 4.0))
-                .color(c.primary)
-                .single_line(),
-        );
+    let b = row().h(h).px(6.0).radius(r::MD).center().child(
+        text(label.into())
+            .font(TextStyle::new(if h > 16.0 { 11.0 } else { 10.0 }, 400.0).lh(h - 4.0))
+            .color(c.primary)
+            .single_line(),
+    );
     if outline {
         b.border(1.0, c.border)
     } else {
@@ -176,18 +161,12 @@ fn workflow_agent(agent: &WorkflowAgent) -> El {
                 .color(c.text_muted),
         );
     }
-    let mut head = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            text(agent.label.clone())
-                .font(TextStyle::new(12.0, 440.0).lh(16.0))
-                .color(c.primary)
-                .single_line(),
-        );
+    let mut head = row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y().child(
+        text(agent.label.clone())
+            .font(TextStyle::new(12.0, 440.0).lh(16.0))
+            .color(c.primary)
+            .single_line(),
+    );
     if let Some(model) = &agent.model {
         head = head.child(badge(model.clone(), false, 16.0));
     }
@@ -195,11 +174,7 @@ fn workflow_agent(agent: &WorkflowAgent) -> El {
     let mut body = col().grow(1.0).min_w(0.0).gap(4.0).child(head);
     if let Some(prompt) = agent.prompt.as_ref().filter(|p| !p.is_empty()) {
         body = body.child(
-            text(prompt.clone())
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap()
-                .max_lines(2),
+            text(prompt.clone()).font(ty::caption()).color(c.text_muted).wrap().max_lines(2),
         );
     }
     if let Some(result) = agent.result.as_ref().filter(|p| !p.is_empty()) {
@@ -227,12 +202,7 @@ fn workflow_agent(agent: &WorkflowAgent) -> El {
             .label(format!("Open {}", agent.label))
             .hover_fill(c.muted.alpha(0.35))
             .on_press(drill_press(target))
-            .child(
-                icon(&icons::CHEVRON_RIGHT, 14.0)
-                    .color(c.text_muted)
-                    .mt(1.0)
-                    .a11y_hidden(),
-            );
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(c.text_muted).mt(1.0).a11y_hidden());
     }
     item
 }
@@ -292,37 +262,26 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
                 .child(stats),
         );
     if let Some(text_value) = workflow.summary.as_ref().filter(|t| !t.is_empty()) {
-        summary = summary.child(
-            text(text_value.clone())
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        );
+        summary =
+            summary.child(text(text_value.clone()).font(ty::caption()).color(c.text_muted).wrap());
     }
 
     let groups = workflow.phase_groups();
     let mut out = col().w_full().min_w(0.0).gap(16.0).child(summary);
     for group in &groups {
-        let done = group
-            .agents
-            .iter()
-            .filter(|a| a.state == "completed")
-            .count();
-        let mut header = section_header()
-            .child(task_status_icon(group.status))
-            .child(
-                text(group.title.clone())
-                    .font(TextStyle::new(12.0, 460.0).lh(16.0))
-                    .color(c.primary)
-                    .min_w(0.0)
-                    .shrink()
-                    .truncate(),
-            );
+        let done = group.agents.iter().filter(|a| a.state == "completed").count();
+        let mut header = section_header().child(task_status_icon(group.status)).child(
+            text(group.title.clone())
+                .font(TextStyle::new(12.0, 460.0).lh(16.0))
+                .color(c.primary)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
         if !group.agents.is_empty() {
-            header = header.child(spacer()).child(muted(format!(
-                "{done}/{} done",
-                group.agents.len()
-            )));
+            header = header
+                .child(spacer())
+                .child(muted(format!("{done}/{} done", group.agents.len())));
         }
         let mut block = section(format!("task-wf-{}", group.key)).child(header);
         if group.agents.is_empty() {
@@ -350,9 +309,7 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
         out = out.child(
             section("task-wf-logs".into())
                 .child(section_header().child(
-                    text("Logs")
-                        .font(TextStyle::new(12.0, 460.0).lh(16.0))
-                        .color(c.primary),
+                    text("Logs").font(TextStyle::new(12.0, 460.0).lh(16.0)).color(c.primary),
                 ))
                 .child(
                     col()
@@ -387,10 +344,8 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
             .center()
             .hover_fill(c.row_hover)
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                st.shell.feedback = Some((
-                    crate::state::shell::Feedback::Copied("task-wf-copy".into()),
-                    None,
-                ));
+                st.shell.feedback =
+                    Some((crate::state::shell::Feedback::Copied("task-wf-copy".into()), None));
                 tx.copy(content.clone());
             })
             .child(
@@ -481,12 +436,8 @@ fn board_member(member: &BoardMember) -> El {
     {
         chip = chip.child(text(format!("({mode})")).font(ty::meta_11()).color(c.text_muted));
     }
-    chip = chip.child(
-        text(capitalised(&member.status))
-            .font(ty::meta_11())
-            .color(tone)
-            .single_line(),
-    );
+    chip =
+        chip.child(text(capitalised(&member.status)).font(ty::meta_11()).color(tone).single_line());
     if let Some(target) = member.drill() {
         chip = chip
             .role("button")
@@ -501,7 +452,8 @@ fn board_member(member: &BoardMember) -> El {
 
 fn board_view(k: &Kit, board: &Board) -> El {
     let c = theme::c();
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut head = row()
         .w_full()
         .min_w(0.0)
@@ -510,18 +462,12 @@ fn board_view(k: &Kit, board: &Board) -> El {
         .center_y()
         .child(icon(&icons::USERS, 14.0).color(c.text_muted).a11y_hidden())
         .child(
-            text(
-                board
-                    .title
-                    .clone()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Swarm".into()),
-            )
-            .key("task-board-title")
-            .role("heading")
-            .font(TextStyle::new(14.0, 460.0).lh(20.0))
-            .color(c.primary)
-            .single_line(),
+            text(board.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Swarm".into()))
+                .key("task-board-title")
+                .role("heading")
+                .font(TextStyle::new(14.0, 460.0).lh(20.0))
+                .color(c.primary)
+                .single_line(),
         );
     if let Some(backend) = board.backend.as_ref().filter(|b| !b.is_empty()) {
         head = head.child(badge(backend.clone(), true, 20.0));
@@ -667,28 +613,25 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
         .center_y()
         .child(back);
     if drilled {
-        bar = bar
-            .child(slash())
-            .child(crumb("task-crumb-0".into(), &root.label, 0));
+        bar = bar.child(slash()).child(crumb("task-crumb-0".into(), &root.label, 0));
         for (index, entry) in drawer.stack[..drawer.stack.len() - 1].iter().enumerate() {
-            bar = bar
-                .child(slash())
-                .child(crumb(format!("task-crumb-{}", index + 1), &entry.label, index + 1));
+            bar = bar.child(slash()).child(crumb(
+                format!("task-crumb-{}", index + 1),
+                &entry.label,
+                index + 1,
+            ));
         }
     }
-    bar = bar
-        .child(slash())
-        .child(drawer_status_icon(active, target.status))
-        .child(
-            text(task_preview(&target.label))
-                .key("task-drawer-title")
-                .role("heading")
-                .font(TextStyle::new(14.0, 440.0).lh(20.0))
-                .color(c.primary)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
-        );
+    bar = bar.child(slash()).child(drawer_status_icon(active, target.status)).child(
+        text(task_preview(&target.label))
+            .key("task-drawer-title")
+            .role("heading")
+            .font(TextStyle::new(14.0, 440.0).lh(20.0))
+            .color(c.primary)
+            .min_w(0.0)
+            .shrink()
+            .truncate(),
+    );
     if let Some(kind) = target.kind.as_ref().filter(|k| !k.is_empty()) {
         bar = bar.child(
             text(kind.clone())
@@ -785,7 +728,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             }
         }
     }
-    let format = if captured.is_empty() { drawer.format } else { Some(OutputFormat::Transcript) };
+    let format = if captured.is_empty() {
+        drawer.format
+    } else {
+        Some(OutputFormat::Transcript)
+    };
     let body: Option<El> = match format {
         Some(OutputFormat::Workflow) => drawer.workflow.as_ref().map(|workflow| {
             scroller(
@@ -802,8 +749,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             )
         }),
         Some(OutputFormat::Transcript) => {
-            let source = if captured.is_empty() { &drawer.rows } else { &captured };
-            let items: Vec<TranscriptItem<'_>> = source.iter()
+            let source = if captured.is_empty() {
+                &drawer.rows
+            } else {
+                &captured
+            };
+            let items: Vec<TranscriptItem<'_>> = source
+                .iter()
                 .map(|row| TranscriptItem {
                     row,
                     send: SendDelivery::Sent,
@@ -871,7 +823,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     .key("task-drawer-transcript")
                     .pt(24.0)
                     .pb(24.0)
-                    .children((!captured.is_empty()).then(|| muted("Captured output from the parent conversation")))
+                    .children(
+                        (!captured.is_empty())
+                            .then(|| muted("Captured output from the parent conversation")),
+                    )
                     .children(earlier)
                     .children(older_error)
                     .children(rows),

@@ -12,12 +12,12 @@ use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role, Task, TaskS
 use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, Cx, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
-    rich, row, spacer, text,
+    Align, Color, Cx, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span,
+    SurfaceFit, TextHighlight, TextStyle, col, el, icon, rich, row, spacer, text,
 };
+use rune_kit::MarkdownStyle;
 use rune_kit::diff as kdiff;
 use rune_kit::syntax::{self, Paint};
-use rune_kit::MarkdownStyle;
 
 use crate::ds::{self, r};
 use crate::motion;
@@ -193,9 +193,7 @@ impl NativeIndex {
     }
 
     fn readable_for_tool(&self, tool: &str) -> Option<&NativeAgentEntry> {
-        self.readable_by_tool
-            .get(tool)
-            .map(|&i| &self.entries[i])
+        self.readable_by_tool.get(tool).map(|&i| &self.entries[i])
     }
 
     fn native_for_tool(&self, tool: &str) -> Option<&NativeAgentEntry> {
@@ -251,8 +249,15 @@ fn native_index_from_state(state: &AppState, owner: Option<&str>) -> NativeIndex
 /// detail, never parent prose.
 enum TopEntry<'a, 'b> {
     Node(Node<'a, 'b>),
-    OrphanLink { entry: usize, anchor: String },
-    Fallback { key: String, label: String, nodes: Vec<Node<'a, 'b>> },
+    OrphanLink {
+        entry: usize,
+        anchor: String,
+    },
+    Fallback {
+        key: String,
+        label: String,
+        nodes: Vec<Node<'a, 'b>>,
+    },
 }
 
 /// One row with its nested subagent rows.
@@ -338,7 +343,11 @@ pub fn render_grouped(
                 let row = render_top_row(node, &ctx);
                 // Replies and tool calls keep their own text to the prose column so their
                 // tables and images can use the breakout column.
-                let row = if spans_breakout(m) { row } else { prose(row, &ctx) };
+                let row = if spans_breakout(m) {
+                    row
+                } else {
+                    prose(row, &ctx)
+                };
                 out.push(rhythm(row, has_footer(node.item)));
             }
             TopEntry::Fallback { key, label, nodes } => {
@@ -440,11 +449,7 @@ fn build_node<'a, 'b>(
         item: &items[i],
         children: children
             .get(&i)
-            .map(|list| {
-                list.iter()
-                    .map(|&child| build_node(child, items, children))
-                    .collect()
-            })
+            .map(|list| list.iter().map(|&child| build_node(child, items, children)).collect())
             .unwrap_or_default(),
     }
 }
@@ -595,10 +600,7 @@ fn layout_entries<'a, 'b>(
                 nodes.push(build_node(roots[pos], items, &children));
                 pos += 1;
             }
-            let label = match parent
-                .as_deref()
-                .and_then(|p| native.native_for_tool(p))
-            {
+            let label = match parent.as_deref().and_then(|p| native.native_for_tool(p)) {
                 Some(entry) => format!(
                     "Subagent output · {} ({})",
                     entry.label,
@@ -618,7 +620,13 @@ fn layout_entries<'a, 'b>(
     }
     for (i, task) in orphan_links {
         let anchor = format!("orphan-{}", native.entry(task).id);
-        ordered.push((i, TopEntry::OrphanLink { entry: task, anchor }));
+        ordered.push((
+            i,
+            TopEntry::OrphanLink {
+                entry: task,
+                anchor,
+            },
+        ));
     }
     ordered.sort_by_key(|(i, _)| *i);
     ordered.into_iter().map(|(_, entry)| entry).collect()
@@ -707,9 +715,7 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
         .map(|n| n.item.row)
         .filter(|m| m.kind == MessageKind::Tool)
         .collect();
-    let running = rows
-        .iter()
-        .any(|n| n.item.row.tool_running || is_thinking(n.item.row, ctx));
+    let running = rows.iter().any(|n| n.item.row.tool_running || is_thinking(n.item.row, ctx));
 
     let hdr_key = format!("{p}hdr-{group_key}");
     let mut header = row()
@@ -727,25 +733,16 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
 
     let label;
     if tools.is_empty() {
-        let total: i64 = rows
-            .iter()
-            .filter_map(|n| ctx.thought_ms.get(&n.item.row.id))
-            .sum();
+        let total: i64 = rows.iter().filter_map(|n| ctx.thought_ms.get(&n.item.row.id)).sum();
         let word = if running { "Thinking" } else { "Thought" };
         label = word.to_owned();
         header = header.child(quiet(
-            text(word)
-                .font(tool_text_440())
-                .color(c.primary)
-                .single_line(),
+            text(word).font(tool_text_440()).color(c.primary).single_line(),
             !open,
         ));
         if !running && total >= 1_000 {
             header = header.child(quiet(
-                text(elapsed_label(total))
-                    .font(tool_text())
-                    .color(c.text_muted)
-                    .single_line(),
+                text(elapsed_label(total)).font(tool_text()).color(c.text_muted).single_line(),
                 !open,
             ));
         }
@@ -872,7 +869,11 @@ fn group_summary(tools: &[&ChatRow], names: bool) -> (String, String, usize) {
         order
             .iter()
             .map(|(t, n, named)| {
-                let mut part = if *n > 1 { format!("{n} {t}") } else { t.clone() };
+                let mut part = if *n > 1 {
+                    format!("{n} {t}")
+                } else {
+                    t.clone()
+                };
                 if with_names && !named.is_empty() {
                     part.push_str(&format!(" ({})", named.join(", ")));
                 }
@@ -899,11 +900,7 @@ fn group_name(m: &ChatRow) -> Option<String> {
 }
 
 fn tool_title(m: &ChatRow) -> String {
-    let raw = m
-        .title
-        .clone()
-        .or_else(|| m.tool_name.clone())
-        .unwrap_or_else(|| "Tool".into());
+    let raw = m.title.clone().or_else(|| m.tool_name.clone()).unwrap_or_else(|| "Tool".into());
     tool_summary(&raw)
 }
 
@@ -962,18 +959,13 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .center_y()
         .hover_group()
         .child(quiet(
-            text(word)
-                .font(tool_text_440())
-                .color(c.primary)
-                .single_line(),
+            text(word).font(tool_text_440()).color(c.primary).single_line(),
             !open,
         ))
-        .children(duration.map(|d| {
-            quiet(
-                text(d).font(tool_text()).color(c.text_muted).single_line(),
-                !open,
-            )
-        }))
+        .children(
+            duration
+                .map(|d| quiet(text(d).font(tool_text()).color(c.text_muted).single_line(), !open)),
+        )
         .child({
             let chevron = icon(&icons::CHEVRON_RIGHT, 14.0)
                 .key(format!("{p}chev-{}", m.id))
@@ -993,11 +985,7 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let header = toggle_press(header, ctx, m.id.clone(), hdr_key);
 
     let mut block = motion::apply_accordion(
-        col()
-            .key(format!("{p}row-{}", m.id))
-            .w_full()
-            .min_w(0.0)
-            .child(header),
+        col().key(format!("{p}row-{}", m.id)).w_full().min_w(0.0).child(header),
     );
     if open {
         let style = ctx
@@ -1084,10 +1072,7 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
     }
 
     if m.tool_family == Some(ToolFamily::Handoff) {
-        header = header.child(quiet(
-            icon(&icons::ARROW_RIGHT, 12.5).color(c.primary),
-            rest_quiet,
-        ));
+        header = header.child(quiet(icon(&icons::ARROW_RIGHT, 12.5).color(c.primary), rest_quiet));
     }
     header = header.child(quiet(
         text(title)
@@ -1145,13 +1130,10 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
     if steps > 0 {
         has_meta = true;
         meta = meta.child(
-            text(format!(
-                "{steps} {}",
-                if steps == 1 { "step" } else { "steps" }
-            ))
-            .font(tool_meta())
-            .color(c.text_muted)
-            .single_line(),
+            text(format!("{steps} {}", if steps == 1 { "step" } else { "steps" }))
+                .font(tool_meta())
+                .color(c.text_muted)
+                .single_line(),
         );
     }
     for (i, arg) in m.tool_args.iter().enumerate() {
@@ -1171,39 +1153,23 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
         has_meta = true;
         let mut diff = row().gap(4.0).center_y().label("Diff changes");
         if adds > 0 {
-            diff = diff.child(
-                text(format!("+{adds}"))
-                    .font(tool_meta())
-                    .color(c.success)
-                    .single_line(),
-            );
+            diff = diff
+                .child(text(format!("+{adds}")).font(tool_meta()).color(c.success).single_line());
         }
         if dels > 0 {
             diff = diff.child(
-                text(format!("−{dels}"))
-                    .font(tool_meta())
-                    .color(c.diff_remove)
-                    .single_line(),
+                text(format!("−{dels}")).font(tool_meta()).color(c.diff_remove).single_line(),
             );
         }
         meta = meta.child(diff);
     }
     if let Some(code) = m.tool_exit_code {
         has_meta = true;
-        meta = meta.child(
-            text(format!("exit {code}"))
-                .font(tool_meta())
-                .color(c.danger)
-                .single_line(),
-        );
+        meta = meta
+            .child(text(format!("exit {code}")).font(tool_meta()).color(c.danger).single_line());
     } else if m.tool_failed {
         has_meta = true;
-        meta = meta.child(
-            text("Failed")
-                .font(tool_meta())
-                .color(c.danger)
-                .single_line(),
-        );
+        meta = meta.child(text("Failed").font(tool_meta()).color(c.danger).single_line());
     }
     if has_meta {
         header = header.child(quiet(meta, rest_quiet));
@@ -1218,24 +1184,12 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
     let native_link = ctx
         .native
         .readable_for_tool(&m.id)
-        .and_then(|entry| {
-            render_native_link(
-                entry,
-                format!("{p}native-link-{}", m.id),
-                ctx,
-            )
-        });
+        .and_then(|entry| render_native_link(entry, format!("{p}native-link-{}", m.id), ctx));
     let mut header_column = col().w_full().min_w(0.0).child(header);
     if let Some(link) = native_link {
         // The native child's copied rows are isolated behind this compact parent link.
-        header_column = header_column.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .pl(TOOL_ROW_BLEED)
-                .pb(2.0)
-                .child(link),
-        );
+        header_column =
+            header_column.child(row().w_full().min_w(0.0).pl(TOOL_ROW_BLEED).pb(2.0).child(link));
     }
     let mut container = motion::apply_accordion(
         col()
@@ -1340,12 +1294,7 @@ fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> O
                 st.open_native_agent(&session_id, &task_id);
             })
             .child(icon(&icons::ARROW_RIGHT, 12.5).color(c.primary))
-            .child(
-                text("Subagent")
-                    .font(tool_meta())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            .child(text("Subagent").font(tool_meta()).color(c.text_muted).single_line())
             .child(
                 text(entry.label.clone())
                     .font(tool_text_440())
@@ -1354,12 +1303,7 @@ fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> O
                     .min_w(0.0)
                     .truncate(),
             )
-            .child(
-                text(status)
-                    .font(tool_meta())
-                    .color(c.text_muted)
-                    .single_line(),
-            ),
+            .child(text(status).font(tool_meta()).color(c.text_muted).single_line()),
     )
 }
 
@@ -1368,10 +1312,7 @@ fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> O
 fn render_fallback(key: &str, label: &str, nodes: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
-    let visible: Vec<&Node<'_, '_>> = nodes
-        .iter()
-        .filter(|node| !hidden(node.item.row))
-        .collect();
+    let visible: Vec<&Node<'_, '_>> = nodes.iter().filter(|node| !hidden(node.item.row)).collect();
     col()
         .key(format!("{p}{key}"))
         .w_full()
@@ -1436,32 +1377,21 @@ fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
             .wrap_anywhere()
             .selectable(true),
     };
-    let visible: Vec<&Node<'_, '_>> = node
-        .children
-        .iter()
-        .filter(|nested| !hidden(nested.item.row))
-        .collect();
+    let visible: Vec<&Node<'_, '_>> =
+        node.children.iter().filter(|nested| !hidden(nested.item.row)).collect();
     if visible.is_empty() {
         return base;
     }
-    col()
-        .w_full()
-        .min_w(0.0)
-        .child(base)
-        .child(
-            col()
-                .key(format!("{p}subagent-children-{}", child.id))
-                .w_full()
-                .min_w(0.0)
-                .pl(12.0)
-                .gap(2.0)
-                .label("Subagent steps")
-                .children(
-                    visible
-                        .into_iter()
-                        .map(|nested| render_nested_node(nested, ctx)),
-                ),
-        )
+    col().w_full().min_w(0.0).child(base).child(
+        col()
+            .key(format!("{p}subagent-children-{}", child.id))
+            .w_full()
+            .min_w(0.0)
+            .pl(12.0)
+            .gap(2.0)
+            .label("Subagent steps")
+            .children(visible.into_iter().map(|nested| render_nested_node(nested, ctx))),
+    )
 }
 
 fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
@@ -1534,33 +1464,21 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
             section(format!("{p}tool-cmd-{}", m.id))
                 .fill(c.tool_cmd_bg)
                 .items_start()
-                .child(
-                    text("$")
-                        .pl(12.0)
-                        .pt(8.0)
-                        .font(tool_mono())
-                        .color(c.success)
-                        .single_line(),
-                )
+                .child(text("$").pl(12.0).pt(8.0).font(tool_mono()).color(c.success).single_line())
                 .child(
                     // `<ToolCode lang="shellscript">`: the command in shell colours, capped at
                     // `max-height: 12rem`.
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_h(192.0)
-                        .scroll(ScrollSpec::default())
-                        .child(
-                            rich(cmd.clone(), shell_spans(cmd))
-                                .px(8.0)
-                                .py(8.0)
-                                .w_full()
-                                .min_w(0.0)
-                                .font(tool_mono())
-                                .color(c.tool_code)
-                                .wrap_anywhere()
-                                .selectable(true),
-                        ),
+                    col().grow(1.0).min_w(0.0).max_h(192.0).scroll(ScrollSpec::default()).child(
+                        rich(cmd.clone(), shell_spans(cmd))
+                            .px(8.0)
+                            .py(8.0)
+                            .w_full()
+                            .min_w(0.0)
+                            .font(tool_mono())
+                            .color(c.tool_code)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
                 )
                 .child(copy_action(
                     format!("{p}copy-cmd-{}", m.id),
@@ -1578,11 +1496,7 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
         );
     }
     if let Some(plan) = &m.tool_plan {
-        let style = ctx
-            .md_style
-            .clone()
-            .body_font(xs())
-            .paragraph_margin(6.0, 6.0);
+        let style = ctx.md_style.clone().body_font(xs()).paragraph_margin(6.0, 6.0);
         sections.push(
             section(format!("{p}tool-plan-{}", m.id))
                 .items_start()
@@ -1675,11 +1589,7 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
             } else {
                 (0, cleaned.trim_end_matches('\n').to_owned())
             };
-            let mut body = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .max_h(320.0)
-                .scroll(ScrollSpec::default());
+            let mut body = col().grow(1.0).min_w(0.0).max_h(320.0).scroll(ScrollSpec::default());
             if hidden > 0 {
                 let earlier_key = format!("{p}tool-earlier-{}", m.id);
                 body = body.child(toggle_press(
@@ -1722,21 +1632,16 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
             section(format!("{p}tool-args-{}", m.id))
                 .items_start()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_h(320.0)
-                        .scroll(ScrollSpec::default())
-                        .child(
-                            // Structured input is JSON (`lang="json"`); a raw string is plain.
-                            rich(args.clone(), json_spans(&args))
-                                .px(12.0)
-                                .py(8.0)
-                                .font(tool_mono())
-                                .color(c.tool_code)
-                                .wrap_anywhere()
-                                .selectable(true),
-                        ),
+                    col().grow(1.0).min_w(0.0).max_h(320.0).scroll(ScrollSpec::default()).child(
+                        // Structured input is JSON (`lang="json"`); a raw string is plain.
+                        rich(args.clone(), json_spans(&args))
+                            .px(12.0)
+                            .py(8.0)
+                            .font(tool_mono())
+                            .color(c.tool_code)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
                 )
                 .child(copy_action(
                     format!("{p}copy-args-{}", m.id),
@@ -1799,18 +1704,11 @@ fn diff_line_color(line: &str) -> Color {
 fn numbered_view(key: String, lines: &[(Option<u64>, String)], lang: Option<&str>) -> El {
     let c = theme::c();
     let shown = &lines[..lines.len().min(NUMBERED_MAX_LINES)];
-    let digits = shown
-        .iter()
-        .filter_map(|(n, _)| *n)
-        .max()
-        .map_or(1, |n| n.to_string().len());
+    let digits = shown.iter().filter_map(|(n, _)| *n).max().map_or(1, |n| n.to_string().len());
     let gutter = (digits as f32).max(4.5) * MONO_CH;
     // Notices (`(truncated)`) are not code; only numbered lines are highlighted together.
-    let code: Vec<&str> = shown
-        .iter()
-        .filter(|(n, _)| n.is_some())
-        .map(|(_, l)| l.as_str())
-        .collect();
+    let code: Vec<&str> =
+        shown.iter().filter(|(n, _)| n.is_some()).map(|(_, l)| l.as_str()).collect();
     let mut spans = line_spans(&code, lang).into_iter();
     col()
         .key(key.clone())
@@ -1878,7 +1776,8 @@ fn shell_spans(cmd: &str) -> Vec<Span> {
     if cmd.len() > HIGHLIGHT_MAX_LINE * 4 {
         return Vec::new();
     }
-    ds::kit::patterm_syntax_theme().spans(&syntax::Highlighter::builtin().highlight(Some("bash"), cmd), 0)
+    ds::kit::patterm_syntax_theme()
+        .spans(&syntax::Highlighter::builtin().highlight(Some("bash"), cmd), 0)
 }
 
 /// JSON colours for pretty-printed tool arguments.
@@ -1886,7 +1785,8 @@ fn json_spans(args: &str) -> Vec<Span> {
     if !args.trim_start().starts_with(['{', '[']) {
         return Vec::new();
     }
-    ds::kit::patterm_syntax_theme().spans(&syntax::Highlighter::builtin().highlight(Some("json"), args), 0)
+    ds::kit::patterm_syntax_theme()
+        .spans(&syntax::Highlighter::builtin().highlight(Some("json"), args), 0)
 }
 
 /// Syntax spans for each of `lines`, relative to its own start. The lines are highlighted as
@@ -2093,9 +1993,7 @@ fn normalise_patch(patch: &str, fallback: &str) -> (String, Vec<bool>) {
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            out.push_str(&format!(
-                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
-            ));
+            out.push_str(&format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"));
             have_file = true;
             i += 1;
             continue;
@@ -2185,20 +2083,14 @@ fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
         return body
             .px(12.0)
             .py(8.0)
-            .children(
-                patch
-                    .lines()
-                    .take(PATCH_MAX_ROWS)
-                    .enumerate()
-                    .map(|(i, line)| {
-                        text(line.to_owned())
-                            .key(format!("{key}-raw-{i}"))
-                            .font(tool_mono())
-                            .color(diff_line_color(line))
-                            .wrap_anywhere()
-                            .selectable(true)
-                    }),
-            );
+            .children(patch.lines().take(PATCH_MAX_ROWS).enumerate().map(|(i, line)| {
+                text(line.to_owned())
+                    .key(format!("{key}-raw-{i}"))
+                    .font(tool_mono())
+                    .color(diff_line_color(line))
+                    .wrap_anywhere()
+                    .selectable(true)
+            }));
     }
     let many = files.len() > 1;
     let gutter = files
@@ -2214,11 +2106,7 @@ fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
         + 16.0;
     let mut rows: Vec<El> = Vec::new();
     let mut drawn = 0usize;
-    let total: usize = files
-        .iter()
-        .flat_map(|f| &f.hunks)
-        .map(|h| h.hunk.lines.len())
-        .sum();
+    let total: usize = files.iter().flat_map(|f| &f.hunks).map(|h| h.hunk.lines.len()).sum();
     'files: for (fi, file) in files.iter().enumerate() {
         if many {
             rows.push(patch_file_bar(format!("{key}-file-{fi}"), file));
@@ -2262,13 +2150,7 @@ fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
                         break 'files;
                     }
                     drawn += 1;
-                    rows.push(diff_line_row(
-                        lk(li),
-                        line,
-                        &h.spans[li],
-                        h.numbered,
-                        gutter,
-                    ));
+                    rows.push(diff_line_row(lk(li), line, &h.spans[li], h.numbered, gutter));
                 }
             }
         }
@@ -2276,16 +2158,13 @@ fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
     if drawn < total {
         let more = total - drawn;
         rows.push(
-            text(format!(
-                "{more} more {}",
-                if more == 1 { "line" } else { "lines" }
-            ))
-            .key(format!("{key}-more"))
-            .px(12.0)
-            .py(4.0)
-            .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
-            .color(c.text_muted)
-            .single_line(),
+            text(format!("{more} more {}", if more == 1 { "line" } else { "lines" }))
+                .key(format!("{key}-more"))
+                .px(12.0)
+                .py(4.0)
+                .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                .color(c.text_muted)
+                .single_line(),
         );
     }
     body.children(rows)
@@ -2366,12 +2245,9 @@ fn line_paint(kind: kdiff::LineKind) -> (Color, Color, Color, &'static str) {
     match kind {
         kdiff::LineKind::Added => (d.add_bg, d.add_word, d.add_bar, "+"),
         kdiff::LineKind::Removed => (d.del_bg, d.del_word, d.del_bar, "-"),
-        kdiff::LineKind::Context => (
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            theme::c().line_num,
-            " ",
-        ),
+        kdiff::LineKind::Context => {
+            (Color::TRANSPARENT, Color::TRANSPARENT, theme::c().line_num, " ")
+        }
     }
 }
 
@@ -2405,12 +2281,8 @@ fn diff_code(line: &kdiff::Line, spans: &[Span], word: Color) -> El {
         .wrap_anywhere()
         .selectable(true);
     for r in &line.changes {
-        code = code.text_highlight(
-            TextHighlight::new(r.clone(), word)
-                .radius(3.0)
-                .pad(1.0)
-                .vpad(0.0),
-        );
+        code =
+            code.text_highlight(TextHighlight::new(r.clone(), word).radius(3.0).pad(1.0).vpad(0.0));
     }
     code
 }
@@ -2432,13 +2304,7 @@ fn diff_line_row(
         .fill(bg)
         .child(gutter_num(line.old, numbered, gutter))
         .child(gutter_num(line.new, numbered, gutter))
-        .child(
-            text(sign)
-                .w(MONO_CH * 2.0)
-                .font(tool_mono())
-                .color(sign_color)
-                .single_line(),
-        )
+        .child(text(sign).w(MONO_CH * 2.0).font(tool_mono()).color(sign_color).single_line())
         .child(diff_code(line, spans, word))
 }
 
@@ -2453,13 +2319,7 @@ fn split_half(h: &PatchHunk, line: Option<usize>, side: kdiff::Side, gutter: f32
     let (bg, word, sign_color, sign) = line_paint(l.kind);
     half.fill(bg)
         .child(gutter_num(l.number(side), h.numbered, gutter))
-        .child(
-            text(sign)
-                .w(MONO_CH * 2.0)
-                .font(tool_mono())
-                .color(sign_color)
-                .single_line(),
-        )
+        .child(text(sign).w(MONO_CH * 2.0).font(tool_mono()).color(sign_color).single_line())
         .child(diff_code(l, &h.spans[i], word))
 }
 
@@ -2514,11 +2374,7 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
     let title = m.title.clone().unwrap_or_else(|| "Needs your input".into());
-    let when = m
-        .created_at
-        .as_deref()
-        .map(message_time)
-        .filter(|t| !t.is_empty());
+    let when = m.created_at.as_deref().map(message_time).filter(|t| !t.is_empty());
 
     let heading = row()
         .w_full()
@@ -2540,20 +2396,14 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         )
         .children(when.map(|t| text(t).font(xs()).color(c.text_muted).single_line()));
 
-    let mut card = col()
-        .w_full()
-        .min_w(0.0)
-        .padding(16.0)
-        .radius(r::LG)
-        .fill(c.surface)
-        .border(
-            1.0,
-            if m.notify_urgent {
-                c.warning.alpha(0.40)
-            } else {
-                c.border
-            },
-        );
+    let mut card = col().w_full().min_w(0.0).padding(16.0).radius(r::LG).fill(c.surface).border(
+        1.0,
+        if m.notify_urgent {
+            c.warning.alpha(0.40)
+        } else {
+            c.border
+        },
+    );
     if !m.notify_message.trim().is_empty() {
         card = card.child(
             crate::components::overlay::markdown(&m.notify_message, ctx.mobile)
@@ -2574,10 +2424,7 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                 })
                 .child(icon(&icons::GIT_FORK, 14.0).color(c.text_muted))
                 .child(
-                    text("Sent to the parent agent")
-                        .font(xs())
-                        .color(c.text_muted)
-                        .single_line(),
+                    text("Sent to the parent agent").font(xs()).color(c.text_muted).single_line(),
                 ),
         );
     }
@@ -2644,15 +2491,31 @@ fn render_notice(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 pub fn mention_pill_style(chip: &crate::state::conversation::MentionChip) -> PillStyle {
     let (bg, fg) = (style_bg(chip), style_fg(chip));
     let glyph = chip_glyph(chip);
-    PillStyle::new().bg(bg).fg(fg).icon(glyph).radius(r::MD).pad_x(6.0).margin_x(1.0)
+    PillStyle::new()
+        .bg(bg)
+        .fg(fg)
+        .icon(glyph)
+        .radius(r::MD)
+        .pad_x(6.0)
+        .margin_x(1.0)
 }
 
 /// The chip `mention_pill_style` draws, as an element for an inline box: Markdown replies
 /// place it in a slot sized to its label (`MentionChip.vue`: `px-1.5 gap-1`, `h-3.5` icon).
 fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextStyle) -> (El, f32) {
-    let font = TextStyle { weight: 500.0, ..font };
+    let font = TextStyle {
+        weight: 500.0,
+        ..font
+    };
     let label_w = rune::text::measure(&chip.name, &[], font, None).0;
-    let width = 6.0 * 2.0 + 14.0 + 4.0 + if label_w.is_finite() { label_w.max(0.0) } else { 0.0 };
+    let width = 6.0 * 2.0
+        + 14.0
+        + 4.0
+        + if label_w.is_finite() {
+            label_w.max(0.0)
+        } else {
+            0.0
+        };
     let glyph = chip_glyph(chip);
     let (bg, fg) = (style_bg(chip), style_fg(chip));
     let el = row()
@@ -2709,15 +2572,14 @@ pub fn with_mentions(
     use crate::state::conversation::{MentionToken, find_mention_tokens};
     use std::hash::{Hash, Hasher};
     let Some(state) = state else { return md };
-    let chips: HashMap<String, crate::state::conversation::MentionChip> =
-        find_mention_tokens(body)
-            .into_iter()
-            .filter_map(|(range, _)| {
-                let token = &body[range];
-                let chip = state.mention_chip(token)?;
-                Some((token.to_owned(), chip))
-            })
-            .collect();
+    let chips: HashMap<String, crate::state::conversation::MentionChip> = find_mention_tokens(body)
+        .into_iter()
+        .filter_map(|(range, _)| {
+            let token = &body[range];
+            let chip = state.mention_chip(token)?;
+            Some((token.to_owned(), chip))
+        })
+        .collect();
     if chips.is_empty() {
         return md;
     }
@@ -2823,12 +2685,22 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                     let key = format!("{p}attachment-{}-{i}", m.id);
                     if let Some((state, gallery)) = ctx.hooks.media
                         && let Some(image) = attached_image(a)
-                        && let Some((items, index)) = [gallery, own.as_slice()].into_iter().find_map(|items| {
-                            let index = items.iter().position(|item| item.sha256 == image.sha256)?;
-                            Some((items, index))
-                        })
+                        && let Some((items, index)) =
+                            [gallery, own.as_slice()].into_iter().find_map(|items| {
+                                let index =
+                                    items.iter().position(|item| item.sha256 == image.sha256)?;
+                                Some((items, index))
+                            })
                     {
-                        return media_tile(key, state, &items[index], index, items, ctx.mobile, None);
+                        return media_tile(
+                            key,
+                            state,
+                            &items[index],
+                            index,
+                            items,
+                            ctx.mobile,
+                            None,
+                        );
                     }
                     // The server names the stored image once it has the prompt. Hold its place.
                     if pending && ctx.hooks.media.is_some() && a.kind == AttachmentKind::Image {
@@ -2864,12 +2736,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         content = content.child(bubble);
     }
 
-    let mut stack = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .items_end()
-        .child(content);
+    let mut stack = col().w_full().min_w(0.0).gap(8.0).items_end().child(content);
 
     if let Some(error) = failure {
         let unconfirmed = error.starts_with("Connection lost") || error == "Delivery uncertain";
@@ -2902,12 +2769,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                         ),
                 )
                 .children((!error.is_empty()).then(|| {
-                    text(error)
-                        .font(xs())
-                        .color(c.danger)
-                        .shrink()
-                        .min_w(0.0)
-                        .wrap_anywhere()
+                    text(error).font(xs()).color(c.danger).shrink().min_w(0.0).wrap_anywhere()
                 }))
                 .child(link_button(
                     format!("{p}send-retry-{}", m.id),
@@ -2925,12 +2787,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(spinner(12.0))
-                .child(
-                    text("Sending…")
-                        .font(xs())
-                        .color(c.text_muted)
-                        .single_line(),
-                ),
+                .child(text("Sending…").font(xs()).color(c.text_muted).single_line()),
         );
     } else if !m.text.trim().is_empty() {
         stack = stack.child(
@@ -2986,7 +2843,11 @@ fn breakout_images(key: String, images: &[MediaItem], breakout: bool, ctx: &Ctx<
     if images.is_empty() {
         return None;
     }
-    let mode = if breakout { ctx.hooks.breakout } else { ConversationBreakout::Off };
+    let mode = if breakout {
+        ctx.hooks.breakout
+    } else {
+        ConversationBreakout::Off
+    };
     let bounds = image_bounds(mode, images.len() <= 1);
     let wide = breakout && ctx.hooks.prose_width.is_some();
     let mut strip = row()
@@ -2997,7 +2858,15 @@ fn breakout_images(key: String, images: &[MediaItem], breakout: bool, ctx: &Ctx<
         .gap(8.0)
         .flex_wrap()
         .children(images.iter().enumerate().map(|(index, image)| {
-            media_tile(format!("{key}-{index}"), state, image, index, images, ctx.mobile, Some(bounds))
+            media_tile(
+                format!("{key}-{index}"),
+                state,
+                image,
+                index,
+                images,
+                ctx.mobile,
+                Some(bounds),
+            )
         }));
     if wide {
         strip = strip.justify_center();
@@ -3031,7 +2900,12 @@ fn pending_image(key: String, a: &ChatAttachment, mobile: bool) -> El {
 
 /// `TranscriptImage.vue`'s frame: the image's own shape within `bounds`, or 4:3 while its
 /// size is unknown. Without bounds, the filled square attachments use.
-fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile: bool) -> (f32, f32) {
+fn media_size(
+    s: &AppState,
+    item: &MediaItem,
+    bounds: Option<(f32, f32)>,
+    mobile: bool,
+) -> (f32, f32) {
     let Some((max_w, max_h)) = bounds else {
         let size = attachment_size(mobile);
         return (size, size);
@@ -3039,9 +2913,7 @@ fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile
     let known = item
         .width
         .zip(item.height)
-        .or_else(|| {
-            s.media_ready_size(&item.sha256).map(|[w, h]| (w, h))
-        })
+        .or_else(|| s.media_ready_size(&item.sha256).map(|[w, h]| (w, h)))
         .filter(|(w, h)| *w > 0 && *h > 0);
     match known {
         Some((w, h)) => {
@@ -3114,9 +2986,12 @@ fn media_frame(
     let mut frame = sized(el())
         .key(key)
         .on_intersection(
-            IntersectionSpec::new()
-                .root(TRANSCRIPT_SCROLL)
-                .root_margin([MEDIA_LOOKAHEAD, 0.0, MEDIA_LOOKAHEAD, 0.0]),
+            IntersectionSpec::new().root(TRANSCRIPT_SCROLL).root_margin([
+                MEDIA_LOOKAHEAD,
+                0.0,
+                MEDIA_LOOKAHEAD,
+                0.0,
+            ]),
             move |st: &mut AppState, entry, _| {
                 st.media_tile_near(&tile, &hash, entry.is_intersecting);
             },
@@ -3173,9 +3048,7 @@ fn media_frame(
                             ),
                     )
             } else {
-                frame
-                    .center()
-                    .child(icon(&icons::IMAGE, 16.0).color(c.text_muted.alpha(0.60)))
+                frame.center().child(icon(&icons::IMAGE, 16.0).color(c.text_muted.alpha(0.60)))
             }
         }
     }
@@ -3252,40 +3125,16 @@ fn footer(
 ) -> El {
     let c = theme::c();
     let time = created_at.map(message_time).filter(|t| !t.is_empty());
-    let copy =
-        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message");
+    let copy = copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message");
     let mut bits: Vec<El> = Vec::new();
     if let Some(t) = time {
-        bits.push(
-            text(t)
-                .key(format!("{key}-time"))
-                .font(xs())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        bits.push(text(t).key(format!("{key}-time")).font(xs()).color(c.text_muted).single_line());
     }
     if let Some(d) = duration {
-        bits.push(
-            text("·")
-                .key(format!("{key}-dot"))
-                .font(xs())
-                .color(c.text_muted)
-                .single_line(),
-        );
-        bits.push(
-            text(d)
-                .key(format!("{key}-dur"))
-                .font(xs())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        bits.push(text("·").key(format!("{key}-dot")).font(xs()).color(c.text_muted).single_line());
+        bits.push(text(d).key(format!("{key}-dur")).font(xs()).color(c.text_muted).single_line());
     }
-    let mut f = row()
-        .key(key)
-        .h(FOOTER_H)
-        .gap(6.0)
-        .center_y()
-        .group_opacity(0.0, 1.0);
+    let mut f = row().key(key).h(FOOTER_H).gap(6.0).center_y().group_opacity(0.0, 1.0);
     if end {
         f = f.w_full().justify_end().children(bits).child(copy.mr(-4.0));
     } else {
@@ -3326,12 +3175,7 @@ fn render_patterm_message(
         .radius(r::MD)
         .center_y()
         .child(icon(glyph, 14.0).color(c.text_muted))
-        .child(
-            text(label.to_owned())
-                .font(xs_440())
-                .color(c.primary)
-                .single_line(),
-        );
+        .child(text(label.to_owned()).font(xs_440()).color(c.primary).single_line());
     if !summary.is_empty() {
         header = header.child(
             text(summary.to_owned())
@@ -3419,41 +3263,25 @@ fn render_agent_message(
                 .truncate(),
         )
         .children(if let Some(status) = status {
-            Some(
-                text(format!("reported {status}"))
-                    .font(xs())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            Some(text(format!("reported {status}")).font(xs()).color(c.text_muted).single_line())
         } else if close_requested {
-            Some(
-                text("asked to close")
-                    .font(xs())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            Some(text("asked to close").font(xs()).color(c.text_muted).single_line())
         } else {
             None
         });
 
-    let mut text_box = col()
-        .key(format!("{p}agent-body-{}", m.id))
-        .w_full()
-        .min_w(0.0)
-        .child(
-            with_mentions(
-                crate::components::overlay::markdown(body, ctx.mobile),
-                body,
-                ctx.hooks.media.map(|(state, _)| state),
-            )
-            .selectable(true)
-            .wrap_anywhere(true)
-            .render(ctx.md_style),
-        );
+    let mut text_box = col().key(format!("{p}agent-body-{}", m.id)).w_full().min_w(0.0).child(
+        with_mentions(
+            crate::components::overlay::markdown(body, ctx.mobile),
+            body,
+            ctx.hooks.media.map(|(state, _)| state),
+        )
+        .selectable(true)
+        .wrap_anywhere(true)
+        .render(ctx.md_style),
+    );
     if clamped {
-        text_box = text_box
-            .max_h(AGENT_CLAMP_PX)
-            .clip_fade(0.0, 0.0, 0.0, 48.0);
+        text_box = text_box.max_h(AGENT_CLAMP_PX).clip_fade(0.0, 0.0, 0.0, 48.0);
     }
     let mut bubble = col()
         .min_w(0.0)
@@ -3536,8 +3364,10 @@ fn render_agent_message(
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
-    let inline = ctx.hooks.media.filter(|_| p.is_empty() && !ctx.hooks.bot_bubbles
-        && m.text.contains("!["));
+    let inline = ctx
+        .hooks
+        .media
+        .filter(|_| p.is_empty() && !ctx.hooks.bot_bubbles && m.text.contains("!["));
     let tile = inline.map(|_| format!("reply-images-{}", m.id));
     let markdown_keyed = |source: &str, streaming: bool, keys: Vec<(usize, String)>| {
         let md = with_mentions(
@@ -3550,10 +3380,10 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
             _ => md,
         };
         md.streaming(streaming)
-        .selectable(true)
-        .scroll_wide(true)
-        .wrap_anywhere(true)
-        .render(ctx.md_style)
+            .selectable(true)
+            .scroll_wide(true)
+            .wrap_anywhere(true)
+            .render(ctx.md_style)
     };
     let figure_parts = match (ctx.hooks.cx, ctx.hooks.media) {
         (Some(_), Some(_)) if !ctx.hooks.bot_bubbles => {
@@ -3566,20 +3396,13 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .any(|part| matches!(part, crate::views::figures::ReplyFigurePart::Figure { .. }))
     {
         let cx = ctx.hooks.cx.expect("figure reply has a window context");
-        let state = ctx
-            .hooks
-            .media
-            .expect("figure reply has conversation state")
-            .0;
+        let state = ctx.hooks.media.expect("figure reply has conversation state").0;
         let registry = state.figure_registry();
         let total = figure_parts.len();
         let mut figure_index = 0usize;
         let mut part_index = 0usize;
-        let mut column = col()
-            .key(format!("{p}reply-figures-{}", m.id))
-            .w_full()
-            .min_w(0.0)
-            .gap(10.0);
+        let mut column =
+            col().key(format!("{p}reply-figures-{}", m.id)).w_full().min_w(0.0).gap(10.0);
         for (index, part) in figure_parts.into_iter().enumerate() {
             match part {
                 crate::views::figures::ReplyFigurePart::Text(source) => {
@@ -3650,13 +3473,19 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                     // Each part trims its outer margins; restore `.markdown-table`'s 1.5em
                     // where the table meets prose, as the unsplit document collapses them.
                     let gap = em(21.0);
-                    part.w_full()
-                        .mt(if i == 0 { 0.0 } else { gap })
-                        .mb(if i == last { 0.0 } else { gap })
+                    part.w_full().mt(if i == 0 { 0.0 } else { gap }).mb(if i == last {
+                        0.0
+                    } else {
+                        gap
+                    })
                 }))
         } else {
             let md = markdown_keyed(&m.text, m.streaming, Vec::new());
-            if ctx.hooks.bot_bubbles { md } else { prose(md, ctx) }
+            if ctx.hooks.bot_bubbles {
+                md
+            } else {
+                prose(md, ctx)
+            }
         }
     };
 
@@ -3683,19 +3512,17 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         .child(content);
     if let Some(tile) = tile {
         body = body.on_intersection(
-            IntersectionSpec::new()
-                .root(TRANSCRIPT_SCROLL)
-                .root_margin([MEDIA_LOOKAHEAD, 0.0, MEDIA_LOOKAHEAD, 0.0]),
+            IntersectionSpec::new().root(TRANSCRIPT_SCROLL).root_margin([
+                MEDIA_LOOKAHEAD,
+                0.0,
+                MEDIA_LOOKAHEAD,
+                0.0,
+            ]),
             move |st: &mut AppState, entry, _| st.media_tile_near(&tile, "", entry.is_intersecting),
         );
     }
     if !m.streaming && m.kind == MessageKind::Text && !m.text.trim().is_empty() {
-        let duration = ctx
-            .turn_ms
-            .get(&m.id)
-            .copied()
-            .filter(|ms| *ms >= 1_000)
-            .map(elapsed_label);
+        let duration = ctx.turn_ms.get(&m.id).copied().filter(|ms| *ms >= 1_000).map(elapsed_label);
         body = body.child(prose(
             footer(
                 ctx,
@@ -3724,7 +3551,8 @@ fn breakout_parts(source: &str) -> Vec<(String, bool)> {
     let mut tables = Vec::new();
     let mut depth = 0usize;
     // `rune_kit`'s block options.
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut events = Parser::new_ext(source, options).into_offset_iter();
     for (event, range) in events.by_ref() {
         match event {
@@ -3744,7 +3572,9 @@ fn breakout_parts(source: &str) -> Vec<(String, bool)> {
         .collect();
     // Definitions go first: a part that ends inside an unclosed fence, as a streaming reply
     // can, would otherwise show them as code. A blank line ends each one before the part.
-    let part = |range: std::ops::Range<usize>, wide: bool| (format!("{definitions}{}", &source[range]), wide);
+    let part = |range: std::ops::Range<usize>, wide: bool| {
+        (format!("{definitions}{}", &source[range]), wide)
+    };
     let mut parts = Vec::new();
     let mut at = 0;
     for table in tables {
@@ -3852,11 +3682,11 @@ fn thought_durations(rows: &[&ChatRow]) -> HashMap<String, i64> {
         let Some(start) = m.created_at.as_deref().and_then(iso_ms) else {
             continue;
         };
-        let end = m.completed_at.as_deref().and_then(iso_ms).or_else(|| {
-            rows.get(i + 1)
-                .and_then(|n| n.created_at.as_deref())
-                .and_then(iso_ms)
-        });
+        let end = m
+            .completed_at
+            .as_deref()
+            .and_then(iso_ms)
+            .or_else(|| rows.get(i + 1).and_then(|n| n.created_at.as_deref()).and_then(iso_ms));
         if let Some(end) = end.filter(|e| *e >= start) {
             out.insert(m.id.clone(), end - start);
         }
@@ -3878,10 +3708,7 @@ fn turn_durations(rows: &[&ChatRow], working: bool) -> HashMap<String, i64> {
         let (Some(reply), Some(end)) = (reply, end) else {
             return;
         };
-        if let Some(start) = prompt
-            .and_then(|p| p.created_at.as_deref())
-            .and_then(iso_ms)
-        {
+        if let Some(start) = prompt.and_then(|p| p.created_at.as_deref()).and_then(iso_ms) {
             if end >= start {
                 out.insert(reply.id.clone(), end - start);
             }
@@ -3935,10 +3762,7 @@ fn without_exit_code(output: &str) -> &str {
         return output;
     }
     let after = &rest[digits..];
-    after
-        .strip_prefix("\r\n")
-        .or_else(|| after.strip_prefix('\n'))
-        .unwrap_or(after)
+    after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n')).unwrap_or(after)
 }
 
 /// Claude's `1\t`/`1→` and OpenCode's `1: ` numbered read output (`parseNumberedOutput`).
@@ -4191,11 +4015,7 @@ mod tests {
             label.starts_with("Subagent output"),
             "fallback is labelled: {label:?}"
         );
-        let texts: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect();
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t == "private child output"));
         assert!(
             texts
@@ -4252,11 +4072,11 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("native-link-spawn"))
             .expect("parent link mounted");
         assert_eq!(link.label.as_deref(), Some("Open subagent Scout (Running)"));
-        assert!(rt.elements().iter().all(|e| {
-            !e.text
-                .as_deref()
-                .is_some_and(|t| t.contains("private child output"))
-        }));
+        assert!(
+            rt.elements().iter().all(|e| {
+                !e.text.as_deref().is_some_and(|t| t.contains("private child output"))
+            })
+        );
         rt.click("native-link-spawn");
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("child_1"));
@@ -4307,11 +4127,11 @@ mod tests {
         );
         assert!(top(&rt, "row-child_row").is_none());
         assert!(top(&rt, "row-child_row_2").is_none());
-        assert!(rt.elements().iter().all(|e| {
-            !e.text
-                .as_deref()
-                .is_some_and(|t| t.contains("old child output"))
-        }));
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| { !e.text.as_deref().is_some_and(|t| t.contains("old child output")) })
+        );
         rt.click("native-link-orphan-child_2");
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("child_2"));
@@ -4373,10 +4193,7 @@ mod tests {
         let mut shell = tool("s1", "Bash");
         shell.tool_family = Some(ToolFamily::Shell);
         shell.tool_command = Some("cargo test".into());
-        shell.text = (1..=30)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+        shell.text = (1..=30).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
         let mut rt = runtime(vec![shell]);
         assert!(top(&rt, "steps-grp-s1").is_none());
         rt.update(|s, _| {
@@ -4453,9 +4270,20 @@ mod tests {
             assert_eq!(title.text.as_deref(), Some("Bash"));
             assert_eq!(target.text.as_deref(), Some(expected));
             assert_eq!(target.text.as_deref().unwrap().lines().count(), 1);
-            assert!(target.text_cut, "long heredoc target ends with an ellipsis at {width}");
-            assert!(target.target[3] <= 20.5, "target is one line tall at {width}: {:?}", target.target);
-            assert!(header.target[3] <= 30.0, "tool row stays compact at {width}: {:?}", header.target);
+            assert!(
+                target.text_cut,
+                "long heredoc target ends with an ellipsis at {width}"
+            );
+            assert!(
+                target.target[3] <= 20.5,
+                "target is one line tall at {width}: {:?}",
+                target.target
+            );
+            assert!(
+                header.target[3] <= 30.0,
+                "tool row stays compact at {width}: {:?}",
+                header.target
+            );
             let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
             assert!(
                 (center(title.target) - center(header.target)).abs() <= 0.8
@@ -4467,7 +4295,11 @@ mod tests {
                 Some(1),
                 "meta argument stays on one line at {width}"
             );
-            assert!(arg.target[3] <= 16.5, "argument one meta line tall at {width}: {:?}", arg.target);
+            assert!(
+                arg.target[3] <= 16.5,
+                "argument one meta line tall at {width}: {:?}",
+                arg.target
+            );
             assert!(target.target[0] >= 0.0 && target.target[0] + target.target[2] <= width + 0.5);
         };
 
@@ -4488,9 +4320,9 @@ mod tests {
             assert!(top(&rt, "tool-cmd-s1").is_some());
             assert!(
                 rt.elements().into_iter().any(|e| {
-                    e.text
-                        .as_deref()
-                        .is_some_and(|text| text.contains("second  spaced line") && text.contains('\n'))
+                    e.text.as_deref().is_some_and(|text| {
+                        text.contains("second  spaced line") && text.contains('\n')
+                    })
                 }),
                 "expanded command shows the original multiline script at {width}"
             );
@@ -4522,7 +4354,10 @@ mod tests {
             settle(&mut rt);
             assert!(top(&rt, "steps-grp-g1").is_some(), "group open at {width}");
             check_row(&mut rt, "g1", width);
-            assert!(top(&rt, "tool-cmd-g1").is_none(), "the individual row stays collapsed");
+            assert!(
+                top(&rt, "tool-cmd-g1").is_none(),
+                "the individual row stays collapsed"
+            );
         }
     }
 
@@ -4575,7 +4410,10 @@ mod tests {
         // Reference links resolve in every part: each carries the definitions.
         let linked = "See [the docs][d].\n\n| a |\n|---|\n| [x][d] |\n\nMore [docs][d].\n\n[d]: https://example.com \"Docs\"\n";
         let parts = breakout_parts(linked);
-        assert_eq!(parts.iter().map(|(_, wide)| *wide).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!(
+            parts.iter().map(|(_, wide)| *wide).collect::<Vec<_>>(),
+            [false, true, false]
+        );
         for (part, _) in &parts {
             use pulldown_cmark::{Event, Options, Parser, Tag};
             let linked = Parser::new_ext(part, Options::ENABLE_TABLES).any(|event| {
@@ -4584,7 +4422,8 @@ mod tests {
             assert!(linked, "{part:?}");
         }
         // A streaming reply's unclosed fence after a table keeps only its own text as code.
-        let streaming = "[d]: https://example.com\n\n| a |\n|---|\n| [x][d] |\n\nAfter\n\n```sh\necho hi\n";
+        let streaming =
+            "[d]: https://example.com\n\n| a |\n|---|\n| [x][d] |\n\nAfter\n\n```sh\necho hi\n";
         let parts = breakout_parts(streaming);
         let tail = &parts.last().expect("the fence part").0;
         use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
@@ -4606,16 +4445,10 @@ mod tests {
         assert_eq!(format_tool_duration(65_000), "1m 5s");
         assert_eq!(elapsed_label(185_000), "3m 05s");
         assert_eq!(
-            duration_ms(
-                Some("2026-12-11T10:00:00.250Z"),
-                Some("2026-12-11T10:00:01.750Z")
-            ),
+            duration_ms(Some("2026-12-11T10:00:00.250Z"), Some("2026-12-11T10:00:01.750Z")),
             Some(1_500)
         );
-        let out = (1..=20)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let out = (1..=20).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
         let (hidden, shown) = output_tail(&out, 12);
         assert_eq!(hidden, 8);
         assert!(shown.starts_with("9\n"));
@@ -4807,30 +4640,15 @@ mod tests {
         // The comment opened on line 2 still colours line 3's first word.
         let comment = theme.color(syntax::Syntax::Comment);
         assert!(spans[1].iter().any(|s| s.color == Some(comment)));
-        assert!(
-            spans[2]
-                .iter()
-                .any(|s| s.start <= 4 && s.end >= 7 && s.color == Some(comment))
-        );
-        assert!(
-            spans[2]
-                .iter()
-                .any(|s| s.color == Some(theme.color(syntax::Syntax::String)))
-        );
+        assert!(spans[2].iter().any(|s| s.start <= 4 && s.end >= 7 && s.color == Some(comment)));
+        assert!(spans[2].iter().any(|s| s.color == Some(theme.color(syntax::Syntax::String))));
         // Every span stays inside its own line.
         for (line, s) in lines.iter().zip(&spans) {
-            assert!(
-                s.iter()
-                    .all(|sp| (sp.end as usize) <= line.len() && sp.start < sp.end)
-            );
+            assert!(s.iter().all(|sp| (sp.end as usize) <= line.len() && sp.start < sp.end));
         }
         // Plain text, unknown languages and very long lines stay uncoloured.
         assert!(line_spans(&lines, None).iter().all(Vec::is_empty));
-        assert!(
-            line_spans(&lines, Some("no-such-lang"))
-                .iter()
-                .all(Vec::is_empty)
-        );
+        assert!(line_spans(&lines, Some("no-such-lang")).iter().all(Vec::is_empty));
         let long = format!("let s = \"{}\";", "a".repeat(HIGHLIGHT_MAX_LINE));
         assert!(line_spans(&[long.as_str(), "let y = 1;"], Some("rust"))[0].is_empty());
         assert!(!shell_spans("cargo test --release | grep -c ok").is_empty());
@@ -4851,21 +4669,13 @@ mod tests {
         assert!(h.numbered);
         assert_eq!(h.hunk.section, "fn run()");
         assert_eq!(
-            (
-                h.hunk.old_start,
-                h.hunk.old_count,
-                h.hunk.new_start,
-                h.hunk.new_count
-            ),
+            (h.hunk.old_start, h.hunk.old_count, h.hunk.new_start, h.hunk.new_count),
             (10, 2, 10, 3)
         );
         let kinds: Vec<_> = h.hunk.lines.iter().map(|l| l.kind).collect();
         use kdiff::LineKind::*;
         assert_eq!(kinds, [Context, Removed, Added, Added]);
-        assert_eq!(
-            (h.hunk.lines[0].old, h.hunk.lines[0].new),
-            (Some(10), Some(10))
-        );
+        assert_eq!((h.hunk.lines[0].old, h.hunk.lines[0].new), (Some(10), Some(10)));
         assert_eq!((h.hunk.lines[1].old, h.hunk.lines[1].new), (Some(11), None));
         assert_eq!((h.hunk.lines[3].old, h.hunk.lines[3].new), (None, Some(12)));
         assert!(h.hunk.lines[3].no_newline);
@@ -4913,10 +4723,7 @@ mod tests {
         assert_eq!(old.pair, Some(1));
         assert_eq!(new.pair, Some(0));
         let changed = |l: &kdiff::Line| -> Vec<String> {
-            l.changes
-                .iter()
-                .map(|r| l.text[r.clone()].to_owned())
-                .collect()
+            l.changes.iter().map(|r| l.text[r.clone()].to_owned()).collect()
         };
         assert_eq!(changed(old), ["MAX_RETRIES = 3"]);
         assert_eq!(changed(new), ["MAX_ATTEMPTS = 5"]);

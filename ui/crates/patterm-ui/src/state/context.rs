@@ -89,8 +89,18 @@ pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const MONTHS_LONG: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 /// Today in days since the Unix epoch, in the viewer's time zone.
@@ -136,8 +146,15 @@ pub(super) fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 pub(super) fn weekday(day: i64) -> &'static str {
     // 1970-01-01 was a Thursday.
-    ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
-        [day.rem_euclid(7) as usize]
+    [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ][day.rem_euclid(7) as usize]
 }
 
 /// The heading a time falls under (`dayLabel`): Today, Yesterday, a weekday this week, Last
@@ -196,7 +213,11 @@ pub struct HistoryMessage {
 impl HistoryMessage {
     /// A read-only transcript row (`archiveTranscript` without media or reasoning).
     pub fn to_row(&self) -> Option<ChatRow> {
-        let role = if self.role == "user" { Role::User } else { Role::Assistant };
+        let role = if self.role == "user" {
+            Role::User
+        } else {
+            Role::Assistant
+        };
         let kind = match self.kind.as_str() {
             "tool" | "tool_call" | "tool_result" => MessageKind::Tool,
             "reasoning" | "thinking" => return None,
@@ -671,9 +692,7 @@ impl ContextState {
             .filter(|t| {
                 query.is_empty()
                     || t.title.to_ascii_lowercase().contains(&query)
-                    || t.notes
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+                    || t.notes.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains(&query))
             })
             .collect()
     }
@@ -689,9 +708,7 @@ impl ContextState {
             .filter(|p| {
                 query.is_empty()
                     || p.title.to_ascii_lowercase().contains(&query)
-                    || p.body
-                        .as_deref()
-                        .is_some_and(|b| b.to_ascii_lowercase().contains(&query))
+                    || p.body.as_deref().is_some_and(|b| b.to_ascii_lowercase().contains(&query))
             })
             .collect()
     }
@@ -702,13 +719,9 @@ impl ContextState {
             .iter()
             .filter(|w| {
                 query.is_empty()
-                    || w.branch
-                        .as_deref()
-                        .is_some_and(|b| b.to_ascii_lowercase().contains(&query))
+                    || w.branch.as_deref().is_some_and(|b| b.to_ascii_lowercase().contains(&query))
                     || w.worktree_path.to_ascii_lowercase().contains(&query)
-                    || w.host
-                        .as_deref()
-                        .is_some_and(|h| h.to_ascii_lowercase().contains(&query))
+                    || w.host.as_deref().is_some_and(|h| h.to_ascii_lowercase().contains(&query))
             })
             .collect()
     }
@@ -719,10 +732,7 @@ impl ContextState {
         {
             return Some(hit);
         }
-        self.history
-            .iter()
-            .chain(&self.search_hits)
-            .find(|row| row.id == id)
+        self.history.iter().chain(&self.search_hits).find(|row| row.id == id)
     }
 
     pub fn showing_search(&self) -> bool {
@@ -767,13 +777,11 @@ impl ContextState {
     fn sync_selected_drafts(&mut self) {
         if let Some(todo) = self.selected_todo_record().cloned() {
             self.todo_edit_title.replace_text(todo.title);
-            self.todo_edit_notes
-                .replace_text(todo.notes.unwrap_or_default());
+            self.todo_edit_notes.replace_text(todo.notes.unwrap_or_default());
         }
         if let Some(pad) = self.selected_scratchpad_record().cloned() {
             self.scratch_edit_title.replace_text(pad.title);
-            self.scratch_edit_body
-                .replace_text(pad.body.unwrap_or_default());
+            self.scratch_edit_body.replace_text(pad.body.unwrap_or_default());
             self.scratch_editing = false;
         }
     }
@@ -801,8 +809,7 @@ impl AppState {
     }
 
     fn context_revision_for(&self, project_id: &str) -> u64 {
-        self.workbench_context_revision(project_id)
-            .wrapping_add(self.context.revision)
+        self.workbench_context_revision(project_id).wrapping_add(self.context.revision)
     }
 
     /// Load the current project's context once per revision. Safe to call every frame.
@@ -862,10 +869,7 @@ impl AppState {
         }
         net.send(NetCommand::HttpGet {
             id: format!("ctx:{seq}:worktrees"),
-            path: format!(
-                "/api/projects/{}/worktrees",
-                url_encode_component(&project_id)
-            ),
+            path: format!("/api/projects/{}/worktrees", url_encode_component(&project_id)),
         });
         if history_visible {
             self.ensure_history_loaded();
@@ -947,9 +951,7 @@ impl AppState {
             self.init_history_sources();
         }
         if self.context.history_sources.is_empty() {
-            self.context
-                .history_sources
-                .push(HistorySourceState::default());
+            self.context.history_sources.push(HistorySourceState::default());
         }
     }
 
@@ -967,10 +969,8 @@ impl AppState {
             .collect();
         // Newest activity first across hosts; ties keep source order, so the
         // selected project wins and no host's clock reorders another host's rows.
-        self.context.history = merge_history_recents(&lists)
-            .into_iter()
-            .map(|row| row.entry)
-            .collect();
+        self.context.history =
+            merge_history_recents(&lists).into_iter().map(|row| row.entry).collect();
     }
 
     fn rebuild_history_search(&mut self) {
@@ -983,10 +983,8 @@ impl AppState {
             .collect();
         // Each host returns its own relevance order; interleave rank by rank
         // instead of comparing scores from different machines.
-        self.context.search_hits = merge_history_search(&lists)
-            .into_iter()
-            .map(|row| row.entry)
-            .collect();
+        self.context.search_hits =
+            merge_history_search(&lists).into_iter().map(|row| row.entry).collect();
     }
 
     fn history_source_error(source: &HistorySourceState, message: &str) -> String {
@@ -999,11 +997,7 @@ impl AppState {
 
     fn sync_history_status(&mut self) {
         let list_pending = self.context.history_sources.iter().any(|s| s.list_pending);
-        let search_pending = self
-            .context
-            .history_sources
-            .iter()
-            .any(|s| s.search_pending);
+        let search_pending = self.context.history_sources.iter().any(|s| s.search_pending);
         if list_pending {
             self.context.pending_lists.insert("history".into());
             self.context.history_loading = true;
@@ -1298,9 +1292,7 @@ impl AppState {
             None => {
                 let at = now + HISTORY_SEARCH_DEBOUNCE_SECS;
                 self.context.history_search_due_at = Some(at);
-                tx.wake_after(std::time::Duration::from_secs_f64(
-                    HISTORY_SEARCH_DEBOUNCE_SECS,
-                ));
+                tx.wake_after(std::time::Duration::from_secs_f64(HISTORY_SEARCH_DEBOUNCE_SECS));
                 return false;
             }
         };
@@ -1458,11 +1450,8 @@ impl AppState {
             let key = (project_id.clone(), self.context_revision_for(&project_id));
             self.context.loaded_key = Some(key);
             if let Some(session_id) = self.selected_session_id.clone() {
-                self.context.session_key = Some((
-                    project_id.clone(),
-                    session_id,
-                    self.context_revision_for(&project_id),
-                ));
+                self.context.session_key =
+                    Some((project_id.clone(), session_id, self.context_revision_for(&project_id)));
             }
         }
     }
@@ -1479,9 +1468,7 @@ impl AppState {
             .cloned();
         if let Some(todo) = record {
             self.context.todo_edit_title.replace_text(todo.title);
-            self.context
-                .todo_edit_notes
-                .replace_text(todo.notes.unwrap_or_default());
+            self.context.todo_edit_notes.replace_text(todo.notes.unwrap_or_default());
         }
         self.open_tab(crate::state::Tab::ProjectPages);
         self.ensure_context_loaded();
@@ -1757,13 +1744,7 @@ impl AppState {
         self.context.scratch_open = true;
         self.context.sync_selected_drafts();
         if let (ConnState::Live, Some(net)) = (self.conn, self.net.clone()) {
-            let Some(pad) = self
-                .context
-                .scratchpads
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-            else {
+            let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
                 return;
             };
             if pad.body.is_none() {
@@ -1788,13 +1769,7 @@ impl AppState {
         let Some(id) = self.context.selected_scratchpad.clone() else {
             return;
         };
-        let Some(pad) = self
-            .context
-            .scratchpads
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()
-        else {
+        let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
             return;
         };
         let title = self.context.scratch_edit_title.text.trim().to_owned();
@@ -1851,13 +1826,7 @@ impl AppState {
         if !self.can_mutate() {
             return;
         }
-        let Some(pad) = self
-            .context
-            .scratchpads
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()
-        else {
+        let Some(pad) = self.context.scratchpads.iter().find(|p| p.id == id).cloned() else {
             return;
         };
         let status = if archived {
@@ -1914,10 +1883,7 @@ impl AppState {
             let Some(net) = self.net.clone() else { return };
             net.send(NetCommand::HttpPost {
                 id: format!("ctxw:{}:create", self.context.seq),
-                path: format!(
-                    "/api/projects/{}/worktrees",
-                    url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/worktrees", url_encode_component(&project_id)),
                 body: Some(json!({
                     "name": name,
                     "base_ref": if base.is_empty() { "HEAD".to_owned() } else { base },
@@ -2091,10 +2057,7 @@ impl AppState {
             };
             net.send(NetCommand::HttpPost {
                 id: format!("ctxw:{}:link", self.context.seq),
-                path: format!(
-                    "/api/projects/{}/worktrees/link",
-                    url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/worktrees/link", url_encode_component(&project_id)),
                 body: Some(json!({ "worktree_path": path })),
             });
         } else {
@@ -2205,17 +2168,12 @@ impl AppState {
         self.context.history_open = Some(id.to_owned());
         self.context.history_open_anchor = anchor.clone();
         if self.conn != ConnState::Live {
-            self.context.history_rows = demo_history_messages(id)
-                .iter()
-                .filter_map(HistoryMessage::to_row)
-                .collect();
+            self.context.history_rows =
+                demo_history_messages(id).iter().filter_map(HistoryMessage::to_row).collect();
             return;
         }
         let Some(net) = self.net.clone() else { return };
-        let count = self
-            .context
-            .history_entry(id)
-            .map_or(0, |h| h.message_count);
+        let count = self.context.history_entry(id).map_or(0, |h| h.message_count);
         const PAGE: i64 = 200;
         let offset = if anchor.is_some() {
             0
@@ -2304,10 +2262,7 @@ impl AppState {
             .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
             .unwrap_or_default();
         const PAGE: i64 = 200;
-        let count = page
-            .conversation
-            .as_ref()
-            .map_or(0, |conversation| conversation.message_count);
+        let count = page.conversation.as_ref().map_or(0, |conversation| conversation.message_count);
         // Without a known count the first read may have opened the oldest window; the
         // newest window is what the reader shows unless a search anchor asked otherwise.
         if self.context.history_open_anchor.is_none()
@@ -2332,11 +2287,8 @@ impl AppState {
                 return;
             }
         }
-        self.context.history_rows = page
-            .messages
-            .iter()
-            .filter_map(HistoryMessage::to_row)
-            .collect();
+        self.context.history_rows =
+            page.messages.iter().filter_map(HistoryMessage::to_row).collect();
         self.context.history_window_offset = page.offset.unwrap_or(0);
         self.context.history_rows_error = None;
         self.context.history_older_error = None;
@@ -2372,11 +2324,7 @@ impl AppState {
         let page = result
             .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
             .unwrap_or_default();
-        let older: Vec<ChatRow> = page
-            .messages
-            .iter()
-            .filter_map(HistoryMessage::to_row)
-            .collect();
+        let older: Vec<ChatRow> = page.messages.iter().filter_map(HistoryMessage::to_row).collect();
         let mut merged = older;
         merged.extend(std::mem::take(&mut self.context.history_rows));
         let mut seen = HashSet::new();
@@ -2488,11 +2436,7 @@ impl AppState {
     }
 
     fn finish_history_search_source(&mut self) {
-        let any_pending = self
-            .context
-            .history_sources
-            .iter()
-            .any(|source| source.search_pending);
+        let any_pending = self.context.history_sources.iter().any(|source| source.search_pending);
         if !any_pending {
             self.context.history_search_inflight = None;
             self.context.history_search_pending = false;
@@ -2554,16 +2498,12 @@ impl AppState {
             let expected = self.context.history_search_inflight.clone();
             current_query.is_empty()
                 || current_query != self.context.search_query
-                || expected
-                    .as_deref()
-                    .is_some_and(|query| query != current_query)
+                || expected.as_deref().is_some_and(|query| query != current_query)
         } else {
             let expected = self.context.history_search_inflight.clone();
             current_query.is_empty()
                 || current_query != self.context.search_query
-                || expected
-                    .as_deref()
-                    .is_some_and(|query| query != current_query)
+                || expected.as_deref().is_some_and(|query| query != current_query)
         };
         if stale {
             if let Some(source) = self.context.history_sources.get_mut(index) {
@@ -2797,11 +2737,7 @@ pub fn short_time(iso: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let month_index = month
-        .parse::<usize>()
-        .unwrap_or(1)
-        .saturating_sub(1)
-        .min(11);
+    let month_index = month.parse::<usize>().unwrap_or(1).saturating_sub(1).min(11);
     let hhmm = time.get(0..5).unwrap_or(time);
     format!("{day} {} {hhmm}", MONTHS[month_index])
 }
@@ -3236,8 +3172,8 @@ fn demo_history_messages(id: &str) -> Vec<HistoryMessage> {
         .find(|h| h.id == id)
         .map(|h| h.display_title())
         .unwrap_or_else(|| "this change".into());
-    let msg = |n: usize, role: &str, kind: &str, text: &str, tool: Option<(&str, &str)>| {
-        HistoryMessage {
+    let msg =
+        |n: usize, role: &str, kind: &str, text: &str, tool: Option<(&str, &str)>| HistoryMessage {
             id: format!("{id}_m{n}"),
             role: role.into(),
             kind: kind.into(),
@@ -3248,12 +3184,23 @@ fn demo_history_messages(id: &str) -> Vec<HistoryMessage> {
             tool_output_summary: None,
             provider_created_at: Some("2026-12-08T11:20:00Z".into()),
             created_at: None,
-        }
-    };
+        };
     vec![
-        msg(0, "user", "text", &format!("Pick up {title}. Match the Vue pages first."), None),
+        msg(
+            0,
+            "user",
+            "text",
+            &format!("Pick up {title}. Match the Vue pages first."),
+            None,
+        ),
         msg(1, "assistant", "reasoning", "Reading the Vue components.", None),
-        msg(2, "assistant", "tool", "", Some(("read", "resources/js/Pages/TodosPage.vue"))),
+        msg(
+            2,
+            "assistant",
+            "tool",
+            "",
+            Some(("read", "resources/js/Pages/TodosPage.vue")),
+        ),
         msg(3, "assistant", "tool", "", Some(("grep", "max-w-[960px]"))),
         msg(
             4,
@@ -3264,7 +3211,13 @@ fn demo_history_messages(id: &str) -> Vec<HistoryMessage> {
             None,
         ),
         msg(5, "user", "text", "Sounds right. Keep the rows at 36px.", None),
-        msg(6, "assistant", "text", "Done. Rows are `h-9` with the status icon, title, assignee and priority.", None),
+        msg(
+            6,
+            "assistant",
+            "text",
+            "Done. Rows are `h-9` with the status icon, title, assignee and priority.",
+            None,
+        ),
     ]
 }
 
@@ -3308,11 +3261,7 @@ mod tests {
     fn demo_fixtures_cover_every_panel() {
         let ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
         assert!(ctx.todos.len() >= 5);
-        assert!(
-            ctx.scratchpads
-                .iter()
-                .any(|p| p.status == ScratchpadStatus::Archived)
-        );
+        assert!(ctx.scratchpads.iter().any(|p| p.status == ScratchpadStatus::Archived));
         assert!(ctx.worktrees.iter().any(|w| w.host.is_some()));
         assert!(ctx.session_worktrees.iter().any(|w| w.own));
         assert!(!ctx.session_references.is_empty());
@@ -3325,11 +3274,7 @@ mod tests {
     fn todo_filters_and_search_are_local() {
         let mut ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
         ctx.todo_filter = TodoFilter::Done;
-        assert!(
-            ctx.visible_todos()
-                .iter()
-                .all(|t| t.status == TodoStatus::Completed)
-        );
+        assert!(ctx.visible_todos().iter().all(|t| t.status == TodoStatus::Completed));
         ctx.todo_filter = TodoFilter::Open;
         ctx.todo_query.replace_text("markdown");
         assert_eq!(ctx.visible_todos().len(), 1);
@@ -3372,12 +3317,7 @@ mod tests {
         app.on_context_reply("ctxs:17:session", false, None, Some("offline".into()));
         assert!(app.context.history_loading && !app.context.session_loading);
         let rows: Vec<_> = (0..40).map(|i| json!({"id":i.to_string()})).collect();
-        app.on_context_reply(
-            "ctx:42:history",
-            true,
-            Some(json!({"conversations":rows})),
-            None,
-        );
+        app.on_context_reply("ctx:42:history", true, Some(json!({"conversations":rows})), None);
         assert!(!app.context.history_loading && app.context.more.contains("history"));
         app.on_context_reply(
             "ctx:42:history",
@@ -3409,10 +3349,7 @@ mod tests {
             None,
         );
         assert_eq!(app.context.visible_history()[0].id, "hit");
-        assert_eq!(
-            app.context.history_entry("hit").unwrap().display_title(),
-            "Elsewhere"
-        );
+        assert_eq!(app.context.history_entry("hit").unwrap().display_title(), "Elsewhere");
         app.context.history_query = TextEdit::new("new query");
         assert!(app.context.visible_history().is_empty());
     }
@@ -3430,10 +3367,7 @@ mod tests {
         assert_eq!(day_label("2025-03-01T10:00:00Z", today), "March 2025");
         let local = jiff::tz::TimeZone::system()
             .to_datetime("2026-12-08T11:48:00Z".parse::<jiff::Timestamp>().unwrap());
-        assert_eq!(
-            ctx.history[0].corner_time(today),
-            local.strftime("%H:%M").to_string()
-        );
+        assert_eq!(ctx.history[0].corner_time(today), local.strftime("%H:%M").to_string());
         assert_eq!(ctx.history[2].corner_time(today), "Mon");
         assert_eq!(ctx.history[0].corner_time(today + 30), "8 Dec");
     }
@@ -3463,12 +3397,7 @@ mod tests {
 
         app.context.scratchpad_draft.replace_text("Offline pad");
         app.create_scratchpad(false);
-        assert!(
-            app.context
-                .scratchpads
-                .iter()
-                .any(|p| p.title == "Offline pad")
-        );
+        assert!(app.context.scratchpads.iter().any(|p| p.title == "Offline pad"));
 
         app.context.worktree_draft.replace_text("offline-test");
         app.create_worktree();
@@ -3479,9 +3408,7 @@ mod tests {
                 .any(|w| w.branch.as_deref() == Some("patterm/offline-test"))
         );
 
-        app.context
-            .link_draft
-            .replace_text("https://example.com/docs");
+        app.context.link_draft.replace_text("https://example.com/docs");
         app.attach_link();
         assert!(
             app.context
@@ -3494,7 +3421,12 @@ mod tests {
         app.context.worktree_path_draft.replace_text("/srv/repo/.worktrees/linked");
         app.submit_worktree_form();
         assert!(app.context.worktree_form.is_none());
-        assert!(app.context.worktrees.iter().any(|w| w.worktree_path == "/srv/repo/.worktrees/linked"));
+        assert!(
+            app.context
+                .worktrees
+                .iter()
+                .any(|w| w.worktree_path == "/srv/repo/.worktrees/linked")
+        );
 
         app.open_history("conv_ctx");
         assert!(!app.context.history_rows.is_empty(), "demo transcript");
@@ -3615,15 +3547,9 @@ mod tests {
         app.tab = Tab::ProjectPages;
         app.context.page = ProjectPageKind::History;
         app.ensure_context_loaded();
-        assert_eq!(
-            app.history_projects(),
-            ["project_local", "desk:project_remote"]
-        );
+        assert_eq!(app.history_projects(), ["project_local", "desk:project_remote"]);
         assert_eq!(app.context.history_sources.len(), 2);
-        assert_eq!(
-            app.context.history_sources[1].source.host.as_deref(),
-            Some("desk")
-        );
+        assert_eq!(app.context.history_sources[1].source.host.as_deref(), Some("desk"));
         assert_eq!(
             app.context.history_sources[1].source.host_id.as_deref(),
             Some("peer-old")
@@ -3696,11 +3622,7 @@ mod tests {
             None,
         );
         let ids: Vec<&str> = app.context.history.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["conv_local_new"],
-            "stale remote rows never reach History"
-        );
+        assert_eq!(ids, ["conv_local_new"], "stale remote rows never reach History");
     }
 
     #[test]
@@ -3730,10 +3652,7 @@ mod tests {
         app.ensure_context_loaded();
         assert_eq!(app.history_projects(), ["desk:project_remote"]);
         assert_eq!(app.context.history_sources.len(), 1);
-        assert_eq!(
-            app.context.history_sources[0].source.host.as_deref(),
-            Some("desk")
-        );
+        assert_eq!(app.context.history_sources[0].source.host.as_deref(), Some("desk"));
         let seq = app.context.seq;
         let token = app.context.history_list_token;
         app.on_context_reply(
@@ -3787,12 +3706,7 @@ mod tests {
             }]})),
             None,
         );
-        let ids: Vec<&str> = app
-            .context
-            .history_rows
-            .iter()
-            .map(|r| r.id.as_str())
-            .collect();
+        let ids: Vec<&str> = app.context.history_rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["m1", "m2"]);
         assert_eq!(app.context.history_window_offset, 0);
         assert!(!app.context.history_older_loading);
@@ -3871,10 +3785,7 @@ mod tests {
             None,
         );
         assert!(
-            app.context
-                .search_hits
-                .iter()
-                .all(|hit| hit.id != "local_stale"),
+            app.context.search_hits.iter().all(|hit| hit.id != "local_stale"),
             "stale search rows are dropped"
         );
     }
@@ -3956,14 +3867,8 @@ mod tests {
             !resumable(&app, "live_row"),
             "a running session owns its conversation"
         );
-        assert!(
-            resumable(&app, "ended_row"),
-            "an ended session can be resumed"
-        );
-        assert!(
-            !resumable(&app, "mystery_row"),
-            "unknown providers are not resumable"
-        );
+        assert!(resumable(&app, "ended_row"), "an ended session can be resumed");
+        assert!(!resumable(&app, "mystery_row"), "unknown providers are not resumable");
         assert!(
             !resumable(&app, "legacy_alias"),
             "provider parsing matches HarnessId::parse everywhere"
@@ -3971,27 +3876,15 @@ mod tests {
         assert!(!resumable(&app, "missing_native"));
 
         // The helper reads live state each time; no cached flags go stale.
-        app.sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_live")
-            .unwrap()
-            .status = "exited".into();
-        app.sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_ended")
-            .unwrap()
-            .status = "running".into();
+        app.sessions.iter_mut().find(|s| s.id == "sess_live").unwrap().status = "exited".into();
+        app.sessions.iter_mut().find(|s| s.id == "sess_ended").unwrap().status = "running".into();
         assert!(resumable(&app, "live_row"));
         assert!(!resumable(&app, "ended_row"));
 
         // Provider filtering applies to both the list and search views.
         app.context.history_provider = Some("codex".into());
-        let ids: Vec<&str> = app
-            .context
-            .visible_history()
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect();
+        let ids: Vec<&str> =
+            app.context.visible_history().iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids, ["live_row", "ended_row", "missing_native"]);
     }
 
@@ -4043,9 +3936,6 @@ mod tests {
         app.context.page = ProjectPageKind::History;
         app.ensure_history_loaded();
         assert!(app.context.history_visible);
-        assert!(
-            app.context.history_list_token != first_token,
-            "re-entry refreshes"
-        );
+        assert!(app.context.history_list_token != first_token, "re-entry refreshes");
     }
 }

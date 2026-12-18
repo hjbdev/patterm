@@ -2,11 +2,13 @@
 
 pub(crate) mod attachment_preview;
 pub mod bots;
+pub mod browser;
+#[cfg(target_os = "android")]
+mod cached;
 pub mod chat_row;
 pub mod context;
 pub mod conversation;
 pub mod diff;
-pub mod browser;
 pub mod figures;
 pub mod gallery;
 pub mod history_source;
@@ -33,8 +35,6 @@ pub mod uuid;
 mod video_notes;
 mod warm;
 mod wire;
-#[cfg(target_os = "android")]
-mod cached;
 pub mod workbench;
 
 use std::collections::{HashMap, HashSet};
@@ -55,13 +55,13 @@ use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
 use crate::terminal::TerminalGrid;
 
 pub use self::bots::BotsState;
+use self::conversation::ConversationUiState;
 pub use self::shell::MobileSection;
 pub use self::types::{
     BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, LaunchTarget, LaunchTargetPin,
     MobileScreen, ProcessEntry, ProjectEntry, RemoteProjectEntry, SessionEntry, SidebarMode,
     StatusLabelEntry, Tab, WorktreeEntry,
 };
-use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -846,7 +846,11 @@ impl AppState {
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
-        if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
+        if tx.window_visible() {
+            self.warm_poll(tx);
+        } else {
+            self.warm.suspend();
+        }
         let mut changed = self.figure.poll(now, tx);
         changed |= self.figures_poll(now, tx);
         changed |= self.settings_figures_example_poll(now, tx);
@@ -920,9 +924,7 @@ impl AppState {
                     changed = true;
                 }
             } else {
-                tx.wake_after(std::time::Duration::from_secs_f64(
-                    (deadline - now).max(0.05),
-                ));
+                tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.05)));
             }
         }
         changed
@@ -940,10 +942,8 @@ impl AppState {
         } else if self.conn == ConnState::Live
             && self.startup.ready
             && self.tab == Tab::Conversation
-            && let (Some(net), Some(id)) = (
-                self.net.clone(),
-                self.active_agent_process_id().map(str::to_owned),
-            )
+            && let (Some(net), Some(id)) =
+                (self.net.clone(), self.active_agent_process_id().map(str::to_owned))
         {
             self.fetch_and_subscribe_agent(net, &id);
         }
@@ -996,9 +996,7 @@ impl AppState {
             return;
         }
         let session = location.session.filter(|id| {
-            self.sessions
-                .iter()
-                .any(|s| s.id == *id && s.project_id == location.project)
+            self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
         });
         self.mobile_screen = location.screen;
         if self.passive_library() {
@@ -1018,10 +1016,7 @@ impl AppState {
 
         self.nav.sidebar.all_agents = location.all;
         self.context.page = location.page;
-        if let Some(id) = location
-            .bot
-            .filter(|id| self.bots.bots.iter().any(|b| b.id == *id))
-        {
+        if let Some(id) = location.bot.filter(|id| self.bots.bots.iter().any(|b| b.id == *id)) {
             self.bots.switch_recipient(Some(id));
         }
         if let Some(id) = location.pty.filter(|id| {
@@ -1032,9 +1027,7 @@ impl AppState {
             self.bind_pty(&id);
         }
         if let Some(id) = location.worktree.filter(|id| {
-            self.worktrees
-                .iter()
-                .any(|w| w.project_id == location.project && w.id == *id)
+            self.worktrees.iter().any(|w| w.project_id == location.project && w.id == *id)
         }) {
             self.bind_worktree(&id);
         }
@@ -1104,10 +1097,9 @@ impl AppState {
                 self.bots_ensure_conversation();
             }
             Tab::Conversation => {
-                if let (Some(net), Some(proc_id)) = (
-                    self.net.clone(),
-                    self.active_agent_process_id().map(str::to_owned),
-                ) {
+                if let (Some(net), Some(proc_id)) =
+                    (self.net.clone(), self.active_agent_process_id().map(str::to_owned))
+                {
                     if self.conn == ConnState::Live {
                         self.fetch_and_subscribe_agent(net, &proc_id);
                     }
@@ -1139,11 +1131,8 @@ impl AppState {
     }
 
     pub fn select_project(&mut self, project_id: &str) {
-        let session = self
-            .sessions
-            .iter()
-            .find(|s| s.project_id == project_id)
-            .map(|s| s.id.clone());
+        let session =
+            self.sessions.iter().find(|s| s.project_id == project_id).map(|s| s.id.clone());
         self.bind_project(project_id, session);
         #[cfg(target_os = "android")]
         self.save_location();
@@ -1153,16 +1142,12 @@ impl AppState {
         if self.selected_project_id.as_deref() != Some(project_id) {
             self.invalidate_attachment_picker();
             if let Some(previous) = &self.selected_project_id {
-                self.shell.launch_drafts.insert(
-                    previous.clone(),
-                    std::mem::take(&mut self.shell.launch_prompt),
-                );
+                self.shell
+                    .launch_drafts
+                    .insert(previous.clone(), std::mem::take(&mut self.shell.launch_prompt));
             }
-            self.shell.launch_prompt = self
-                .shell
-                .launch_drafts
-                .remove(project_id)
-                .unwrap_or_default();
+            self.shell.launch_prompt =
+                self.shell.launch_drafts.remove(project_id).unwrap_or_default();
             self.shell.launch_worktree = None;
             self.shell.launch_target = None;
             self.shell.launch_target_combo.close();
@@ -1190,11 +1175,8 @@ impl AppState {
             self.selected_pty_id = None;
             self.terminal_grid.clear_for_process("");
         }
-        if let Some(wt_id) = self
-            .worktrees
-            .iter()
-            .find(|w| w.project_id == project_id)
-            .map(|w| w.id.clone())
+        if let Some(wt_id) =
+            self.worktrees.iter().find(|w| w.project_id == project_id).map(|w| w.id.clone())
         {
             self.bind_worktree(&wt_id);
         } else {
@@ -1222,11 +1204,8 @@ impl AppState {
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
         self.sync_gallery();
-        let Some(project) = self
-            .sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .map(|s| s.project_id.clone())
+        let Some(project) =
+            self.sessions.iter().find(|s| s.id == session_id).map(|s| s.project_id.clone())
         else {
             return;
         };
@@ -1246,11 +1225,8 @@ impl AppState {
     fn bind_session(&mut self, session_id: &str) {
         self.switch_session(Some(session_id.to_owned()));
 
-        let proc_id = self
-            .sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .map(|s| s.process_id.clone());
+        let proc_id =
+            self.sessions.iter().find(|s| s.id == session_id).map(|s| s.process_id.clone());
 
         if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id) {
             if !proc_id.is_empty() && self.conn == ConnState::Live {
@@ -1364,9 +1340,7 @@ impl AppState {
     }
 
     pub fn active_agent_process_id(&self) -> Option<&str> {
-        self.active_session()
-            .map(|s| s.process_id.as_str())
-            .filter(|id| !id.is_empty())
+        self.active_session().map(|s| s.process_id.as_str()).filter(|id| !id.is_empty())
     }
 
     /// The project's workbench context revision, or 0 before the first snapshot.
@@ -1374,10 +1348,7 @@ impl AppState {
         self.held_workbench
             .as_ref()
             .and_then(|held| {
-                held.snapshot
-                    .projects
-                    .iter()
-                    .find(|pw| pw.project.project.id == project_id)
+                held.snapshot.projects.iter().find(|pw| pw.project.project.id == project_id)
             })
             .map(|pw| pw.project.context_revision.max(0) as u64)
             .unwrap_or(0)
@@ -1413,7 +1384,9 @@ impl AppState {
         match ev {
             #[cfg(target_os = "android")]
             NetEvent::ProjectPreview(rows) => {
-                if !self.startup.ready && matches!(self.conn, ConnState::Connecting | ConnState::Disconnected) {
+                if !self.startup.ready
+                    && matches!(self.conn, ConnState::Connecting | ConnState::Disconnected)
+                {
                     self.startup.projects = rows;
                 }
             }
@@ -1445,11 +1418,17 @@ impl AppState {
                 }
             }
             #[cfg(target_os = "android")]
-            NetEvent::Cached { generation, key, json } => self.apply_cached(generation, key, json),
+            NetEvent::Cached {
+                generation,
+                key,
+                json,
+            } => self.apply_cached(generation, key, json),
             #[cfg(target_os = "android")]
             NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
-                if let Some(net) = &self.net { net.block_writes(true); }
+                if let Some(net) = &self.net {
+                    net.block_writes(true);
+                }
                 self.invalidate_attachment_picker();
                 self.link_menu = None;
                 self.clear_pending_closes();
@@ -1468,7 +1447,9 @@ impl AppState {
                 self.location_ready = false;
                 self.notifications_on_disconnect();
                 self.import_notices_on_disconnect();
-                { self.warm = Default::default(); }
+                {
+                    self.warm = Default::default();
+                }
                 self.end_bot_voice();
                 self.close_project_action();
                 self.sidebar_on_disconnect();
@@ -1496,7 +1477,9 @@ impl AppState {
                 };
             }
             NetEvent::Connected => {
-                if let Some(net) = &self.net { net.block_writes(false); }
+                if let Some(net) = &self.net {
+                    net.block_writes(false);
+                }
                 self.startup.licences = false;
                 self.clear_pending_closes();
                 self.conn = ConnState::Live;
@@ -1535,8 +1518,12 @@ impl AppState {
                 self.browser_on_connected();
             }
             NetEvent::Disconnected { reason } => {
-                if let Some(net) = &self.net { net.block_writes(true); }
-                if self.conn == ConnState::AuthRequired { return; }
+                if let Some(net) = &self.net {
+                    net.block_writes(true);
+                }
+                if self.conn == ConnState::AuthRequired {
+                    return;
+                }
                 self.invalidate_attachment_picker();
                 self.clear_pending_closes();
                 self.notifications_on_disconnect();
@@ -1768,7 +1755,9 @@ impl AppState {
                             self.request_workbench_sync(true);
                             return;
                         }
-                        if let Some(net) = &self.net { net.block_writes(true); }
+                        if let Some(net) = &self.net {
+                            net.block_writes(true);
+                        }
                         self.workbench_failures = self.workbench_failures.saturating_add(1);
                         return;
                     };
@@ -1778,13 +1767,17 @@ impl AppState {
                         if !full {
                             self.request_workbench_sync(true);
                         } else {
-                            if let Some(net) = &self.net { net.block_writes(true); }
+                            if let Some(net) = &self.net {
+                                net.block_writes(true);
+                            }
                             self.workbench_failures = self.workbench_failures.saturating_add(1);
                         }
                         return;
                     }
                     self.workbench_rebind |= self.workbench_failures > 0;
-                    if let Some(net) = &self.net { net.block_writes(false); }
+                    if let Some(net) = &self.net {
+                        net.block_writes(false);
+                    }
                     self.workbench_failures = 0;
                     self.retry_at = None;
                     if changed {
@@ -1818,7 +1811,8 @@ impl AppState {
                 {
                     self.palette_on_reply(&id, ok, result, error);
                     // A server copy action completes after the initiating key or tap.
-                    if id == palette::PALETTE_RUN_ID && ok
+                    if id == palette::PALETTE_RUN_ID
+                        && ok
                         && let Some(text) = self.nav.palette.pending_copy.take()
                     {
                         tx.copy(text);
@@ -1858,7 +1852,8 @@ impl AppState {
                 ) || id.starts_with("close_process:")
                     || id.starts_with("project_")
                     || id.starts_with("notifications:")
-                    || id.starts_with("notification_read:") || id.starts_with("notification_read_all:")
+                    || id.starts_with("notification_read:")
+                    || id.starts_with("notification_read_all:")
                 {
                     self.apply_shell_rpc(&id, ok, result, error);
                     return;
@@ -1872,10 +1867,7 @@ impl AppState {
                     self.on_agent_workflow_reply(&id, ok, result, error);
                     return;
                 }
-                if id
-                    .strip_prefix("diff:")
-                    .is_some_and(|rest| !self.expects_diff(rest))
-                {
+                if id.strip_prefix("diff:").is_some_and(|rest| !self.expects_diff(rest)) {
                     return;
                 }
                 if !ok {
@@ -1985,9 +1977,9 @@ impl AppState {
                 }
                 "data-changed" => {
                     if payload
-                            .get("topics")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|topics| topics.iter().any(|t| t == "history"))
+                        .get("topics")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|topics| topics.iter().any(|t| t == "history"))
                     {
                         self.history_changed();
                         self.resume_on_history_changed();
@@ -2077,13 +2069,21 @@ impl AppState {
         for session in &self.sessions {
             *counts.entry(&session.project_id).or_insert(0usize) += 1;
         }
-        self.projects.iter().take(20).map(|p| {
-            (p.name.chars().take(80).collect(), counts.get(&p.id).copied().unwrap_or(0))
-        }).collect()
+        self.projects
+            .iter()
+            .take(20)
+            .map(|p| {
+                (
+                    p.name.chars().take(80).collect(),
+                    counts.get(&p.id).copied().unwrap_or(0),
+                )
+            })
+            .collect()
     }
 
     pub fn starting(&self) -> bool {
-        cfg!(target_os = "android") && !self.startup.ready
+        cfg!(target_os = "android")
+            && !self.startup.ready
             && (self.conn == ConnState::Connecting
                 || (self.conn == ConnState::Live && self.workbench_fetch_in_flight))
     }
@@ -2108,12 +2108,13 @@ impl AppState {
         let missing = self.active_session().and_then(|session| {
             let host = session.host.as_ref()?;
             let host_id = self.peers.get(host)?;
-            (self.tab == Tab::Conversation && peers.get(host) != Some(host_id))
-                .then(|| conversation::MissingPeer {
+            (self.tab == Tab::Conversation && peers.get(host) != Some(host_id)).then(|| {
+                conversation::MissingPeer {
                     host: host.clone(),
                     host_id: host_id.clone(),
                     title: session.title.clone(),
-                })
+                }
+            })
         });
         self.peers = peers;
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
@@ -2143,9 +2144,13 @@ impl AppState {
         self.sessions = sessions;
         self.reconcile_pending_closes();
         #[cfg(target_os = "android")]
-        if self.conn == ConnState::Live { self.save_workspace(); }
+        if self.conn == ConnState::Live {
+            self.save_workspace();
+        }
         #[cfg(target_os = "android")]
-        if self.conn == ConnState::Live && let Some(net) = &self.net {
+        if self.conn == ConnState::Live
+            && let Some(net) = &self.net
+        {
             let rows = self.project_preview();
             if !self.startup.ready || rows != self.startup.projects {
                 if let Ok(json) = serde_json::to_string(&rows) {
@@ -2173,10 +2178,11 @@ impl AppState {
         // Avatars and every bot's face come from bot settings, which every sidebar mode shows.
         self.ensure_bots_loaded();
 
-        if !waiting_for_peer && self
-            .selected_project_id
-            .as_ref()
-            .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
+        if !waiting_for_peer
+            && self
+                .selected_project_id
+                .as_ref()
+                .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
         {
             if self.selected_project_id.is_some() {
                 self.context.reset_for_live();
@@ -2188,12 +2194,13 @@ impl AppState {
             }
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
-        if !waiting_for_peer && self.selected_session_id.as_ref().is_none_or(|id| {
-            !self
-                .sessions
-                .iter()
-                .any(|s| &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref())
-        }) {
+        if !waiting_for_peer
+            && self.selected_session_id.as_ref().is_none_or(|id| {
+                !self.sessions.iter().any(|s| {
+                    &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref()
+                })
+            })
+        {
             let session = self
                 .sessions
                 .iter()
@@ -2224,7 +2231,8 @@ impl AppState {
                 .map(|p| p.pty_process_id.clone());
             if let Some(pty_id) = replacement {
                 self.bind_pty(&pty_id);
-            } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some() {
+            } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some()
+            {
                 self.release_terminal();
                 self.terminal_grid.clear_for_process("");
             }
@@ -2301,7 +2309,8 @@ impl AppState {
         }
         // Hydrate the header's session chips for the active conversation; keyed, so repeat
         // workbench syncs do not refetch.
-        if self.tab == Tab::Conversation && self.active_session().is_some()
+        if self.tab == Tab::Conversation
+            && self.active_session().is_some()
             && !self.passive_library()
         {
             self.ensure_session_context_loaded();
@@ -2382,7 +2391,6 @@ fn build_demo_messages() -> Vec<ChatRow> {
 impl AppState {
     pub(crate) fn thread_intent(&mut self, _id: &str, _inside: bool, _tx: &mut rune::Tx) {}
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2465,7 +2473,9 @@ mod tests {
             version: 1,
             snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
                 projects: vec![serde_json::from_value(linked.clone()).unwrap()],
-                harnesses: vec![], sidebar_state: Default::default(), terminal_available: false,
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: false,
             },
         });
         app.sync_from_held_workbench();
@@ -2492,7 +2502,10 @@ mod tests {
         app.select_session("desk:b");
         assert!(app.selected_native_agent().is_none());
         app.composer = TextEdit::new("remote draft");
-        app.messages.push(ChatRow { text: "remote reply".into(), ..Default::default() });
+        app.messages.push(ChatRow {
+            text: "remote reply".into(),
+            ..Default::default()
+        });
         app.conversation.observing = false;
         app.subscribed_agent_process = Some("desk:proc_b".into());
         let mut replacement = linked.clone();
@@ -2533,8 +2546,9 @@ mod tests {
         });
         let projects = &mut app.held_workbench.as_mut().unwrap().snapshot.projects;
         standalone["projectSessions"] = serde_json::to_value(
-            projects[0].project_sessions.pop().into_iter().collect::<Vec<_>>()
-        ).unwrap();
+            projects[0].project_sessions.pop().into_iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
         projects[0].project.remotes.clear();
         projects.push(serde_json::from_value(standalone).unwrap());
         app.sync_from_held_workbench();
@@ -2547,7 +2561,9 @@ mod tests {
         app.held_workbench.as_mut().unwrap().snapshot.projects.push(remote);
         app.sync_from_held_workbench();
         assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
-        app.held_workbench.as_mut().unwrap().snapshot.projects[1].project_sessions.clear();
+        app.held_workbench.as_mut().unwrap().snapshot.projects[1]
+            .project_sessions
+            .clear();
         app.sync_from_held_workbench();
         assert!(app.selected_session_id.is_none());
         assert!(app.conversation.missing_peer.is_none());
@@ -2555,45 +2571,81 @@ mod tests {
 
     #[test]
     fn reconnect_catchup_resyncs_on_gaps_and_foreign_epochs() {
-        let held = || Some(HeldWorkbench {
-            epoch: "a".into(),
-            version: 5,
-            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
-                projects: Vec::new(),
-                harnesses: Vec::new(),
-                sidebar_state: Default::default(),
-                terminal_available: true,
-            },
-        });
+        let held = || {
+            Some(HeldWorkbench {
+                epoch: "a".into(),
+                version: 5,
+                snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                    projects: Vec::new(),
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: true,
+                },
+            })
+        };
         let mut current = held();
         let bad: WorkbenchPatch = serde_json::from_value(serde_json::json!({
             "epoch":"a","from":5,"to":6,"changes":{"terminalAvailable":false,"sidebarState":7}
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(workbench::apply_patch(&mut current, bad), PatchOutcome::NeedsResync);
         let unchanged = current.unwrap();
         assert_eq!(unchanged.version, 5);
         assert!(unchanged.snapshot.terminal_available);
         let read = |v: serde_json::Value| serde_json::from_value::<WorkbenchRead>(v).unwrap();
-        let patch = |from: u64, to: u64| serde_json::json!({
-            "epoch": "a", "from": from, "to": to, "changes": {"terminalAvailable": false}
-        });
+        let patch = |from: u64, to: u64| {
+            serde_json::json!({
+                "epoch": "a", "from": from, "to": to, "changes": {"terminalAvailable": false}
+            })
+        };
         let cases = [
-            (serde_json::json!({"epoch":"a","version":5,"current":true}), (false, false)),
+            (
+                serde_json::json!({"epoch":"a","version":5,"current":true}),
+                (false, false),
+            ),
             // A push can move the held version past a slower reply.
-            (serde_json::json!({"epoch":"a","version":4,"current":true}), (false, false)),
-            (serde_json::json!({"epoch":"a","version":6,"current":true}), (false, true)),
-            (serde_json::json!({"epoch":"b","version":5,"current":true}), (false, true)),
-            (serde_json::json!({"epoch":"a","version":6,"patches":[patch(5, 6)]}), (true, false)),
-            (serde_json::json!({"epoch":"a","version":7,"patches":[patch(5, 6)]}), (true, true)),
-            (serde_json::json!({"epoch":"a","version":7,"patches":[patch(6, 7)]}), (false, true)),
-            (serde_json::json!({"epoch":"b","version":1,"patches":[]}), (false, true)),
+            (
+                serde_json::json!({"epoch":"a","version":4,"current":true}),
+                (false, false),
+            ),
+            (
+                serde_json::json!({"epoch":"a","version":6,"current":true}),
+                (false, true),
+            ),
+            (
+                serde_json::json!({"epoch":"b","version":5,"current":true}),
+                (false, true),
+            ),
+            (
+                serde_json::json!({"epoch":"a","version":6,"patches":[patch(5, 6)]}),
+                (true, false),
+            ),
+            (
+                serde_json::json!({"epoch":"a","version":7,"patches":[patch(5, 6)]}),
+                (true, true),
+            ),
+            (
+                serde_json::json!({"epoch":"a","version":7,"patches":[patch(6, 7)]}),
+                (false, true),
+            ),
+            (
+                serde_json::json!({"epoch":"b","version":1,"patches":[]}),
+                (false, true),
+            ),
         ];
         for (reply, expected) in cases {
             let mut current = held();
-            assert_eq!(workbench::apply_read(&mut current, read(reply.clone())), expected, "{reply}");
+            assert_eq!(
+                workbench::apply_read(&mut current, read(reply.clone())),
+                expected,
+                "{reply}"
+            );
         }
         assert_eq!(
-            workbench::apply_read(&mut None, read(serde_json::json!({"epoch":"a","version":5,"current":true}))),
+            workbench::apply_read(
+                &mut None,
+                read(serde_json::json!({"epoch":"a","version":5,"current":true}))
+            ),
             (false, true)
         );
     }
@@ -2650,11 +2702,21 @@ mod tests {
         app.conn = ConnState::Live;
         let session = app.active_session().unwrap().clone();
         let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
-        snapshot.messages = (0..40).map(|i| patterm_protocol::conversation::Message::new(
-            i.to_string(), Role::Assistant, MessageKind::Text, format!("old {i}"),
-        )).collect();
+        snapshot.messages = (0..40)
+            .map(|i| {
+                patterm_protocol::conversation::Message::new(
+                    i.to_string(),
+                    Role::Assistant,
+                    MessageKind::Text,
+                    format!("old {i}"),
+                )
+            })
+            .collect();
         let mut child = patterm_protocol::conversation::Message::new(
-            "child", Role::Assistant, MessageKind::Text, "private child output",
+            "child",
+            Role::Assistant,
+            MessageKind::Text,
+            "private child output",
         );
         child.parent_id = Some("spawn".into());
         snapshot.messages.push(child);
@@ -2705,8 +2767,12 @@ mod tests {
         let md = "# Saved plan\n\nShip **bold work** and keep `**literal**` as typed.\n\n```sh\necho *.rs\n```\n";
         let id = app.active_session().unwrap().id.clone();
         let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
-        snapshot.messages =
-            vec![patterm_protocol::conversation::Message::new("md", Role::Assistant, MessageKind::Text, md)];
+        snapshot.messages = vec![patterm_protocol::conversation::Message::new(
+            "md",
+            Role::Assistant,
+            MessageKind::Text,
+            md,
+        )];
         app.apply_conversation(AgentConversation {
             process_id: app.active_session().unwrap().process_id.clone(),
             epoch: "origin".into(),
@@ -2721,7 +2787,8 @@ mod tests {
         app.mobile_screen = MobileScreen::Detail;
         assert!(app.messages.is_empty());
         assert_eq!(app.transcript_rows()[0].text, md, "the saved tail is on screen");
-        let mut rt = rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        let mut rt =
+            rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         let shown: Vec<String> = rt
             .elements()
@@ -2731,10 +2798,23 @@ mod tests {
             .map(|t| t.replace(['\u{2066}', '\u{2069}', '\u{202f}'], ""))
             .collect();
         assert!(rt.state.messages.is_empty(), "still the preview, not the live read");
-        assert!(shown.iter().any(|t| t == "Saved plan"), "a heading, not `# …`: {shown:?}");
-        assert!(shown.iter().any(|t| t == "Ship bold work and keep **literal** as typed."), "{shown:?}");
-        assert!(shown.iter().any(|t| t.contains("echo *.rs")), "the fence shows its code");
-        assert!(!shown.iter().any(|t| t.contains("# Saved") || t.contains("**bold") || t.contains("```")));
+        assert!(
+            shown.iter().any(|t| t == "Saved plan"),
+            "a heading, not `# …`: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t == "Ship bold work and keep **literal** as typed."),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.contains("echo *.rs")),
+            "the fence shows its code"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|t| t.contains("# Saved") || t.contains("**bold") || t.contains("```"))
+        );
 
         // A tail caught mid-stream draws the text as it will be, not its source markers,
         // on this host and a paired one alike.
@@ -2744,8 +2824,20 @@ mod tests {
             ("open code span", "Run `cargo test", "`cargo", false, false),
             ("open fence", "Run:\n\n```sh\ncargo test", "```", false, false),
             ("open table", "| File | Change |\n|---", "|---", false, false),
-            ("paired open emphasis", "Draft **unfinished", "**unfinished", true, false),
-            ("idle after a streamed tail", "Draft **unfinished", "**unfinished", false, true),
+            (
+                "paired open emphasis",
+                "Draft **unfinished",
+                "**unfinished",
+                true,
+                false,
+            ),
+            (
+                "idle after a streamed tail",
+                "Draft **unfinished",
+                "**unfinished",
+                false,
+                true,
+            ),
         ] {
             let mut app = AppState::demo();
             app.conn = ConnState::Live;
@@ -2762,7 +2854,10 @@ mod tests {
             let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
             snapshot.status = DeliveryStatus::Working;
             snapshot.messages = vec![patterm_protocol::conversation::Message::new(
-                "md2", Role::Assistant, MessageKind::Text, partial,
+                "md2",
+                Role::Assistant,
+                MessageKind::Text,
+                partial,
             )];
             app.apply_conversation(AgentConversation {
                 process_id: app.active_session().unwrap().process_id.clone(),
@@ -2778,7 +2873,12 @@ mod tests {
             }
             app.conversation_loading = true;
             assert!(app.messages.is_empty());
-            let mut rt = rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+            let mut rt = rune::Runtime::new(
+                app,
+                crate::views::view,
+                (1280.0, 900.0),
+                rune::Env::new(true, 1.0),
+            );
             rt.frame(0.0);
             let shown: Vec<String> = rt
                 .elements()
@@ -2833,7 +2933,10 @@ mod tests {
         // A peer's name maps to its permanent id only while no other id claims the name.
         let first = "host_00000000-0000-4000-8000-000000000001";
         let second = "host_00000000-0000-4000-8000-000000000002";
-        let project = |id: &str, host: Option<&str>, host_id: Option<&str>, remotes: serde_json::Value| {
+        let project = |id: &str,
+                       host: Option<&str>,
+                       host_id: Option<&str>,
+                       remotes: serde_json::Value| {
             serde_json::json!({
                 "project": {"id": id, "name": "P", "path": "/", "kind": "workspace", "host": host,
                     "contextRevision": 0, "hostId": host_id, "remotes": remotes},
@@ -2875,8 +2978,14 @@ mod tests {
             project_id: s.project_id.clone(),
             peer: Some(first.into()),
         };
-        let reused = SavedThread { peer: Some(second.into()), ..remote.clone() };
-        let named = SavedThread { session: format!("desk:{}", s.id), ..remote.clone() };
+        let reused = SavedThread {
+            peer: Some(second.into()),
+            ..remote.clone()
+        };
+        let named = SavedThread {
+            session: format!("desk:{}", s.id),
+            ..remote.clone()
+        };
         assert!(remote.key().is_some() && remote.key() != reused.key());
         assert!(named.key().is_none(), "a name-qualified id is never a saved identity");
         assert!(remote.key() != thread.key(), "local and remote keys never meet");
@@ -2885,10 +2994,16 @@ mod tests {
         assert!(!app.restore_opened_thread(), "the name was reused by another host");
         app.peers.clear();
         app.startup.open_saved(&remote);
-        assert!(!app.restore_opened_thread(), "an unmapped name cannot vouch for a host");
+        assert!(
+            !app.restore_opened_thread(),
+            "an unmapped name cannot vouch for a host"
+        );
         app.peers = HashMap::from([("desk".into(), first.into())]);
         app.startup.open_saved(&remote);
-        assert!(app.restore_opened_thread(), "saved as box, the same host renamed desk");
+        assert!(
+            app.restore_opened_thread(),
+            "saved as box, the same host renamed desk"
+        );
         assert_eq!(app.selected_session_id, Some(format!("desk:{}", s.id)));
     }
 
@@ -2964,7 +3079,10 @@ mod tests {
         };
         let before = saved(&app);
         assert!(before.contains(&"once".to_owned()));
-        assert!(!before.iter().any(|t| t.ends_with(" prompt") || t == "unsent"), "{before:?}");
+        assert!(
+            !before.iter().any(|t| t.ends_with(" prompt") || t == "unsent"),
+            "{before:?}"
+        );
         // The accepted prompt's echo streams in; the held one arrives with a snapshot.
         let echo = |id: &str, client: &str, text: &str| {
             let mut m = Message::new(id, Role::User, MessageKind::Text, text);
@@ -2972,16 +3090,24 @@ mod tests {
             m
         };
         let next = app.conversation.snapshot.as_ref().unwrap().revision + 1;
-        let replace: patterm_protocol::agents::ConversationEvents = serde_json::from_value(serde_json::json!({
-            "processId": process, "epoch": "origin", "resync": false,
-            "events": [{"revision": next, "kind": "replace",
-                "message": echo("native-a", "sent-a", "accepted prompt")}]
-        })).unwrap();
+        let replace: patterm_protocol::agents::ConversationEvents =
+            serde_json::from_value(serde_json::json!({
+                "processId": process, "epoch": "origin", "resync": false,
+                "events": [{"revision": next, "kind": "replace",
+                    "message": echo("native-a", "sent-a", "accepted prompt")}]
+            }))
+            .unwrap();
         app.apply_conversation_events(replace);
         assert!(!app.messages.iter().any(|r| r.id == "sent-a"));
         let after = saved(&app);
-        assert!(after.contains(&"accepted prompt".to_owned()), "the echo is the server's: {after:?}");
-        assert!(!after.contains(&"held prompt".to_owned()), "still unechoed: {after:?}");
+        assert!(
+            after.contains(&"accepted prompt".to_owned()),
+            "the echo is the server's: {after:?}"
+        );
+        assert!(
+            !after.contains(&"held prompt".to_owned()),
+            "still unechoed: {after:?}"
+        );
         let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
         snapshot.revision = next + 1;
         snapshot.messages = vec![
@@ -3009,7 +3135,8 @@ mod tests {
         app.conversation.optimistic.insert("sent-b".into(), None);
         app.on_agent_send_reply("sent-b", Some(&serde_json::json!({ "delivery": "held" })));
         app.switch_session(None);
-        let tail: Vec<_> = app.previews.last().unwrap().rows.iter().map(|r| r.text.as_str()).collect();
+        let tail: Vec<_> =
+            app.previews.last().unwrap().rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(tail, ["once", "accepted prompt", "held prompt"]);
         app.switch_session(Some(s.id.clone()));
         app.apply_conversation(echoed);
@@ -3039,7 +3166,11 @@ mod tests {
             "a renamed host keeps its key and rows"
         );
         app.peers = HashMap::from([("desk".into(), second.into())]);
-        assert_ne!(app.checkpoint_rows().unwrap().0, remote_key, "a reused name is another host");
+        assert_ne!(
+            app.checkpoint_rows().unwrap().0,
+            remote_key,
+            "a reused name is another host"
+        );
         let identity = |peer| {
             patterm_sync::cache::identity(Some((peer, "desk")), &format!("desk:{process}")).unwrap()
         };
@@ -3101,7 +3232,10 @@ mod tests {
         }
         assert!(!ledger.ready());
         assert_eq!(disk, newest, "every key ends on its newest text");
-        assert!(!ledger.stage("k0".into(), newest["k0"].clone()), "saved text is not sent again");
+        assert!(
+            !ledger.stage("k0".into(), newest["k0"].clone()),
+            "saved text is not sent again"
+        );
         // A write the store keeps refusing is given up after a bounded number of sends.
         assert!(ledger.stage("k0".into(), "7:0".into()));
         let mut sends = 0;
@@ -3119,16 +3253,28 @@ mod tests {
             ledger.take().into_iter().map(|(seq, _, json)| (seq, json)).collect::<Vec<_>>()
         };
         ledger.stage("t".into(), "A".into());
-        let [(a, _)] = send(&mut ledger)[..] else { panic!() };
+        let [(a, _)] = send(&mut ledger)[..] else {
+            panic!()
+        };
         ledger.settled(a, true);
         assert!(!ledger.stage("t".into(), "A".into()));
         ledger.stage("t".into(), "B".into());
-        let [(b, _)] = send(&mut ledger)[..] else { panic!() };
-        assert!(ledger.stage("t".into(), "A".into()), "B is in flight: A must be written again");
-        let [(again, ref json)] = send(&mut ledger)[..] else { panic!() };
+        let [(b, _)] = send(&mut ledger)[..] else {
+            panic!()
+        };
+        assert!(
+            ledger.stage("t".into(), "A".into()),
+            "B is in flight: A must be written again"
+        );
+        let [(again, ref json)] = send(&mut ledger)[..] else {
+            panic!()
+        };
         assert_eq!(json, "A");
         ledger.settled(b, true);
-        assert!(!ledger.ready(), "a delayed answer for B neither saves nor resends anything");
+        assert!(
+            !ledger.ready(),
+            "a delayed answer for B neither saves nor resends anything"
+        );
         assert!(!ledger.stage("t".into(), "A".into()), "A is still in flight");
         ledger.settled(again, true);
         assert!(!ledger.stage("t".into(), "A".into()), "A confirmed after B");
@@ -3136,16 +3282,26 @@ mod tests {
         for k in 0..4 {
             ledger.stage(format!("other{k}"), "x".into());
         }
-        assert!(ledger.stage("t".into(), "A".into()), "B was evicted, but disk may hold it");
+        assert!(
+            ledger.stage("t".into(), "A".into()),
+            "B was evicted, but disk may hold it"
+        );
         let mut ledger = Ledger::default();
         ledger.stage("t".into(), "A".into());
-        let [(a, _)] = send(&mut ledger)[..] else { panic!() };
+        let [(a, _)] = send(&mut ledger)[..] else {
+            panic!()
+        };
         ledger.settled(a, true);
         ledger.stage("t".into(), "B".into());
         send(&mut ledger);
         ledger.lost();
-        assert!(ledger.stage("t".into(), "A".into()), "B's answer was lost with the socket");
-        let [(_, ref json)] = send(&mut ledger)[..] else { panic!() };
+        assert!(
+            ledger.stage("t".into(), "A".into()),
+            "B's answer was lost with the socket"
+        );
+        let [(_, ref json)] = send(&mut ledger)[..] else {
+            panic!()
+        };
         assert_eq!(json, "A");
     }
 
@@ -3214,8 +3370,7 @@ mod tests {
             "unseen tool output is not inserted as an assistant row"
         );
         assert!(
-            !app
-                .messages
+            !app.messages
                 .iter()
                 .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
             "tool output must never flash as assistant prose"
@@ -3228,13 +3383,16 @@ mod tests {
         // A burst during the read is covered by the returned revision.
         let read = app.conversation_read;
         for revision in 12..=43 {
-            app.apply_conversation_events(serde_json::from_value(serde_json::json!({
-                "processId": process, "epoch": "origin", "resync": false,
-                "events": [{
-                    "revision": revision, "kind": "append", "id": "cmd-blender",
-                    "delta": "more output"
-                }]
-            })).unwrap());
+            app.apply_conversation_events(
+                serde_json::from_value(serde_json::json!({
+                    "processId": process, "epoch": "origin", "resync": false,
+                    "events": [{
+                        "revision": revision, "kind": "append", "id": "cmd-blender",
+                        "delta": "more output"
+                    }]
+                }))
+                .unwrap(),
+            );
         }
         assert_eq!(app.conversation_read, read);
 
@@ -3256,8 +3414,7 @@ mod tests {
         assert_eq!(row.text, "Fra:1 Mem:128M | Blender stdout chunk");
         assert_eq!(row.tool_family, Some(ToolFamily::Shell));
         assert!(
-            !app
-                .messages
+            !app.messages
                 .iter()
                 .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
             "the restored row keeps the output in its tool row"
@@ -3337,52 +3494,86 @@ mod tests {
                 snapshot,
             };
             let empty = serde_json::json!({"controlling":true,"conversation":window});
-            s.on_net_event(NetEvent::RpcReply {
-                id: first.clone(), ok: true, result: Some(empty.clone()), error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: first.clone(),
+                    ok: true,
+                    result: Some(empty.clone()),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert!(s.conversation.reading, "the sleeping thread needs a live snapshot");
             let wake = format!("agent_sub:{}", s.conversation.subscription);
             assert_ne!(wake, first);
-            s.on_net_event(NetEvent::RpcReply {
-                id: first, ok: true, result: Some(empty.clone()), error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: first,
+                    ok: true,
+                    result: Some(empty.clone()),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert!(s.conversation.reading, "late passive reply ignored");
             window.epoch = "awake".into();
             window.snapshot.messages.push(patterm_protocol::conversation::Message::new(
-                "row", Role::Assistant, MessageKind::Text, "restored reply",
+                "row",
+                Role::Assistant,
+                MessageKind::Text,
+                "restored reply",
             ));
-            s.on_net_event(NetEvent::RpcReply {
-                id: wake, ok: true,
-                result: Some(serde_json::json!({"controlling":true,"conversation":window})),
-                error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: wake,
+                    ok: true,
+                    result: Some(serde_json::json!({"controlling":true,"conversation":window})),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert_eq!(s.messages[0].text, "restored reply");
             assert!(!s.conversation.reading);
 
             // A real empty conversation has its own epoch. No second read is needed.
             window.snapshot.messages.clear();
             s.refresh_conversation();
-            s.on_net_event(NetEvent::RpcReply {
-                id: format!("conv:{}:{process}", s.conversation_read),
-                ok: true, result: Some(serde_json::json!(window)), error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("conv:{}:{process}", s.conversation_read),
+                    ok: true,
+                    result: Some(serde_json::json!(window)),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert!(!s.conversation.reading);
             assert!(s.messages.is_empty());
 
             // HTTP fallback while another tab is showing must wait for the user.
             s.open_tab(Tab::Settings);
             s.refresh_conversation();
-            s.on_net_event(NetEvent::RpcReply {
-                id: format!("conv:{}:{process}", s.conversation_read),
-                ok: true, result: Some(empty["conversation"].clone()), error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("conv:{}:{process}", s.conversation_read),
+                    ok: true,
+                    result: Some(empty["conversation"].clone()),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert!(!s.conversation.reading);
             s.open_tab(Tab::Conversation);
             assert!(s.conversation.reading);
-            s.on_net_event(NetEvent::RpcReply {
-                id: format!("agent_sub:{}", s.conversation.subscription),
-                ok: true, result: Some(empty.clone()), error: None,
-            }, &mut tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("agent_sub:{}", s.conversation.subscription),
+                    ok: true,
+                    result: Some(empty.clone()),
+                    error: None,
+                },
+                &mut tx,
+            );
             assert!(!s.conversation.reading);
             assert!(s.conversation_error.is_some());
 
@@ -3390,10 +3581,15 @@ mod tests {
             s.unsubscribe_agent();
             s.select_session(&id);
             for _ in 0..2 {
-                s.on_net_event(NetEvent::RpcReply {
-                    id: format!("agent_sub:{}", s.conversation.subscription),
-                    ok: true, result: Some(empty.clone()), error: None,
-                }, &mut tx);
+                s.on_net_event(
+                    NetEvent::RpcReply {
+                        id: format!("agent_sub:{}", s.conversation.subscription),
+                        ok: true,
+                        result: Some(empty.clone()),
+                        error: None,
+                    },
+                    &mut tx,
+                );
             }
             assert!(!s.conversation.reading);
             assert!(s.conversation_error.is_some());
@@ -3427,10 +3623,7 @@ mod tests {
         s.select_project(&session.project_id);
         assert!(s.subscribed_agent_process.is_none());
         s.select_session(&session.id);
-        assert_eq!(
-            s.subscribed_agent_process.as_ref(),
-            Some(&session.process_id)
-        );
+        assert_eq!(s.subscribed_agent_process.as_ref(), Some(&session.process_id));
         s.open_mobile_home();
         assert!(s.subscribed_agent_process.is_none());
         assert!(s.conversation.subscription.is_empty());
@@ -3443,10 +3636,7 @@ mod tests {
         assert!(s.subscribed_agent_process.is_none());
         s.open_mobile_section(MobileSection::Threads);
         s.select_session(&session.id);
-        assert_eq!(
-            s.subscribed_agent_process.as_ref(),
-            Some(&session.process_id)
-        );
+        assert_eq!(s.subscribed_agent_process.as_ref(), Some(&session.process_id));
         s.open_tab(Tab::ProjectPages);
         s.open_mobile_section(MobileSection::Projects);
         assert!(s.subscribed_agent_process.is_none());
@@ -3468,10 +3658,7 @@ mod tests {
         app.sessions.push(other.clone());
         app.select_session(&other.id);
         assert_eq!(app.selected_project_id, Some(other.project_id.clone()));
-        assert_eq!(
-            app.context.session_key.as_ref().unwrap().0,
-            other.project_id
-        );
+        assert_eq!(app.context.session_key.as_ref().unwrap().0, other.project_id);
         assert_eq!(app.selected_session_id, Some(other.id));
     }
 
@@ -3488,9 +3675,22 @@ mod tests {
             }),
         );
         app.attach_net(net.clone());
-        app.on_net_event(NetEvent::Disconnected { reason: "offline".into() }, &mut rune::Tx::default());
-        net.send(NetCommand::HttpPost { id: "write".into(), path: "/synthetic".into(), body: None });
-        net.send(NetCommand::Rpc { id: "rpc".into(), tool: "synthetic".into(), arguments: serde_json::json!({}) });
+        app.on_net_event(
+            NetEvent::Disconnected {
+                reason: "offline".into(),
+            },
+            &mut rune::Tx::default(),
+        );
+        net.send(NetCommand::HttpPost {
+            id: "write".into(),
+            path: "/synthetic".into(),
+            body: None,
+        });
+        net.send(NetCommand::Rpc {
+            id: "rpc".into(),
+            tool: "synthetic".into(),
+            arguments: serde_json::json!({}),
+        });
         for expected in ["write", "rpc"] {
             let (id, ok, error) = received.try_recv().expect("rejected before dispatch");
             assert_eq!(id, expected);

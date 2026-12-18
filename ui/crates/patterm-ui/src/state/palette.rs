@@ -546,10 +546,7 @@ impl PaletteState {
 
     /// The page drilled into; `Root` is the catalogue.
     pub fn page(&self) -> &PalettePage {
-        self.pages
-            .last()
-            .map(|(page, _, _)| page)
-            .unwrap_or(&PalettePage::Root)
+        self.pages.last().map(|(page, _, _)| page).unwrap_or(&PalettePage::Root)
     }
 
     /// The page below the open one, if any (`parentPage`).
@@ -662,10 +659,7 @@ pub fn command_port(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace().peekable();
     while let Some(word) = words.next() {
         if matches!(word, "--port" | "-p" | "--listen") {
-            if let Some(next) = words
-                .peek()
-                .filter(|w| w.chars().all(|ch| ch.is_ascii_digit()))
-            {
+            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
                 return Some(next);
             }
         }
@@ -889,20 +883,13 @@ fn match_score(row: &PaletteRow, query: &str) -> Option<u8> {
     if label.starts_with(&q) {
         return Some(0);
     }
-    if label
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.starts_with(&q))
-    {
+    if label.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&q)) {
         return Some(1);
     }
     if label.contains(&q) {
         return Some(2);
     }
-    if row
-        .hint
-        .as_deref()
-        .is_some_and(|h| h.to_lowercase().contains(&q))
-    {
+    if row.hint.as_deref().is_some_and(|h| h.to_lowercase().contains(&q)) {
         return Some(3);
     }
     let mut chars = label.chars();
@@ -1072,12 +1059,7 @@ fn describe_duration(seconds: f64) -> String {
 fn copy_text(cmd: &ServerCommand) -> Option<String> {
     let result = cmd.result.as_ref()?;
     (result.get("rendererAction").and_then(Value::as_str) == Some("copy"))
-        .then(|| {
-            result
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .then(|| result.get("text").and_then(Value::as_str).map(str::to_owned))
         .flatten()
 }
 /// The owner rename route (`PUT /api/processes/{process}/name`), allowlisted for paired
@@ -1169,10 +1151,7 @@ impl AppState {
         } else {
             session.process_id.clone()
         };
-        let host_id = session
-            .host
-            .as_deref()
-            .and_then(|host| self.peers.get(host).cloned());
+        let host_id = session.host.as_deref().and_then(|host| self.peers.get(host).cloned());
         RenameDraft {
             target: RenameTarget::Session {
                 session_id: session.id.clone(),
@@ -1191,13 +1170,9 @@ impl AppState {
         let listed = self.processes.iter().find(|process| process.id == process_id);
         let host = match listed {
             Some(process) => process.host.clone(),
-            None => process_id
-                .split_once(':')
-                .map(|(host, _)| host.to_owned()),
+            None => process_id.split_once(':').map(|(host, _)| host.to_owned()),
         };
-        let host_id = host
-            .as_deref()
-            .and_then(|host| self.peers.get(host).cloned());
+        let host_id = host.as_deref().and_then(|host| self.peers.get(host).cloned());
         Some(RenameDraft {
             target: RenameTarget::Process {
                 process_id: process_id.to_owned(),
@@ -1211,11 +1186,7 @@ impl AppState {
     /// Open the palette's rename page for any session, such as a sidebar row that is not
     /// the open agent. The target's process id, host and permanent host id are pinned now.
     pub fn open_agent_rename(&mut self, session_id: &str) -> bool {
-        let Some(session) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .cloned()
+        let Some(session) = self.sessions.iter().find(|session| session.id == session_id).cloned()
         else {
             return false;
         };
@@ -1281,12 +1252,9 @@ impl AppState {
             PalettePage::Entry(entry) => entry.value.clone(),
             _ => String::new(),
         };
-        let current = matches!(
-            &page,
-            PalettePage::Selector { .. } | PalettePage::LaunchField(_)
-        )
-        .then(|| self.palette_page_rows(&page).iter().position(|r| r.current))
-        .flatten();
+        let current = matches!(&page, PalettePage::Selector { .. } | PalettePage::LaunchField(_))
+            .then(|| self.palette_page_rows(&page).iter().position(|r| r.current))
+            .flatten();
         let p = &mut self.nav.palette;
         let (query, highlighted) = (p.query.text.clone(), p.highlighted);
         match p.pages.last_mut() {
@@ -1365,10 +1333,7 @@ impl AppState {
         query.push(format!("active_tab={}", self.palette_tab_name()));
         if self.tab == Tab::Conversation {
             if let Some(sess) = self.active_session() {
-                query.push(format!(
-                    "active_session_id={}",
-                    url_encode_component(&sess.id)
-                ));
+                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
                 query.push(format!(
                     "active_process_id={}",
                     url_encode_component(&sess.process_id)
@@ -1412,9 +1377,7 @@ impl AppState {
     }
 
     fn palette_context(&self) -> Value {
-        let session = (self.tab == Tab::Conversation)
-            .then(|| self.active_session())
-            .flatten();
+        let session = (self.tab == Tab::Conversation).then(|| self.active_session()).flatten();
         json!({
             "active_project_id": self.selected_project_id,
             "active_terminal_id": (self.tab == Tab::Terminal).then(|| self.selected_pty_id.clone()).flatten(),
@@ -1434,9 +1397,7 @@ impl AppState {
     ) {
         match id {
             id if id.starts_with(PALETTE_LIST_ID) => {
-                if id
-                    .strip_prefix(PALETTE_LIST_ID)
-                    .and_then(|n| n.parse().ok())
+                if id.strip_prefix(PALETTE_LIST_ID).and_then(|n| n.parse().ok())
                     != Some(self.nav.palette.list_generation)
                 {
                     return;
@@ -1484,9 +1445,7 @@ impl AppState {
 
     fn rename_host_matches(&self, pending: &PendingRename) -> bool {
         match pending.host.as_deref() {
-            Some(host) => {
-                self.peers.get(host).map(String::as_str) == pending.host_id.as_deref()
-            }
+            Some(host) => self.peers.get(host).map(String::as_str) == pending.host_id.as_deref(),
             None => pending.host_id.is_none(),
         }
     }
@@ -1508,7 +1467,7 @@ impl AppState {
             }
             None if draft.host_id.is_some() => {
                 return Err(
-                    "This host changed while Rename was open. Reopen Rename to try again.".into(),
+                    "This host changed while Rename was open. Reopen Rename to try again.".into()
                 );
             }
             None => {}
@@ -1518,10 +1477,7 @@ impl AppState {
                 session_id,
                 process_id,
             } => {
-                let Some(session) = self
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == *session_id)
+                let Some(session) = self.sessions.iter().find(|session| session.id == *session_id)
                 else {
                     return Err("This agent is no longer available.".into());
                 };
@@ -1540,10 +1496,8 @@ impl AppState {
                 }
             }
             RenameTarget::Process { process_id } => {
-                if let Some(process) = self
-                    .processes
-                    .iter()
-                    .find(|process| process.id == *process_id)
+                if let Some(process) =
+                    self.processes.iter().find(|process| process.id == *process_id)
                 {
                     if process.host.as_deref() != draft.host.as_deref() {
                         return Err(
@@ -1599,14 +1553,11 @@ impl AppState {
                 if authoritative.as_deref() == Some(pending.requested_name.as_str()) {
                     return;
                 }
-                if let Some(session) = self
-                    .sessions
-                    .iter_mut()
-                    .find(|session| session.id == *session_id)
+                if let Some(session) =
+                    self.sessions.iter_mut().find(|session| session.id == *session_id)
                     && session.title == pending.requested_name
                 {
-                    session.title =
-                        authoritative.unwrap_or_else(|| pending.previous_name.clone());
+                    session.title = authoritative.unwrap_or_else(|| pending.previous_name.clone());
                 }
             }
             RenameTarget::Process { process_id } => {
@@ -1614,14 +1565,11 @@ impl AppState {
                 if authoritative.as_deref() == Some(pending.requested_name.as_str()) {
                     return;
                 }
-                if let Some(process) = self
-                    .processes
-                    .iter_mut()
-                    .find(|process| process.id == *process_id)
+                if let Some(process) =
+                    self.processes.iter_mut().find(|process| process.id == *process_id)
                     && process.name == pending.requested_name
                 {
-                    process.name =
-                        authoritative.unwrap_or_else(|| pending.previous_name.clone());
+                    process.name = authoritative.unwrap_or_else(|| pending.previous_name.clone());
                 }
             }
         }
@@ -1645,10 +1593,8 @@ impl AppState {
                 RenameTarget::Session { session_id, .. } => {
                     match self.authoritative_session_title(session_id) {
                         Some(title) if title == rename.requested_name => {
-                            if let Some(session) = self
-                                .sessions
-                                .iter_mut()
-                                .find(|session| session.id == *session_id)
+                            if let Some(session) =
+                                self.sessions.iter_mut().find(|session| session.id == *session_id)
                             {
                                 session.title = title;
                             }
@@ -1661,20 +1607,16 @@ impl AppState {
                                         self.workbench_generation > generation
                                     })) =>
                         {
-                            if let Some(session) = self
-                                .sessions
-                                .iter_mut()
-                                .find(|session| session.id == *session_id)
+                            if let Some(session) =
+                                self.sessions.iter_mut().find(|session| session.id == *session_id)
                             {
                                 session.title = title;
                             }
                             false
                         }
                         Some(_) => {
-                            if let Some(session) = self
-                                .sessions
-                                .iter_mut()
-                                .find(|session| session.id == *session_id)
+                            if let Some(session) =
+                                self.sessions.iter_mut().find(|session| session.id == *session_id)
                             {
                                 session.title = rename.requested_name.clone();
                             }
@@ -1686,10 +1628,8 @@ impl AppState {
                 RenameTarget::Process { process_id } => {
                     match self.authoritative_process_name(process_id) {
                         Some(name) if name == rename.requested_name => {
-                            if let Some(process) = self
-                                .processes
-                                .iter_mut()
-                                .find(|process| process.id == *process_id)
+                            if let Some(process) =
+                                self.processes.iter_mut().find(|process| process.id == *process_id)
                             {
                                 process.name = name;
                             }
@@ -1702,20 +1642,16 @@ impl AppState {
                                         self.workbench_generation > generation
                                     })) =>
                         {
-                            if let Some(process) = self
-                                .processes
-                                .iter_mut()
-                                .find(|process| process.id == *process_id)
+                            if let Some(process) =
+                                self.processes.iter_mut().find(|process| process.id == *process_id)
                             {
                                 process.name = name;
                             }
                             false
                         }
                         Some(_) => {
-                            if let Some(process) = self
-                                .processes
-                                .iter_mut()
-                                .find(|process| process.id == *process_id)
+                            if let Some(process) =
+                                self.processes.iter_mut().find(|process| process.id == *process_id)
                             {
                                 process.name = rename.requested_name.clone();
                             }
@@ -1764,9 +1700,8 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        let Some(token) = id
-            .strip_prefix(PALETTE_RENAME_ID)
-            .and_then(|rest| rest.parse::<u64>().ok())
+        let Some(token) =
+            id.strip_prefix(PALETTE_RENAME_ID).and_then(|rest| rest.parse::<u64>().ok())
         else {
             return;
         };
@@ -1787,12 +1722,13 @@ impl AppState {
         if !ok {
             let pending = self.nav.palette.pending_renames.remove(index);
             self.restore_rename(&pending);
-            let message = error
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| match pending.target {
-                    RenameTarget::Session { .. } => "Could not rename the agent".into(),
-                    RenameTarget::Process { .. } => "Could not rename the process".into(),
-                });
+            let message =
+                error
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| match pending.target {
+                        RenameTarget::Session { .. } => "Could not rename the agent".into(),
+                        RenameTarget::Process { .. } => "Could not rename the process".into(),
+                    });
             if same_attempt {
                 self.nav.palette.rename_attempt = None;
                 self.nav.palette.error = Some(message);
@@ -1802,9 +1738,7 @@ impl AppState {
             }
             return;
         }
-        let requested = self.nav.palette.pending_renames[index]
-            .requested_name
-            .clone();
+        let requested = self.nav.palette.pending_renames[index].requested_name.clone();
         let returned = result
             .as_ref()
             .and_then(|value| value.get("name"))
@@ -1831,8 +1765,7 @@ impl AppState {
             return;
         }
         self.nav.palette.pending_renames[index].acked = true;
-        self.nav.palette.pending_renames[index].acked_generation =
-            Some(self.workbench_generation);
+        self.nav.palette.pending_renames[index].acked_generation = Some(self.workbench_generation);
         self.palette_reconcile_renames();
         if same_attempt {
             self.nav.palette.rename_attempt = None;
@@ -1906,9 +1839,7 @@ impl AppState {
     pub fn palette_rows(&self) -> Vec<PaletteRow> {
         let mut rows = Vec::new();
         let project_id = self.selected_project_id.clone();
-        let current = (self.tab == Tab::Conversation)
-            .then(|| self.active_session())
-            .flatten();
+        let current = (self.tab == Tab::Conversation).then(|| self.active_session()).flatten();
         let selected_native = (self.tab == Tab::Conversation)
             .then(|| self.selected_native_agent().map(str::to_owned))
             .flatten();
@@ -1988,13 +1919,8 @@ impl AppState {
                         PaletteGlyph::Review,
                         PaletteAction::ReviewChanges,
                     );
-                    review.hint = Some(
-                        wt.branch
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&wt.branch)
-                            .to_owned(),
-                    );
+                    review.hint =
+                        Some(wt.branch.rsplit('/').next().unwrap_or(&wt.branch).to_owned());
                     rows.push(review);
                 }
                 let mut context = row(
@@ -2089,16 +2015,8 @@ impl AppState {
         if let Some(pid) = &project_id {
             for (label, kind, glyph) in [
                 ("Todos", ProjectPageKind::Todos, PaletteGlyph::Todo),
-                (
-                    "Scratchpads",
-                    ProjectPageKind::Scratchpads,
-                    PaletteGlyph::Scratchpad,
-                ),
-                (
-                    "Worktrees",
-                    ProjectPageKind::Worktrees,
-                    PaletteGlyph::Worktree,
-                ),
+                ("Scratchpads", ProjectPageKind::Scratchpads, PaletteGlyph::Scratchpad),
+                ("Worktrees", ProjectPageKind::Worktrees, PaletteGlyph::Worktree),
                 (
                     "Conversation history",
                     ProjectPageKind::History,
@@ -2175,10 +2093,7 @@ impl AppState {
             }
         }
 
-        for project in self
-            .projects
-            .iter()
-            .filter(|p| project_id.as_deref() != Some(p.id.as_str()))
+        for project in self.projects.iter().filter(|p| project_id.as_deref() != Some(p.id.as_str()))
         {
             let mut project_row = row(
                 format!("navigate:project:{}", project.id),
@@ -2279,12 +2194,7 @@ impl AppState {
                 confirmation: None,
                 action,
             };
-        for selector in self
-            .conversation
-            .selectors()
-            .iter()
-            .filter(|s| s.options.len() > 1)
-        {
+        for selector in self.conversation.selectors().iter().filter(|s| s.options.len() > 1) {
             let hint = selector
                 .options
                 .iter()
@@ -2382,9 +2292,7 @@ impl AppState {
     }
 
     fn palette_current_session(&self) -> Option<&SessionEntry> {
-        (self.tab == Tab::Conversation)
-            .then(|| self.active_session())
-            .flatten()
+        (self.tab == Tab::Conversation).then(|| self.active_session()).flatten()
     }
 
     /// The open agent's direct Patterm subagents and its native children (at any native
@@ -2396,10 +2304,8 @@ impl AppState {
             .filter(|s| s.parent_id.as_deref() == Some(sess.id.as_str()))
             .map(PaletteSubagent::Session)
             .collect();
-        children.extend(
-            sess.native_tasks()
-                .map(|task| PaletteSubagent::Native { owner: sess, task }),
-        );
+        children
+            .extend(sess.native_tasks().map(|task| PaletteSubagent::Native { owner: sess, task }));
         children
     }
 
@@ -2484,12 +2390,8 @@ impl AppState {
             PalettePage::Conversations => self.resume_palette_rows(),
             PalettePage::ConversationHosts => self.resume_conversation_host_rows(),
             PalettePage::Actions { command, .. } => {
-                let Some(opened) = self
-                    .nav
-                    .palette
-                    .server_commands
-                    .iter()
-                    .find(|cmd| &cmd.id == command)
+                let Some(opened) =
+                    self.nav.palette.server_commands.iter().find(|cmd| &cmd.id == command)
                 else {
                     return Vec::new();
                 };
@@ -2644,11 +2546,9 @@ impl AppState {
                 self.active_launch_targets()
                     .into_iter()
                     .map(|target| {
-                        let hint = target
-                            .host
-                            .clone()
-                            .unwrap_or_else(|| "This computer".into());
-                        let current = selected.as_deref() == Some(target.target_project_id.as_str());
+                        let hint = target.host.clone().unwrap_or_else(|| "This computer".into());
+                        let current =
+                            selected.as_deref() == Some(target.target_project_id.as_str());
                         row(
                             format!("launch:set:target:{}", target.target_project_id),
                             project_name.clone(),
@@ -2900,10 +2800,7 @@ impl AppState {
             } else if same_section {
                 (None, true)
             } else if row.section == PaletteSection::Current {
-                (
-                    Some(current_title.clone().unwrap_or_else(|| "Current".into())),
-                    false,
-                )
+                (Some(current_title.clone().unwrap_or_else(|| "Current".into())), false)
             } else {
                 (Some(row.section.title().into()), false)
             };
@@ -3078,9 +2975,10 @@ impl AppState {
         let command_id = match &row.action {
             PaletteAction::TimerPreset(_) => None,
             PaletteAction::SubmitEntry | PaletteAction::SubmitEntryRestart
-                if entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.kind == PaletteEntryKind::Timer) => None,
+                if entry.as_ref().is_some_and(|entry| entry.kind == PaletteEntryKind::Timer) =>
+            {
+                None
+            }
             PaletteAction::SubmitEntry | PaletteAction::SubmitEntryRestart => {
                 entry.as_ref().map(|entry| entry.command.clone())
             }
@@ -3127,7 +3025,10 @@ impl AppState {
                 self.open_tab(Tab::ProjectPages);
             }
             PaletteAction::GotoSession(id) => self.select_session(&id),
-            PaletteAction::GotoNativeAgent { session_id, task_id } => {
+            PaletteAction::GotoNativeAgent {
+                session_id,
+                task_id,
+            } => {
                 self.open_native_agent(&session_id, &task_id);
             }
             PaletteAction::GotoProject(id) => {
@@ -3369,11 +3270,7 @@ impl AppState {
         else {
             return Err("This agent is no longer available.".into());
         };
-        let Some(session) = self
-            .sessions
-            .iter()
-            .find(|session| session.id == *session_id)
-        else {
+        let Some(session) = self.sessions.iter().find(|session| session.id == *session_id) else {
             return Err("This agent is no longer available.".into());
         };
         let previous_name = session.title.clone();
@@ -3395,10 +3292,8 @@ impl AppState {
             .pending_renames
             .retain(|pending| !(pending.acked && pending.target == target));
         if self.conn == ConnState::Demo {
-            if let Some(session) = self
-                .sessions
-                .iter_mut()
-                .find(|session| session.id == *session_id)
+            if let Some(session) =
+                self.sessions.iter_mut().find(|session| session.id == *session_id)
             {
                 session.title = name.to_owned();
             }
@@ -3417,11 +3312,7 @@ impl AppState {
             acked_generation: None,
         });
         self.nav.palette.rename_attempt = Some(token);
-        if let Some(session) = self
-            .sessions
-            .iter_mut()
-            .find(|session| session.id == *session_id)
-        {
+        if let Some(session) = self.sessions.iter_mut().find(|session| session.id == *session_id) {
             session.title = name.to_owned();
         }
         self.nav.palette.error = None;
@@ -3465,10 +3356,8 @@ impl AppState {
             .pending_renames
             .retain(|pending| !(pending.acked && pending.target == target));
         if self.conn == ConnState::Demo {
-            if let Some(process) = self
-                .processes
-                .iter_mut()
-                .find(|process| process.id == *process_id)
+            if let Some(process) =
+                self.processes.iter_mut().find(|process| process.id == *process_id)
             {
                 process.name = name.to_owned();
             }
@@ -3487,11 +3376,7 @@ impl AppState {
             acked_generation: None,
         });
         self.nav.palette.rename_attempt = Some(token);
-        if let Some(process) = self
-            .processes
-            .iter_mut()
-            .find(|process| process.id == *process_id)
-        {
+        if let Some(process) = self.processes.iter_mut().find(|process| process.id == *process_id) {
             process.name = name.to_owned();
         }
         self.nav.palette.error = None;
@@ -3533,9 +3418,7 @@ impl AppState {
             self.nav.palette.error = Some(message);
             return;
         }
-        let Some(process_id) = command
-            .strip_prefix("process:rename:")
-            .filter(|id| !id.is_empty())
+        let Some(process_id) = command.strip_prefix("process:rename:").filter(|id| !id.is_empty())
         else {
             self.nav.palette.error = Some("This process is no longer available.".into());
             return;
@@ -3650,11 +3533,7 @@ impl AppState {
     /// `handleTab`: opens the highlighted row's page or its further actions. Vue prevents Tab,
     /// so ordinary rows leave nothing to focus.
     fn palette_tab_open(&mut self) -> bool {
-        let Some(row) = self
-            .palette_visible()
-            .get(self.nav.palette.highlighted)
-            .cloned()
-        else {
+        let Some(row) = self.palette_visible().get(self.nav.palette.highlighted).cloned() else {
             return false;
         };
         if self.palette_drill(&row.action) {
@@ -3681,9 +3560,10 @@ impl AppState {
         self.shell.launch_target = None;
         self.shell.launch_target_combo.close();
         self.shell.launch_preset = 0;
-        self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
-            self.launch_worktrees().iter().any(|w| &w.id == id)
-        });
+        self.shell.launch_worktree = self
+            .selected_worktree_id
+            .clone()
+            .filter(|id| self.launch_worktrees().iter().any(|w| &w.id == id));
         self.nav.launcher = LauncherState::default();
         self.reroute_launch_attachments(false);
         if self.mobile_screen == MobileScreen::Home {
@@ -3753,12 +3633,7 @@ impl AppState {
             items.retain(|file| !files.contains(&file.id));
         }
         if self.selected_project_id.as_ref() != Some(&project) {
-            if self
-                .shell
-                .launch_drafts
-                .get(&project)
-                .is_some_and(|draft| draft.text == sent)
-            {
+            if self.shell.launch_drafts.get(&project).is_some_and(|draft| draft.text == sent) {
                 self.shell.launch_drafts.remove(&project);
             }
             return;
@@ -3804,9 +3679,7 @@ impl AppState {
             .iter()
             .copied()
             .filter(|sess| {
-                sess.parent_id
-                    .as_deref()
-                    .is_none_or(|pid| !scope.iter().any(|x| x.id == pid))
+                sess.parent_id.as_deref().is_none_or(|pid| !scope.iter().any(|x| x.id == pid))
             })
             .collect()
     }
@@ -3816,8 +3689,7 @@ impl AppState {
     /// failed. Native children contribute once per child.
     pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn needs(x: &SessionEntry) -> bool {
-            session_attention(x)
-                || x.native_tasks().any(native_task_attention)
+            session_attention(x) || x.native_tasks().any(native_task_attention)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope.iter().any(|x| {
@@ -3894,10 +3766,7 @@ impl AppState {
     /// The newest activity anywhere in a family (`familyActivityAt`).
     pub fn family_activity_at<'a>(scope: &[&'a SessionEntry], root: &'a SessionEntry) -> &'a str {
         let mut latest = root.activity_at.as_deref().unwrap_or("");
-        for x in scope
-            .iter()
-            .filter(|x| x.parent_id.as_deref() == Some(root.id.as_str()))
-        {
+        for x in scope.iter().filter(|x| x.parent_id.as_deref() == Some(root.id.as_str())) {
             let at = Self::family_activity_at(scope, x);
             if at > latest {
                 latest = at;
@@ -3941,11 +3810,8 @@ impl AppState {
         DayGroup::ALL
             .into_iter()
             .filter_map(|day| {
-                let in_day: Vec<&SessionEntry> = roots
-                    .iter()
-                    .copied()
-                    .filter(|sess| self.session_day(sess) == day)
-                    .collect();
+                let in_day: Vec<&SessionEntry> =
+                    roots.iter().copied().filter(|sess| self.session_day(sess) == day).collect();
                 if in_day.is_empty() {
                     return None;
                 }
@@ -3964,11 +3830,7 @@ impl AppState {
                     ids.into_iter()
                         .map(|pid| SidebarProjectGroup {
                             project_id: Some(pid.to_owned()),
-                            roots: in_day
-                                .iter()
-                                .copied()
-                                .filter(|x| x.project_id == pid)
-                                .collect(),
+                            roots: in_day.iter().copied().filter(|x| x.project_id == pid).collect(),
                         })
                         .collect()
                 } else {
@@ -4005,12 +3867,7 @@ impl AppState {
 
     /// Which day group a session falls in, from its last activity.
     pub fn session_day(&self, sess: &SessionEntry) -> DayGroup {
-        let today = self
-            .nav
-            .today_override
-            .as_deref()
-            .and_then(parse_day)
-            .or_else(today_days);
+        let today = self.nav.today_override.as_deref().and_then(parse_day).or_else(today_days);
         match (today, sess.activity_at.as_deref().and_then(parse_day)) {
             (Some(t), Some(d)) if d >= t => DayGroup::Today,
             (Some(t), Some(d)) if d == t - 1 => DayGroup::Yesterday,
@@ -4085,9 +3942,7 @@ impl AppState {
         while i < out.len() {
             let id = out[i].id.clone();
             out.extend(
-                self.sessions
-                    .iter()
-                    .filter(|s| s.parent_id.as_deref() == Some(id.as_str())),
+                self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str())),
             );
             i += 1;
         }
@@ -4097,10 +3952,7 @@ impl AppState {
     /// The rest of the agent's family (`useAgentFamily` `agents`).
     pub fn family_agents(&self, session_id: &str) -> Vec<&SessionEntry> {
         let root = self.family_root_id(session_id);
-        self.family_sessions(&root)
-            .into_iter()
-            .filter(|s| s.id != session_id)
-            .collect()
+        self.family_sessions(&root).into_iter().filter(|s| s.id != session_id).collect()
     }
 
     /// Servers the agent's family started, then preview links (`familyServers`).
@@ -4150,10 +4002,7 @@ impl AppState {
         let project_id = self.context_project_id().unwrap_or_default();
         net.send(NetCommand::HttpPost {
             id: format!("ctx:{}:mutate", self.context.seq),
-            path: format!(
-                "/api/projects/{}/context/{op}",
-                url_encode_component(&project_id)
-            ),
+            path: format!("/api/projects/{}/context/{op}", url_encode_component(&project_id)),
             body: Some(body),
         });
     }
@@ -4166,12 +4015,7 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self
-            .context
-            .session_worktrees
-            .iter()
-            .any(|w| w.id == worktree_id)
-        {
+        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id) {
             if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
                 self.context.session_worktrees.push(SessionWorktree {
                     id: w.id.clone(),
@@ -4199,9 +4043,7 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        self.context
-            .session_worktrees
-            .retain(|w| w.own || w.id != worktree_id);
+        self.context.session_worktrees.retain(|w| w.own || w.id != worktree_id);
         self.session_context_mutate(
             "worktree_detach",
             json!({ "worktree_id": worktree_id, "session_id": session_id }),
@@ -4259,18 +4101,8 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self
-            .context
-            .session_scratchpads
-            .iter()
-            .any(|p| p.id == scratchpad_id)
-        {
-            if let Some(p) = self
-                .context
-                .scratchpads
-                .iter()
-                .find(|p| p.id == scratchpad_id)
-            {
+        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id) {
+            if let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id) {
                 self.context.session_scratchpads.push(p.clone());
             }
         }
@@ -4290,9 +4122,7 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        self.context
-            .session_scratchpads
-            .retain(|p| p.id != scratchpad_id);
+        self.context.session_scratchpads.retain(|p| p.id != scratchpad_id);
         self.session_context_mutate(
             "scratchpad_detach",
             json!({ "scratchpad_id": scratchpad_id, "session_id": session_id }),
@@ -4322,9 +4152,7 @@ impl AppState {
     /// Record a worktree's `+additions -deletions` from a `diff:` reply.
     pub(crate) fn note_worktree_stats(&mut self, request: &str, additions: u64, deletions: u64) {
         let wt = request.rsplit_once(':').map(|(w, _)| w).unwrap_or(request);
-        self.nav
-            .worktree_stats
-            .insert(wt.to_owned(), (additions, deletions));
+        self.nav.worktree_stats.insert(wt.to_owned(), (additions, deletions));
     }
 }
 
@@ -4485,13 +4313,8 @@ mod sidebar_view_tests {
         let mut s = threads();
         s.sessions[0].activity = "working".into(); // a1 works
         // b1 is idle, but its subagent thinks.
-        s.sessions.push(session(
-            "b1s",
-            "beta",
-            "thinking",
-            "2026-12-10T11:30:00Z",
-            Some("b1"),
-        ));
+        s.sessions
+            .push(session("b1s", "beta", "thinking", "2026-12-10T11:30:00Z", Some("b1")));
         // a2 works and asks a question: it still needs you.
         s.sessions[2].activity = "working".into();
         s.sessions[2].asking = Some("Ship it?".into());
@@ -4514,16 +4337,34 @@ mod sidebar_view_tests {
         let mut ready_alone = session("ready2", "alpha", "idle", "2026-12-10T12:01:00Z", None);
         ready_alone.close_request = Some(close);
         let ask = session("ask", "alpha", "question", "2026-12-10T12:02:00Z", None);
-        assert_eq!(session_subject(&ready), "Claude Code · Idle", "ready-to-close is not Needs you in palette");
-        assert_eq!(session_subject(&ask), "Claude Code · Needs you", "real input stays Needs you");
+        assert_eq!(
+            session_subject(&ready),
+            "Claude Code · Idle",
+            "ready-to-close is not Needs you in palette"
+        );
+        assert_eq!(
+            session_subject(&ask),
+            "Claude Code · Needs you",
+            "real input stays Needs you"
+        );
         s.sessions.push(ready);
         s.sessions.push(ready_alone);
-        s.sessions.push(session("readyask", "alpha", "question", "2026-12-10T12:03:00Z", Some("ready")));
+        s.sessions.push(session(
+            "readyask",
+            "alpha",
+            "question",
+            "2026-12-10T12:03:00Z",
+            Some("ready"),
+        ));
         s.toggle_only_waiting();
         let scope = s.sidebar_scope();
         let sections = s.sidebar_sections(&scope, true);
         let listed: Vec<String> = sections.iter().flat_map(ids).collect();
-        assert_eq!(listed, ["ready"], "ready parent stays only for its genuinely waiting child");
+        assert_eq!(
+            listed,
+            ["ready"],
+            "ready parent stays only for its genuinely waiting child"
+        );
     }
 
     #[test]
@@ -4596,12 +4437,7 @@ mod sidebar_view_tests {
         assert_eq!(app.nav.palette.page(), &PalettePage::Rename);
         assert_eq!(app.nav.palette.query.text, "Old name");
         app.nav.palette.query = TextEdit::new("New name");
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
 
         // The request targets the owner route Vue uses, with the qualified id in one
         // encoded path segment so the relay unqualifies it for the owning host.
@@ -4639,12 +4475,7 @@ mod sidebar_view_tests {
         assert_eq!(app.nav.palette.pending_renames.len(), 1);
 
         // A refusal rolls back and leaves the reason on the still-open rename page.
-        app.palette_on_reply(
-            &id,
-            false,
-            None,
-            Some("The request failed on workstation.".into()),
-        );
+        app.palette_on_reply(&id, false, None, Some("The request failed on workstation.".into()));
         assert_eq!(app.sessions[0].title, "Old name");
         assert_eq!(
             app.nav.palette.error.as_deref(),
@@ -4655,12 +4486,7 @@ mod sidebar_view_tests {
 
         // Success keeps the overlay until a fresh snapshot confirms the name; a later stale
         // snapshot cannot revert it, and confirming clears the pending rename.
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "New name")
             .unwrap()
@@ -4669,12 +4495,7 @@ mod sidebar_view_tests {
             NetCommand::HttpPut { id, .. } => id,
             other => panic!("expected PUT, got {other:?}"),
         };
-        app.palette_on_reply(
-            &id,
-            true,
-            Some(serde_json::json!({ "name": "New name" })),
-            None,
-        );
+        app.palette_on_reply(&id, true, Some(serde_json::json!({ "name": "New name" })), None);
         assert!(!app.nav.palette.open);
         assert_eq!(app.nav.palette.pending_renames.len(), 1);
         assert!(app.nav.palette.pending_renames[0].acked);
@@ -4699,27 +4520,16 @@ mod sidebar_view_tests {
         // Rehydrating a fresh client from the authoritative snapshot keeps the new title.
         let mut rehydrated = AppState::live();
         let mut held = None;
-        crate::state::workbench::apply_read(
-            &mut held,
-            snapshot("New name", "host_original", 4),
-        );
+        crate::state::workbench::apply_read(&mut held, snapshot("New name", "host_original", 4));
         rehydrated.held_workbench = held;
         rehydrated.sync_from_held_workbench();
         assert_eq!(rehydrated.sessions[0].title, "New name");
-        assert_eq!(
-            rehydrated.sessions[0].process_id,
-            "workstation:process_7"
-        );
+        assert_eq!(rehydrated.sessions[0].process_id, "workstation:process_7");
 
         // An acknowledged overlay must not hide a later authoritative rename from another
         // client or host indefinitely.
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "Second name")
             .unwrap()
@@ -4728,12 +4538,7 @@ mod sidebar_view_tests {
             NetCommand::HttpPut { id, .. } => id,
             other => panic!("expected PUT, got {other:?}"),
         };
-        app.palette_on_reply(
-            &id,
-            true,
-            Some(serde_json::json!({ "name": "Second name" })),
-            None,
-        );
+        app.palette_on_reply(&id, true, Some(serde_json::json!({ "name": "Second name" })), None);
         assert_eq!(app.nav.palette.pending_renames.len(), 1);
         let mut held = app.held_workbench.take();
         crate::state::workbench::apply_read(
@@ -4802,10 +4607,7 @@ mod sidebar_view_tests {
         assert!(app.open_agent_rename("workstation:session_1"));
         app.nav.palette.query = TextEdit::new("Offline name");
         app.palette_run_highlighted();
-        assert_eq!(
-            app.nav.palette.error.as_deref(),
-            Some("No connection to the server.")
-        );
+        assert_eq!(app.nav.palette.error.as_deref(), Some("No connection to the server."));
         assert_eq!(app.sessions[0].title, "Original title");
         assert!(app.nav.palette.pending_renames.is_empty());
 
@@ -4813,12 +4615,7 @@ mod sidebar_view_tests {
         // The open rename page is voided, so reconnecting cannot dispatch to a reevaluated
         // target from the same page.
         app.conn = ConnState::Live;
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "Pending name")
             .unwrap()
@@ -4858,12 +4655,7 @@ mod sidebar_view_tests {
         // the old host's late reply.
         app.conn = ConnState::Live;
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "Ghost name")
             .unwrap()
@@ -4882,12 +4674,7 @@ mod sidebar_view_tests {
         app.sync_from_held_workbench();
         assert_eq!(app.sessions[0].title, "Replacement title");
         assert!(app.nav.palette.pending_renames.is_empty());
-        app.palette_on_reply(
-            &id,
-            true,
-            Some(serde_json::json!({ "name": "Ghost name" })),
-            None,
-        );
+        app.palette_on_reply(&id, true, Some(serde_json::json!({ "name": "Ghost name" })), None);
         assert_eq!(app.sessions[0].title, "Replacement title");
         app.nav.palette.query = TextEdit::new("Should not send");
         app.palette_run_highlighted();
@@ -4937,12 +4724,7 @@ mod sidebar_view_tests {
         // dialog's own state, and a late success cannot close it.
         app.nav.palette.error = Some("Keep this line".into());
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "Pending A")
             .unwrap()
@@ -4964,12 +4746,7 @@ mod sidebar_view_tests {
         assert!(app.nav.palette.pending_renames.is_empty());
 
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned rename draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned rename draft");
         let command = app
             .prepare_session_rename(&draft, "Pending A2")
             .unwrap()
@@ -4979,12 +4756,7 @@ mod sidebar_view_tests {
             other => panic!("expected PUT, got {other:?}"),
         };
         assert!(app.open_process_rename("workstation:process_9"));
-        app.palette_on_reply(
-            &id_a2,
-            true,
-            Some(serde_json::json!({ "name": "Pending A2" })),
-            None,
-        );
+        app.palette_on_reply(&id_a2, true, Some(serde_json::json!({ "name": "Pending A2" })), None);
         assert!(app.nav.palette.open);
         assert_eq!(
             app.nav.palette.entry().map(|entry| entry.command.as_str()),
@@ -4994,12 +4766,7 @@ mod sidebar_view_tests {
         assert_eq!(app.nav.palette.pending_renames.len(), 1);
         assert!(app.nav.palette.pending_renames[0].acked);
 
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("pinned process draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("pinned process draft");
         let command = app
             .prepare_process_rename(&draft, "New build", Some("Build"))
             .unwrap()
@@ -5085,16 +4852,8 @@ mod sidebar_view_tests {
         // Session: A -> B acknowledged while the held snapshot is stale A; then an
         // authoritative post-ack snapshot reverts to A and must replace the overlay.
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("session draft");
-        let command = app
-            .prepare_session_rename(&draft, "New")
-            .unwrap()
-            .expect("session rename");
+        let draft = app.nav.palette.rename_draft.clone().expect("session draft");
+        let command = app.prepare_session_rename(&draft, "New").unwrap().expect("session rename");
         let session_id = match command {
             NetCommand::HttpPut { id, .. } => id,
             other => panic!("expected PUT, got {other:?}"),
@@ -5105,12 +4864,7 @@ mod sidebar_view_tests {
         app.held_workbench = held;
         app.sync_from_held_workbench();
         assert_eq!(app.sessions[0].title, "New", "stale snapshot stays covered");
-        app.palette_on_reply(
-            &session_id,
-            true,
-            Some(serde_json::json!({ "name": "New" })),
-            None,
-        );
+        app.palette_on_reply(&session_id, true, Some(serde_json::json!({ "name": "New" })), None);
         assert!(app.nav.palette.pending_renames[0].acked);
         app.workbench_fetch_in_flight = false;
         let mut held = app.held_workbench.take();
@@ -5127,12 +4881,7 @@ mod sidebar_view_tests {
         app.workbench_fetch_in_flight = false;
         app.workbench_fetch_dirty = false;
         assert!(app.open_process_rename("workstation:process_9"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("process draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("process draft");
         let command = app
             .prepare_process_rename(&draft, "Renamed build", Some("Build"))
             .unwrap()
@@ -5211,10 +4960,7 @@ mod sidebar_view_tests {
         app.sync_from_held_workbench();
         assert!(app.open_agent_rename("workstation:session_1"));
         let draft = app.nav.palette.rename_draft.clone().expect("draft");
-        let command = app
-            .prepare_session_rename(&draft, "New")
-            .unwrap()
-            .expect("request");
+        let command = app.prepare_session_rename(&draft, "New").unwrap().expect("request");
         let id = match command {
             NetCommand::HttpPut { id, .. } => id,
             other => panic!("expected PUT, got {other:?}"),
@@ -5230,12 +4976,7 @@ mod sidebar_view_tests {
         app.workbench_generation = 5;
         app.workbench_fetch_in_flight = true;
         app.workbench_fetch_dirty = false;
-        app.palette_on_reply(
-            &id,
-            true,
-            Some(serde_json::json!({ "name": "New" })),
-            None,
-        );
+        app.palette_on_reply(&id, true, Some(serde_json::json!({ "name": "New" })), None);
         assert_eq!(app.workbench_generation, 5);
         assert!(app.workbench_fetch_in_flight);
         assert!(app.workbench_fetch_dirty);
@@ -5249,12 +4990,8 @@ mod sidebar_view_tests {
         assert_eq!(app.sessions[0].title, "New");
         assert_eq!(app.nav.palette.pending_renames.len(), 1);
 
-        let mut rt = rune::Runtime::new(
-            app,
-            crate::views::view,
-            (1280.0, 800.0),
-            rune::Env::new(true, 1.0),
-        );
+        let mut rt =
+            rune::Runtime::new(app, crate::views::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         let current = serde_json::json!({ "epoch": "e1", "version": 3, "current": true });
         rt.update(|state, tx| {
             state.on_net_event(
@@ -5334,12 +5071,7 @@ mod sidebar_view_tests {
         app.held_workbench = held;
         app.sync_from_held_workbench();
         assert!(app.open_agent_rename("workstation:session_1"));
-        let draft = app
-            .nav
-            .palette
-            .rename_draft
-            .clone()
-            .expect("draft");
+        let draft = app.nav.palette.rename_draft.clone().expect("draft");
         app.prepare_session_rename(&draft, "B").unwrap().expect("request");
         assert_eq!(app.sessions[0].title, "B");
         // Another client already renamed it to C in the authoritative snapshot.
@@ -5348,12 +5080,8 @@ mod sidebar_view_tests {
         app.held_workbench = held;
         app.sync_from_held_workbench();
         assert_eq!(app.sessions[0].title, "B", "in-flight overlay still shows B");
-        let mut rt = rune::Runtime::new(
-            app,
-            crate::views::view,
-            (1280.0, 800.0),
-            rune::Env::new(true, 1.0),
-        );
+        let mut rt =
+            rune::Runtime::new(app, crate::views::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
         rt.update(|state, tx| {
             state.on_net_event(
                 crate::net::NetEvent::AuthRequired {
@@ -5397,12 +5125,7 @@ mod sidebar_view_tests {
         assert!(s.usage_telemetry.commands.is_empty());
         s.palette_run(server("navigate:agent:proj_secret:sess_secret", Some("Close?")));
         assert_eq!(s.usage_telemetry.commands.get("navigate:agent"), Some(&1));
-        assert!(
-            !s.usage_telemetry
-                .commands
-                .keys()
-                .any(|kind| kind.contains("secret"))
-        );
+        assert!(!s.usage_telemetry.commands.keys().any(|kind| kind.contains("secret")));
 
         // Launch counts spawn:agent:<harness>, never the session or prompt.
         s.palette_run(PaletteRow {
@@ -5419,10 +5142,7 @@ mod sidebar_view_tests {
             confirmation: None,
             action: PaletteAction::LaunchAgent,
         });
-        assert_eq!(
-            s.usage_telemetry.commands.get("spawn:agent:claude"),
-            Some(&1)
-        );
+        assert_eq!(s.usage_telemetry.commands.get("spawn:agent:claude"), Some(&1));
     }
 
     #[test]
@@ -5501,10 +5221,15 @@ mod sidebar_view_tests {
         s.open_palette();
         let rows = s.palette_visible();
         assert!(rows.iter().any(|row| row.label == "Go to parent agent"));
-        assert!(!rows.iter().any(|row| matches!(
-            row.action,
-            PaletteAction::CloseAgent(_) | PaletteAction::OpenRename | PaletteAction::StopResponse
-        )), "a selected native child offers no managed actions");
+        assert!(
+            !rows.iter().any(|row| matches!(
+                row.action,
+                PaletteAction::CloseAgent(_)
+                    | PaletteAction::OpenRename
+                    | PaletteAction::StopResponse
+            )),
+            "a selected native child offers no managed actions"
+        );
         s.nav.palette.query = rune::TextEdit::new("Go to parent agent");
         s.nav.palette.highlighted = 0;
         assert!(s.palette_key(&KeyEvent {
@@ -5631,10 +5356,7 @@ mod sidebar_view_tests {
         app.sync_from_held_workbench();
         app.conn = ConnState::Live;
         app.palette_paired_capture_peers();
-        assert_eq!(
-            app.peers.get("workstation").map(String::as_str),
-            Some("host_a")
-        );
+        assert_eq!(app.peers.get("workstation").map(String::as_str), Some("host_a"));
         assert_eq!(app.peers.get("desk").map(String::as_str), Some("host_desk"));
 
         app.nav.palette.server_commands = [
@@ -5653,11 +5375,8 @@ mod sidebar_view_tests {
             ..Default::default()
         })
         .collect();
-        let rows: std::collections::HashMap<_, _> = app
-            .palette_rows()
-            .into_iter()
-            .map(|row| (row.id.clone(), row))
-            .collect();
+        let rows: std::collections::HashMap<_, _> =
+            app.palette_rows().into_iter().map(|row| (row.id.clone(), row)).collect();
         let confirmed = PaletteRow {
             confirmation: Some("Close?".into()),
             ..rows["process:close:workstation:process_9"].clone()
@@ -5752,17 +5471,11 @@ mod sidebar_view_tests {
 
         // Create rows for a standalone paired project use that project's owner routes.
         app.selected_project_id = Some("desk:proj_desk".into());
-        let terminal = app
-            .paired_action(&rows["spawn:terminal"], None, "")
-            .unwrap()
-            .unwrap();
+        let terminal = app.paired_action(&rows["spawn:terminal"], None, "").unwrap().unwrap();
         match terminal.command {
             NetCommand::HttpPost { path, body, .. } => {
                 assert_eq!(path, "/api/processes");
-                assert_eq!(
-                    body,
-                    Some(serde_json::json!({ "project_id": "desk:proj_desk" }))
-                );
+                assert_eq!(body, Some(serde_json::json!({ "project_id": "desk:proj_desk" })));
             }
             other => panic!("expected POST, got {other:?}"),
         }
@@ -5798,10 +5511,7 @@ mod sidebar_view_tests {
             kind: PaletteEntryKind::Text,
             value: String::new(),
         };
-        let created = app
-            .paired_action(&submit, Some(&create_entry), "feature")
-            .unwrap()
-            .unwrap();
+        let created = app.paired_action(&submit, Some(&create_entry), "feature").unwrap().unwrap();
         match created.command {
             NetCommand::HttpPost { path, body, .. } => {
                 assert_eq!(path, "/api/projects/desk%3Aproj_desk/worktrees");
@@ -5816,17 +5526,11 @@ mod sidebar_view_tests {
             kind: PaletteEntryKind::Text,
             value: String::new(),
         };
-        let linked = app
-            .paired_action(&submit, Some(&link_entry), "/srv/wt")
-            .unwrap()
-            .unwrap();
+        let linked = app.paired_action(&submit, Some(&link_entry), "/srv/wt").unwrap().unwrap();
         match linked.command {
             NetCommand::HttpPost { path, body, .. } => {
                 assert_eq!(path, "/api/projects/desk%3Aproj_desk/worktrees/link");
-                assert_eq!(
-                    body,
-                    Some(serde_json::json!({ "worktree_path": "/srv/wt" }))
-                );
+                assert_eq!(body, Some(serde_json::json!({ "worktree_path": "/srv/wt" })));
             }
             other => panic!("expected POST, got {other:?}"),
         }
@@ -5878,8 +5582,7 @@ mod sidebar_view_tests {
         ));
 
         // A re-paired host reusing the name refuses the old row before sending.
-        app.peers
-            .insert("workstation".into(), "host_replacement".into());
+        app.peers.insert("workstation".into(), "host_replacement".into());
         let stale = super::paired_commands::paired_candidate(
             &app,
             &rows["process:stop:workstation:process_9"],
@@ -5908,8 +5611,7 @@ mod sidebar_view_tests {
             None,
             ""
         ));
-        app.peers
-            .insert("workstation".into(), "host_replacement".into());
+        app.peers.insert("workstation".into(), "host_replacement".into());
         assert!(app.paired_command_reply(
             "paired_command:1",
             true,

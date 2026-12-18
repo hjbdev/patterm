@@ -28,15 +28,8 @@ pub fn modal_dialog(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let mut stack = col()
-        .w_full()
-        .min_w(0.0)
-        .shrink()
-        .min_h(0.0)
-        .px(24.0)
-        .pb(24.0)
-        .gap(16.0)
-        .child(
+    let mut stack =
+        col().w_full().min_w(0.0).shrink().min_h(0.0).px(24.0).pb(24.0).gap(16.0).child(
             col()
                 .w_full()
                 .min_w(0.0)
@@ -83,18 +76,8 @@ pub fn confirm_dialog(
     let content = col()
         .w_full()
         .gap(8.0)
-        .child(
-            text(body.into())
-                .font(ty::body())
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .children(note.map(|n| {
-            text(n)
-                .font(ty::caption())
-                .color(c.text_muted_80)
-                .wrap()
-        }));
+        .child(text(body.into()).font(ty::body()).color(c.text_muted).wrap())
+        .children(note.map(|n| text(n).font(ty::caption()).color(c.text_muted_80).wrap()));
 
     let confirm_btn = if danger {
         forms::danger_button(confirm_label, false, on_confirm, k)

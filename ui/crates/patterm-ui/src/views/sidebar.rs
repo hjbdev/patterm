@@ -10,20 +10,20 @@ use rune::{
 use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu};
 
 use crate::components;
+use crate::components::status::{ProjectAgentState, WashSide};
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
-use crate::components::status::{ProjectAgentState, WashSide};
 use crate::state::palette::{
     DayGroup, SidebarSection, SidebarViewOption, command_port, harness_label,
 };
 use crate::state::settings::SettingsSection;
-use crate::state::types::{
-    native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
-};
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
     ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, describe_project_wake,
     next_workday_start, parse_timer_seconds, session_attention, session_waiting,
+};
+use crate::state::types::{
+    native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
 use crate::theme::{self, icons};
@@ -94,14 +94,22 @@ pub fn resize_handle(s: &AppState, window_w: f32) -> El {
             st.set_sidebar_width(from + steps as f32 * sidebar_width::STEP, window_w);
         })
         .on_step_limit(move |st: &mut AppState, to_max: bool, _: &mut Tx| {
-            let to = if to_max { sz::SIDEBAR_MAX_W } else { sz::SIDEBAR_MIN_W };
+            let to = if to_max {
+                sz::SIDEBAR_MAX_W
+            } else {
+                sz::SIDEBAR_MIN_W
+            };
             st.set_sidebar_width(to, window_w);
         })
         .child(
             el().w(1.0)
                 .h_full()
                 .fill(line)
-                .group_fill(if s.shell.sidebar_resizing { line } else { Color::WHITE.alpha(0.15) })
+                .group_fill(if s.shell.sidebar_resizing {
+                    line
+                } else {
+                    Color::WHITE.alpha(0.15)
+                })
                 .a11y_hidden(),
         )
 }
@@ -173,8 +181,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .projects
         .iter()
         .map(|p| {
-            let mut opt =
-                ComboboxOption::new(p.id.clone(), s.display_project_name(p).to_owned());
+            let mut opt = ComboboxOption::new(p.id.clone(), s.display_project_name(p).to_owned());
             if let Some(host) = &p.host {
                 opt = opt.detail(format!("on {host}"));
             }
@@ -194,7 +201,11 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(10.0)
         .radius(r::LG)
         .center_y()
-        .fill(if proj_open { c.chip_bg } else { Color::TRANSPARENT })
+        .fill(if proj_open {
+            c.chip_bg
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(c.chip_bg)
         .press_fill(c.row_active)
         .children(active_project.map(|p| {
@@ -245,13 +256,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.50))
             .child(icon(glyph, 16.0).color(c.text_muted))
-            .child(
-                text(label)
-                    .font(ty::ui_row())
-                    .color(c.primary)
-                    .grow(1.0)
-                    .single_line(),
-            )
+            .child(text(label).font(ty::ui_row()).color(c.primary).grow(1.0).single_line())
     };
     let switcher_footer = col()
         .key("sb-proj-footer")
@@ -314,31 +319,22 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let open = s.project_menu_open;
-    let trigger = ghost_btn(
-        "sb-project-menu",
-        &icons::MORE,
-        "Project actions",
-        32.0,
-        |st| {
-            st.project_menu_open = !st.project_menu_open;
-        },
-    );
+    let trigger = ghost_btn("sb-project-menu", &icons::MORE, "Project actions", 32.0, |st| {
+        st.project_menu_open = !st.project_menu_open;
+    });
     let item = |key, glyph, label| project_item(key, glyph, label, false);
     let mut body = col()
         .key("sb-project-menu-body")
         .w_full()
         .gap(1.0)
         .child(
-            item(
-                "sb-pm-new-conv",
-                &icons::MESSAGE_SQUARE_PLUS,
-                "New conversation",
-            )
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.project_menu_open = false;
-                st.open_new_conversation();
-            }),
+            item("sb-pm-new-conv", &icons::MESSAGE_SQUARE_PLUS, "New conversation").on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.open_new_conversation();
+                },
+            ),
         )
         .child(
             item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press(
@@ -360,13 +356,7 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 },
             ),
         )
-        .child(
-            el().key("sb-pm-sep")
-                .w_full()
-                .my(4.0)
-                .h(1.0)
-                .fill(c.border_shell),
-        );
+        .child(el().key("sb-pm-sep").w_full().my(4.0).h(1.0).fill(c.border_shell));
     body = body.child(project_actions(s, false));
     crate::components::overlay::popover(
         "sb-project-menu-pop",
@@ -419,11 +409,7 @@ pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Ve
     };
     let error_line = |error: &Option<String>| {
         error.as_ref().map(|message| {
-            text(message.clone())
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
+            text(message.clone()).role("alert").font(ty::caption()).color(c.danger).wrap()
         })
     };
     let narrow = if mobile { 356.0 } else { 384.0 };
@@ -532,11 +518,7 @@ fn logo_dialog(
             .hover_fill(c.muted.alpha(0.60))
             .on_press(move |st: &mut AppState| st.select_project_logo(data.clone()));
         if let Some(img) = s.decode_data_url(&candidate.data_url, 32.0) {
-            tile = tile.child(
-                el().w(32.0)
-                    .h(32.0)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
-            );
+            tile = tile.child(el().w(32.0).h(32.0).pixels_fit(img.pixels(), SurfaceFit::Fit));
         } else {
             tile = tile.child(icon(&icons::IMAGE, 24.0).color(c.text_muted));
         }
@@ -547,12 +529,8 @@ fn logo_dialog(
         .gap(12.0)
         .child(components::forms::field_label("From this project"));
     if form.loading {
-        body = body.child(
-            text("Looking for logo files…")
-                .font(ty::body())
-                .color(c.text_muted)
-                .wrap(),
-        );
+        body =
+            body.child(text("Looking for logo files…").font(ty::body()).color(c.text_muted).wrap());
     } else if form.candidates.is_empty() {
         body = body.child(
             text("No favicon, icon, or logo files found.")
@@ -592,14 +570,12 @@ fn logo_dialog(
             k,
         ));
     }
-    footer = footer
-        .child(spacer())
-        .child(components::forms::compact_secondary_button(
-            "Close",
-            false,
-            |st: &mut AppState| st.close_project_action(),
-            k,
-        ));
+    footer = footer.child(spacer()).child(components::forms::compact_secondary_button(
+        "Close",
+        false,
+        |st: &mut AppState| st.close_project_action(),
+        k,
+    ));
     components::modal_dialog(
         "project-logo-dialog",
         "Project logo",
@@ -634,10 +610,7 @@ fn snooze_dialog(
         row()
             .key(key)
             .role("button")
-            .label(format!(
-                "{label}, {}",
-                describe_project_wake(&until.to_string())
-            ))
+            .label(format!("{label}, {}", describe_project_wake(&until.to_string())))
             .focusable(true)
             .w_full()
             .h(36.0)
@@ -648,13 +621,7 @@ fn snooze_dialog(
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.60))
             .on_press(move |st: &mut AppState| st.snooze_project_until(until))
-            .child(
-                text(label)
-                    .font(ty::ui_row())
-                    .color(c.primary)
-                    .grow(1.0)
-                    .single_line(),
-            )
+            .child(text(label).font(ty::ui_row()).color(c.primary).grow(1.0).single_line())
             .child(
                 text(describe_project_wake(&until.to_string()))
                     .font(ty::caption())
@@ -662,15 +629,11 @@ fn snooze_dialog(
                     .single_line(),
             )
     };
-    let mut choices = col()
-        .key("project-snooze-choices")
-        .w_full()
-        .gap(1.0)
-        .child(choice(
-            "project-snooze-workday",
-            "Until the next workday starts",
-            next_workday,
-        ));
+    let mut choices = col().key("project-snooze-choices").w_full().gap(1.0).child(choice(
+        "project-snooze-workday",
+        "Until the next workday starts",
+        next_workday,
+    ));
     if let Some(until) = one_hour {
         choices = choices.child(choice("project-snooze-1h", "For 1 hour", until));
     }
@@ -877,7 +840,8 @@ fn agent_timer_dialog(
                 .width(None)
                 .height(sz::BTN_DEFAULT)
                 .on_edit(|st: &mut AppState| {
-                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut() {
+                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut()
+                    {
                         &mut form.duration
                     } else {
                         unreachable!()
@@ -895,7 +859,8 @@ fn agent_timer_dialog(
                 .width(None)
                 .height(sz::BTN_DEFAULT)
                 .on_edit(|st: &mut AppState| {
-                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut() {
+                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut()
+                    {
                         &mut form.message
                     } else {
                         unreachable!()
@@ -915,7 +880,11 @@ fn agent_timer_dialog(
             k,
         ))
         .child(components::forms::compact_primary_button(
-            if form.busy { "Setting timer…" } else { "Set timer" },
+            if form.busy {
+                "Setting timer…"
+            } else {
+                "Set timer"
+            },
             form.busy || !valid,
             |st: &mut AppState| st.submit_sidebar_agent_timer(),
             k,
@@ -941,11 +910,7 @@ fn agent_timer_dialog(
 fn page_links(s: &AppState) -> El {
     let c = theme::c();
     let pid = s.selected_project_id.as_deref();
-    let worktrees = s
-        .worktrees
-        .iter()
-        .filter(|w| pid.is_none_or(|id| w.project_id == id))
-        .count();
+    let worktrees = s.worktrees.iter().filter(|w| pid.is_none_or(|id| w.project_id == id)).count();
     let link = |page: ProjectPageKind, glyph: &'static rune::Icon, count: usize| -> El {
         let current = s.tab == Tab::ProjectPages && s.context.page == page;
         let label = page.label();
@@ -960,8 +925,16 @@ fn page_links(s: &AppState) -> El {
             .gap(6.0)
             .radius(r::MD)
             .center_y()
-            .fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.035) })
-            .hover_fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.07) })
+            .fill(if current {
+                c.primary.alpha(0.10)
+            } else {
+                c.primary.alpha(0.035)
+            })
+            .hover_fill(if current {
+                c.primary.alpha(0.10)
+            } else {
+                c.primary.alpha(0.07)
+            })
             .press_scale(0.97)
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
@@ -1029,8 +1002,16 @@ fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El
         .gap(4.0)
         .radius(r::MD)
         .center_y()
-        .fill(if pressed { c.amber_badge.alpha(0.15) } else { Color::TRANSPARENT })
-        .hover_fill(if pressed { c.amber_badge.alpha(0.20) } else { c.chip_bg })
+        .fill(if pressed {
+            c.amber_badge.alpha(0.15)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if pressed {
+            c.amber_badge.alpha(0.20)
+        } else {
+            c.chip_bg
+        })
         .press_scale(0.97)
         .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
@@ -1044,10 +1025,7 @@ fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El
         );
     if waiting > 0 {
         needs = needs.child(
-            text(waiting.to_string())
-                .font(ty::compact())
-                .color(c.amber_badge)
-                .single_line(),
+            text(waiting.to_string()).font(ty::compact()).color(c.amber_badge).single_line(),
         );
     }
 
@@ -1061,9 +1039,13 @@ fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El
         .child(view_options(s, k, layer, title, "sb"))
         .child(spacer())
         .child(needs)
-        .child(ghost_btn("sb-new-agent", &icons::PLUS, "New conversation", 32.0, |st| {
-            st.open_new_conversation()
-        }))
+        .child(ghost_btn(
+            "sb-new-agent",
+            &icons::PLUS,
+            "New conversation",
+            32.0,
+            |st| st.open_new_conversation(),
+        ))
 }
 
 /// `SidebarViewOptions.vue`: the list heading (`Threads ▾`) opens a menu of checkbox
@@ -1126,15 +1108,15 @@ pub fn view_options(
         open,
         |st: &mut AppState| st.close_sidebar_view_options(),
     )
-        .placement(Placement::BottomStart)
-        .gutter(4.0)
-        .width(256.0)
-        .padding(4.0)
-        .surface_fill(c.popover)
-        .backdrop_blur(0.0)
-        .label("View options")
-        .child(body)
-        .build(k, layer)
+    .placement(Placement::BottomStart)
+    .gutter(4.0)
+    .width(256.0)
+    .padding(4.0)
+    .surface_fill(c.popover)
+    .backdrop_blur(0.0)
+    .label("View options")
+    .child(body)
+    .build(k, layer)
 }
 
 /// View-options rows shared by the desktop popover and the phone bottom drawer.
@@ -1232,9 +1214,8 @@ pub(super) fn view_options_sheet(s: &AppState, bottom_pad: f32) -> El {
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
     let c = theme::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
-    let name = project.map_or_else(|| project_id.to_owned(), |p| {
-        s.display_project_name(p).to_owned()
-    });
+    let name =
+        project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
     row()
         .key(format!("sb-day-{}-project-{project_id}", day.id()))
         .label(format!("{name}, {count} agents"))
@@ -1254,12 +1235,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(
-            text(count.to_string())
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        )
+        .child(text(count.to_string()).font(ty::caption()).color(c.text_muted).single_line())
 }
 
 /// `BotsPanel.vue` header: `Bots` and Manage bots.
@@ -1280,9 +1256,13 @@ fn bots_header() -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(ghost_btn("sb-manage-bots", &icons::SETTINGS, "Manage bots", 32.0, |st| {
-            st.open_settings(SettingsSection::Bots)
-        }))
+        .child(ghost_btn(
+            "sb-manage-bots",
+            &icons::SETTINGS,
+            "Manage bots",
+            32.0,
+            |st| st.open_settings(SettingsSection::Bots),
+        ))
 }
 
 /// `BotList.vue` panel rows (`items-start gap-2.5 px-2 py-2`): the avatar, the name with its
@@ -1302,13 +1282,11 @@ fn bots_list(s: &AppState) -> El {
                 .wrap(),
         );
     }
-    let active = (s.tab == Tab::Bots)
-        .then_some(s.bots.selected_bot_id.as_deref())
-        .flatten();
+    let active = (s.tab == Tab::Bots).then_some(s.bots.selected_bot_id.as_deref()).flatten();
     list = list.children(bots.into_iter().map(|bot| {
         let selected = active == Some(bot.id.as_str());
-        let asking = matches!(bot.activity.as_str(), "question" | "permission")
-            || s.bot_waiting_helper(bot);
+        let asking =
+            matches!(bot.activity.as_str(), "question" | "permission") || s.bot_waiting_helper(bot);
         let unread = if selected {
             None
         } else {
@@ -1365,7 +1343,10 @@ fn bots_list(s: &AppState) -> El {
                             .center_y()
                             .child(
                                 text(bot.name.clone())
-                                    .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
+                                    .font(
+                                        TextStyle::new(14.0, if selected { 500.0 } else { 400.0 })
+                                            .lh(20.0),
+                                    )
                                     .color(if selected { c.primary } else { c.text_soft })
                                     .shrink()
                                     .min_w(0.0)
@@ -1377,8 +1358,16 @@ fn bots_list(s: &AppState) -> El {
                                 row()
                                     .key(format!("sb-bot-pin-{}", bot.id))
                                     .role("button")
-                                    .label(if pinned { "Unpin from rail" } else { "Pin to rail" })
-                                    .help(if pinned { "Unpin from rail" } else { "Pin to rail" })
+                                    .label(if pinned {
+                                        "Unpin from rail"
+                                    } else {
+                                        "Pin to rail"
+                                    })
+                                    .help(if pinned {
+                                        "Unpin from rail"
+                                    } else {
+                                        "Pin to rail"
+                                    })
                                     .checked(pinned)
                                     .focusable(true)
                                     .w(20.0)
@@ -1394,7 +1383,9 @@ fn bots_list(s: &AppState) -> El {
                                     })
                                     .child(icon(&icons::PIN, 12.0).color(c.text_muted.alpha(0.70))),
                             )
-                            .children(components::status::urgency_dot(unread).map(|dot| dot.mr(4.0))),
+                            .children(
+                                components::status::urgency_dot(unread).map(|dot| dot.mr(4.0)),
+                            ),
                     )
                     .child(
                         text(line)
@@ -1436,13 +1427,25 @@ fn footer(s: &AppState) -> El {
                 .gap(6.0)
                 .radius(r::TAB)
                 .center_y()
-                .fill(if open { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
-                .hover_fill(if open { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .fill(if open {
+                    c.primary.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if open {
+                    c.primary.alpha(0.10)
+                } else {
+                    c.muted.alpha(0.50)
+                })
                 .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.toggle_terminal_drawer();
                 })
-                .child(icon(&icons::SQUARE_TERMINAL, 16.0).color(if open { c.primary } else { c.text_muted }))
+                .child(icon(&icons::SQUARE_TERMINAL, 16.0).color(if open {
+                    c.primary
+                } else {
+                    c.text_muted
+                }))
                 .child(
                     text("Terminals")
                         .font(ty::sub_135())
@@ -1499,12 +1502,20 @@ fn ghost_btn(
 /// under a translucent hover); rows needing the user carry a [`components::status::tab_wash`].
 fn row_rest(selected: bool) -> Color {
     let c = theme::c();
-    if selected { c.row_active } else { Color::TRANSPARENT }
+    if selected {
+        c.row_active
+    } else {
+        Color::TRANSPARENT
+    }
 }
 
 fn row_hover(selected: bool) -> Color {
     let c = theme::c();
-    if selected { c.row_active } else { c.muted.alpha(0.50) }
+    if selected {
+        c.row_active
+    } else {
+        c.muted.alpha(0.50)
+    }
 }
 
 /// The family tree for one agent: its subagents at any depth, in spawn order.
@@ -1535,7 +1546,11 @@ fn row_activity(sess: &SessionEntry) -> &str {
     } else if sess.close_request.is_some() {
         "closing"
     } else if session_waiting(sess) {
-        if sess.activity == "permission" { "permission" } else { "question" }
+        if sess.activity == "permission" {
+            "permission"
+        } else {
+            "question"
+        }
     } else {
         sess.activity.as_str()
     }
@@ -1680,9 +1695,8 @@ fn members_of<'a>(
     };
     for kid in children_of(scope, parent) {
         let below = descendants(scope, &kid.id);
-        let native_below = std::iter::once(kid)
-            .chain(below.iter().copied())
-            .any(family_native_holds);
+        let native_below =
+            std::iter::once(kid).chain(below.iter().copied()).any(family_native_holds);
         let idle = !holds_row(kid) && !native_below && !below.iter().any(|x| holds_row(x));
         if idle && (open || !on_path(kid)) {
             out.idle += 1
@@ -1718,9 +1732,7 @@ fn row_unread(s: &AppState, sess: &SessionEntry, members: &Members) -> Option<No
         .chain(members.hidden.iter().copied())
         .flat_map(|x| {
             std::iter::once(s.unread_urgency(&x.process_id)).chain(
-                s.owned_processes(&x.process_id)
-                    .into_iter()
-                    .map(|p| s.unread_urgency(&p.id)),
+                s.owned_processes(&x.process_id).into_iter().map(|p| s.unread_urgency(&p.id)),
             )
         })
         .flatten()
@@ -1751,7 +1763,11 @@ fn member_toggle(sess: &SessionEntry, members: &Members) -> Option<El> {
             )
             .child(
                 icon(
-                    if members.open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                    if members.open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
                     10.0,
                 )
                 .color(c.text_muted),
@@ -1783,7 +1799,11 @@ fn native_member_toggle(sess: &SessionEntry, task: &Task, members: &NativeMember
             )
             .child(
                 icon(
-                    if members.open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
+                    if members.open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
                     10.0,
                 )
                 .color(c.text_muted),
@@ -1816,11 +1836,8 @@ fn selected_path(s: &AppState) -> Option<Vec<String>> {
     }
     let mut id = s.selected_session_id.clone()?;
     let mut path = vec![id.clone()];
-    while let Some(parent) = s
-        .sessions
-        .iter()
-        .find(|x| x.id == id)
-        .and_then(|x| x.parent_id.clone())
+    while let Some(parent) =
+        s.sessions.iter().find(|x| x.id == id).and_then(|x| x.parent_id.clone())
     {
         path.push(parent.clone());
         id = parent;
@@ -1835,10 +1852,7 @@ fn selected_path(s: &AppState) -> Option<Vec<String>> {
 /// each with a 9px stub into its status glyph; the last member's line stops at its stub.
 fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
     let parent_host = if s.nav.sidebar.all_agents {
-        s.projects
-            .iter()
-            .find(|p| p.id == sess.project_id)
-            .and_then(|p| p.host.clone())
+        s.projects.iter().find(|p| p.id == sess.project_id).and_then(|p| p.host.clone())
     } else {
         s.active_project().and_then(|p| p.host.clone())
     };
@@ -1874,25 +1888,24 @@ fn member_tree(
     let mut members: Vec<El> = Vec::with_capacity(total);
     for (i, kid) in kids.shown.iter().enumerate() {
         let below = members_of(s, scope, &kid.id, path);
-        let mut member = col()
-            .key(format!("sb-member-{}", kid.id))
-            .w_full()
-            .pl(if indent { 4.0 } else { 0.0 });
+        let mut member =
+            col()
+                .key(format!("sb-member-{}", kid.id))
+                .w_full()
+                .pl(if indent { 4.0 } else { 0.0 });
         if indent {
             let vertical = if i == last {
                 el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
             } else {
                 el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
             };
-            member = member
-                .child(vertical.fill(c.tree_line).a11y_hidden())
-                .child(
-                    el().pin(Some(1.0), Some(16.0), None, None)
-                        .w(9.0)
-                        .h(1.0)
-                        .fill(c.tree_line)
-                        .a11y_hidden(),
-                );
+            member = member.child(vertical.fill(c.tree_line).a11y_hidden()).child(
+                el().pin(Some(1.0), Some(16.0), None, None)
+                    .w(9.0)
+                    .h(1.0)
+                    .fill(c.tree_line)
+                    .a11y_hidden(),
+            );
         }
         member = member
             .child(agent_row(s, scope, kid, &below, parent.host.as_deref(), path, true))
@@ -1912,15 +1925,13 @@ fn member_tree(
             } else {
                 el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
             };
-            member = member
-                .child(vertical.fill(c.tree_line).a11y_hidden())
-                .child(
-                    el().pin(Some(1.0), Some(16.0), None, None)
-                        .w(9.0)
-                        .h(1.0)
-                        .fill(c.tree_line)
-                        .a11y_hidden(),
-                );
+            member = member.child(vertical.fill(c.tree_line).a11y_hidden()).child(
+                el().pin(Some(1.0), Some(16.0), None, None)
+                    .w(9.0)
+                    .h(1.0)
+                    .fill(c.tree_line)
+                    .a11y_hidden(),
+            );
         }
         member = member
             .child(native_row(
@@ -1986,15 +1997,13 @@ fn native_member_tree(
                 } else {
                     el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
                 };
-                member = member
-                    .child(vertical.fill(c.tree_line).a11y_hidden())
-                    .child(
-                        el().pin(Some(1.0), Some(16.0), None, None)
-                            .w(9.0)
-                            .h(1.0)
-                            .fill(c.tree_line)
-                            .a11y_hidden(),
-                    );
+                member = member.child(vertical.fill(c.tree_line).a11y_hidden()).child(
+                    el().pin(Some(1.0), Some(16.0), None, None)
+                        .w(9.0)
+                        .h(1.0)
+                        .fill(c.tree_line)
+                        .a11y_hidden(),
+                );
             }
             member = member
                 .child(native_row(
@@ -2007,15 +2016,7 @@ fn native_member_tree(
                     native_path,
                     true,
                 ))
-                .children(native_member_tree(
-                    s,
-                    sess,
-                    kid,
-                    &below,
-                    depth + 1,
-                    path,
-                    native_path,
-                ));
+                .children(native_member_tree(s, sess, kid, &below, depth + 1, path, native_path));
             crate::motion::apply_accordion(member)
         })
         .collect();
@@ -2045,10 +2046,7 @@ fn native_row(
     let c = theme::c();
     let own = native_task_activity(task);
     let working = native_task_working(task)
-        || sess
-            .native_descendants_of(&task.id)
-            .iter()
-            .any(|x| native_task_working(x));
+        || sess.native_descendants_of(&task.id).iter().any(|x| native_task_working(x));
     let marked = matches!(own, "error" | "dead");
     let selected = s.tab == Tab::Conversation
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
@@ -2097,24 +2095,14 @@ fn native_row(
         );
     if let Some(host) = sess.host.as_deref().filter(|h| Some(*h) != parent_host) {
         details = details
+            .child(text("·").font(ty::caption()).color(c.text_faint).single_line().a11y_hidden())
             .child(
-                text("·")
-                    .font(ty::caption())
-                    .color(c.text_faint)
-                    .single_line()
-                    .a11y_hidden(),
-            )
-            .child(components::host_badge(host).key(format!("native-host-{}-{}", sess.id, task.id)));
+                components::host_badge(host).key(format!("native-host-{}-{}", sess.id, task.id)),
+            );
     }
     if let Some(toggle) = native_member_toggle(sess, task, members) {
         details = details
-            .child(
-                text("·")
-                    .font(ty::caption())
-                    .color(c.text_faint)
-                    .single_line()
-                    .a11y_hidden(),
-            )
+            .child(text("·").font(ty::caption()).color(c.text_faint).single_line().a11y_hidden())
             .child(toggle);
     }
     let session_id = sess.id.clone();
@@ -2142,7 +2130,11 @@ fn native_row(
         })
         .children(
             components::status::tab_wash(
-                if native_task_attention(task) { "error" } else { own },
+                if native_task_attention(task) {
+                    "error"
+                } else {
+                    own
+                },
                 WashSide::Start,
             )
             .filter(|_| native_task_attention(task))
@@ -2156,13 +2148,7 @@ fn native_row(
                 .center()
                 .child(leading),
         )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(title)
-                .child(details),
-        )
+        .child(col().grow(1.0).min_w(0.0).child(title).child(details))
 }
 
 /// The servers a thread runs, as `:5331`, the process's name or a count; pressing it opens the
@@ -2241,11 +2227,7 @@ fn row_details(
                 .child(quiet(label.name.clone())),
         );
     }
-    let reminder = sess
-        .snooze
-        .as_ref()
-        .and_then(|z| z.reminder.clone())
-        .filter(|r| !r.is_empty());
+    let reminder = sess.snooze.as_ref().and_then(|z| z.reminder.clone()).filter(|r| !r.is_empty());
     if sess.is_snoozed() || reminder.is_some() {
         items.push(
             row()
@@ -2280,11 +2262,7 @@ fn row_details(
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             line = line.child(
-                text("·")
-                    .font(ty::caption())
-                    .color(c.text_faint)
-                    .single_line()
-                    .a11y_hidden(),
+                text("·").font(ty::caption()).color(c.text_faint).single_line().a11y_hidden(),
             );
         }
         line = line.child(item);
@@ -2313,12 +2291,8 @@ fn agent_row(
     let marked = matches!(own, "permission" | "question" | "error" | "closing" | "dead");
     let below = descendants(scope, &sess.id);
     let working = matches!(own, "working" | "thinking")
-        || below
-            .iter()
-            .any(|x| matches!(row_activity(x), "working" | "thinking"))
-        || std::iter::once(sess)
-            .chain(below.iter().copied())
-            .any(family_native_holds);
+        || below.iter().any(|x| matches!(row_activity(x), "working" | "thinking"))
+        || std::iter::once(sess).chain(below.iter().copied()).any(family_native_holds);
     let selected = s.tab == Tab::Conversation
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
         && s.selected_native_agent().is_none();
@@ -2364,36 +2338,45 @@ fn agent_row(
     } else {
         c.text_soft
     };
-    let title = row()
-        .key(format!("sess-line-{}", sess.id))
-        .w_full()
-        .min_w(0.0)
-        .h(20.0)
-        .gap(6.0)
-        .center_y()
-        // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
-        .children(project.filter(|_| marked).map(|p| {
-            components::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
-        }))
-        .child(
-            text(sess.title.clone())
-                .key(format!("sess-title-{}", sess.id))
-                .font(if on_path && !subagent { ty::ui_control() } else { ty::ui_row() })
-                .color(title_color)
-                .group_color(if selected { c.primary } else { c.text_soft })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(
-            components::status::urgency_dot(row_unread(s, sess, members))
-                .map(|dot| dot.key(format!("sess-unread-{}", sess.id))),
-        );
+    let title =
+        row()
+            .key(format!("sess-line-{}", sess.id))
+            .w_full()
+            .min_w(0.0)
+            .h(20.0)
+            .gap(6.0)
+            .center_y()
+            // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
+            .children(project.filter(|_| marked).map(|p| {
+                components::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
+            }))
+            .child(
+                text(sess.title.clone())
+                    .key(format!("sess-title-{}", sess.id))
+                    .font(if on_path && !subagent {
+                        ty::ui_control()
+                    } else {
+                        ty::ui_row()
+                    })
+                    .color(title_color)
+                    .group_color(if selected { c.primary } else { c.text_soft })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .children(
+                components::status::urgency_dot(row_unread(s, sess, members))
+                    .map(|dot| dot.key(format!("sess-unread-{}", sess.id))),
+            );
     let asking = sess.asking.clone().map(|line| {
         text(line)
             .key(format!("sess-asking-{}", sess.id))
             .font(ty::tool_row())
-            .color(if session_waiting(sess) { c.primary.alpha(0.75) } else { c.text_muted })
+            .color(if session_waiting(sess) {
+                c.primary.alpha(0.75)
+            } else {
+                c.text_muted
+            })
             .w_full()
             .min_w(0.0)
             .truncate()
@@ -2451,12 +2434,12 @@ fn agent_row(
                 .child(leading),
         )
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(title)
-                .children(asking)
-                .children(row_details(s, sess, members, parent_host)),
+            col().grow(1.0).min_w(0.0).child(title).children(asking).children(row_details(
+                s,
+                sess,
+                members,
+                parent_host,
+            )),
         )
 }
 
@@ -2507,7 +2490,11 @@ fn day_heading(
         .child(
             text(day.label())
                 .font(ty::day_heading())
-                .color(if open { c.primary.alpha(0.90) } else { c.text_muted })
+                .color(if open {
+                    c.primary.alpha(0.90)
+                } else {
+                    c.text_muted
+                })
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
@@ -2597,7 +2584,11 @@ fn rows_reordered(before: &[String], after: &[String]) -> bool {
 /// `m-thread-rows`; Rune lands it at once under reduced motion). Live updates otherwise
 /// commit unprompted and the rows jump. Anything else, including a first load, a switch of
 /// list and rows that only come or go, leaves the commit as it was. Returns whether it asked.
-pub(crate) fn animate_agent_reorder(before: &AgentListOrder, s: &AppState, tx: &mut rune::Tx) -> bool {
+pub(crate) fn animate_agent_reorder(
+    before: &AgentListOrder,
+    s: &AppState,
+    tx: &mut rune::Tx,
+) -> bool {
     let after = agent_list_order(s);
     let reordered = before.context == after.context
         && (rows_reordered(&before.desktop, &after.desktop)
@@ -2624,9 +2615,12 @@ fn agents_list(s: &AppState) -> El {
     let view = &s.nav.sidebar;
     let scope = visible_sidebar_scope(s);
 
-    let mut list = col().key("sb-sessions")
-        .animated_changes().growth(rune::GrowthSpec::default())
-        .w_full().gap(2.0);
+    let mut list = col()
+        .key("sb-sessions")
+        .animated_changes()
+        .growth(rune::GrowthSpec::default())
+        .w_full()
+        .gap(2.0);
     if view.all_agents {
         list = list.children(snoozed_projects(s));
     }
@@ -2649,14 +2643,8 @@ fn agents_list(s: &AppState) -> El {
         } else {
             "No agents to show"
         };
-        return list.child(
-            text(empty)
-                .font(ty::body())
-                .color(c.text_muted)
-                .px(10.0)
-                .py(8.0)
-                .wrap(),
-        );
+        return list
+            .child(text(empty).font(ty::body()).color(c.text_muted).px(10.0).py(8.0).wrap());
     }
 
     let mut first = true;
@@ -2694,9 +2682,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn tap(rt: &mut Runtime<AppState>, key: &str) {
@@ -2766,10 +2752,7 @@ mod tests {
         rt.state.submit_project_remove();
         settle(&mut rt);
         assert!(!rt.state.projects.iter().any(|p| p.id == removed));
-        assert_ne!(
-            rt.state.selected_project_id.as_deref(),
-            Some(removed.as_str())
-        );
+        assert_ne!(rt.state.selected_project_id.as_deref(), Some(removed.as_str()));
     }
 
     #[test]
@@ -2780,12 +2763,7 @@ mod tests {
         if let Some(crate::state::shell::ProjectAction::Snooze(form)) =
             state.shell.project_action.as_mut()
         {
-            assert!(
-                form.error
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("Choose a time")
-            );
+            assert!(form.error.as_deref().unwrap_or("").contains("Choose a time"));
             form.custom.replace_text("2000-01-01 09:00");
         }
         state.submit_project_snooze_custom();
@@ -2818,26 +2796,20 @@ mod tests {
             "sb-vo-sort",
             "sb-vo-hide-working",
         ] {
-            let r = find(&rt, key)
-                .unwrap_or_else(|| panic!("{key} listed"))
-                .target;
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} listed")).target;
             assert!(inside(r, vw, vh), "{key} inside the viewport: {r:?}");
         }
         let day = find(&rt, "sb-vo-day").unwrap().target;
         let project = find(&rt, "sb-vo-project").unwrap().target;
-        assert!(
-            project[1] > day[1],
-            "Then by project sits under Group by day"
-        );
+        assert!(project[1] > day[1], "Then by project sits under Group by day");
 
         // Then by project: each day gets project sub-headings; the menu stays open.
         tap(&mut rt, "sb-vo-project");
         assert!(rt.state.nav.sidebar.group_by_project && rt.state.nav.sidebar.view_options_open);
         assert!(
-            rt.elements().iter().any(|e| e
-                .key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("sb-day-today-project-"))),
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sb-day-today-project-"))),
             "today splits by project"
         );
 
@@ -2851,10 +2823,7 @@ mod tests {
             mods: Mods::default(),
         });
         settle(&mut rt);
-        assert!(
-            !rt.state.nav.sidebar.view_options_open,
-            "Escape closes the menu"
-        );
+        assert!(!rt.state.nav.sidebar.view_options_open, "Escape closes the menu");
     }
 
     fn right_click(rt: &mut Runtime<AppState>, key: &str) {
@@ -2882,7 +2851,10 @@ mod tests {
         let tab = rt.state.tab;
 
         right_click(&mut rt, "sess-sess_rune_spike");
-        assert!(rt.state.shell.sidebar_menu.is_some(), "right-click opens the row menu");
+        assert!(
+            rt.state.shell.sidebar_menu.is_some(),
+            "right-click opens the row menu"
+        );
         assert_eq!(rt.state.selected_session_id, selected, "opening a menu never selects");
         assert_eq!(rt.state.tab, tab);
         for key in [
@@ -2898,14 +2870,20 @@ mod tests {
         }
         tap(&mut rt, "sb-ctx-copy-id");
         assert_eq!(clipboard.text().unwrap().as_str(), "agent_1");
-        assert!(rt.state.shell.sidebar_menu.is_none(), "choosing an item closes the menu");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "choosing an item closes the menu"
+        );
         assert_eq!(rt.state.selected_session_id, selected);
 
         // Hide idle subagents folds the family without selecting it.
         right_click(&mut rt, "sess-sess_rune_spike");
         assert!(find(&rt, "sess-sess_review").is_some(), "family is open");
         tap(&mut rt, "sb-ctx-members");
-        assert!(find(&rt, "sess-sess_snap").is_none(), "idle subagents fold from the menu");
+        assert!(
+            find(&rt, "sess-sess_snap").is_none(),
+            "idle subagents fold from the menu"
+        );
         assert!(find(&rt, "sess-sess_review").is_some(), "one at work stays in view");
         assert_eq!(rt.state.selected_session_id, selected);
         rt.update(|s, _| {
@@ -2916,7 +2894,10 @@ mod tests {
         // A subagent row has the same actions; Close asks first and leaves selection alone.
         right_click(&mut rt, "sess-sess_review");
         assert!(find(&rt, "sb-ctx-rename").is_some());
-        assert!(find(&rt, "sb-ctx-members").is_none(), "a leaf subagent has no members action");
+        assert!(
+            find(&rt, "sb-ctx-members").is_none(),
+            "a leaf subagent has no members action"
+        );
         tap(&mut rt, "sb-ctx-close");
         assert!(rt.state.shell.sidebar_menu.is_none());
         assert_eq!(rt.state.selected_session_id, selected);
@@ -2927,9 +2908,15 @@ mod tests {
             }) => assert_eq!(session_id, "sess_review"),
             other => panic!("expected close confirmation, got {other:?}"),
         }
-        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
-        assert!(rt.state.shell.confirm.is_none(), "Escape cancels the close confirmation");
+        assert!(
+            rt.state.shell.confirm.is_none(),
+            "Escape cancels the close confirmation"
+        );
         assert_eq!(rt.state.selected_session_id, selected);
 
         // Escape closes the menu and returns focus to its row; outside presses dismiss too.
@@ -2937,14 +2924,27 @@ mod tests {
         settle(&mut rt);
         let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
         assert_eq!(focused.as_deref(), Some("sess-sess_review"));
-        rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::ContextMenu,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
-        assert!(rt.state.shell.sidebar_menu.is_some(), "the Menu key opens the focused row's menu");
-        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        assert!(
+            rt.state.shell.sidebar_menu.is_some(),
+            "the Menu key opens the focused row's menu"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
         assert!(rt.state.shell.sidebar_menu.is_none());
         let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
-        assert_eq!(focused.as_deref(), Some("sess-sess_review"), "focus returns to the row");
+        assert_eq!(
+            focused.as_deref(),
+            Some("sess-sess_review"),
+            "focus returns to the row"
+        );
 
         let after_menu = rt.state.selected_session_id.clone();
         right_click(&mut rt, "sess-sess_review");
@@ -2952,7 +2952,10 @@ mod tests {
         rt.pointer_down(700.0, 500.0);
         rt.pointer_up(700.0, 500.0);
         settle(&mut rt);
-        assert!(rt.state.shell.sidebar_menu.is_none(), "outside press dismisses the menu");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "outside press dismisses the menu"
+        );
         assert_eq!(rt.state.selected_session_id, after_menu);
     }
 
@@ -2977,14 +2980,20 @@ mod tests {
         assert!(find(&rt, "agent-timer-duration").is_some());
         rt.state.submit_sidebar_agent_timer();
         settle(&mut rt);
-        assert!(find(&rt, "agent-timer-duration").is_some(), "a bad duration keeps the dialog open");
+        assert!(
+            find(&rt, "agent-timer-duration").is_some(),
+            "a bad duration keeps the dialog open"
+        );
         if let Some(ProjectAction::AgentTimer(form)) = rt.state.shell.project_action.as_mut() {
             form.duration.replace_text("5m");
             form.message.replace_text("Check the build");
         }
         rt.state.submit_sidebar_agent_timer();
         settle(&mut rt);
-        assert!(rt.state.shell.project_action.is_none(), "demo timer closes the prompt");
+        assert!(
+            rt.state.shell.project_action.is_none(),
+            "demo timer closes the prompt"
+        );
 
         // A prompt left open over a replaced record refuses to submit.
         right_click(&mut rt, "sess-sess_review");
@@ -2998,7 +3007,10 @@ mod tests {
             }
         });
         rt.state.submit_sidebar_agent_timer();
-        assert!(matches!(rt.state.shell.project_action, Some(ProjectAction::AgentTimer(_))));
+        assert!(matches!(
+            rt.state.shell.project_action,
+            Some(ProjectAction::AgentTimer(_))
+        ));
         if let Some(ProjectAction::AgentTimer(form)) = rt.state.shell.project_action.as_ref() {
             assert!(form.error.as_deref().unwrap_or("").contains("no longer available"));
         }
@@ -3022,7 +3034,10 @@ mod tests {
         assert!(rt.state.shell.project_action.is_none());
         let review = rt.state.sessions.iter().find(|s| s.id == "sess_review").unwrap();
         assert!(review.is_snoozed());
-        assert_eq!(review.snooze.as_ref().and_then(|s| s.reminder.as_deref()), Some("After lunch"));
+        assert_eq!(
+            review.snooze.as_ref().and_then(|s| s.reminder.as_deref()),
+            Some("After lunch")
+        );
         right_click(&mut rt, "sess-sess_review");
         assert!(find(&rt, "sb-ctx-wake").is_some(), "snoozed rows offer Wake");
         tap(&mut rt, "sb-ctx-wake");
@@ -3063,17 +3078,18 @@ mod tests {
         // guessing the host.
         rt.update(|s, _| {
             s.nav.sidebar.all_agents = true;
-            let target = s
-                .open_sidebar_session_menu(
-                    "sess_mobile",
-                    rune::PointerPress { x: 20.0, y: 20.0 },
-                    false,
-                );
+            let target = s.open_sidebar_session_menu(
+                "sess_mobile",
+                rune::PointerPress { x: 20.0, y: 20.0 },
+                false,
+            );
             assert!(target);
         });
         settle(&mut rt);
         let menu = rt.state.shell.sidebar_menu.clone().unwrap();
-        assert!(matches!(&menu.target, SidebarMenuTarget::Session { process_id, host: Some(host), host_id: None, .. } if process_id == "mac-studio:agent_9" && host == "mac-studio"));
+        assert!(
+            matches!(&menu.target, SidebarMenuTarget::Session { process_id, host: Some(host), host_id: None, .. } if process_id == "mac-studio:agent_9" && host == "mac-studio")
+        );
         assert!(find(&rt, "sb-ctx-rename").is_some());
         assert!(find(&rt, "sb-ctx-copy-id").is_some());
         assert!(find(&rt, "sb-ctx-close").is_some());
@@ -3129,7 +3145,10 @@ mod tests {
         rt.use_clipboard(&clipboard);
         rt.on_key = Some(crate::app_on_key);
         settle(&mut rt);
-        assert!(find(&rt, "sidebar-panel").is_none(), "sidebar is collapsed; the drawer is elsewhere");
+        assert!(
+            find(&rt, "sidebar-panel").is_none(),
+            "sidebar is collapsed; the drawer is elsewhere"
+        );
 
         right_click(&mut rt, "term-drawer-tab-proc_watch");
         assert!(rt.state.shell.sidebar_menu.is_some());
@@ -3167,8 +3186,8 @@ mod tests {
 
     #[test]
     fn live_sidebar_action_refusal_and_unknown_delivery_stay_visible() {
-        use crate::state::shell::{Feedback, ProjectAction};
         use crate::state::ConnState;
+        use crate::state::shell::{Feedback, ProjectAction};
 
         let mut state = AppState::demo();
         state.attach_net(crate::net::NetClient::connect(
@@ -3195,7 +3214,10 @@ mod tests {
         settle(&mut rt);
         rt.state.submit_sidebar_agent_timer();
         settle(&mut rt);
-        assert!(find(&rt, "agent-timer-duration").is_some(), "the prompt stays while sending");
+        assert!(
+            find(&rt, "agent-timer-duration").is_some(),
+            "the prompt stays while sending"
+        );
         let token = match rt.state.shell.project_action.as_ref() {
             Some(ProjectAction::AgentTimer(form)) => form.attempt.expect("timer token"),
             other => panic!("expected timer dialog, got {:?}", other.is_some()),
@@ -3212,12 +3234,20 @@ mod tests {
             );
         });
         settle(&mut rt);
-        assert!(find(&rt, "agent-timer-duration").is_some(), "a refusal keeps the prompt open");
         assert!(
-            rt.elements().iter().any(|e| e.text.as_deref() == Some("Only a running agent can be snoozed")),
+            find(&rt, "agent-timer-duration").is_some(),
+            "a refusal keeps the prompt open"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Only a running agent can be snoozed")),
             "the server's refusal is shown in the dialog"
         );
-        assert!(matches!(rt.state.shell.project_action, Some(ProjectAction::AgentTimer(_))));
+        assert!(matches!(
+            rt.state.shell.project_action,
+            Some(ProjectAction::AgentTimer(_))
+        ));
 
         rt.update(|s, _| {
             if let Some(ProjectAction::AgentTimer(form)) = s.shell.project_action.as_mut() {
@@ -3254,10 +3284,9 @@ mod tests {
             Some((Feedback::ActionFailed(ref message), _)) if message.contains("Delivery unknown")
         ));
         assert!(
-            rt.elements().iter().any(|e| e
-                .text
-                .as_deref()
-                .is_some_and(|text| text.contains("Delivery unknown. Check whether the timer was set"))),
+            rt.elements().iter().any(|e| e.text.as_deref().is_some_and(
+                |text| text.contains("Delivery unknown. Check whether the timer was set")
+            )),
             "unknown delivery also shows a window alert"
         );
         rt.state.close_project_action();
@@ -3322,11 +3351,17 @@ mod tests {
 
         right_click(&mut rt, "sb-proj-toggle");
         tap(&mut rt, "sb-ctx-toggle-threads");
-        assert_eq!(rt.state.selected_project_id, selected, "hiding does not change selection");
+        assert_eq!(
+            rt.state.selected_project_id, selected,
+            "hiding does not change selection"
+        );
         assert!(!rt.state.project_shown_in_threads("proj_patterm"));
         rt.update(|s, _| s.choose_sidebar_mode(SidebarMode::Threads));
         settle(&mut rt);
-        assert!(find(&rt, "sess-sess_rune_spike").is_none(), "hidden project leaves Threads");
+        assert!(
+            find(&rt, "sess-sess_rune_spike").is_none(),
+            "hidden project leaves Threads"
+        );
         assert!(find(&rt, "sess-sess_mobile").is_some(), "other projects stay");
         rt.update(|s, _| {
             s.toggle_project_shown_in_threads("proj_patterm");
@@ -3364,17 +3399,25 @@ mod tests {
     fn a_live_reorder_slides_agent_rows_and_only_a_reorder_animates() {
         use super::{agent_list_order, animate_agent_reorder};
 
-        let y = |rt: &Runtime<AppState>, id: &str| find(rt, &format!("sb-family-{id}")).unwrap().rect[1];
+        let y = |rt: &Runtime<AppState>, id: &str| {
+            find(rt, &format!("sb-family-{id}")).unwrap().rect[1]
+        };
         for reduced in [false, true] {
             let mut state = AppState::demo();
             state.tab = Tab::Conversation;
             state.shell.sidebar_mode = SidebarMode::Projects;
             state.nav.sidebar.all_agents = false;
             state.nav.sidebar.sort_by_activity = true;
-            let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+            let mut rt =
+                Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
             settle(&mut rt);
             let order = agent_list_order(&rt.state);
-            let roots: Vec<String> = order.desktop.iter().filter_map(|k| k.strip_prefix("fam:")).map(str::to_owned).collect();
+            let roots: Vec<String> = order
+                .desktop
+                .iter()
+                .filter_map(|k| k.strip_prefix("fam:"))
+                .map(str::to_owned)
+                .collect();
             assert!(roots.len() >= 3, "the demo project lists three families: {roots:?}");
             let (top, last) = (roots[0].clone(), roots[roots.len() - 1].clone());
             let (top0, last0) = (y(&rt, &top), y(&rt, &last));
@@ -3384,7 +3427,12 @@ mod tests {
             rt.update(|s, tx| {
                 tx.instant();
                 let before = agent_list_order(s);
-                s.sessions.iter_mut().find(|x| x.id == top).unwrap().title.push_str(" (renamed)");
+                s.sessions
+                    .iter_mut()
+                    .find(|x| x.id == top)
+                    .unwrap()
+                    .title
+                    .push_str(" (renamed)");
                 assert!(!animate_agent_reorder(&before, s, tx), "a retitle is no reorder");
             });
             rt.frame(1.0 / 120.0);
@@ -3396,15 +3444,31 @@ mod tests {
             rt.update(|s, tx| {
                 tx.instant();
                 let before = agent_list_order(s);
-                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at = Some("2999-01-01T00:00:00Z".into());
-                assert!(animate_agent_reorder(&before, s, tx), "the last family moves to the top");
+                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at =
+                    Some("2999-01-01T00:00:00Z".into());
+                assert!(
+                    animate_agent_reorder(&before, s, tx),
+                    "the last family moves to the top"
+                );
             });
-            let frames: Vec<(f32, f32)> = (0..90).map(|_| { rt.frame(1.0 / 120.0); (y(&rt, &last), y(&rt, &top)) }).collect();
+            let frames: Vec<(f32, f32)> = (0..90)
+                .map(|_| {
+                    rt.frame(1.0 / 120.0);
+                    (y(&rt, &last), y(&rt, &top))
+                })
+                .collect();
             let end = frames[89];
-            assert!((end.0 - top0).abs() < 0.01, "the moved family lands at the top: {end:?} from {top0}");
+            assert!(
+                (end.0 - top0).abs() < 0.01,
+                "the moved family lands at the top: {end:?} from {top0}"
+            );
             assert!(end.1 > end.0, "the old top lands below it: {end:?}");
             assert_eq!(
-                agent_list_order(&rt.state).desktop.iter().filter_map(|k| k.strip_prefix("fam:")).next(),
+                agent_list_order(&rt.state)
+                    .desktop
+                    .iter()
+                    .filter_map(|k| k.strip_prefix("fam:"))
+                    .next(),
                 Some(last.as_str()),
             );
             if reduced {
@@ -3413,11 +3477,22 @@ mod tests {
                 // The rows glide: the first frame sits between where they were and where they go,
                 // each frame heads one way, and nothing jumps.
                 let mid = frames[0];
-                assert!(mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5, "moved row mid-slide on the first frame: {mid:?}, {last0} → {}", end.0);
-                assert!(mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5, "passed row mid-slide on the first frame: {mid:?}, {top0} → {}", end.1);
+                assert!(
+                    mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5,
+                    "moved row mid-slide on the first frame: {mid:?}, {last0} → {}",
+                    end.0
+                );
+                assert!(
+                    mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5,
+                    "passed row mid-slide on the first frame: {mid:?}, {top0} → {}",
+                    end.1
+                );
                 let step = (last0 - end.0).abs() / 3.0;
                 for w in frames.windows(2) {
-                    assert!(w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01, "one way: {frames:?}");
+                    assert!(
+                        w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01,
+                        "one way: {frames:?}"
+                    );
                     assert!((w[1].0 - w[0].0).abs() <= step, "no jump: {frames:?}");
                 }
             }
@@ -3477,11 +3552,14 @@ mod tests {
             state.nav.sidebar.all_agents = false;
             state.nav.sidebar.sort_by_activity = false;
             state.select_session("a");
-            let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+            let mut rt =
+                Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
             settle(&mut rt);
             let panel = find(&rt, "sidebar-panel").unwrap().target;
             let footer = find(&rt, "sb-footer").unwrap().target;
-            let rect = |rt: &Runtime<AppState>, key: &str| find(rt, key).unwrap_or_else(|| panic!("{key} missing")).rect;
+            let rect = |rt: &Runtime<AppState>, key: &str| {
+                find(rt, key).unwrap_or_else(|| panic!("{key} missing")).rect
+            };
             let a0 = rect(&rt, "sess-a");
             let b0 = rect(&rt, "sess-b");
             let c0 = rect(&rt, "sess-c");
@@ -3495,7 +3573,9 @@ mod tests {
             let el = rt
                 .elements()
                 .into_iter()
-                .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent"))
+                .find(|e| {
+                    !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent")
+                })
                 .expect("Close agent confirm button");
             let [x, y, w, h] = el.target;
             rt.pointer_move(x + w * 0.5, y + h * 0.5);
@@ -3527,14 +3607,28 @@ mod tests {
                         .map(|e| e.opacity),
                 );
             }
-            assert!(find(&rt, "sess-b").is_none(), "the closed row is gone from the live tree (reduced={reduced})");
-            assert_eq!(rt.state.selected_session_id, selected, "closing an unselected row leaves selection alone");
+            assert!(
+                find(&rt, "sess-b").is_none(),
+                "the closed row is gone from the live tree (reduced={reduced})"
+            );
+            assert_eq!(
+                rt.state.selected_session_id, selected,
+                "closing an unselected row leaves selection alone"
+            );
             assert_eq!(rt.state.sessions.len(), 4, "authoritative rows are intact");
             let end = frames.last().unwrap();
             let end_c = end.1.expect("c remains")[1];
             let end_d = end.2.expect("d remains")[1];
-            assert!(end_c < b0[1] + 0.5 && end_c > b0[1] - 1.0, "c lands where b was: {end_c} vs {}", b0[1]);
-            assert!(end_d < c0[1] + 0.5 && end_d > c0[1] - 1.0, "d lands where c was: {end_d} vs {}", c0[1]);
+            assert!(
+                end_c < b0[1] + 0.5 && end_c > b0[1] - 1.0,
+                "c lands where b was: {end_c} vs {}",
+                b0[1]
+            );
+            assert!(
+                end_d < c0[1] + 0.5 && end_d > c0[1] - 1.0,
+                "d lands where c was: {end_d} vs {}",
+                c0[1]
+            );
             for (a, c, d, p, f) in &frames {
                 assert_eq!(*p, panel, "the sidebar panel itself never moves (reduced={reduced})");
                 assert_eq!(*f, footer, "the sidebar footer stays put (reduced={reduced})");
@@ -3545,11 +3639,23 @@ mod tests {
                 assert_eq!(c[2], c0[2], "c keeps its width");
                 assert_eq!(d[0], d0[0], "d only moves vertically");
                 assert_eq!(d[2], d0[2], "d keeps its width");
-                assert!(c[1] <= c0[1] + 0.01 && c[1] >= end_c - 0.01, "c heads one way: {}", c[1]);
-                assert!(d[1] <= d0[1] + 0.01 && d[1] >= end_d - 0.01, "d heads one way: {}", d[1]);
+                assert!(
+                    c[1] <= c0[1] + 0.01 && c[1] >= end_c - 0.01,
+                    "c heads one way: {}",
+                    c[1]
+                );
+                assert!(
+                    d[1] <= d0[1] + 0.01 && d[1] >= end_d - 0.01,
+                    "d heads one way: {}",
+                    d[1]
+                );
             }
             if reduced {
-                assert_eq!(frames[0].1.unwrap()[1], end_c, "reduced motion lands siblings on the first frame");
+                assert_eq!(
+                    frames[0].1.unwrap()[1],
+                    end_c,
+                    "reduced motion lands siblings on the first frame"
+                );
                 assert_eq!(frames[0].2.unwrap()[1], end_d);
                 if let Some(first) = ex_ops.iter().flatten().next() {
                     assert!(*first < 1.0, "reduced-motion exit fades without sliding rows");
@@ -3559,8 +3665,16 @@ mod tests {
             } else {
                 let first_c = frames[0].1.unwrap()[1];
                 let first_d = frames[0].2.unwrap()[1];
-                assert!(first_c < c0[1] - 0.5 && first_c > end_c + 0.5, "sibling c is mid-slide: {first_c}, {} -> {end_c}", c0[1]);
-                assert!(first_d < d0[1] - 0.5 && first_d > end_d + 0.5, "sibling d is mid-slide: {first_d}, {} -> {end_d}", d0[1]);
+                assert!(
+                    first_c < c0[1] - 0.5 && first_c > end_c + 0.5,
+                    "sibling c is mid-slide: {first_c}, {} -> {end_c}",
+                    c0[1]
+                );
+                assert!(
+                    first_d < d0[1] - 0.5 && first_d > end_d + 0.5,
+                    "sibling d is mid-slide: {first_d}, {} -> {end_d}",
+                    d0[1]
+                );
                 let step = (c0[1] - end_c).abs() / 3.0;
                 for w in frames.windows(2) {
                     assert!(
@@ -3570,14 +3684,24 @@ mod tests {
                         w[1].1
                     );
                 }
-                let first_opacity = ex_ops.iter().flatten().next().expect("the removed row plays its exit fade");
-                assert!(*first_opacity < 0.99 && *first_opacity > 0.0, "row exit fade started: {first_opacity}");
+                let first_opacity =
+                    ex_ops.iter().flatten().next().expect("the removed row plays its exit fade");
+                assert!(
+                    *first_opacity < 0.99 && *first_opacity > 0.0,
+                    "row exit fade started: {first_opacity}"
+                );
                 let mut last = *first_opacity;
                 for opacity in ex_ops.iter().flatten() {
-                    assert!(*opacity <= last + 1e-4, "exit fades monotonically: {opacity} after {last}");
+                    assert!(
+                        *opacity <= last + 1e-4,
+                        "exit fades monotonically: {opacity} after {last}"
+                    );
                     last = *opacity;
                 }
-                assert!(ex_ops.last().unwrap().is_none(), "the exiting row unmounts after its fade");
+                assert!(
+                    ex_ops.last().unwrap().is_none(),
+                    "the exiting row unmounts after its fade"
+                );
             }
         }
 
@@ -3618,7 +3742,9 @@ mod tests {
             find(&rt, "sess-a2").unwrap().rect,
         );
         for item in rt.elements() {
-            if item.key.as_deref().is_some_and(|k| matches!(k, "sess-a" | "sess-a1" | "sess-a2") || k.starts_with("sb-family-")) {
+            if item.key.as_deref().is_some_and(|k| {
+                matches!(k, "sess-a" | "sess-a1" | "sess-a2") || k.starts_with("sb-family-")
+            }) {
                 assert_eq!(item.opacity, 1.0, "initial rows are not faded in: {:?}", item.key);
                 assert!(!item.exiting);
             }
@@ -3718,11 +3844,20 @@ mod tests {
         let end_a2 = frames.last().unwrap().0.unwrap();
         let end_b = frames.last().unwrap().1.unwrap();
         assert!(end_a2 < a2_0 - 10.0, "member sibling moves up: {a2_0} -> {end_a2}");
-        assert!(end_b < b0 - 10.0, "root row below the family moves up: {b0} -> {end_b}");
+        assert!(
+            end_b < b0 - 10.0,
+            "root row below the family moves up: {b0} -> {end_b}"
+        );
         let first_a2 = frames[0].0.unwrap();
         let first_b = frames[0].1.unwrap();
-        assert!(first_a2 < a2_0 - 0.5 && first_a2 > end_a2 + 0.5, "member sibling glides: {first_a2} {a2_0}->{end_a2}");
-        assert!(first_b < b0 - 0.5 && first_b > end_b + 0.5, "root sibling glides: {first_b} {b0}->{end_b}");
+        assert!(
+            first_a2 < a2_0 - 0.5 && first_a2 > end_a2 + 0.5,
+            "member sibling glides: {first_a2} {a2_0}->{end_a2}"
+        );
+        assert!(
+            first_b < b0 - 0.5 && first_b > end_b + 0.5,
+            "root sibling glides: {first_b} {b0}->{end_b}"
+        );
         assert!(frames.iter().all(|f| f.2 == panel), "panel stays still");
 
         // Refusal restores the child row and selection through the existing reply path.
@@ -3749,12 +3884,18 @@ mod tests {
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         rt.frame(1.0 / 120.0);
         assert!(rt.state.closing_sessions().contains("a1"));
-        rt.update(|s, tx| s.on_net_event(crate::net::NetEvent::Disconnected { reason: "lost".into() }, tx));
+        rt.update(|s, tx| {
+            s.on_net_event(
+                crate::net::NetEvent::Disconnected {
+                    reason: "lost".into(),
+                },
+                tx,
+            )
+        });
         assert!(rt.state.closing_sessions().is_empty());
         assert_eq!(rt.state.sessions.len(), 4);
         assert_eq!(rt.state.sidebar_scope().len(), 4);
     }
-
 
     #[test]
     fn ready_to_close_shows_the_vue_tick_and_keeps_needs_you_counts() {
@@ -3768,9 +3909,7 @@ mod tests {
             sess.asking = None;
             sess.activity = "idle".into();
             sess.snooze = None;
-            if crate::state::conversation::session_ended(&sess.status)
-                || sess.status == "exited"
-            {
+            if crate::state::conversation::session_ended(&sess.status) || sess.status == "exited" {
                 sess.status = "running".into();
             }
         }
@@ -3800,21 +3939,48 @@ mod tests {
         // The mono face may lack `✓` and borrow it, but never from the interface face.
         assert_ne!(style.family.as_deref(), Some(rt.font_families().0), "{style:?}");
         assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)), "foreground/75 tick");
-        assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "ready to close is not a warning wash");
-        assert!(find(&rt, "sess-lead-status-sess_rune_spike-count").is_none(), "the count has its own line");
+        assert!(
+            find(&rt, "sess-wash-sess_rune_spike").is_none(),
+            "ready to close is not a warning wash"
+        );
+        assert!(
+            find(&rt, "sess-lead-status-sess_rune_spike-count").is_none(),
+            "the count has its own line"
+        );
         assert_eq!(
             find(&rt, "sess-fam-sess_rune_spike").unwrap().label.as_deref(),
             Some("Show 2 idle subagents")
         );
-        assert_eq!(rt.state.sidebar_waiting_count(), 0, "ready-to-close alone is not Needs you");
-        assert_eq!(rt.state.threads_waiting_count(), 0, "rail badge excludes ready-to-close");
-        assert_eq!(find(&rt, "sb-needs-you").unwrap().label.as_deref(), Some("Needs you, 0"));
+        assert_eq!(
+            rt.state.sidebar_waiting_count(),
+            0,
+            "ready-to-close alone is not Needs you"
+        );
+        assert_eq!(
+            rt.state.threads_waiting_count(),
+            0,
+            "rail badge excludes ready-to-close"
+        );
+        assert_eq!(
+            find(&rt, "sb-needs-you").unwrap().label.as_deref(),
+            Some("Needs you, 0")
+        );
         assert!(find(&rt, "rail-mode-badge-threads").is_none());
-        assert_eq!(rt.state.phone_waiting_count(), 0, "phone project overview excludes ready-to-close");
-        assert!(find(&rt, "sb-proj-status-waiting").is_none(), "project logo stays idle for ready-to-close");
+        assert_eq!(
+            rt.state.phone_waiting_count(),
+            0,
+            "phone project overview excludes ready-to-close"
+        );
+        assert!(
+            find(&rt, "sb-proj-status-waiting").is_none(),
+            "project logo stays idle for ready-to-close"
+        );
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
-        assert!(find(&rt, "sess-sess_rune_spike").is_none(), "Needs you section excludes ready-to-close alone");
+        assert!(
+            find(&rt, "sess-sess_rune_spike").is_none(),
+            "Needs you section excludes ready-to-close alone"
+        );
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
 
@@ -3833,22 +3999,38 @@ mod tests {
             && e.rect[1] >= root_status.target[1] - 0.5
             && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
             && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5));
-        assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "the child's question stays on its own row");
+        assert!(
+            find(&rt, "sess-wash-sess_rune_spike").is_none(),
+            "the child's question stays on its own row"
+        );
         assert!(find(&rt, "sess-wash-sess_review").is_some());
         assert!(find(&rt, "sess-lead-status-sess_review").is_some());
         let child_status = find(&rt, "sess-lead-status-sess_review").unwrap();
-        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
-            && e.rect[0] >= child_status.target[0] - 0.5
-            && e.rect[1] >= child_status.target[1] - 0.5
-            && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
-            && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5), "real question stays a question mark");
-        assert_eq!(rt.state.sidebar_waiting_count(), 1, "genuinely waiting child counts under a ready parent");
+        assert!(
+            !elements.iter().any(|e| e.text.as_deref() == Some("✓")
+                && e.rect[0] >= child_status.target[0] - 0.5
+                && e.rect[1] >= child_status.target[1] - 0.5
+                && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
+                && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5),
+            "real question stays a question mark"
+        );
+        assert_eq!(
+            rt.state.sidebar_waiting_count(),
+            1,
+            "genuinely waiting child counts under a ready parent"
+        );
         assert_eq!(rt.state.threads_waiting_count(), 1);
         assert_eq!(rt.state.phone_waiting_count(), 1);
-        assert_eq!(find(&rt, "sb-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        assert_eq!(
+            find(&rt, "sb-needs-you").unwrap().label.as_deref(),
+            Some("Needs you, 1")
+        );
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
-        assert!(find(&rt, "sess-sess_rune_spike").is_some(), "ready parent stays in Needs you for its waiting child");
+        assert!(
+            find(&rt, "sess-sess_rune_spike").is_some(),
+            "ready parent stays in Needs you for its waiting child"
+        );
         assert!(find(&rt, "sess-sess_review").is_some());
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
@@ -3857,7 +4039,11 @@ mod tests {
         rt.update(|s, _| {
             let root = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap();
             root.close_request = None;
-            for kid in s.sessions.iter_mut().filter(|s| s.parent_id.as_deref() == Some("sess_rune_spike")) {
+            for kid in s
+                .sessions
+                .iter_mut()
+                .filter(|s| s.parent_id.as_deref() == Some("sess_rune_spike"))
+            {
                 kid.activity = "idle".into();
                 kid.asking = None;
                 kid.close_request = None;
@@ -3869,8 +4055,15 @@ mod tests {
                 });
         });
         settle(&mut rt);
-        assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "closing child does not count as a prompt");
-        assert_eq!(rt.state.sidebar_waiting_count(), 0, "closing child alone is not Needs you");
+        assert!(
+            find(&rt, "sess-wash-sess_rune_spike").is_none(),
+            "closing child does not count as a prompt"
+        );
+        assert_eq!(
+            rt.state.sidebar_waiting_count(),
+            0,
+            "closing child alone is not Needs you"
+        );
         assert_eq!(rt.state.threads_waiting_count(), 0);
         assert_eq!(rt.state.phone_waiting_count(), 0);
         let child_status = find(&rt, "sess-lead-status-sess_review").expect("child tick");
@@ -3890,11 +4083,14 @@ mod tests {
         settle(&mut rt);
         let root_status = find(&rt, "sess-lead-status-sess_rune_spike").expect("permission mark");
         let elements = rt.elements();
-        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
-            && e.rect[0] >= root_status.target[0] - 0.5
-            && e.rect[1] >= root_status.target[1] - 0.5
-            && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
-            && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5), "real permission is not a tick");
+        assert!(
+            !elements.iter().any(|e| e.text.as_deref() == Some("✓")
+                && e.rect[0] >= root_status.target[0] - 0.5
+                && e.rect[1] >= root_status.target[1] - 0.5
+                && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
+                && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5),
+            "real permission is not a tick"
+        );
         assert!(find(&rt, "sess-wash-sess_rune_spike").is_some());
         assert_eq!(rt.state.sidebar_waiting_count(), 1);
         assert_eq!(rt.state.phone_waiting_count(), 1);
@@ -3976,44 +4172,82 @@ mod tests {
         settle(&mut rt);
 
         let root = find(&rt, "sess-sess_rune_spike").expect("managed root row").target;
-        let child_a = find(&rt, "native-sess_rune_spike-child_a")
-            .expect("native child row")
-            .target;
+        let child_a = find(&rt, "native-sess_rune_spike-child_a").expect("native child row").target;
         let child_b = find(&rt, "native-sess_rune_spike-child_b")
             .expect("nested failed child stays visible while folded")
             .target;
         assert!(child_a[0] > root[0] + 15.0, "native child indents under the session");
-        assert!(child_b[0] > child_a[0] + 15.0, "native grandchild indents under its native parent");
-        assert!(find(&rt, "native-sess_rune_spike-child_d").is_none(), "idle native child is folded away");
-        assert!(find(&rt, "native-wash-sess_rune_spike-child_b").is_some(), "failed native child carries attention");
+        assert!(
+            child_b[0] > child_a[0] + 15.0,
+            "native grandchild indents under its native parent"
+        );
+        assert!(
+            find(&rt, "native-sess_rune_spike-child_d").is_none(),
+            "idle native child is folded away"
+        );
+        assert!(
+            find(&rt, "native-wash-sess_rune_spike-child_b").is_some(),
+            "failed native child carries attention"
+        );
         assert!(find(&rt, "native-wash-sess_rune_spike-child_a").is_none());
-        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Codex · Read only") && !e.exiting));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Codex · Read only") && !e.exiting)
+        );
 
         tap(&mut rt, "native-fam-sess_rune_spike-child_a");
-        assert!(find(&rt, "native-sess_rune_spike-child_d").is_some(), "toggling a native parent shows its idle child");
+        assert!(
+            find(&rt, "native-sess_rune_spike-child_d").is_some(),
+            "toggling a native parent shows its idle child"
+        );
 
         tap(&mut rt, "native-sess_rune_spike-child_a");
         assert_eq!(rt.state.selected_native_agent(), Some("child_a"));
-        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"), "active session stays the managed parent");
+        assert_eq!(
+            rt.state.selected_session_id.as_deref(),
+            Some("sess_rune_spike"),
+            "active session stays the managed parent"
+        );
         let c = crate::theme::c();
-        assert_eq!(find(&rt, "native-title-sess_rune_spike-child_a").unwrap().text_color, Some(c.primary));
-        assert_ne!(find(&rt, "sess-title-sess_rune_spike").unwrap().text_color, Some(c.primary), "parent row yields selection to its child");
+        assert_eq!(
+            find(&rt, "native-title-sess_rune_spike-child_a").unwrap().text_color,
+            Some(c.primary)
+        );
+        assert_ne!(
+            find(&rt, "sess-title-sess_rune_spike").unwrap().text_color,
+            Some(c.primary),
+            "parent row yields selection to its child"
+        );
 
         right_click(&mut rt, "native-sess_rune_spike-child_a");
-        assert!(rt.state.shell.sidebar_menu.is_none(), "native rows have no managed context menu");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "native rows have no managed context menu"
+        );
         assert_eq!(rt.state.selected_native_agent(), Some("child_a"));
 
         rt.focus_by_role("button", "Fetch notes");
-        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
-        assert_eq!(rt.state.selected_native_agent(), Some("child_c"), "keyboard Enter opens a focused native child");
+        assert_eq!(
+            rt.state.selected_native_agent(),
+            Some("child_c"),
+            "keyboard Enter opens a focused native child"
+        );
         assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
 
         tap(&mut rt, "sess-sess_rune_spike");
-        assert_eq!(rt.state.selected_native_agent(), None, "clicking the parent row returns to the parent");
+        assert_eq!(
+            rt.state.selected_native_agent(),
+            None,
+            "clicking the parent row returns to the parent"
+        );
         assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
     }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4070,7 +4304,10 @@ fn sidebar_menu_action(
 /// The actions a sidebar row offers, matching Vue's `SidebarItemMenu` and
 /// `ProjectContextMenu` where this client has the action. Remote snooze/wake routes are not
 /// relayed, so paired hosts do not offer them.
-pub(super) fn sidebar_menu_actions(s: &AppState, menu: &SidebarContextMenu) -> Vec<SidebarMenuAction> {
+pub(super) fn sidebar_menu_actions(
+    s: &AppState,
+    menu: &SidebarContextMenu,
+) -> Vec<SidebarMenuAction> {
     let target = &menu.target;
     let mut actions = Vec::new();
     match target {
@@ -4215,8 +4452,16 @@ pub(super) fn sidebar_menu_actions(s: &AppState, menu: &SidebarContextMenu) -> V
             actions.push(sidebar_menu_action(
                 target,
                 "sb-ctx-toggle-threads",
-                if shown { "Hide from Threads" } else { "Show in Threads" },
-                if shown { &icons::CIRCLE_SLASH } else { &icons::FOLDERS },
+                if shown {
+                    "Hide from Threads"
+                } else {
+                    "Show in Threads"
+                },
+                if shown {
+                    &icons::CIRCLE_SLASH
+                } else {
+                    &icons::FOLDERS
+                },
                 SidebarMenuActionKind::ToggleThreads,
             ));
             let mut rename = sidebar_menu_action(
@@ -4451,13 +4696,11 @@ fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .child(
-            icon(action.icon, 18.0).color(if action.danger {
-                c.danger
-            } else {
-                c.text_muted
-            }),
-        )
+        .child(icon(action.icon, 18.0).color(if action.danger {
+            c.danger
+        } else {
+            c.text_muted
+        }))
         .child(
             text(action.label.clone())
                 .font(TextStyle::new(15.0, 400.0).lh(20.0))
@@ -4525,12 +4768,7 @@ fn project_item(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.60))
         .child(icon(glyph, 16.0).color(c.text_muted))
-        .child(
-            text(label)
-                .font(ty::ui_row())
-                .color(c.primary)
-                .single_line(),
-        )
+        .child(text(label).font(ty::ui_row()).color(c.primary).single_line())
 }
 
 pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
@@ -4552,14 +4790,12 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
         },
     ));
     let logo_id = project_id.clone();
-    body = body.child(
-        item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press(
-            move |st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.open_project_logo(&logo_id);
-            },
-        ),
-    );
+    body = body.child(item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press(
+        move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.open_project_logo(&logo_id);
+        },
+    ));
     // A paired host's snooze routes are not relayed; only local projects offer sleep/wake.
     if !remote {
         if snoozed {
@@ -4586,8 +4822,16 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
     body = body.child(
         item(
             "sb-pm-threads",
-            if shown { &icons::CIRCLE_SLASH } else { &icons::FOLDERS },
-            if shown { "Hide from Threads" } else { "Show in Threads" },
+            if shown {
+                &icons::CIRCLE_SLASH
+            } else {
+                &icons::FOLDERS
+            },
+            if shown {
+                "Hide from Threads"
+            } else {
+                "Show in Threads"
+            },
         )
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
@@ -4596,33 +4840,23 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
         }),
     );
     let path = project.path.clone();
-    body = body.child(
-        item("sb-pm-copy-path", &icons::COPY, "Copy path").on_press(
-            move |st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.project_menu_open = false;
-                tx.copy(path.clone());
-            },
-        ),
-    );
+    body = body.child(item("sb-pm-copy-path", &icons::COPY, "Copy path").on_press(
+        move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.project_menu_open = false;
+            tx.copy(path.clone());
+        },
+    ));
     if !personal {
         let remove_id = project_id.clone();
         body = body
-            .child(
-                el().key("sb-pm-sep-remove")
-                    .w_full()
-                    .my(4.0)
-                    .h(1.0)
-                    .fill(c.border_shell),
-            )
-            .child(
-                item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press(
-                    move |st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.instant();
-                        st.open_project_remove(&remove_id);
-                    },
-                ),
-            );
+            .child(el().key("sb-pm-sep-remove").w_full().my(4.0).h(1.0).fill(c.border_shell))
+            .child(item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press(
+                move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.open_project_remove(&remove_id);
+                },
+            ));
     }
     body
 }
@@ -4647,12 +4881,7 @@ pub(super) fn snoozed_projects(s: &AppState) -> Vec<El> {
                 .hover_fill(theme::c().row_hover)
                 .on_press(move |st: &mut AppState| st.wake_project(&id))
                 .child(icon(&icons::MOON, 16.).color(theme::c().text_muted))
-                .child(
-                    text(label)
-                        .truncate()
-                        .font(ty::ui_row())
-                        .color(theme::c().primary),
-                )
+                .child(text(label).truncate().font(ty::ui_row()).color(theme::c().primary))
         })
         .collect()
 }

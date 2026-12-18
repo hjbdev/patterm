@@ -17,12 +17,7 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
     let mut ids = std::collections::HashMap::new();
     let mut clashes = std::collections::HashSet::new();
     let pairs = snapshot.projects.iter().flat_map(|pw| {
-        let own = pw
-            .project
-            .project
-            .host
-            .as_deref()
-            .zip(pw.project.host_id.as_deref());
+        let own = pw.project.project.host.as_deref().zip(pw.project.host_id.as_deref());
         own.into_iter().chain(
             pw.project
                 .remotes
@@ -31,10 +26,7 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
         )
     });
     for (name, id) in pairs {
-        if ids
-            .insert(name.to_owned(), id.to_owned())
-            .is_some_and(|old| old != id)
-        {
+        if ids.insert(name.to_owned(), id.to_owned()).is_some_and(|old| old != id) {
             clashes.insert(name.to_owned());
         }
     }
@@ -68,11 +60,8 @@ fn listed_sessions<'a>(
         })
         .map(|s| s.id.as_str())
         .collect();
-    let shown: Vec<&SessionDto> = sessions
-        .iter()
-        .copied()
-        .filter(|s| listed.contains(s.id.as_str()))
-        .collect();
+    let shown: Vec<&SessionDto> =
+        sessions.iter().copied().filter(|s| listed.contains(s.id.as_str())).collect();
     for s in shown {
         let mut parent = s.parent_id.as_deref();
         while let Some(id) = parent.filter(|id| !listed.contains(id)) {
@@ -102,12 +91,7 @@ pub fn project_snapshot(
     let candidates: Vec<&SessionDto> = snapshot
         .projects
         .iter()
-        .filter(|pw| {
-            !matches!(
-                pw.project.project.kind,
-                ProjectKind::Bots | ProjectKind::Assistant
-            )
-        })
+        .filter(|pw| !matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant))
         .flat_map(|pw| &pw.project_sessions)
         .collect();
     let listed = listed_sessions(&candidates, super::routines::now_secs());
@@ -115,10 +99,7 @@ pub fn project_snapshot(
     for pw in &snapshot.projects {
         // Keep hidden bot/assistant container projects out of the main project switcher
         // (matching `useWorkbench.ts`), while preserving user workspace & personal projects.
-        if matches!(
-            pw.project.project.kind,
-            ProjectKind::Bots | ProjectKind::Assistant
-        ) {
+        if matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant) {
             continue;
         }
         let proj_id = pw.project.project.id.clone();
@@ -260,10 +241,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
                     .or_else(|| s.display_name.clone())
                     .or_else(|| s.last_title.clone())
                     .unwrap_or_else(|| "Bot".into()),
-                status: s
-                    .process_status
-                    .clone()
-                    .unwrap_or_else(|| s.resume_status.clone()),
+                status: s.process_status.clone().unwrap_or_else(|| s.resume_status.clone()),
                 activity: s.activity.clone(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
@@ -280,10 +258,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
 pub fn project_bots(snapshot: &WorkbenchSnapshot) -> Vec<BotEntry> {
     let mut bots = Vec::new();
     for pw in &snapshot.projects {
-        if !matches!(
-            pw.project.project.kind,
-            ProjectKind::Bots | ProjectKind::Assistant
-        ) {
+        if !matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant) {
             continue;
         }
         for s in &pw.project_sessions {

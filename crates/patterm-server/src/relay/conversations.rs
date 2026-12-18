@@ -824,9 +824,8 @@ mod tests {
             /// Rebuilds the full window from the reply and the cached base,
             /// and checks it hashes to the receipt. Returns the reply kind.
             fn apply(&mut self, reply: &serde_json::Value) -> &'static str {
-                let subscribed: AgentSubscribed =
-                    serde_json::from_value(reply["result"].clone())
-                        .unwrap_or_else(|error| panic!("{error}: {reply}"));
+                let subscribed: AgentSubscribed = serde_json::from_value(reply["result"].clone())
+                    .unwrap_or_else(|error| panic!("{error}: {reply}"));
                 assert!(subscribed.snapshot_error.is_none(), "{reply}");
                 let sync = subscribed.sync.expect("a bundled reply");
                 let compact = match (&subscribed.conversation, &sync.gzip) {

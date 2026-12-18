@@ -161,9 +161,7 @@ impl SessionEntry {
 
     /// Real native children of this session, in the order the workbench sends them.
     pub fn native_tasks(&self) -> impl Iterator<Item = &Task> {
-        self.native_agents
-            .iter()
-            .filter(|task| task.native_agent.is_some())
+        self.native_agents.iter().filter(|task| task.native_agent.is_some())
     }
 
     /// Top-level native children: no native parent, or a parent absent from this session.
@@ -173,10 +171,8 @@ impl SessionEntry {
         let mut seen = std::collections::HashSet::new();
         self.native_tasks()
             .filter(|task| {
-                let parent = task
-                    .native_agent
-                    .as_ref()
-                    .and_then(|agent| agent.parent_native_id.as_deref());
+                let parent =
+                    task.native_agent.as_ref().and_then(|agent| agent.parent_native_id.as_deref());
                 let root =
                     parent.is_none_or(|parent| parent == task.id.as_str() || !ids.contains(parent));
                 root && seen.insert(task.id.as_str())
@@ -215,11 +211,9 @@ impl SessionEntry {
         out: &mut Vec<&'a Task>,
     ) {
         for task in self.native_tasks() {
-            let matches = task
-                .native_agent
-                .as_ref()
-                .and_then(|agent| agent.parent_native_id.as_deref())
-                == parent_native_id;
+            let matches =
+                task.native_agent.as_ref().and_then(|agent| agent.parent_native_id.as_deref())
+                    == parent_native_id;
             if matches && seen.insert(task.id.as_str()) {
                 out.push(task);
                 self.collect_native_descendants(Some(task.id.as_str()), seen, out);
@@ -414,7 +408,9 @@ pub struct ChatAttachment {
 /// The source of a native Rune figure carried by a `figure_render` tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FigureSource {
-    Script { script: String },
+    Script {
+        script: String,
+    },
     Template {
         name: String,
         version: Option<u32>,

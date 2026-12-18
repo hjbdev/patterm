@@ -19,9 +19,7 @@ use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{MobileSection, session_attention, session_waiting};
-use crate::state::types::{
-    native_task_activity, native_task_attention, native_task_working,
-};
+use crate::state::types::{native_task_activity, native_task_attention, native_task_working};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::theme::{self, icons};
 use patterm_protocol::projects::ProjectKind;
@@ -45,13 +43,37 @@ pub(super) fn connection_status(s: &AppState) -> El {
         .transition(rune::Transition::opacity())
         .transition_motion(motion::backdrop_enter(), motion::backdrop_exit())
         .enter_in_instant()
-        .w_full().h(42.0).center_y().px(16.0).gap(8.0).fill(c.frame)
-        .child(text(status).role("status").font(ty::body()).color(c.primary).truncate().grow(1.0));
+        .w_full()
+        .h(42.0)
+        .center_y()
+        .px(16.0)
+        .gap(8.0)
+        .fill(c.frame)
+        .child(
+            text(status)
+                .role("status")
+                .font(ty::body())
+                .color(c.primary)
+                .truncate()
+                .grow(1.0),
+        );
     if offline {
         bar = bar.child(
-            el().key("offline-about").role("button").focusable(true).w(76.0).h(42.0).center()
+            el().key("offline-about")
+                .role("button")
+                .focusable(true)
+                .w(76.0)
+                .h(42.0)
+                .center()
                 .on_press(|st: &mut AppState| st.startup.licences = !st.startup.licences)
-                .child(text(if s.startup.licences { "Close" } else { "Licences" }).color(c.primary)),
+                .child(
+                    text(if s.startup.licences {
+                        "Close"
+                    } else {
+                        "Licences"
+                    })
+                    .color(c.primary),
+                ),
         );
     }
     bar
@@ -87,11 +109,7 @@ pub(super) fn startup(s: &AppState, k: &Kit) -> El {
             .gap(12.0)
             .padding(16.0)
             .scroll(ScrollSpec::default())
-            .child(
-                text("Saved preview · Read only")
-                    .font(ty::caption())
-                    .color(c.text_muted),
-            );
+            .child(text("Saved preview · Read only").font(ty::caption()).color(c.text_muted));
         if s.startup.excerpt.is_empty() {
             body = body.child(text("Waiting for the conversation…").color(c.text_muted));
         }
@@ -102,13 +120,7 @@ pub(super) fn startup(s: &AppState, k: &Kit) -> El {
                         .font(ty::caption())
                         .color(c.text_muted),
                 )
-                .child(
-                    text(line.clone())
-                        .w_full()
-                        .font(ty::body())
-                        .color(c.primary)
-                        .wrap(),
-                );
+                .child(text(line.clone()).w_full().font(ty::body()).color(c.primary).wrap());
         }
         return root.child(phone_card(
             "startup-detail",
@@ -124,26 +136,49 @@ pub(super) fn startup(s: &AppState, k: &Kit) -> El {
     let mut list = col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default());
     if s.startup.projects.is_empty() && saved.is_empty() {
         for width in [138.0, 102.0, 164.0, 116.0] {
-            list = list.child(row().h(56.0).px(16.0).gap(12.0).center_y()
-                .child(el().w(32.0).h(32.0).radius(r::MD).fill(c.border_subtle))
-                .child(el().w(width).h(12.0).radius(r::MD).fill(c.border_subtle)));
+            list = list.child(
+                row()
+                    .h(56.0)
+                    .px(16.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(el().w(32.0).h(32.0).radius(r::MD).fill(c.border_subtle))
+                    .child(el().w(width).h(12.0).radius(r::MD).fill(c.border_subtle)),
+            );
         }
     }
     if saved.is_empty() {
         for (i, (name, count)) in s.startup.projects.iter().enumerate() {
-            let label = if *count == 1 { "1 thread".to_owned() } else { format!("{count} threads") };
-            list = list.child(row().key(format!("startup-project-{i}"))
-                .w_full().h(56.0).px(16.0).gap(12.0).center_y()
-                .child(icon(&icons::FOLDERS, 20.0).color(c.text_muted))
-                .child(text(name.clone()).grow(1.0).min_w(0.0).truncate().color(c.primary))
-                .child(text(label).font(ty::caption()).color(c.text_muted)));
+            let label = if *count == 1 {
+                "1 thread".to_owned()
+            } else {
+                format!("{count} threads")
+            };
+            list = list.child(
+                row()
+                    .key(format!("startup-project-{i}"))
+                    .w_full()
+                    .h(56.0)
+                    .px(16.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(icon(&icons::FOLDERS, 20.0).color(c.text_muted))
+                    .child(text(name.clone()).grow(1.0).min_w(0.0).truncate().color(c.primary))
+                    .child(text(label).font(ty::caption()).color(c.text_muted)),
+            );
         }
     } else {
         // Taps select only saved data until a live workbench validates the identity.
-        list = list.child(row().key("startup-saved-note")
-            .w_full().h(32.0).px(16.0).center_y()
-            .child(text("Saved on this device · Read only")
-                .font(ty::caption()).color(c.text_muted).grow(1.0).min_w(0.0).truncate()));
+        list = list.child(
+            row().key("startup-saved-note").w_full().h(32.0).px(16.0).center_y().child(
+                text("Saved on this device · Read only")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        );
         for (i, thread) in saved.iter().enumerate() {
             let item = thread.clone();
             list = list.child(
@@ -184,11 +219,27 @@ pub(super) fn startup(s: &AppState, k: &Kit) -> El {
             );
         }
     }
-    let title = if saved.is_empty() { "Projects" } else { "Saved recent conversations" };
-    root = root.child(phone_card("startup-projects", col().w_full().grow(1.0).min_h(0.0)
-        .child(phone_page_header(title, None)).child(list)));
+    let title = if saved.is_empty() {
+        "Projects"
+    } else {
+        "Saved recent conversations"
+    };
+    root = root.child(phone_card(
+        "startup-projects",
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(phone_page_header(title, None))
+            .child(list),
+    ));
     if cfg!(target_os = "android") && s.conn == crate::state::ConnState::Disconnected {
-        root = root.child(text("Use Back to choose a server").font(ty::caption()).color(c.text_muted).padding(12.0));
+        root = root.child(
+            text("Use Back to choose a server")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .padding(12.0),
+        );
     }
     root
 }
@@ -268,14 +319,20 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     // Preview only a real pop back to Threads. Keep menus, editors, search and
     // control drawers on their normal Escape paths. The preview cannot take input.
     let progress = s.shell.back_progress;
-    let peek = progress > 0.0 && !cx.is_reduced_motion() && !cx.system_reduced_motion()
+    let peek = progress > 0.0
+        && !cx.is_reduced_motion()
+        && !cx.system_reduced_motion()
         && s.mobile_screen == MobileScreen::Detail
         && s.shell.mobile_section == MobileSection::Threads
         && matches!(s.tab, Tab::Conversation | Tab::Terminal | Tab::NewConversation)
-        && cx.keyboard_inset() <= safe[2] && !overlay_open(s)
-        && !s.conversation.drawer.open && s.conversation.task_open.is_none()
-        && !s.terminal_grid.ui.search.open && layer.is_empty()
-        && s.active_mention_query().is_none() && s.active_slash_query().is_none();
+        && cx.keyboard_inset() <= safe[2]
+        && !overlay_open(s)
+        && !s.conversation.drawer.open
+        && s.conversation.task_open.is_none()
+        && !s.terminal_grid.ui.search.open
+        && layer.is_empty()
+        && s.active_mention_query().is_none()
+        && s.active_slash_query().is_none();
     let mut front = page(s, content);
     if peek {
         let distance = cx.window_size().0 * 0.42 * progress;
@@ -303,9 +360,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 .w_full()
                 .clip_soft(0.0)
                 .children(peek.then(|| {
-                    col().key("android-back-preview")
+                    col()
+                        .key("android-back-preview")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .inert().a11y_hidden().instant_changes()
+                        .inert()
+                        .a11y_hidden()
+                        .instant_changes()
                         .child(threads_section(s, k, &mut Vec::new()))
                         .children((!tabs_shown).then(|| bottom_nav(s, bottom_pad)))
                 }))
@@ -343,7 +403,11 @@ fn android_back(root: El, keyboard_visible: bool) -> El {
     root.on_key(handle_back).key_layer(move |s: &mut AppState, ev, tx| {
         // Android can hide the keyboard without blurring the field. Once hidden, let
         // the next Back navigate. Non-editor focus already went through on_key.
-        let defer = if tx.text_focused() { keyboard_visible } else { tx.focused().is_some() };
+        let defer = if tx.text_focused() {
+            keyboard_visible
+        } else {
+            tx.focused().is_some()
+        };
         if defer {
             return false;
         }
@@ -396,7 +460,10 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_bot_work_log();
         return true;
     }
-    if s.mobile_screen == MobileScreen::Detail && s.tab == Tab::Settings && !s.settings.mobile_list_open {
+    if s.mobile_screen == MobileScreen::Detail
+        && s.tab == Tab::Settings
+        && !s.settings.mobile_list_open
+    {
         tx.animated();
         s.settings.mobile_list_open = true;
         return true;
@@ -453,12 +520,7 @@ pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
     }
     !matches!(
         s.tab,
-        Tab::Terminal
-            | Tab::Diff
-            | Tab::Figure
-            | Tab::Settings
-            | Tab::Usage
-            | Tab::Routines
+        Tab::Terminal | Tab::Diff | Tab::Figure | Tab::Settings | Tab::Usage | Tab::Routines
     )
 }
 
@@ -534,10 +596,14 @@ fn phone_bell(s: &AppState) -> El {
                 .center()
                 .fill(if high { c.amber_badge } else { c.primary })
                 .child(
-                    text(if count > 99 { "99+".to_owned() } else { count.to_string() })
-                        .font(ty::badge_9())
-                        .color(c.surface)
-                        .single_line(),
+                    text(if count > 99 {
+                        "99+".to_owned()
+                    } else {
+                        count.to_string()
+                    })
+                    .font(ty::badge_9())
+                    .color(c.surface)
+                    .single_line(),
                 )
         }))
 }
@@ -556,10 +622,7 @@ fn phone_list_header(
     let c = theme::c();
     let has_back = back.is_some();
     let heading = match options {
-        Some(menu) => menu
-            .ml(if has_back { 4.0 } else { 2.0 })
-            .shrink()
-            .min_w(0.0),
+        Some(menu) => menu.ml(if has_back { 4.0 } else { 2.0 }).shrink().min_w(0.0),
         None => text(title.to_owned())
             .font(ty::sidebar_title())
             .color(c.primary)
@@ -625,26 +688,18 @@ fn phone_page_header(title: &str, back: Option<El>) -> El {
 /// (`mx-1.5 mt-1.5 rounded-xl border-t white/5`).
 fn phone_card(key: &'static str, body: El) -> El {
     let c = theme::c();
-    col()
-        .key(key)
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .w_full()
-        .px(6.0)
-        .pt(6.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .w_full()
-                .radius(r::XL)
-                .clip_soft(0.0)
-                .fill(c.surface)
-                .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
-                .child(body),
-        )
+    col().key(key).grow(1.0).min_w(0.0).min_h(0.0).w_full().px(6.0).pt(6.0).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .radius(r::XL)
+            .clip_soft(0.0)
+            .fill(c.surface)
+            .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
+            .child(body),
+    )
 }
 
 // ── Threads: the sidebar's family tree on a phone ─────────────────────────
@@ -658,7 +713,11 @@ fn row_activity(sess: &SessionEntry) -> &str {
     } else if sess.close_request.is_some() {
         "closing"
     } else if session_waiting(sess) {
-        if sess.activity == "permission" { "permission" } else { "question" }
+        if sess.activity == "permission" {
+            "permission"
+        } else {
+            "question"
+        }
     } else {
         sess.activity.as_str()
     }
@@ -693,9 +752,7 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
 /// `subagentPulse`: the most pressing prompt or failure among the subagents below.
 fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
     let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
-    ["permission", "question", "error"]
-        .into_iter()
-        .find(|want| acts.contains(want))
+    ["permission", "question", "error"].into_iter().find(|want| acts.contains(want))
 }
 
 fn native_fold_id(session_id: &str, task_id: &str) -> String {
@@ -712,10 +769,7 @@ fn family_native_tasks<'a>(scope: &[&'a SessionEntry], sess: &'a SessionEntry) -
 }
 
 fn native_pulse(tasks: &[&Task]) -> Option<&'static str> {
-    tasks
-        .iter()
-        .any(|task| native_task_attention(task))
-        .then_some("error")
+    tasks.iter().any(|task| native_task_attention(task)).then_some("error")
 }
 
 /// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
@@ -803,22 +857,25 @@ fn member_toggle(id: &str, members: usize, folded: bool, bare: bool, color: Colo
                 .single_line()
         }))
         .child(
-            icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
-                .key(format!("m-fam-chevron-{id}"))
-                .color(color),
+            icon(
+                if folded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_UP
+                },
+                8.0,
+            )
+            .key(format!("m-fam-chevron-{id}"))
+            .color(color),
         )
 }
 
 /// The unread dot's `20×20` slot at the end of the first line (`UnreadDot.vue`, 6px).
 fn unread_slot(id: &str, urgency: Option<NotificationUrgency>) -> El {
-    row()
-        .key(format!("m-thread-trail-{id}"))
-        .w(20.0)
-        .h(20.0)
-        .center()
-        .children(
-            components::status::urgency_dot(urgency).map(|dot| dot.key(format!("m-thread-unread-{id}"))),
-        )
+    row().key(format!("m-thread-trail-{id}")).w(20.0).h(20.0).center().children(
+        components::status::urgency_dot(urgency)
+            .map(|dot| dot.key(format!("m-thread-unread-{id}"))),
+    )
 }
 
 /// `SidebarFamily.vue` on a phone (`styles.css` `[data-phone-list]`: `py-3`, `15.5px`): the
@@ -838,15 +895,10 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         || below.iter().any(|x| is_working(row_activity(x)))
         || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
-    let project = all
-        .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
-        .flatten();
+    let project = all.then(|| s.projects.iter().find(|p| p.id == sess.project_id)).flatten();
     let waiting = session_waiting(sess);
     let second_line = sess.asking.clone().or_else(|| {
-        sess.snooze
-            .as_ref()
-            .and_then(|z| z.reminder.clone())
-            .filter(|r| !r.is_empty())
+        sess.snooze.as_ref().and_then(|z| z.reminder.clone()).filter(|r| !r.is_empty())
     });
     let parent_host = if all {
         project.and_then(|p| p.host.clone())
@@ -885,7 +937,11 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
                 .min_w(0.0)
                 .truncate(),
         )
-        .children(sess.status_label.as_ref().map(|label| components::status_label_pill(label, true)))
+        .children(
+            sess.status_label
+                .as_ref()
+                .map(|label| components::status_label_pill(label, true)),
+        )
         .children(
             sess.host
                 .as_deref()
@@ -904,51 +960,51 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
 
     let id = sess.id.clone();
     let menu_id = sess.id.clone();
-    let row_el = row()
-        .key(format!("m-thread-{}", sess.id))
-        .role("button")
-        .label(sess.title.clone())
-        .focusable(true)
-        .w_full()
-        .min_w(0.0)
-        .min_h(sz::TOUCH_MIN_H)
-        .pl(8.0)
-        .pr(6.0)
-        .py(12.0)
-        .gap(10.0)
-        .radius(r::TAB)
-        .items_start()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.muted.alpha(0.50))
-        .press_fill(c.row_active)
-        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
-            // A stationary touch hold opens the row drawer; Rune cancels the tap.
-            st.open_sidebar_session_menu(&menu_id, ev.window(), true);
-        })
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.animated();
-            st.select_session(&id);
-        })
-        .children(
-            components::status::tab_wash(own, WashSide::Start)
-                .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
-        )
-        .child(row().w(16.0).h(20.0).center().child(leading))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(first_line)
-                .children(second_line.map(|line| {
+    let row_el =
+        row()
+            .key(format!("m-thread-{}", sess.id))
+            .role("button")
+            .label(sess.title.clone())
+            .focusable(true)
+            .w_full()
+            .min_w(0.0)
+            .min_h(sz::TOUCH_MIN_H)
+            .pl(8.0)
+            .pr(6.0)
+            .py(12.0)
+            .gap(10.0)
+            .radius(r::TAB)
+            .items_start()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.50))
+            .press_fill(c.row_active)
+            .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+                // A stationary touch hold opens the row drawer; Rune cancels the tap.
+                st.open_sidebar_session_menu(&menu_id, ev.window(), true);
+            })
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.animated();
+                st.select_session(&id);
+            })
+            .children(
+                components::status::tab_wash(own, WashSide::Start)
+                    .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
+            )
+            .child(row().w(16.0).h(20.0).center().child(leading))
+            .child(col().grow(1.0).min_w(0.0).gap(2.0).child(first_line).children(
+                second_line.map(|line| {
                     text(line)
                         .font(TextStyle::new(13.5, 400.0).lh(20.0))
-                        .color(if waiting { c.primary.alpha(0.75) } else { c.text_muted })
+                        .color(if waiting {
+                            c.primary.alpha(0.75)
+                        } else {
+                            c.text_muted
+                        })
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                })),
-        );
+                }),
+            ));
 
     let mut block = col().key(format!("m-family-{}", sess.id)).w_full().child(row_el);
     if !folded {
@@ -960,7 +1016,12 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
 /// `SidebarNode.vue` + `.sidebar-tree`: the members below `parent` hang off a 1px `white/8%`
 /// line (`ml-4 pl-1`) with a 9px stub into each row, indented up to `MAX_INDENT_DEPTH` (5).
 /// Phone member rows are `48px` tall, so the stub meets the middle of the row.
-fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, depth: usize) -> Option<El> {
+fn member_tree(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    parent: &SessionEntry,
+    depth: usize,
+) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
     const STUB_Y: f32 = PHONE_MEMBER_H / 2.0;
     let c = theme::c();
@@ -976,10 +1037,11 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
     let mut members: Vec<El> = Vec::with_capacity(total);
     for (i, kid) in kids.into_iter().enumerate() {
         let folded = !family_open(s, &kid.id);
-        let mut member = col()
-            .key(format!("m-member-{}", kid.id))
-            .w_full()
-            .pl(if indent { 4.0 } else { 0.0 });
+        let mut member =
+            col()
+                .key(format!("m-member-{}", kid.id))
+                .w_full()
+                .pl(if indent { 4.0 } else { 0.0 });
         if indent {
             let vertical = if i == last {
                 el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(STUB_Y + 1.0)
@@ -987,7 +1049,9 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
                 el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
             };
             member = member
-                .child(vertical.key(format!("m-tree-line-{}", kid.id)).fill(c.tree_line).a11y_hidden())
+                .child(
+                    vertical.key(format!("m-tree-line-{}", kid.id)).fill(c.tree_line).a11y_hidden(),
+                )
                 .child(
                     el().key(format!("m-tree-stub-{}", kid.id))
                         .pin(Some(1.0), Some(STUB_Y), None, None)
@@ -1033,13 +1097,7 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
                         .a11y_hidden(),
                 );
         }
-        member = member.child(native_member_row(
-            s,
-            parent,
-            task,
-            parent.host.as_deref(),
-            folded,
-        ));
+        member = member.child(native_member_row(s, parent, task, parent.host.as_deref(), folded));
         if !folded {
             member = member.children(native_member_tree(s, parent, task, depth + 1));
         }
@@ -1108,13 +1166,8 @@ fn native_member_tree(
                                 .a11y_hidden(),
                         );
                 }
-                member = member.child(native_member_row(
-                    s,
-                    sess,
-                    kid,
-                    sess.host.as_deref(),
-                    folded,
-                ));
+                member =
+                    member.child(native_member_row(s, sess, kid, sess.host.as_deref(), folded));
                 if !folded {
                     member = member.children(native_member_tree(s, sess, kid, depth + 1));
                 }
@@ -1190,7 +1243,11 @@ fn member_row(
                 .min_w(0.0)
                 .truncate(),
         )
-        .children(sess.status_label.as_ref().map(|label| components::status_label_pill(label, true)))
+        .children(
+            sess.status_label
+                .as_ref()
+                .map(|label| components::status_label_pill(label, true)),
+        )
         .children(
             sess.host
                 .as_deref()
@@ -1220,12 +1277,8 @@ fn native_member_row(
     let below = sess.native_descendants_of(&task.id);
     let members = below.len();
     let own = native_task_activity(task);
-    let pulse = below
-        .iter()
-        .any(|x| native_task_attention(x))
-        .then_some("error");
-    let working =
-        native_task_working(task) || below.iter().any(|x| native_task_working(x));
+    let pulse = below.iter().any(|x| native_task_attention(x)).then_some("error");
+    let working = native_task_working(task) || below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let selected = s.tab == Tab::Conversation
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
@@ -1248,8 +1301,16 @@ fn native_member_row(
         .gap(10.0)
         .radius(r::TAB)
         .center_y()
-        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
-        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
+        .fill(if selected {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            c.row_active
+        } else {
+            c.muted.alpha(0.50)
+        })
         .press_fill(c.row_active)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
@@ -1283,13 +1344,7 @@ fn native_member_row(
         )
         .child(spacer())
         .children((members > 0).then(|| {
-            member_toggle(
-                &fold_id,
-                members,
-                folded,
-                in_ring,
-                subagent_count_color(pulse),
-            )
+            member_toggle(&fold_id, members, folded, in_ring, subagent_count_color(pulse))
         }))
         .child(unread_slot(&row_id, None))
 }
@@ -1377,7 +1432,13 @@ fn day_row(
         .iter()
         .filter(|x| !x.is_snoozed() && AppState::family_waiting(scope, x))
         .count();
-    let fold = |el: El| if open { el } else { el.group_opacity(0.30, 0.80) };
+    let fold = |el: El| {
+        if open {
+            el
+        } else {
+            el.group_opacity(0.30, 0.80)
+        }
+    };
     let mut logos: Vec<&ProjectEntry> = Vec::new();
     for root in roots {
         if let Some(p) = s.projects.iter().find(|p| p.id == root.project_id)
@@ -1409,7 +1470,11 @@ fn day_row(
         .child(fold(
             icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(c.text_muted)
-                .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                .rotate(if open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                })
                 .rotate_motion(motion::ACCORDION),
         ))
         .child(fold(
@@ -1430,12 +1495,10 @@ fn day_row(
         }))
         .children((!open).then(|| {
             fold(
-                row().gap(2.0).center_y().children(
-                    logos
-                        .iter()
-                        .take(3)
-                        .map(|p| components::project_logo(s, p, 14.0)),
-                ),
+                row()
+                    .gap(2.0)
+                    .center_y()
+                    .children(logos.iter().take(3).map(|p| components::project_logo(s, p, 14.0))),
             )
         }))
         .child(fold(
@@ -1486,7 +1549,9 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let title = if all {
         "Threads".to_owned()
     } else {
-        s.active_project().map(|p| s.display_project_name(p).to_owned()).unwrap_or_else(|| "Threads".into())
+        s.active_project()
+            .map(|p| s.display_project_name(p).to_owned())
+            .unwrap_or_else(|| "Threads".into())
     };
     let back = (!all).then(|| {
         row()
@@ -1507,9 +1572,13 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .child(icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted))
     });
-    let new = phone_action("mobile-new-agent", &icons::SQUARE_PEN, "New conversation", true, |st| {
-        st.open_new_conversation()
-    });
+    let new = phone_action(
+        "mobile-new-agent",
+        &icons::SQUARE_PEN,
+        "New conversation",
+        true,
+        |st| st.open_new_conversation(),
+    );
 
     let mut list = col()
         .key("mobile-threads-list")
@@ -1523,9 +1592,13 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             phone_list_header(s, &title, back, new, Some(options))
         });
 
-    let mut rows = col().key("m-thread-rows")
-        .animated_changes().growth(rune::GrowthSpec::default())
-        .w_full().px(2.0).gap(2.0);
+    let mut rows = col()
+        .key("m-thread-rows")
+        .animated_changes()
+        .growth(rune::GrowthSpec::default())
+        .w_full()
+        .px(2.0)
+        .gap(2.0);
     if all {
         rows = rows.children(super::sidebar::snoozed_projects(s));
     }
@@ -1567,12 +1640,8 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 if let Some(pid) = group.project_id.as_deref() {
                     rows = rows.child(project_subheading(s, day, pid, group.roots.len()));
                 }
-                rows = rows.children(
-                    group
-                        .roots
-                        .iter()
-                        .map(|root| family_row(s, &scope, root, true)),
-                );
+                rows =
+                    rows.children(group.roots.iter().map(|root| family_row(s, &scope, root, true)));
             }
         }
     }
@@ -1584,7 +1653,8 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
     let c = theme::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
-    let name = project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
+    let name =
+        project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
     row()
         .key(format!("m-day-{}-project-{project_id}", day.id()))
         .label(format!("{name}, {count} agents"))
@@ -1622,8 +1692,7 @@ fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> 
         if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= is_working(&sess.activity)
-            || sess.native_tasks().any(native_task_working);
+        working |= is_working(&sess.activity) || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1646,15 +1715,11 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
         let mut members = vec![*root];
         members.extend(descendants(&sessions, &root.id));
         let family_waiting = members.iter().any(|x| session_attention(x))
-            || members
-                .iter()
-                .any(|x| x.native_tasks().any(native_task_attention));
+            || members.iter().any(|x| x.native_tasks().any(native_task_attention));
         if family_waiting {
             waiting += 1;
         } else if members.iter().any(|x| is_working(&x.activity))
-            || members
-                .iter()
-                .any(|x| x.native_tasks().any(native_task_working))
+            || members.iter().any(|x| x.native_tasks().any(native_task_working))
         {
             working += 1;
         }
@@ -1663,7 +1728,8 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
     let font = TextStyle::new(13.5, 400.0).lh(18.0);
     let mut summary = row().min_w(0.0).center_y();
     if sessions.is_empty() {
-        summary = summary.child(text("No active agents").font(font).color(c.text_muted).single_line());
+        summary =
+            summary.child(text("No active agents").font(font).color(c.text_muted).single_line());
     } else {
         let mut parts: Vec<(String, Color)> = Vec::new();
         if waiting > 0 {
@@ -1748,7 +1814,10 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .children(components::status::urgency_dot(unread).map(|dot| dot.key(format!("m-proj-unread-{}", p.id))))
+                .children(
+                    components::status::urgency_dot(unread)
+                        .map(|dot| dot.key(format!("m-proj-unread-{}", p.id))),
+                )
                 .children((!sessions.is_empty()).then(|| {
                     text(sessions.len().to_string())
                         .font(font)
@@ -1828,7 +1897,7 @@ fn terminals_section(s: &AppState) -> El {
                 .py(8.0)
                 .gap(10.0)
                 .radius(11.0)
-                        .items_center()
+                .items_center()
                 .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
@@ -1875,9 +1944,13 @@ fn terminals_section(s: &AppState) -> El {
         .w_full()
         .child(phone_page_header(
             &format!("Terminals · {count}"),
-            Some(phone_action("mobile-back-library", &icons::CHEVRON_LEFT, "Back", false, |st| {
-                st.open_mobile_section(MobileSection::Context)
-            })),
+            Some(phone_action(
+                "mobile-back-library",
+                &icons::CHEVRON_LEFT,
+                "Back",
+                false,
+                |st| st.open_mobile_section(MobileSection::Context),
+            )),
         ))
         .child(list)
 }
@@ -1899,7 +1972,7 @@ fn bots_section(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .min_h(0.0)
                 .w_full()
                 .radius(12.0)
-                        .clip_soft(0.0)
+                .clip_soft(0.0)
                 .instant_changes()
                 .fill(c.surface)
                 .border(1.0, c.border_shell)
@@ -1975,17 +2048,8 @@ fn context_section(s: &AppState) -> El {
     let c = theme::c();
     let pid = s.selected_project_id.as_deref();
     let personal = s.active_project().is_some_and(|p| p.kind == ProjectKind::Personal);
-    let worktrees = s
-        .worktrees
-        .iter()
-        .filter(|w| pid.is_none_or(|id| w.project_id == id))
-        .count();
-    let todos = s
-        .context
-        .todos
-        .iter()
-        .filter(|t| t.status != TodoStatus::Completed)
-        .count();
+    let worktrees = s.worktrees.iter().filter(|w| pid.is_none_or(|id| w.project_id == id)).count();
+    let todos = s.context.todos.iter().filter(|t| t.status != TodoStatus::Completed).count();
     let pads = s
         .context
         .scratchpads
@@ -2022,11 +2086,7 @@ fn context_section(s: &AppState) -> El {
         .child(page(ProjectPageKind::History, &icons::HISTORY, 0))
         .child(page(ProjectPageKind::Media, &icons::IMAGE, 0))
         .child(page(ProjectPageKind::Todos, &icons::LIST_TODO, todos))
-        .child(page(
-            ProjectPageKind::Scratchpads,
-            &icons::NOTEBOOK_PEN,
-            pads,
-        ))
+        .child(page(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, pads))
         .child(library_row(
             "ctx-open-terminals",
             &icons::SQUARE_TERMINAL,
@@ -2049,7 +2109,11 @@ fn context_section(s: &AppState) -> El {
             &icons::CALENDAR_CLOCK,
             "Automations",
             15.0,
-            s.routines.routines.iter().filter(|r| r.status == AutomationStatus::Active).count(),
+            s.routines
+                .routines
+                .iter()
+                .filter(|r| r.status == AutomationStatus::Active)
+                .count(),
             |st| {
                 st.open_routines_list();
                 st.open_mobile_tab(Tab::Routines);
@@ -2058,11 +2122,24 @@ fn context_section(s: &AppState) -> El {
         .child(library_row("ctx-open-usage", &icons::GAUGE, "Usage", 15.0, 0, |st| {
             st.open_mobile_tab(Tab::Usage)
         }))
-        .child(library_row("ctx-open-settings", &icons::SETTINGS, "Settings", 15.0, 0, |st| {
-            st.open_mobile_settings()
-        }));
+        .child(library_row(
+            "ctx-open-settings",
+            &icons::SETTINGS,
+            "Settings",
+            15.0,
+            0,
+            |st| st.open_mobile_settings(),
+        ));
 
-    phone_card("mobile-context", col().w_full().grow(1.0).min_h(0.0).child(phone_page_header("Library", None)).child(body))
+    phone_card(
+        "mobile-context",
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(phone_page_header("Library", None))
+            .child(body),
+    )
 }
 
 /// One tab in `PhoneTabBar.vue`: the whole `h-14` column is the hit area, a `56×28`
@@ -2086,12 +2163,7 @@ fn phone_tab_item(
             .center()
             .fill(c.amber_badge)
             .border(2.0, c.frame)
-            .child(
-                text(badge.to_string())
-                    .font(ty::meta_11())
-                    .color(c.primary_fg)
-                    .single_line(),
-            )
+            .child(text(badge.to_string()).font(ty::meta_11()).color(c.primary_fg).single_line())
     });
     col()
         .key(key)
@@ -2168,9 +2240,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
     let active_bot_name: Option<&str> = active_bot
         .map(|b| b.name.as_str())
         .or_else(|| s.shell.active_bot().map(|b| b.name.as_str()));
-    let bot_label = active_bot_name
-        .map(short_bot_name)
-        .unwrap_or_else(|| "Bots".to_owned());
+    let bot_label = active_bot_name.map(short_bot_name).unwrap_or_else(|| "Bots".to_owned());
     // `PhoneTabBar.vue`: the active bot's own 22px `BotAvatar`, never a monogram tile.
     let bot_glyph = match (active_bot, active_bot_name) {
         (Some(bot), _) => bots::bot_avatar(s, bot, 22.0, false),
@@ -2333,7 +2403,11 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
     let mut body = vec![components::notification_list_header(s, false).px(0.0)];
     body.extend(components::tray_items(s, true));
-    body.extend(components::notification_sentinel(s, "notif-sheet", "mobile-notifications-scroll"));
+    body.extend(components::notification_sentinel(
+        s,
+        "notif-sheet",
+        "mobile-notifications-scroll",
+    ));
     components::bottom_sheet(
         "mobile-notifications",
         "Notifications",
@@ -2357,9 +2431,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn tap(rt: &mut Runtime<AppState>, key: &str) {
@@ -2419,9 +2491,12 @@ mod tests {
             Env::new(true, 1.0),
         );
         settle(&mut rt);
-        let [x, y, w, h] = rt.elements().into_iter()
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
             .find(|e| e.label.as_deref() == Some("Message composer"))
-            .expect("composer").rect;
+            .expect("composer")
+            .rect;
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
         settle(&mut rt);
@@ -2439,7 +2514,10 @@ mod tests {
         // Android consumes the first gesture. Rune receives only the inset change.
         rt.set_keyboard_inset(0.0);
         settle(&mut rt);
-        assert!(rt.state.composer.focused, "the IME closed without blurring the composer");
+        assert!(
+            rt.state.composer.focused,
+            "the IME closed without blurring the composer"
+        );
         assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
 
         // A cancelled edge swipe previews the destination without committing Back.
@@ -2460,7 +2538,10 @@ mod tests {
         settle(&mut rt);
         assert!(find(&rt, "android-back-preview").is_none());
         rt.update(|s, _| s.shell.back_progress = 0.0);
-        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
         assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
         assert!(find(&rt, "mobile-nav").is_some());
@@ -2477,7 +2558,9 @@ mod tests {
                 sess.asking = None;
                 sess.activity = "idle".into();
                 sess.snooze = None;
-                if crate::state::conversation::session_ended(&sess.status) || sess.status == "exited" {
+                if crate::state::conversation::session_ended(&sess.status)
+                    || sess.status == "exited"
+                {
                     sess.status = "running".into();
                 }
             }
@@ -2506,12 +2589,26 @@ mod tests {
         // The mono face may lack `✓` and borrow it, but never from the interface face.
         assert_ne!(style.family.as_deref(), Some(rt.font_families().0), "{style:?}");
         assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)));
-        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 0"));
-        assert_eq!(rt.state.phone_waiting_count(), 0, "phone tab badge skips ready-to-close");
+        assert_eq!(
+            find(&rt, "m-needs-you").unwrap().label.as_deref(),
+            Some("Needs you, 0")
+        );
+        assert_eq!(
+            rt.state.phone_waiting_count(),
+            0,
+            "phone tab badge skips ready-to-close"
+        );
         assert!(find(&rt, "mobile-nav-Threads-badge").is_none());
-        assert_eq!(rt.state.threads_waiting_count(), 0, "desktop rail badge excludes ready-to-close");
+        assert_eq!(
+            rt.state.threads_waiting_count(),
+            0,
+            "desktop rail badge excludes ready-to-close"
+        );
         tap(&mut rt, "m-needs-you");
-        assert!(find(&rt, "m-thread-sess_rune_spike").is_none(), "phone Needs you excludes ready-to-close alone");
+        assert!(
+            find(&rt, "m-thread-sess_rune_spike").is_none(),
+            "phone Needs you excludes ready-to-close alone"
+        );
         tap(&mut rt, "m-needs-you");
 
         // A waiting child shows the real question and the phone tab badge counts it, once.
@@ -2522,11 +2619,17 @@ mod tests {
         });
         settle(&mut rt);
         tap(&mut rt, "m-fam-sess_rune_spike");
-        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        assert_eq!(
+            find(&rt, "m-needs-you").unwrap().label.as_deref(),
+            Some("Needs you, 1")
+        );
         assert_eq!(rt.state.phone_waiting_count(), 1);
         assert_eq!(rt.state.threads_waiting_count(), 1);
         tap(&mut rt, "m-needs-you");
-        assert!(find(&rt, "m-thread-sess_rune_spike").is_some(), "ready parent stays for its waiting child");
+        assert!(
+            find(&rt, "m-thread-sess_rune_spike").is_some(),
+            "ready parent stays for its waiting child"
+        );
         assert!(find(&rt, "m-thread-sess_review").is_some());
         tap(&mut rt, "m-needs-you");
         let badge = find(&rt, "mobile-nav-Threads-badge").expect("phone Threads badge");
@@ -2537,11 +2640,14 @@ mod tests {
             && e.rect[1] + e.rect[3] <= badge.target[1] + badge.target[3] + 0.5));
         let child_status = find(&rt, "m-thread-status-sess_review").expect("child status");
         let elements = rt.elements();
-        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
-            && e.rect[0] >= child_status.target[0] - 0.5
-            && e.rect[1] >= child_status.target[1] - 0.5
-            && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
-            && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5), "child question is not a tick");
+        assert!(
+            !elements.iter().any(|e| e.text.as_deref() == Some("✓")
+                && e.rect[0] >= child_status.target[0] - 0.5
+                && e.rect[1] >= child_status.target[1] - 0.5
+                && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
+                && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5),
+            "child question is not a tick"
+        );
         let root_status = find(&rt, "m-thread-status-sess_rune_spike").expect("root status");
         assert!(elements.iter().any(|e| e.text.as_deref() == Some("✓")
             && e.rect[0] >= root_status.target[0] - 0.5
@@ -2566,8 +2672,10 @@ mod tests {
         }
         settle(&mut rt);
         let opened = rt.presented(family).unwrap().0[3];
-        assert!(heights.iter().filter(|&&h| h > closed && h < opened).count() >= 2,
-            "family should expand over several frames: {closed} {heights:?} {opened}");
+        assert!(
+            heights.iter().filter(|&&h| h > closed && h < opened).count() >= 2,
+            "family should expand over several frames: {closed} {heights:?} {opened}"
+        );
         let root = find(&rt, "m-thread-sess_rune_spike").expect("root row").target;
         let member = find(&rt, "m-thread-sess_review").expect("subagent row").target;
         assert!(member[0] > root[0] + 15.0, "subagents indent under their parent");
@@ -2577,7 +2685,10 @@ mod tests {
 
         tap(&mut rt, "m-needs-you");
         assert!(rt.state.nav.sidebar.only_waiting);
-        assert!(find(&rt, "m-thread-sess_protocol").is_none(), "a working family is filtered out");
+        assert!(
+            find(&rt, "m-thread-sess_protocol").is_none(),
+            "a working family is filtered out"
+        );
         assert!(find(&rt, "m-thread-sess_tokens").is_some(), "a waiting family stays");
     }
 
@@ -2608,7 +2719,10 @@ mod tests {
         assert!(!overlaps(ring, logo), "logo {logo:?} paints over ring {ring:?}");
         assert!(logo[0] >= ring[0] + ring[2], "logo sits right of the ring");
         assert_eq!(logo[2], 15.0, "15px logo");
-        assert!(find(&rt, &format!("m-thread-status-{id}-count")).is_some(), "count in the ring");
+        assert!(
+            find(&rt, &format!("m-thread-status-{id}-count")).is_some(),
+            "count in the ring"
+        );
         assert!(find(&rt, &format!("m-fam-count-{id}")).is_none(), "bare toggle");
         let toggle = find(&rt, &format!("m-fam-{id}")).expect("toggle").target;
         let chevron = find(&rt, &format!("m-fam-chevron-{id}")).expect("chevron").target;
@@ -2622,7 +2736,10 @@ mod tests {
         assert!(!overlaps(ring, logo));
         let count = find(&rt, &format!("m-fam-count-{id}")).expect("count").target;
         let chevron = find(&rt, &format!("m-fam-chevron-{id}")).expect("chevron").target;
-        assert!(count[0] + count[2] <= chevron[0], "count {count:?} left of chevron {chevron:?}");
+        assert!(
+            count[0] + count[2] <= chevron[0],
+            "count {count:?} left of chevron {chevron:?}"
+        );
         assert!(
             (centre_y(count) - centre_y(chevron)).abs() < 1.0,
             "count {count:?} and chevron {chevron:?} share a line"
@@ -2638,19 +2755,31 @@ mod tests {
             assert_eq!((w, h), (44.0, 44.0), "{key} is 44×44");
         }
         let [_, _, _, tab_h] = find(&rt, "mobile-nav-Projects").expect("projects tab").target;
-        assert_eq!(tab_h, crate::ds::sz::PHONE_TAB_BAR_H, "tabs press across the whole bar");
+        assert_eq!(
+            tab_h,
+            crate::ds::sz::PHONE_TAB_BAR_H,
+            "tabs press across the whole bar"
+        );
 
         // The bell's sheet carries the desktop list's views and Mark all read, and a row
         // opens its page and closes the sheet.
         let mut rt = rt;
         tap(&mut rt, "rail-bell");
-        for key in ["notif-tab-all", "notif-tab-unread", "notif-mark-all", "notif-notif_turn"] {
+        for key in [
+            "notif-tab-all",
+            "notif-tab-unread",
+            "notif-mark-all",
+            "notif-notif_turn",
+        ] {
             assert!(find(&rt, key).is_some(), "{key} in the phone sheet");
         }
         let row = find(&rt, "notif-notif_turn").expect("row").target;
         assert!(row[3] > 0.0, "the row is laid out: {row:?}");
         tap(&mut rt, "notif-notif_turn");
-        assert!(!rt.state.shell.notification_tray_open, "opening a row closes the sheet, as in Vue");
+        assert!(
+            !rt.state.shell.notification_tray_open,
+            "opening a row closes the sheet, as in Vue"
+        );
         assert!(rt.state.shell.notifications.iter().all(|n| n.id != "notif_turn" || !n.unread()));
     }
 
@@ -2660,9 +2789,7 @@ mod tests {
         tap(&mut rt, "m-view-options");
         assert!(rt.state.nav.sidebar.view_options_open);
         for key in ["m-vo-day", "m-vo-project", "m-vo-sort", "m-vo-hide-working"] {
-            let r = find(&rt, key)
-                .unwrap_or_else(|| panic!("{key} listed"))
-                .target;
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} listed")).target;
             assert!(
                 r[0] >= 0.0 && r[0] + r[2] <= 390.5 && r[1] >= 0.0 && r[1] + r[3] <= 844.5,
                 "{key} inside the phone: {r:?}"
@@ -2670,10 +2797,9 @@ mod tests {
         }
         tap(&mut rt, "m-vo-project");
         assert!(
-            rt.elements().iter().any(|e| e
-                .key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("m-day-today-project-"))),
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("m-day-today-project-"))),
             "today splits by project"
         );
         tap(&mut rt, "m-vo-day");
@@ -2708,11 +2834,18 @@ mod tests {
         // Holding the family toggle opens the row drawer without folding the family.
         touch_hold(&mut rt, "m-fam-sess_rune_spike");
         assert!(rt.state.shell.sidebar_menu.is_some());
-        assert!(find(&rt, "m-thread-sess_review").is_none(), "the toggle was not activated");
+        assert!(
+            find(&rt, "m-thread-sess_review").is_none(),
+            "the toggle was not activated"
+        );
         tap(&mut rt, "sb-ctx-backdrop");
 
         touch_hold(&mut rt, "m-thread-sess_rune_spike");
-        assert_eq!(rt.state.mobile_screen, MobileScreen::Home, "long press does not open the thread");
+        assert_eq!(
+            rt.state.mobile_screen,
+            MobileScreen::Home,
+            "long press does not open the thread"
+        );
         assert_eq!(rt.state.selected_session_id, selected, "long press does not select");
         assert!(find(&rt, "sb-ctx-sheet").is_some(), "a bottom drawer opens");
         for key in [
@@ -2724,12 +2857,18 @@ mod tests {
             "sb-ctx-close",
         ] {
             let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the drawer")).target;
-            assert!(r[0] >= 0.0 && r[0] + r[2] <= 390.5 && r[1] >= 0.0 && r[1] + r[3] <= 844.5, "{key}: {r:?}");
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= 390.5 && r[1] >= 0.0 && r[1] + r[3] <= 844.5,
+                "{key}: {r:?}"
+            );
             assert!(r[3] >= 44.0, "{key} is a touch target: {r:?}");
         }
         tap(&mut rt, "sb-ctx-copy-id");
         assert_eq!(clipboard.text().unwrap().as_str(), "agent_1");
-        assert!(rt.state.shell.sidebar_menu.is_none(), "choosing an action closes the drawer");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "choosing an action closes the drawer"
+        );
         assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
 
         // A short tap still selects the row.
@@ -2755,7 +2894,10 @@ mod tests {
         }
         rt.touch(2, TouchPhase::Ended, x, y + 90.0, 2.1);
         settle(&mut rt);
-        assert!(rt.state.shell.sidebar_menu.is_none(), "a swipe never opens the drawer");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "a swipe never opens the drawer"
+        );
         assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
         assert_eq!(rt.state.selected_session_id, None);
 
@@ -2771,21 +2913,30 @@ mod tests {
         rt.secondary_down(x + w * 0.5, y + h * 0.5);
         rt.secondary_up(x + w * 0.5, y + h * 0.5);
         settle(&mut rt);
-        assert!(rt.state.shell.sidebar_menu.is_some(), "secondary press opens the phone drawer");
+        assert!(
+            rt.state.shell.sidebar_menu.is_some(),
+            "secondary press opens the phone drawer"
+        );
         tap(&mut rt, "sb-ctx-backdrop");
-        assert!(rt.state.shell.sidebar_menu.is_none(), "tapping outside closes the drawer");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "tapping outside closes the drawer"
+        );
 
         touch_hold(&mut rt, "m-thread-sess_rune_spike");
         assert!(rt.state.shell.sidebar_menu.is_some());
-        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
         settle(&mut rt);
         assert!(rt.state.shell.sidebar_menu.is_none(), "Escape closes the drawer");
     }
 
     #[test]
     fn mobile_back_closes_the_row_drawer_before_navigating() {
-        use rune::{Key, KeyEvent, Mods};
         use crate::state::shell::MobileSection;
+        use rune::{Key, KeyEvent, Mods};
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Home;
@@ -2800,16 +2951,23 @@ mod tests {
         settle(&mut rt);
         touch_hold(&mut rt, "m-thread-sess_rune_spike");
         assert!(rt.state.shell.sidebar_menu.is_some());
-        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
         assert!(rt.state.shell.sidebar_menu.is_none(), "Back closes the drawer");
-        assert_eq!(rt.state.mobile_screen, MobileScreen::Home, "and stays on the same page");
+        assert_eq!(
+            rt.state.mobile_screen,
+            MobileScreen::Home,
+            "and stays on the same page"
+        );
     }
 
     #[test]
     fn mobile_subagent_project_and_process_rows_offer_their_own_actions() {
-        use crate::state::shell::ConfirmAction;
         use crate::state::MobileScreen;
+        use crate::state::shell::ConfirmAction;
 
         let clipboard = rune::clipboard::memory();
         let mut rt = threads();
@@ -2823,7 +2981,10 @@ mod tests {
         touch_hold(&mut rt, "m-thread-sess_review");
         assert!(find(&rt, "sb-ctx-members").is_none());
         tap(&mut rt, "sb-ctx-close");
-        assert_eq!(rt.state.selected_session_id, selected, "closing asks without changing selection");
+        assert_eq!(
+            rt.state.selected_session_id, selected,
+            "closing asks without changing selection"
+        );
         match &rt.state.shell.confirm {
             Some(crate::state::shell::ConfirmDialog {
                 action: ConfirmAction::CloseSession { session_id, .. },
@@ -2846,7 +3007,10 @@ mod tests {
         touch_hold(&mut rt, "m-thread-sess_review");
         tap(&mut rt, "sb-ctx-rename");
         assert!(rt.state.nav.palette.open, "rename opens the palette");
-        assert!(matches!(rt.state.nav.palette.page(), crate::state::palette::PalettePage::Rename));
+        assert!(matches!(
+            rt.state.nav.palette.page(),
+            crate::state::palette::PalettePage::Rename
+        ));
         assert_eq!(rt.state.selected_session_id, selected);
         rt.state.close_palette();
         settle(&mut rt);
@@ -2871,7 +3035,11 @@ mod tests {
         tap(&mut rt, "sb-ctx-copy-path");
         assert_eq!(clipboard.text().unwrap().as_str(), "~/Dev/patterm-desktop");
         assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_patterm"));
-        assert_eq!(rt.state.shell.mobile_section, MobileSection::Projects, "the row did not open");
+        assert_eq!(
+            rt.state.shell.mobile_section,
+            MobileSection::Projects,
+            "the row did not open"
+        );
         assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
         touch_hold(&mut rt, "m-proj-proj_patterm");
         tap(&mut rt, "sb-ctx-toggle-threads");
@@ -2881,7 +3049,10 @@ mod tests {
             s.nav.sidebar.all_agents = true;
         });
         settle(&mut rt);
-        assert!(find(&rt, "m-thread-sess_rune_spike").is_none(), "hidden project leaves Threads");
+        assert!(
+            find(&rt, "m-thread-sess_rune_spike").is_none(),
+            "hidden project leaves Threads"
+        );
         assert!(find(&rt, "m-thread-sess_mobile").is_some(), "other projects remain");
 
         // Process row: rename, copy id and close with confirmation.
@@ -2917,14 +3088,23 @@ mod tests {
         let mut rt = threads();
         rt.set_touch_controls(true);
         tap(&mut rt, "m-view-options");
-        assert!(find(&rt, "m-view-options-sheet").is_some(), "view options is a bottom drawer");
-        assert!(find(&rt, "m-view-options-pop-menu").is_none(), "no desktop popover on a phone");
+        assert!(
+            find(&rt, "m-view-options-sheet").is_some(),
+            "view options is a bottom drawer"
+        );
+        assert!(
+            find(&rt, "m-view-options-pop-menu").is_none(),
+            "no desktop popover on a phone"
+        );
         for key in ["m-vo-day", "m-vo-project", "m-vo-sort", "m-vo-hide-working"] {
             let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the sheet")).target;
             assert!(r[3] >= 44.0, "{key} is a touch row: {r:?}");
         }
         tap(&mut rt, "m-view-options-backdrop");
-        assert!(!rt.state.nav.sidebar.view_options_open, "outside tap closes the view options");
+        assert!(
+            !rt.state.nav.sidebar.view_options_open,
+            "outside tap closes the view options"
+        );
         assert!(find(&rt, "m-view-options-sheet").is_none());
     }
 
@@ -2932,14 +3112,19 @@ mod tests {
     fn a_live_reorder_slides_phone_thread_rows() {
         use crate::views::sidebar::{agent_list_order, animate_agent_reorder};
 
-        let y = |rt: &Runtime<AppState>, id: &str| find(rt, &format!("m-family-{id}")).unwrap().rect[1];
+        let y =
+            |rt: &Runtime<AppState>, id: &str| find(rt, &format!("m-family-{id}")).unwrap().rect[1];
         for reduced in [false, true] {
             let mut rt = threads();
             rt.state.nav.sidebar.group_by_day = false;
             rt.state.nav.sidebar.sort_by_activity = true;
             settle(&mut rt);
-            let roots: Vec<String> = agent_list_order(&rt.state).desktop.iter()
-                .filter_map(|k| k.strip_prefix("fam:")).map(str::to_owned).collect();
+            let roots: Vec<String> = agent_list_order(&rt.state)
+                .desktop
+                .iter()
+                .filter_map(|k| k.strip_prefix("fam:"))
+                .map(str::to_owned)
+                .collect();
             assert!(roots.len() >= 3, "{roots:?}");
             let (top, last) = (roots[0].clone(), roots[roots.len() - 1].clone());
             let (top0, last0) = (y(&rt, &top), y(&rt, &last));
@@ -2947,19 +3132,34 @@ mod tests {
             rt.update(|s, tx| {
                 tx.instant();
                 let before = agent_list_order(s);
-                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at = Some("2999-01-01T00:00:00Z".into());
+                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at =
+                    Some("2999-01-01T00:00:00Z".into());
                 assert!(animate_agent_reorder(&before, s, tx));
             });
-            let frames: Vec<(f32, f32)> = (0..90).map(|_| { rt.frame(1.0 / 120.0); (y(&rt, &last), y(&rt, &top)) }).collect();
+            let frames: Vec<(f32, f32)> = (0..90)
+                .map(|_| {
+                    rt.frame(1.0 / 120.0);
+                    (y(&rt, &last), y(&rt, &top))
+                })
+                .collect();
             let end = frames[89];
             assert!((end.0 - top0).abs() < 0.01 && end.1 > end.0, "{end:?} from {top0}");
             if reduced {
                 assert_eq!(frames[0], end, "reduced motion lands the reorder at once");
             } else {
                 let mid = frames[0];
-                assert!(mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5, "moved row mid-slide: {mid:?}");
-                assert!(mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5, "passed row mid-slide: {mid:?}");
-                assert!(frames.windows(2).all(|w| w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01), "one way: {frames:?}");
+                assert!(
+                    mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5,
+                    "moved row mid-slide: {mid:?}"
+                );
+                assert!(
+                    mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5,
+                    "passed row mid-slide: {mid:?}"
+                );
+                assert!(
+                    frames.windows(2).all(|w| w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01),
+                    "one way: {frames:?}"
+                );
             }
         }
     }
@@ -2971,11 +3171,7 @@ mod tests {
 
         let mut rt = threads();
         rt.update(|s, _| {
-            s.sessions
-                .iter_mut()
-                .find(|x| x.id == "sess_rune_spike")
-                .unwrap()
-                .native_agents = vec![
+            s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike").unwrap().native_agents = vec![
                 Task {
                     native_agent: Some(NativeAgent {
                         parent_native_id: None,
@@ -3007,7 +3203,10 @@ mod tests {
             ];
         });
         settle(&mut rt);
-        assert!(find(&rt, "m-thread-native-sess_rune_spike-mob_child_a").is_none(), "phone families start folded");
+        assert!(
+            find(&rt, "m-thread-native-sess_rune_spike-mob_child_a").is_none(),
+            "phone families start folded"
+        );
         rt.click("m-fam-sess_rune_spike");
         settle(&mut rt);
         let root = find(&rt, "m-thread-sess_rune_spike").expect("root row").target;
@@ -3016,7 +3215,10 @@ mod tests {
             .target;
         assert!(child_a[0] > root[0] + 15.0, "native child indents under the session");
         assert!(child_a[1] > root[1], "native child sits below its parent");
-        assert!(find(&rt, "m-thread-native-sess_rune_spike-mob_child_b").is_none(), "nested native row stays folded");
+        assert!(
+            find(&rt, "m-thread-native-sess_rune_spike-mob_child_b").is_none(),
+            "nested native row stays folded"
+        );
 
         rt.click("m-fam-native:sess_rune_spike:mob_child_a");
         for _ in 0..18 {
@@ -3026,23 +3228,36 @@ mod tests {
         let child_b = find(&rt, "m-thread-native-sess_rune_spike-mob_child_b")
             .expect("nested native child row")
             .target;
-        assert!(child_b[0] > child_a[0] + 15.0, "native grandchild indents under its native parent");
+        assert!(
+            child_b[0] > child_a[0] + 15.0,
+            "native grandchild indents under its native parent"
+        );
         assert_eq!(child_b[3], super::PHONE_MEMBER_H);
 
         tap(&mut rt, "m-thread-native-sess_rune_spike-mob_child_b");
         assert_eq!(rt.state.selected_native_agent(), Some("mob_child_b"));
-        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"), "active session stays the managed parent");
+        assert_eq!(
+            rt.state.selected_session_id.as_deref(),
+            Some("sess_rune_spike"),
+            "active session stays the managed parent"
+        );
         rt.state.open_mobile_home();
         rt.set_touch_controls(true);
         settle(&mut rt);
         touch_hold(&mut rt, "m-thread-native-sess_rune_spike-mob_child_b");
-        assert!(rt.state.shell.sidebar_menu.is_none(), "native rows have no managed hold drawer");
+        assert!(
+            rt.state.shell.sidebar_menu.is_none(),
+            "native rows have no managed hold drawer"
+        );
         rt.state.open_mobile_home();
         settle(&mut rt);
 
         rt.on_key = Some(crate::app_on_key);
         rt.focus_by_role("button", "Nested mobile check");
-        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
         settle(&mut rt);
         assert_eq!(rt.state.selected_native_agent(), Some("mob_child_b"));
     }

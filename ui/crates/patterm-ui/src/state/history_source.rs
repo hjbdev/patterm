@@ -72,9 +72,7 @@ pub struct HistoryList {
 
 impl HistoryList {
     pub fn parse(value: Value) -> Option<Vec<HistoryEntry>> {
-        serde_json::from_value::<Self>(value)
-            .ok()
-            .map(|list| list.conversations)
+        serde_json::from_value::<Self>(value).ok().map(|list| list.conversations)
     }
 }
 
@@ -118,10 +116,7 @@ impl HistoryEntry {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .or_else(|| {
-                self.native_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
+                self.native_title.as_deref().map(str::trim).filter(|title| !title.is_empty())
             })
             .unwrap_or("Untitled conversation");
         super::video_notes::title(raw).unwrap_or_else(|| raw.to_owned())
@@ -135,10 +130,7 @@ impl HistoryEntry {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .or_else(|| {
-                self.native_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
+                self.native_title.as_deref().map(str::trim).filter(|title| !title.is_empty())
             })
             .or_else(|| {
                 self.provider_conversation_id
@@ -165,21 +157,11 @@ impl HistoryEntry {
             .updated_at
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                self.imported_at
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-            })
+            .or_else(|| self.imported_at.as_deref().filter(|value| !value.trim().is_empty()))
             .unwrap_or("");
-        let closed = self
-            .session_closed_at
-            .as_deref()
-            .filter(|value| !value.trim().is_empty());
-        let at = |value: Option<&str>| {
-            value
-                .and_then(super::routines::parse_iso)
-                .unwrap_or(i64::MIN)
-        };
+        let closed = self.session_closed_at.as_deref().filter(|value| !value.trim().is_empty());
+        let at =
+            |value: Option<&str>| value.and_then(super::routines::parse_iso).unwrap_or(i64::MIN);
         let when = match closed {
             Some(closed) if at(Some(closed)) > at(Some(active)) => {
                 format!("closed {}", short_time(closed))
@@ -202,11 +184,7 @@ impl HistoryEntry {
         self.updated_at
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                self.started_at
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-            })
+            .or_else(|| self.started_at.as_deref().filter(|value| !value.trim().is_empty()))
             .unwrap_or("")
     }
 
@@ -281,11 +259,7 @@ pub(super) fn history_activity_when(entry: &HistoryEntry) -> Option<String> {
     let active =
         non_empty(entry.updated_at.as_deref()).or_else(|| non_empty(entry.imported_at.as_deref()));
     let closed = non_empty(entry.session_closed_at.as_deref());
-    let at = |value: Option<&str>| {
-        value
-            .and_then(super::routines::parse_iso)
-            .unwrap_or(i64::MIN)
-    };
+    let at = |value: Option<&str>| value.and_then(super::routines::parse_iso).unwrap_or(i64::MIN);
     match (active, closed) {
         (Some(a), Some(b)) if at(Some(b)) > at(Some(a)) => Some(b.to_owned()),
         (Some(a), _) => Some(a.to_owned()),
@@ -349,18 +323,12 @@ impl HistorySource {
     }
 
     pub fn signature(&self) -> String {
-        format!(
-            "{}@{}",
-            self.project,
-            self.host_id.as_deref().unwrap_or_default()
-        )
+        format!("{}@{}", self.project, self.host_id.as_deref().unwrap_or_default())
     }
 }
 
 pub(super) fn history_host_of(id: &str) -> Option<&str> {
-    id.split_once(':')
-        .map(|(host, _)| host)
-        .filter(|host| !host.is_empty())
+    id.split_once(':').map(|(host, _)| host).filter(|host| !host.is_empty())
 }
 
 /// One merged row with the source index it came from.
@@ -387,20 +355,16 @@ pub(super) fn merge_history_recents(
         }
     }
     items.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.cmp(&b.1))
-            .then(a.2.cmp(&b.2))
-            .then(a.3.id.cmp(&b.3.id))
+        b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.id.cmp(&b.3.id))
     });
     let mut seen = HashSet::new();
     items
         .into_iter()
         .filter_map(|(_, source_index, _, entry)| {
-            seen.insert(entry.id.clone())
-                .then_some(SourcedHistoryEntry {
-                    source_index,
-                    entry,
-                })
+            seen.insert(entry.id.clone()).then_some(SourcedHistoryEntry {
+                source_index,
+                entry,
+            })
         })
         .collect()
 }
@@ -529,16 +493,11 @@ impl AppState {
     fn history_sources_for(&self, visible: &str) -> Vec<HistorySource> {
         let mut sources = Vec::new();
         for project in self.history_source_projects_for(visible) {
-            if sources
-                .iter()
-                .any(|source: &HistorySource| source.project == project)
-            {
+            if sources.iter().any(|source: &HistorySource| source.project == project) {
                 continue;
             }
             let host = history_host_of(&project).map(str::to_owned);
-            let host_id = host
-                .as_deref()
-                .and_then(|name| self.peers.get(name).cloned());
+            let host_id = host.as_deref().and_then(|name| self.peers.get(name).cloned());
             sources.push(HistorySource {
                 visible_project: visible.to_owned(),
                 project,
@@ -599,22 +558,15 @@ impl AppState {
         let Some(native) = entry.provider_conversation_id.as_deref() else {
             return false;
         };
-        let host = entry
-            .host
-            .as_deref()
-            .or_else(|| project.and_then(history_host_of));
+        let host = entry.host.as_deref().or_else(|| project.and_then(history_host_of));
         self.held_workbench.as_ref().is_some_and(|held| {
-            held.snapshot
-                .projects
-                .iter()
-                .flat_map(|p| &p.project_sessions)
-                .any(|s| {
-                    s.host.as_deref() == host
-                        && s.harness.as_deref() == Some(entry.provider.as_str())
-                        && s.resume_id.as_deref() == Some(native)
-                        && s.exited_at.is_none()
-                        && s.process_status.as_deref() == Some("running")
-                })
+            held.snapshot.projects.iter().flat_map(|p| &p.project_sessions).any(|s| {
+                s.host.as_deref() == host
+                    && s.harness.as_deref() == Some(entry.provider.as_str())
+                    && s.resume_id.as_deref() == Some(native)
+                    && s.exited_at.is_none()
+                    && s.process_status.as_deref() == Some("running")
+            })
         })
     }
 
@@ -639,16 +591,9 @@ impl AppState {
     /// time so a workbench change cannot leave a stale flag in a row.
     pub fn history_entry_resumable(&self, entry: &HistoryEntry) -> bool {
         let source_project = entry.project_id.as_deref().filter(|project| {
-            self.current_history_sources()
-                .iter()
-                .any(|source| source.project == *project)
+            self.current_history_sources().iter().any(|source| source.project == *project)
         });
-        self.resume_entry_ready(
-            entry,
-            self.selected_project_id.as_deref(),
-            source_project,
-            None,
-        )
+        self.resume_entry_ready(entry, self.selected_project_id.as_deref(), source_project, None)
     }
 
     /// Qualify a paired host's bare row ids and remember where it was read.
@@ -727,10 +672,7 @@ mod tests {
         let ids: Vec<&str> = merged.iter().map(|row| row.entry.id.as_str()).collect();
         assert_eq!(ids, ["local_1", "remote_1", "shared", "local_3"]);
         assert_eq!(
-            merged
-                .iter()
-                .map(|row| row.source_index)
-                .collect::<Vec<_>>(),
+            merged.iter().map(|row| row.source_index).collect::<Vec<_>>(),
             [0, 1, 0, 0]
         );
     }
@@ -742,9 +684,7 @@ mod tests {
             list.list_path("desk:project remote"),
             "/api/projects/desk%3Aproject%20remote/history?resumable=true&limit=30&offset=60"
         );
-        let search = HistoryRead::search(40)
-            .provider(Some("codex"))
-            .search_options(false, true);
+        let search = HistoryRead::search(40).provider(Some("codex")).search_options(false, true);
         assert_eq!(
             search.search_path("p", "deploy now"),
             "/api/projects/p/history/search?query=deploy%20now&include_duplicates=false&include_approval_reviews=true&provider=codex&limit=40"
@@ -768,17 +708,10 @@ mod tests {
         assert_eq!(row.provider, "agy");
         assert_eq!(row.provider_conversation_id.as_deref(), Some("native"));
         assert_eq!(row.imported_at.as_deref(), Some("2026-12-17T09:00:00Z"));
-        assert_eq!(
-            row.session_closed_at.as_deref(),
-            Some("2026-12-17T10:00:00Z")
-        );
+        assert_eq!(row.session_closed_at.as_deref(), Some("2026-12-17T10:00:00Z"));
         assert_eq!(row.preview(), Some("needle"));
         assert!(resumable_entry_base(row));
-        assert!(history_project_allowed(
-            row,
-            Some("desk:project_remote"),
-            None
-        ));
+        assert!(history_project_allowed(row, Some("desk:project_remote"), None));
         assert!(!history_project_allowed(row, Some("other"), None));
         assert!(history_project_allowed(
             row,

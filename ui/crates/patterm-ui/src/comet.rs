@@ -127,12 +127,7 @@ impl CometPainter {
         };
         let offset = u64::from(self.drawn) * STRIDE;
         queue.write_buffer(&gpu.uniforms, offset, bytemuck::bytes_of(&uniforms));
-        pass.set_scissor_rect(
-            site.scissor[0],
-            site.scissor[1],
-            site.scissor[2],
-            site.scissor[3],
-        );
+        pass.set_scissor_rect(site.scissor[0], site.scissor[1], site.scissor[2], site.scissor[3]);
         pass.set_pipeline(gpu.pipeline(device, site.format));
         pass.set_bind_group(0, &gpu.bind_group, &[offset as u32]);
         pass.draw(0..4, 0..8);

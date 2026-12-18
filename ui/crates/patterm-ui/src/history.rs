@@ -47,11 +47,7 @@ mod imp {
         let Some(win) = web_sys::window() else {
             return;
         };
-        let is_mobile = win
-            .inner_width()
-            .ok()
-            .and_then(|v| v.as_f64())
-            .is_some_and(|w| w < 640.0);
+        let is_mobile = win.inner_width().ok().and_then(|v| v.as_f64()).is_some_and(|w| w < 640.0);
         if !is_mobile || history_state().as_deref() == Some("detail") {
             return;
         }

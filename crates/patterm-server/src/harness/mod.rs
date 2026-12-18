@@ -21,8 +21,8 @@ use std::time::Duration;
 use patterm_protocol::conversation::{Event, OlderPage};
 use patterm_protocol::harness_host::{
     Command, CommandRequest, EventBatch, FRAME_EVENTS, FRAME_REALTIME, FRAME_SESSION, Harness,
-    OlderRequest, OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory, OpenCodeSessionLocated,
-    RealtimeEvent, SessionInfo, SessionRef, Sessions, Start, Subscribed,
+    OlderRequest, OpenCodeRestart, OpenCodeRestarted, OpenCodeSessionDirectory,
+    OpenCodeSessionLocated, RealtimeEvent, SessionInfo, SessionRef, Sessions, Start, Subscribed,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -323,12 +323,14 @@ impl Harnesses {
                 "Patterm is shutting down".to_owned(),
             )));
         }
-        let (generation, connection) = self.current(supervisor).await.map_err(StartFailure::Failed)?;
+        let (generation, connection) = self
+            .current(supervisor)
+            .await
+            .map_err(StartFailure::Failed)?;
         let session_id = start.session_id.clone();
         let harness = start.launch.harness();
-        let params = serde_json::to_value(&start).map_err(|error| {
-            StartFailure::Failed(HostError::Encode(error))
-        })?;
+        let params = serde_json::to_value(&start)
+            .map_err(|error| StartFailure::Failed(HostError::Encode(error)))?;
         let response = connection
             .request_within("harness.start", params, START_TIMEOUT)
             .await;
@@ -450,7 +452,10 @@ impl Harnesses {
     ) -> Result<Option<Arc<HostConnection>>, HostError> {
         let current = {
             let state = self.state.lock().await;
-            state.hosts.get(generation).map(|host| host.connection.clone())
+            state
+                .hosts
+                .get(generation)
+                .map(|host| host.connection.clone())
         };
         let Some(connection) = current else {
             return Ok(None);
@@ -467,12 +472,18 @@ impl Harnesses {
 
     async fn host_connection(&self, generation: &str) -> Option<Arc<HostConnection>> {
         let state = self.state.lock().await;
-        state.hosts.get(generation).map(|host| host.connection.clone())
+        state
+            .hosts
+            .get(generation)
+            .map(|host| host.connection.clone())
     }
 
     async fn host_generation(&self, generation: &str) -> Option<Generation> {
         let state = self.state.lock().await;
-        state.hosts.get(generation).and_then(|host| host.generation.clone())
+        state
+            .hosts
+            .get(generation)
+            .and_then(|host| host.generation.clone())
     }
 
     /// Restarts the machine's shared OpenCode server on the current
@@ -978,7 +989,10 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
 fn ambiguous_start(error: &HostError) -> bool {
     matches!(
         error,
-        HostError::ConnectionLost | HostError::Timeout(_) | HostError::Io(_) | HostError::Protocol(_)
+        HostError::ConnectionLost
+            | HostError::Timeout(_)
+            | HostError::Io(_)
+            | HostError::Protocol(_)
     )
 }
 

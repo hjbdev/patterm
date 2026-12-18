@@ -529,11 +529,7 @@ fn upload_id(request: &UploadChunkRequest) -> AppResult<&str> {
 
 /// `client.upload.begin {name, size?}`: starts a streamed upload on this
 /// host owned by the calling peer and returns its session ID.
-pub async fn upload_begin(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn upload_begin(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: UploadBeginRequest = parse(params)?;
     if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
         return Err(bad_request("name must be 1 to 255 characters"));
@@ -547,11 +543,7 @@ pub async fn upload_begin(
 }
 
 /// `client.upload.chunk {id, data}`: appends one bounded base64 chunk.
-pub async fn upload_chunk(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn upload_chunk(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: UploadChunkRequest = parse(params)?;
     let id = upload_id(&request)?;
     let max_encoded = crate::uploads::MAX_UPLOAD_CHUNK_BYTES.div_ceil(3) * 4;
@@ -573,11 +565,7 @@ pub async fn upload_chunk(
 
 /// `client.upload.finish {id}`: commits a peer-owned streamed upload and
 /// returns its path on this host.
-pub async fn upload_finish(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn upload_finish(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: UploadFinishRequest = parse(params)?;
     if request.id.is_empty() || request.id.len() > 64 {
         return Err(crate::uploads::UploadError::Unknown.into_app_error());
@@ -593,11 +581,7 @@ pub async fn upload_finish(
 /// `client.upload.abort {id}`: ends a peer-owned streamed upload without
 /// storing it. Idempotent for a missing session; another peer's session is
 /// never touched.
-pub async fn upload_abort(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn upload_abort(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: UploadAbortRequest = parse(params)?;
     if !request.id.is_empty() && request.id.len() <= 64 {
         app.uploads
@@ -823,16 +807,12 @@ mod tests {
             name: "other".to_owned(),
             generation: 1,
         };
-        let id = upload_begin(
-            &app,
-            &caller_a,
-            json!({ "name": "Bundle.zip", "size": 5 }),
-        )
-        .await
-        .expect("begin")
-        .as_str()
-        .expect("id")
-        .to_owned();
+        let id = upload_begin(&app, &caller_a, json!({ "name": "Bundle.zip", "size": 5 }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
         upload_chunk(
             &app,
             &caller_a,
@@ -872,9 +852,11 @@ mod tests {
         upload_abort(&app, &caller_a, json!({ "id": id }))
             .await
             .expect("abort");
-        assert!(upload_finish(&app, &caller_a, json!({ "id": id }))
-            .await
-            .is_err());
+        assert!(
+            upload_finish(&app, &caller_a, json!({ "id": id }))
+                .await
+                .is_err()
+        );
 
         let error = upload_begin(
             &app,
@@ -905,16 +887,12 @@ mod tests {
         assert_eq!(std::fs::read(&legacy).expect("stored"), b"legacy");
 
         // A declared length mismatch is refused both over and under.
-        let id = upload_begin(
-            &app,
-            &caller_a,
-            json!({ "name": "over.bin", "size": 5 }),
-        )
-        .await
-        .expect("begin")
-        .as_str()
-        .expect("id")
-        .to_owned();
+        let id = upload_begin(&app, &caller_a, json!({ "name": "over.bin", "size": 5 }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
         let error = upload_chunk(
             &app,
             &caller_a,
@@ -926,16 +904,12 @@ mod tests {
         upload_abort(&app, &caller_a, json!({ "id": id }))
             .await
             .expect("abort over");
-        let id = upload_begin(
-            &app,
-            &caller_a,
-            json!({ "name": "under.bin", "size": 5 }),
-        )
-        .await
-        .expect("begin")
-        .as_str()
-        .expect("id")
-        .to_owned();
+        let id = upload_begin(&app, &caller_a, json!({ "name": "under.bin", "size": 5 }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
         upload_chunk(
             &app,
             &caller_a,
@@ -953,16 +927,12 @@ mod tests {
         assert_eq!(error.status_code().as_u16(), 404);
 
         // Another peer cannot append, finish or abort this peer's session.
-        let id = upload_begin(
-            &app,
-            &caller_a,
-            json!({ "name": "owned.bin", "size": 5 }),
-        )
-        .await
-        .expect("begin")
-        .as_str()
-        .expect("id")
-        .to_owned();
+        let id = upload_begin(&app, &caller_a, json!({ "name": "owned.bin", "size": 5 }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
         for error in [
             upload_chunk(
                 &app,
@@ -1001,23 +971,15 @@ mod tests {
             .begin_upload("local.bin", None)
             .await
             .expect("local begin");
-        let error = upload_chunk(
-            &app,
-            &caller_a,
-            json!({ "id": id, "data": encoded(b"x") }),
-        )
-        .await
-        .expect_err("peer cannot touch local session");
+        let error = upload_chunk(&app, &caller_a, json!({ "id": id, "data": encoded(b"x") }))
+            .await
+            .expect_err("peer cannot touch local session");
         assert_eq!(error.status_code().as_u16(), 404);
         app.uploads
             .append_upload(&id, b"local")
             .await
             .expect("local append");
-        let path = app
-            .uploads
-            .finish_upload(&id)
-            .await
-            .expect("local finish");
+        let path = app.uploads.finish_upload(&id).await.expect("local finish");
         assert_eq!(std::fs::read(path).expect("stored"), b"local");
 
         // Local HTTP uploads enforce a declared Content-Length too.
@@ -1062,13 +1024,10 @@ mod tests {
                 ),
             };
             let access = crate::access::ServerAccess::load(data.path()).expect("access");
-            let app = crate::app::AppState::build(
-                config,
-                access,
-                crate::app::AppOverrides::default(),
-            )
-            .await
-            .expect("app");
+            let app =
+                crate::app::AppState::build(config, access, crate::app::AppOverrides::default())
+                    .await
+                    .expect("app");
             app.db.migrate().await.expect("migrate");
             let routes = app.clone().into_router();
             crate::relay::start(&app.peers, app.sockets.clone(), routes.clone());
@@ -1141,11 +1100,13 @@ mod tests {
         // the bytes on the agent host match exactly.
         use std::io::{Cursor, Write as _};
         let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        archive.start_file(
-            "source.bin",
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored),
-        ).unwrap();
+        archive
+            .start_file(
+                "source.bin",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
         for n in 0..177 {
             archive.write_all(&[n; 64 * 1024]).unwrap();
         }
@@ -1155,18 +1116,31 @@ mod tests {
             .chunks(8 * 1024)
             .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
             .collect();
-        let response = reqwest::Client::builder().no_proxy().build().unwrap()
-            .post(format!("{origin_a}/api/upload?name=Bundle.zip&process_id=workstation%3Anew-conversation"))
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!(
+                "{origin_a}/api/upload?name=Bundle.zip&process_id=workstation%3Anew-conversation"
+            ))
             .header("Origin", &origin_a)
             .header("Content-Type", "application/octet-stream")
-            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
-            .send().await.unwrap();
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chunks,
+            )))
+            .send()
+            .await
+            .unwrap();
         let status = response.status();
         let reply = response.text().await.unwrap();
         assert!(status.is_success(), "{status} {reply}");
         let reply: Value = serde_json::from_str(&reply).unwrap();
         let path = reply["path"].as_str().unwrap();
-        let file = app_b.uploads.describe(path, Some("Bundle.zip")).await.unwrap();
+        let file = app_b
+            .uploads
+            .describe(path, Some("Bundle.zip"))
+            .await
+            .unwrap();
         assert_eq!(file.mime, "application/zip");
         assert_eq!(file.size, synthetic.len() as u64);
         assert!(
@@ -1180,11 +1154,7 @@ mod tests {
         // A partial coalesced chunk flushes before a slow body finishes.
         let first = Bytes::from_static(b"first flushed chunk");
         let rest = Bytes::from(vec![b'r'; 4096]);
-        let all: Vec<u8> = first
-            .iter()
-            .chain(rest.iter())
-            .copied()
-            .collect();
+        let all: Vec<u8> = first.iter().chain(rest.iter()).copied().collect();
         let first_len = first.len() as u64;
         use futures_util::StreamExt as _;
         let (resume, paused) = tokio::sync::oneshot::channel::<()>();
@@ -1221,12 +1191,12 @@ mod tests {
         })
         .await
         .unwrap_or(false);
-        assert!(flushed, "partial chunk should flush before the slow body ends");
+        assert!(
+            flushed,
+            "partial chunk should flush before the slow body ends"
+        );
         resume.send(()).unwrap();
-        let path = task
-            .await
-            .expect("join slow upload")
-            .expect("slow upload");
+        let path = task.await.expect("join slow upload").expect("slow upload");
         assert_eq!(std::fs::read(&path).expect("stored"), all);
 
         // Declared length mismatches fail over the pair and leave no file.

@@ -162,10 +162,8 @@ impl AppState {
                 .map(str::trim)
                 .filter(|message| !message.is_empty())
                 .map(str::to_owned);
-            let unknown = self.conn != ConnState::Live
-                || refused
-                    .as_deref()
-                    .is_some_and(delivery_unknown);
+            let unknown =
+                self.conn != ConnState::Live || refused.as_deref().is_some_and(delivery_unknown);
             let message = if unknown {
                 "Delivery unknown. Check the current state before trying again.".into()
             } else {
@@ -223,9 +221,7 @@ impl AppState {
                 let returned = result
                     .as_ref()
                     .and_then(|value| {
-                        value
-                            .get("ownerProcessId")
-                            .or_else(|| value.get("owner_process_id"))
+                        value.get("ownerProcessId").or_else(|| value.get("owner_process_id"))
                     })
                     .and_then(Value::as_str);
                 if returned != Some(owner_process_id.as_str()) {
@@ -310,10 +306,7 @@ impl AppState {
                     .ok_or_else(|| "This process is no longer available.".to_owned())?;
                 self.validate_process_target(&process_id, &host)?;
                 let host_id = self.pin_paired_host(&host)?;
-                let path = format!(
-                    "/api/processes/{}/{action}",
-                    url_encode_component(&process_id)
-                );
+                let path = format!("/api/processes/{}/{action}", url_encode_component(&process_id));
                 Ok(Prepared {
                     host,
                     host_id,
@@ -455,10 +448,7 @@ impl AppState {
                 let host_id = self.pin_paired_host(&host)?;
                 let mut body = Map::new();
                 body.insert("seconds".into(), json!(seconds));
-                body.insert(
-                    "owner_process_id".into(),
-                    Value::String(owner_process_id.clone()),
-                );
+                body.insert("owner_process_id".into(), Value::String(owner_process_id.clone()));
                 if !message.is_empty() {
                     body.insert("label".into(), Value::String(message.clone()));
                     body.insert("body".into(), Value::String(message));
@@ -555,32 +545,22 @@ impl AppState {
             return Ok(project.project.project.id.clone());
         }
         if self.held_workbench.is_none() {
-            return self
-                .selected_project_id
-                .clone()
-                .ok_or_else(|| "No active project.".into());
+            return self.selected_project_id.clone().ok_or_else(|| "No active project.".into());
         }
         Err("This worktree is no longer available.".into())
     }
 
     fn validate_timer_owner(&self, owner_process_id: &str, host: &str) -> Result<(), String> {
         if let Some(snapshot) = self.held_workbench.as_ref().map(|held| &held.snapshot) {
-            let session_matches = snapshot
-                .projects
-                .iter()
-                .flat_map(|pw| &pw.project_sessions)
-                .any(|session| {
+            let session_matches =
+                snapshot.projects.iter().flat_map(|pw| &pw.project_sessions).any(|session| {
                     session.process_id.as_deref() == Some(owner_process_id)
                         && session.host.as_deref() == Some(host)
                 });
             let process_matches =
-                snapshot
-                    .projects
-                    .iter()
-                    .flat_map(|pw| &pw.processes)
-                    .any(|process| {
-                        process.id == owner_process_id && process.host.as_deref() == Some(host)
-                    });
+                snapshot.projects.iter().flat_map(|pw| &pw.processes).any(|process| {
+                    process.id == owner_process_id && process.host.as_deref() == Some(host)
+                });
             if session_matches || process_matches {
                 return Ok(());
             }
@@ -699,10 +679,8 @@ fn timer_candidate(
     duration: Option<&str>,
     text: &str,
 ) -> Result<Option<Candidate>, String> {
-    let Some(owner_process_id) = entry
-        .command
-        .strip_prefix("timer:set:")
-        .filter(|owner| !owner.is_empty())
+    let Some(owner_process_id) =
+        entry.command.strip_prefix("timer:set:").filter(|owner| !owner.is_empty())
     else {
         return Ok(None);
     };
@@ -796,12 +774,7 @@ impl AppState {
     /// another machine. A local project with linked remotes stays local for Create rows.
     fn selected_paired_project(&self) -> Option<(String, String)> {
         let project_id = self.selected_project_id.clone()?;
-        let host = self
-            .projects
-            .iter()
-            .find(|project| project.id == project_id)?
-            .host
-            .clone()?;
+        let host = self.projects.iter().find(|project| project.id == project_id)?.host.clone()?;
         Some((project_id, host))
     }
 }

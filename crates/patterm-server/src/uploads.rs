@@ -416,11 +416,7 @@ impl Uploads {
         self.finish_owned(id, Some(host_id)).await
     }
 
-    async fn finish_owned(
-        &self,
-        id: &str,
-        owner: Option<&str>,
-    ) -> Result<PathBuf, UploadError> {
+    async fn finish_owned(&self, id: &str, owner: Option<&str>) -> Result<PathBuf, UploadError> {
         let session = {
             let mut sessions = self.state.sessions.lock().await;
             let allowed = sessions
@@ -474,11 +470,7 @@ impl Uploads {
     }
 
     /// Ends a peer-owned streamed upload without committing it.
-    pub async fn abort_upload_for_peer(
-        &self,
-        id: &str,
-        host_id: &str,
-    ) -> Result<(), UploadError> {
+    pub async fn abort_upload_for_peer(&self, id: &str, host_id: &str) -> Result<(), UploadError> {
         self.abort_owned(id, Some(host_id)).await
     }
 

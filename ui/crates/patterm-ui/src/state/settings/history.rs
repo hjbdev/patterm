@@ -95,10 +95,7 @@ impl HistorySettingsState {
     }
 
     pub fn import_busy(&self) -> bool {
-        matches!(
-            self.import_phase,
-            ImportPhase::Action(_) | ImportPhase::Reloading
-        )
+        matches!(self.import_phase, ImportPhase::Action(_) | ImportPhase::Reloading)
     }
 }
 
@@ -191,11 +188,7 @@ impl AppState {
         let seq = self.settings.history.import_seq.wrapping_add(1);
         self.settings.history.import_seq = seq;
         let session = self.settings.history.session;
-        self.settings_send(history_import_status_command(
-            &self.settings.host,
-            session,
-            seq,
-        ));
+        self.settings_send(history_import_status_command(&self.settings.host, session, seq));
     }
 
     /// Read the import status when Settings › Conversation history is

@@ -662,13 +662,16 @@ mod tests {
 
     #[test]
     fn mixed_version_projects_keep_only_true_shares_history() {
-        let mut raw = vec![json!({
-            "project": {
-                "id": "project_new", "name": "New", "path": "/new",
-                "kind": "workspace", "contextRevision": 0
-            },
-            "projectSessions": [], "processes": [], "worktrees": [], "timers": []
-        }); 3];
+        let mut raw = vec![
+            json!({
+                "project": {
+                    "id": "project_new", "name": "New", "path": "/new",
+                    "kind": "workspace", "contextRevision": 0
+                },
+                "projectSessions": [], "processes": [], "worktrees": [], "timers": []
+            });
+            3
+        ];
         raw[0]["project"]["sharesHistory"] = json!(true);
         raw[2]["project"]["sharesHistory"] = json!(false);
         let parsed = parse_projects("host_a", &raw);
@@ -687,7 +690,10 @@ mod tests {
         };
         let qualified = qualify_project(&view, "host_a", parsed[0].clone());
         assert_eq!(qualified.project.shares_history, Some(true));
-        assert_eq!(qualified.project.project.host.as_deref(), Some("workstation"));
+        assert_eq!(
+            qualified.project.project.host.as_deref(),
+            Some("workstation")
+        );
         assert_eq!(qualified.project.project.id, "workstation:project_new");
     }
 

@@ -168,7 +168,11 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                         .as_str()
                         .is_some_and(|context| context.contains("figure_render"))
                     {
-                        script.log.lock().expect("log").push("native figures".into());
+                        script
+                            .log
+                            .lock()
+                            .expect("log")
+                            .push("native figures".into());
                     }
                     if *script.fail_start.lock().expect("fail start") {
                         Ok(json!({}))
@@ -215,9 +219,16 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     })
                 }
                 "harness.subscribe" => {
-                    if script.log.lock().expect("log").last().is_some_and(|entry| entry == "disconnect") {
+                    if script
+                        .log
+                        .lock()
+                        .expect("log")
+                        .last()
+                        .is_some_and(|entry| entry == "disconnect")
+                    {
                         script.log.lock().expect("log").push("transient".into());
-                        write_response(&mut write, id, Err("temporary snapshot error".into())).await;
+                        write_response(&mut write, id, Err("temporary snapshot error".into()))
+                            .await;
                         continue;
                     }
                     script.log.lock().expect("log").push("subscribe".to_owned());
@@ -346,7 +357,10 @@ async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
 async fn harness_eof_renews_only_the_subscription_without_restarting_the_server() {
     let (app, data, script) = test_app().await;
     seed_wake(&app).await.expect("seed");
-    app.agents.end_hibernation(&app.db, "process_assistant").await.expect("awake");
+    app.agents
+        .end_hibernation(&app.db, "process_assistant")
+        .await
+        .expect("awake");
     let generation = crate::hosts::Generation {
         role: crate::hosts::Role::Harness,
         id: "fake".into(),
@@ -401,7 +415,10 @@ async fn harness_eof_renews_only_the_subscription_without_restarting_the_server(
     })
     .await
     .expect("stopped host reconciled");
-    app.harnesses.snapshot("session_other").await.expect("other host still serving");
+    app.harnesses
+        .snapshot("session_other")
+        .await
+        .expect("other host still serving");
     runner.abort();
     assert!(matches!(
         app.harnesses.snapshot("session_assistant").await,
@@ -1344,8 +1361,12 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .bind(old).execute(app.db.write()).await.expect("process");
     sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
         .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
-    sqlx::query("update sessions set runtime_state = json_object('runeFigures', 1) where id = 's_old'")
-        .execute(app.db.write()).await.unwrap();
+    sqlx::query(
+        "update sessions set runtime_state = json_object('runeFigures', 1) where id = 's_old'",
+    )
+    .execute(app.db.write())
+    .await
+    .unwrap();
     assert_eq!(activity(&app, "p_old").await, old);
     let all = app.restarts.restart_all(&app).await.expect("bulk restart");
     assert!(all.skipped.is_empty(), "{:?}", all.skipped);
@@ -1396,8 +1417,16 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
     }
     let prompt = resolved.prompt("m");
     assert!(prompt.text.starts_with("Inspect these"));
-    assert!(prompt.text.contains("(application/zip, 1 KiB) is saved at /uploads/small.zip."));
-    assert!(prompt.text.contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf."));
+    assert!(
+        prompt
+            .text
+            .contains("(application/zip, 1 KiB) is saved at /uploads/small.zip.")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf.")
+    );
     assert_eq!(prompt.attachments.len(), 2);
     assert_eq!(prompt.attachments[0].name, "inline.pdf");
     assert_eq!(prompt.attachments[1].name, "clip.mp4");
@@ -1433,9 +1462,13 @@ async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint(
     crate::agents::launch::save_settings(&app.db, "session_assistant", &json!({"model":"example"}))
         .await
         .unwrap();
-    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    crate::agents::launch::wake(&app, "session_assistant")
+        .await
+        .unwrap();
     // A second explicit wake after a lost acknowledgement must adopt the live CLI.
-    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    crate::agents::launch::wake(&app, "session_assistant")
+        .await
+        .unwrap();
     assert_eq!(count_op(&script, "start"), 1);
     assert_eq!(count_op(&script, "native figures"), 1);
 }

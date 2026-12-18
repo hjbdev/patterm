@@ -31,22 +31,16 @@ pub(super) fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .center_y()
                 .child(icon(icons::harness_icon(h.harness.as_str()), 14.0).color(c.text_soft))
                 .child(super::item_title(harness_label(h.harness).to_owned()))
-                .children(h.version.clone().map(|v| {
-                    text(v)
-                        .font(ty::mono_xs())
-                        .color(c.text_muted)
-                        .single_line()
-                }));
+                .children(
+                    h.version
+                        .clone()
+                        .map(|v| text(v).font(ty::mono_xs()).color(c.text_muted).single_line()),
+                );
             let status_el = row()
                 .gap(6.0)
                 .center_y()
                 .child(el().w(6.0).h(6.0).radius(3.0).fill(tone))
-                .child(
-                    text(status)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
+                .child(text(status).font(ty::caption()).color(c.text_muted).single_line());
             settings_item(
                 format!("settings-harness-{}", h.harness.as_str()),
                 title,
@@ -101,15 +95,12 @@ pub(super) fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                         k,
                     ));
                 }
-                actions.push(forms::xs_ghost_danger_button(
-                    "Delete",
-                    move |st: &mut AppState| {
-                        st.settings_ask(SettingsConfirm::DeletePreset {
-                            id: del_id.clone(),
-                            name: name.clone(),
-                        })
-                    },
-                ));
+                actions.push(forms::xs_ghost_danger_button("Delete", move |st: &mut AppState| {
+                    st.settings_ask(SettingsConfirm::DeletePreset {
+                        id: del_id.clone(),
+                        name: name.clone(),
+                    })
+                }));
                 settings_item(
                     format!("settings-preset-{}", p.id),
                     title,
@@ -155,10 +146,7 @@ fn harness_section(
     if let Some(error) = s.settings.harness_catalog_error(harness) {
         description = description.child(
             text(error)
-                .key(format!(
-                    "settings-harness-catalog-error-{}",
-                    harness.as_str()
-                ))
+                .key(format!("settings-harness-catalog-error-{}", harness.as_str()))
                 .font(ty::caption())
                 .color(c.warning)
                 .wrap(),
@@ -182,10 +170,7 @@ fn harness_section(
         )
         .child(description)
         .children(action.map(|a| row().pt(8.0).gap(8.0).child(a)));
-    let empty = format!(
-        "No profiles. {} launches with its own model.",
-        harness_label(harness)
-    );
+    let empty = format!("No profiles. {} launches with its own model.", harness_label(harness));
     let content = settings_list(&format!("presets-{}", harness.as_str()), items, &empty);
     if fit.wide {
         row()
@@ -224,12 +209,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.model_combo,
             &model_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").model_combo
             },
             Some(ed.model_choice.as_str()),
             "Model",
@@ -249,12 +229,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.model_combo,
             &model_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").model_combo
             },
             Some(ed.model_choice.as_str()),
             "Model",
@@ -271,16 +246,10 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
 
     let levels = s.settings.reasoning_levels(harness, catalog_model);
     let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
-    reasoning_options.extend(
-        levels
-            .iter()
-            .map(|level| ComboboxOption::new(level.clone(), level.clone())),
-    );
+    reasoning_options
+        .extend(levels.iter().map(|level| ComboboxOption::new(level.clone(), level.clone())));
     if !ed.reasoning.is_empty() && !levels.contains(&ed.reasoning) {
-        reasoning_options.push(ComboboxOption::new(
-            ed.reasoning.clone(),
-            ed.reasoning.clone(),
-        ));
+        reasoning_options.push(ComboboxOption::new(ed.reasoning.clone(), ed.reasoning.clone()));
     }
     let choose_reasoning =
         |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_reasoning_chosen(value);
@@ -290,12 +259,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.reasoning_combo,
             &reasoning_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").reasoning_combo
             },
             Some(ed.reasoning.as_str()),
             "Reasoning",
@@ -315,12 +279,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.reasoning_combo,
             &reasoning_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").reasoning_combo
             },
             Some(ed.reasoning.as_str()),
             "Reasoning",
@@ -349,10 +308,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
         && ed.service_tier != "default"
         && !tiers.iter().any(|tier| tier.id == ed.service_tier)
     {
-        speed_options.push(ComboboxOption::new(
-            ed.service_tier.clone(),
-            ed.service_tier.clone(),
-        ));
+        speed_options.push(ComboboxOption::new(ed.service_tier.clone(), ed.service_tier.clone()));
     }
     let choose_speed =
         |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_service_tier_chosen(value);
@@ -362,12 +318,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.service_tier_combo,
             &speed_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").service_tier_combo
             },
             Some(ed.service_tier.as_str()),
             "Speed",
@@ -387,12 +338,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             &ed.service_tier_combo,
             &speed_options,
             |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
+                &mut st.settings.preset_editor.as_mut().expect("preset editor").service_tier_combo
             },
             Some(ed.service_tier.as_str()),
             "Speed",
@@ -424,12 +370,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
                 .height(32.0)
                 .autofocus()
                 .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .name
+                    &mut st.settings.preset_editor.as_mut().expect("preset editor").name
                 })
                 .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
                 .build(k),
@@ -444,12 +385,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
                 .width(None)
                 .height(32.0)
                 .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .custom_model
+                    &mut st.settings.preset_editor.as_mut().expect("preset editor").custom_model
                 })
                 .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
                 .build(k)

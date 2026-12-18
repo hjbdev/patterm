@@ -52,9 +52,11 @@ pub async fn turn_activity(
     activity: &str,
     snapshot: bool,
 ) -> AppResult<bool> {
-    Ok(turn_activity_detail(db, process_id, previous, activity, snapshot)
-        .await?
-        .0)
+    Ok(
+        turn_activity_detail(db, process_id, previous, activity, snapshot)
+            .await?
+            .0,
+    )
 }
 
 async fn turn_activity_detail(

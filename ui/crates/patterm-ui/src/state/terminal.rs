@@ -1,7 +1,7 @@
 //! PTY subscription, resize sequencing, control ownership, and input forwarding.
 
-use super::types::{ConnState, Tab};
 use super::AppState;
+use super::types::{ConnState, Tab};
 use crate::net::NetCommand;
 use crate::terminal::{TerminalGrid, TerminalProvider};
 
@@ -79,7 +79,9 @@ impl AppState {
 
     /// Sizes the grid to the same pane again, once its cells change size.
     pub(super) fn refit_terminal(&mut self) {
-        let Some((width, height, mobile)) = self.terminal_pane else { return };
+        let Some((width, height, mobile)) = self.terminal_pane else {
+            return;
+        };
         let (cell_w, cell_h) = crate::terminal::cell_metrics_pt(self.terminal_size(mobile));
         let cols = ((width - 20.0) / cell_w).floor().max(10.0) as u16;
         let rows = ((height - 16.0) / cell_h).floor().max(4.0) as u16;

@@ -380,12 +380,7 @@ const WHITE: &str = "#ffffff";
 fn eyes_markup(kind: FaceEyes, c: &FacePalette, y: f64, dx: f64) -> String {
     let (l, r, e, w) = (12.0 - dx, 12.0 + dx, c.eye.as_str(), WHITE);
     let dot = |x: f64, rad: f64| {
-        format!(
-            r#"<circle cx="{}" cy="{}" r="{}" fill="{e}"/>"#,
-            n(x),
-            n(y),
-            n(rad)
-        )
+        format!(r#"<circle cx="{}" cy="{}" r="{}" fill="{e}"/>"#, n(x), n(y), n(rad))
     };
     let caret = |x: f64| {
         format!(
@@ -492,10 +487,7 @@ fn mouth_markup(kind: FaceMouth, m: f64, c: &FacePalette) -> String {
             )
         }
         FaceMouth::Open => {
-            format!(
-                r#"<ellipse cx="12" cy="{}" rx="1" ry="1.25" fill="{e}"/>"#,
-                n(m)
-            )
+            format!(r#"<ellipse cx="12" cy="{}" rx="1" ry="1.25" fill="{e}"/>"#, n(m))
         }
         FaceMouth::Flat => format!(r#"<path d="M10.6 {}h2.8" {stroke}/>"#, n(m)),
         FaceMouth::Cat => {
@@ -577,12 +569,7 @@ fn pair(at: &Pair, lean: f64, draw: &str) -> String {
 
 /// `[behind the head, in front of it]`.
 fn hat_markup(hat: FaceHat, sh: FaceShape, a: &FacePalette, c: &FacePalette) -> (String, String) {
-    let (aa, a2, e, b) = (
-        a.acc.as_str(),
-        a.acc2.as_str(),
-        c.eye.as_str(),
-        c.bot.as_str(),
-    );
+    let (aa, a2, e, b) = (a.acc.as_str(), a.acc2.as_str(), c.eye.as_str(), c.bot.as_str());
     let g = anchors(sh);
     let t = g.top;
     let eye = shape(sh).eye;

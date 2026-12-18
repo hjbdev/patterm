@@ -60,11 +60,9 @@ impl AppState {
     }
 
     pub(super) fn expects_diff(&self, rest: &str) -> bool {
-        self.diff_loaded_for
-            .as_ref()
-            .is_some_and(|(worktree, scope)| {
-                rest.rsplit_once(':') == Some((worktree.as_str(), scope_name(*scope)))
-            })
+        self.diff_loaded_for.as_ref().is_some_and(|(worktree, scope)| {
+            rest.rsplit_once(':') == Some((worktree.as_str(), scope_name(*scope)))
+        })
     }
 
     pub(crate) fn apply_diff_summary(&mut self, rest: &str, summary: DiffSummary) {
@@ -75,7 +73,11 @@ impl AppState {
             summary.totals.files,
             summary.totals.additions,
             summary.totals.deletions,
-            if summary.truncated { " (truncated)" } else { "" }
+            if summary.truncated {
+                " (truncated)"
+            } else {
+                ""
+            }
         );
         self.diff_file_diffs.clear();
         self.diff_review.notes.clear();
@@ -117,9 +119,7 @@ impl AppState {
             return;
         }
         if file.binary {
-            self.diff_review
-                .notes
-                .insert(file.path.clone(), "Binary file not shown".into());
+            self.diff_review.notes.insert(file.path.clone(), "Binary file not shown".into());
         } else if file.too_large {
             self.diff_review
                 .notes
@@ -159,15 +159,9 @@ impl AppState {
         if self.diff_review.notes.contains_key(&path) {
             return;
         }
-        let binary = self
-            .diff_review
-            .files
-            .iter()
-            .any(|f| f.path == path && f.binary);
+        let binary = self.diff_review.files.iter().any(|f| f.path == path && f.binary);
         if binary {
-            self.diff_review
-                .notes
-                .insert(path, "Binary file not shown".into());
+            self.diff_review.notes.insert(path, "Binary file not shown".into());
             return;
         }
         let (Some(net), Some((wt_id, scope))) = (&self.net, &self.diff_review.source) else {
@@ -198,12 +192,8 @@ impl AppState {
 
     /// Previous (`-1`) or next (`1`) visible file.
     pub fn diff_step(&mut self, delta: i32) {
-        let visible: Vec<String> = self
-            .diff_review
-            .visible()
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
+        let visible: Vec<String> =
+            self.diff_review.visible().iter().map(|f| f.path.clone()).collect();
         if visible.is_empty() {
             return;
         }
@@ -235,7 +225,11 @@ impl AppState {
     /// Records where the diff pane sits, to size the file tree for the window (`xl:w-80`).
     /// The pane ends 8pt before the window edge, or before the 304pt context sidebar.
     pub fn diff_note_pane_rect(&mut self, [x, _, w, _]: [f32; 4]) {
-        let sidebar = if self.context.sidebar_open { 304.0 } else { 0.0 };
+        let sidebar = if self.context.sidebar_open {
+            304.0
+        } else {
+            0.0
+        };
         let viewport = x + w + 8.0 + sidebar;
         if (viewport - self.diff_review.viewport_w).abs() > 0.5 {
             self.diff_review.viewport_w = viewport;
