@@ -1916,6 +1916,14 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
     let order = ids(&b.replies(6).await);
     assert_eq!(order[4..], [send, reads[4]], "{order:?}");
 
+    // A process that's slow to answer holds up only its own requests.
+    let other = json!({ "process_id": "process_2" });
+    b.call("take", other.clone()).await;
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    let queued = b.send("write", p(json!({}))).await;
+    let write = b.send("write", other).await;
+    assert_eq!(ids(&b.replies(3).await), [write, send, queued]);
+
     // Workbench changes reach every client as one patch, against the
     // snapshot a client loaded.
     app.get("/api/workbench")
@@ -12750,6 +12758,17 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
         "019a0000-0000-7000-8000-000000000003"
     );
     running.stop().await;
+
+    // A terminal opened while the link is down waits for it to return.
+    host_a.app.peers.retire(&host_b_id, 1000, "Dropped");
+    let reply = client
+        .call(
+            "patterm:terminal:subscribe",
+            json!({ "process_id": "workstation:pty_b1", "subscribed": true }),
+        )
+        .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert!(host_a.app.sockets.subscribed("workstation:pty_b1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
