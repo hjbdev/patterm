@@ -1916,6 +1916,14 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
     let order = ids(&b.replies(6).await);
     assert_eq!(order[4..], [send, reads[4]], "{order:?}");
 
+    // A process that's slow to answer holds up only its own requests.
+    let other = json!({ "process_id": "process_2" });
+    b.call("take", other.clone()).await;
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    let queued = b.send("write", p(json!({}))).await;
+    let write = b.send("write", other).await;
+    assert_eq!(ids(&b.replies(3).await), [write, send, queued]);
+
     // Workbench changes reach every client as one patch, against the
     // snapshot a client loaded.
     app.get("/api/workbench")
