@@ -64,6 +64,10 @@ pub struct Terminals {
     /// The last resize sequence sent to each terminal, whichever client
     /// sent it. The renderer drops frames from older sizes.
     resize_seqs: Mutex<HashMap<String, u32>>,
+    /// Held for reading from before a terminal starts until its process row
+    /// names it. An exit takes it for writing first, so a command that ends
+    /// at once still finds its row.
+    pub(crate) starting: tokio::sync::RwLock<()>,
 }
 
 impl std::fmt::Debug for Terminals {
