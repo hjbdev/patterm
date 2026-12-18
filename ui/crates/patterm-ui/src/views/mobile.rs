@@ -2028,19 +2028,6 @@ fn library_row(
         }))
 }
 
-/// `LibraryPage.vue` overline: `px-3 pb-1 text-[11.5px] font-medium uppercase tracking-wider
-/// text-muted-foreground/70`.
-fn library_overline(label: &str, pt: f32) -> El {
-    let c = theme::c();
-    text(label.to_uppercase())
-        .font(TextStyle::new(11.5, 500.0).lh(16.0).tracking(0.05 * 11.5))
-        .color(c.text_muted.alpha(0.70))
-        .px(12.0)
-        .pt(pt)
-        .pb(4.0)
-        .single_line()
-}
-
 /// `LibraryPage.vue` on a phone: a plain `PhonePageHeader` (the Library is a tab's own page,
 /// so no Back, Search, Bell or `+`), the project's pages and Terminals, a calm divider, then
 /// Patterm's own Scheduled, Usage and Settings.
@@ -2079,7 +2066,6 @@ fn context_section(s: &AppState) -> El {
         .pt(1.0)
         .pb(24.0)
         .scroll(ScrollSpec::default())
-        .child(library_overline("Project", 8.0))
         .children(
             (!personal).then(|| page(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees)),
         )
@@ -2103,7 +2089,6 @@ fn context_section(s: &AppState) -> El {
                 .fill(c.tool_section)
                 .a11y_hidden(),
         )
-        .child(library_overline("Patterm", 4.0))
         .child(library_row(
             "ctx-open-scheduled",
             &icons::CALENDAR_CLOCK,

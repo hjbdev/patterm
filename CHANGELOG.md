@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
 - Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.
 - Giving a finished one-off automation a new time in Rune schedules it again.
+- A bot that has never run, such as the assistant on a new installation, starts when you open it in Rune. It used to say it was starting and never did.
+- Creating a worktree in Rune uses the path you enter.
+- Rune’s diff header names the branch the changes are compared with, instead of always saying “since main”.
 - A prompt sent to Claude Code in Rune no longer appears twice while the harness confirms it.
 - Losing a local harness connection no longer restarts Patterm or disconnects paired hosts. The server refreshes the affected conversations without resending commands.
 - A large conversation snapshot can arrive alongside status updates without disconnecting the harness.

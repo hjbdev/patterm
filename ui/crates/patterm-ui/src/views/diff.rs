@@ -43,8 +43,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .map(|w| w.branch.clone())
         .unwrap_or_else(|| "worktree".into());
     let scope_label = match s.diff_scope {
-        DiffScope::Branch => "since main",
-        DiffScope::Uncommitted => "uncommitted changes",
+        DiffScope::Branch => s.diff_review.base.as_ref().map(|base| format!("since {base}")),
+        DiffScope::Uncommitted => Some("uncommitted changes".to_owned()),
     };
     let stat_label = s.diff_summary_label.replace('-', "−");
 
@@ -73,8 +73,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .child(icon(&icons::BRANCH, 14.0).color(c.text_muted))
         .child(text(wt_branch).font(ty::ui_control()).color(c.primary).shrink().truncate())
         .children(
-            (!mobile)
-                .then(|| text(scope_label).font(ty::caption()).color(c.text_muted).single_line()),
+            scope_label
+                .filter(|_| !mobile)
+                .map(|label| text(label).font(ty::caption()).color(c.text_muted).single_line()),
         )
         .child(text(stat_label).font(ty::mono_xs()).color(c.text_muted).single_line());
 
