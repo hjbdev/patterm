@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::{Admission, Reply};
+use crate::socket::{CONFIRM_BYTES, read_payload, sent_payload};
 
 /// Frames past this are refused by both ends.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -84,7 +85,7 @@ impl Drop for ResponseHold {
 pub enum Read {
     Text(String),
     Binary(Bytes),
-    Pong,
+    Pong(Bytes),
     Closed(Option<(u16, String)>),
 }
 
@@ -188,6 +189,9 @@ pub enum Outgoing {
     /// A terminal frame (Part B), counted by its length.
     Binary(Bytes),
     Ping,
+    /// The writer's own ping, with the bytes sent before it: its pong tells
+    /// how far the other host has read.
+    Measure(usize),
     Close(u16, String),
 }
 
@@ -197,6 +201,8 @@ pub struct Transport {
     pub outgoing: mpsc::UnboundedSender<Outgoing>,
     /// Bytes queued for the writer and not yet written.
     pub buffered: Arc<AtomicUsize>,
+    /// Bytes written that the other host hasn't confirmed reading.
+    pub in_flight: watch::Receiver<usize>,
     /// Ends both tasks at once, dropping the socket without a close frame.
     pub stop: watch::Sender<bool>,
     /// The calls waiting on this socket's responses; the link fills it.
@@ -215,7 +221,7 @@ impl Frames for axum::extract::ws::Message {
         match self {
             Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
             Message::Binary(bytes) => Some(Read::Binary(bytes)),
-            Message::Pong(_) => Some(Read::Pong),
+            Message::Pong(payload) => Some(Read::Pong(payload)),
             Message::Ping(_) => None,
             Message::Close(frame) => Some(Read::Closed(
                 frame.map(|frame| (frame.code, frame.reason.as_str().to_owned())),
@@ -229,6 +235,7 @@ impl Frames for axum::extract::ws::Message {
             Outgoing::Text(text, _) => Message::Text(text.into()),
             Outgoing::Binary(bytes) => Message::Binary(bytes),
             Outgoing::Ping => Message::Ping(Default::default()),
+            Outgoing::Measure(sent) => Message::Ping(sent_payload(sent)),
             Outgoing::Close(code, reason) => Message::Close(Some(CloseFrame {
                 code,
                 reason: reason.into(),
@@ -243,7 +250,7 @@ impl Frames for tokio_tungstenite::tungstenite::Message {
         match self {
             Message::Text(text) => Some(Read::Text(text.as_str().to_owned())),
             Message::Binary(bytes) => Some(Read::Binary(bytes)),
-            Message::Pong(_) => Some(Read::Pong),
+            Message::Pong(payload) => Some(Read::Pong(payload)),
             Message::Ping(_) | Message::Frame(_) => None,
             Message::Close(frame) => {
                 Some(Read::Closed(frame.map(|frame| {
@@ -260,6 +267,7 @@ impl Frames for tokio_tungstenite::tungstenite::Message {
             Outgoing::Text(text, _) => Message::Text(text.into()),
             Outgoing::Binary(bytes) => Message::Binary(bytes),
             Outgoing::Ping => Message::Ping(Default::default()),
+            Outgoing::Measure(sent) => Message::Ping(sent_payload(sent)),
             Outgoing::Close(code, reason) => Message::Close(Some(CloseFrame {
                 code: code.into(),
                 reason: reason.into(),
@@ -283,6 +291,9 @@ where
     let buffered = Arc::new(AtomicUsize::new(0));
     let (stop, stopped) = watch::channel(false);
     let written = Arc::clone(&buffered);
+    let (unconfirmed, in_flight) = watch::channel(0_usize);
+    let unconfirmed = Arc::new(unconfirmed);
+    let confirmed = Arc::clone(&unconfirmed);
     let pending = Pending::default();
     let mut reader = Reader {
         charges,
@@ -293,10 +304,16 @@ where
     let halt = halted(stopped.clone());
     tokio::spawn(async move {
         tokio::pin!(halt);
+        let (mut total, mut measured) = (0_usize, 0_usize);
         loop {
-            let next = tokio::select! {
-                next = outgoing_receiver.recv() => next,
-                () = &mut halt => return,
+            let next = if total - measured >= CONFIRM_BYTES {
+                measured = total;
+                Some(Outgoing::Measure(total))
+            } else {
+                tokio::select! {
+                    next = outgoing_receiver.recv() => next,
+                    () = &mut halt => return,
+                }
             };
             let Some(next) = next else {
                 break;
@@ -304,7 +321,7 @@ where
             let (counted, closing) = match &next {
                 Outgoing::Text(_, bytes) => (*bytes, false),
                 Outgoing::Binary(bytes) => (bytes.len(), false),
-                Outgoing::Ping => (0, false),
+                Outgoing::Ping | Outgoing::Measure(_) => (0, false),
                 Outgoing::Close(..) => (0, true),
             };
             // Stopping interrupts a write a slow socket holds up, so a
@@ -314,6 +331,8 @@ where
                 () = &mut halt => return,
             };
             written.fetch_sub(counted, Ordering::Relaxed);
+            total += counted;
+            unconfirmed.send_modify(|bytes| *bytes += counted);
             if sent.is_err() || closing {
                 break;
             }
@@ -325,6 +344,7 @@ where
     });
     let mut reader_stopped = stopped;
     tokio::spawn(async move {
+        let mut read_there = 0_usize;
         loop {
             let next = tokio::select! {
                 next = stream.next() => next,
@@ -346,7 +366,15 @@ where
                     Some(incoming) => incoming,
                     None => continue,
                 },
-                Read::Pong => Incoming::Pong,
+                Read::Pong(payload) => {
+                    if let Some(total) = read_payload(&payload)
+                        && let Some(newly) = total.checked_sub(read_there)
+                    {
+                        read_there = total;
+                        confirmed.send_modify(|bytes| *bytes = bytes.saturating_sub(newly));
+                    }
+                    Incoming::Pong
+                }
                 Read::Closed(frame) => Incoming::Closed(frame),
             };
             let closed = matches!(incoming, Incoming::Closed(_));
@@ -359,6 +387,7 @@ where
         incoming,
         outgoing,
         buffered,
+        in_flight,
         stop,
         pending,
     }

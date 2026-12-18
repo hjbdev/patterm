@@ -31,7 +31,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::util::lock;
-pub use connection::serve;
+pub use connection::{CONFIRM_BYTES, read_payload, sent_payload, serve};
 pub use operations::{Access, Caller, Lane, Operations};
 
 /// What a controller-gated request writes to, for the refusal's wording.

@@ -63,6 +63,7 @@ pub(super) struct Link {
     pub(super) dialed_by: String,
     pub(super) outgoing: mpsc::UnboundedSender<Outgoing>,
     pub(super) buffered: Arc<AtomicUsize>,
+    pub(super) in_flight: watch::Receiver<usize>,
     pub(super) stop: watch::Sender<bool>,
     /// Set when the generation is retired or ends.
     pub(super) closed: watch::Sender<bool>,
@@ -397,6 +398,7 @@ impl Peers {
             dialed_by,
             outgoing: transport.outgoing.clone(),
             buffered: Arc::clone(&transport.buffered),
+            in_flight: transport.in_flight.clone(),
             stop: transport.stop.clone(),
             closed: watch::channel(false).0,
             pending: Arc::clone(&transport.pending),
