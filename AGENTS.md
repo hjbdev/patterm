@@ -186,8 +186,11 @@ and reject collisions. Branches created by Patterm should use:
 patterm/<friendly_id>
 ```
 
-Patterm should not commit automatically. Abandoning or unlinking a worktree only
-changes Patterm's records; never delete its directory or branch.
+Patterm should not commit automatically. Agents abandon a worktree once it's
+finished with: `worktree_abandon` deletes its directory through an unforced
+`git worktree remove`, and refuses while a process works there or work would be
+lost. Unlinking a worktree only changes Patterm's records. Never delete a
+branch.
 
 ## Validation
 

@@ -44,7 +44,7 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "worktree_abandon",
             "worktree",
-            "Remove a worktree registration from the project and from every session it is linked to, while preserving its directory and branch.",
+            "Finish with a worktree: delete its directory, ignored files such as build output included, and remove it from the project and every session it is linked to. The branch stays. Refused, with the reason, if it has uncommitted or untracked files, commits on no branch, or a process still working in it. To only unlink it from your session, use worktree_detach.",
         )
         .destructive()
         .handle(abandon);
@@ -282,7 +282,7 @@ async fn abandon(call: Call, args: Abandon) -> AppResult<Value> {
         .worktree_for(&call.app.db, &args.worktree_id)
         .await?;
     Ok(serde_json::to_value(
-        worktrees::abandon(&call.app, &worktree_id, &agent(&call)).await?,
+        worktrees::remove(&call.app, &worktree_id, &agent(&call)).await?,
     )?)
 }
 

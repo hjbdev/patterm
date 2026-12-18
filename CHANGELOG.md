@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Agents that abandon a worktree now delete its folder too, so finished worktrees no longer pile up on disk. Patterm refuses if the folder has uncommitted work or something is still running in it, and the branch always stays. “Unlink worktree” still keeps the files.
 - Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.
 - Create or edit an automation in Rune by filling in a sentence: when it runs, who it asks and in which project. The form shows the next three runs before you save, and can start a new agent with a saved preset or send its report to a bot.
 - “Scheduled” in Rune’s sidebar, command palette and phone Library is now “Automations”.
@@ -22,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- Semantic history search. History search matches keywords, as it already did when semantic search was off or too slow to answer. The first start after updating deletes the downloaded model.
+- Semantic history search. History search matches keywords, as it already did when semantic search was off or too slow to answer. The first start after updating deletes the downloaded model and the search index, which can’t be undone; your conversations stay. `history.db` doesn’t shrink, but reuses the space for new history. Older versions can’t open it afterwards.
 - The old WebKitGTK window, `patterm-shell`, and the browser client’s support for it. The native Rune app replaced it on Linux.
 
 ### Fixed
