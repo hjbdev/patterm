@@ -442,6 +442,7 @@ pub(super) fn tasks(
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
     use serde_json::json;

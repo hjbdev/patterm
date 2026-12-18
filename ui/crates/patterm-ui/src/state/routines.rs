@@ -2363,7 +2363,7 @@ impl Cron {
                         // A time the clocks skip does not run; one they repeat runs twice.
                         let local = date.at(*hour, *minute, 0, 0);
                         let at = zone.to_ambiguous_timestamp(local);
-                        let both = [at.clone().earlier(), at.later()];
+                        let both = [at.earlier(), at.later()];
                         day.extend(
                             both.into_iter()
                                 .flatten()

@@ -1022,6 +1022,7 @@ fn encode(value: &impl serde::Serialize) -> Option<Utf8Bytes> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
 

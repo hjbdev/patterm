@@ -1718,7 +1718,7 @@ mod tests {
         let hosts = app.palette_visible();
         let desk = hosts
             .iter()
-            .position(|row| row.label == "desk" && row.current == false)
+            .position(|row| row.label == "desk" && !row.current)
             .expect("desk host choice");
         app.palette_run_index(desk);
         assert_eq!(app.nav.palette.page(), &PalettePage::Conversations);
@@ -1757,7 +1757,7 @@ mod tests {
         assert_eq!(attempt.target.conversation_id, "desk:conv_remote");
         // Repeated activation cannot submit twice.
         assert!(!app.resume_from_palette(
-            &format!("history:resume:desk:project_remote:desk:conv_remote"),
+            "history:resume:desk:project_remote:desk:conv_remote",
             "desk:conv_remote"
         ));
         assert_eq!(app.resume.in_flight.len(), 1);

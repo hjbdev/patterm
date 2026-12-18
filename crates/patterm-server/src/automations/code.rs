@@ -845,6 +845,7 @@ async fn run_approved_external_tool(
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
     use crate::outbound_http::FakeResponse;

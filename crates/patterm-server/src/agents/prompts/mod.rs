@@ -35,6 +35,7 @@ use crate::hosts::HostError;
 
 mod focus;
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod focus_tests;
 mod held;
 mod store;

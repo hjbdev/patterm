@@ -583,7 +583,7 @@ fn goal_chip(
     let support = s
         .conversation
         .snapshot()
-        .and_then(|snap| snap.controls.goals.clone());
+        .and_then(|snap| snap.controls.goals);
     let complete = goal.status == GoalStatus::Complete;
     let tint = match goal.status {
         GoalStatus::Active => c.primary,
@@ -1612,8 +1612,11 @@ mod tests {
 
     /// Types into the focused composer, replacing the draft, as the owner would.
     fn draft(rt: &mut Runtime<AppState>, text: &str) {
-        for _ in 0..rt.state.composer.text.chars().count() {
-            press(rt, Key::Backspace);
+        // Clear both sides of the caret: the focusing click can leave it mid-draft.
+        for key in [Key::Backspace, Key::Delete] {
+            for _ in 0..rt.state.composer.text.chars().count() {
+                press(rt, key.clone());
+            }
         }
         rt.ime(Ime::Commit(text.into()));
         settle(rt);

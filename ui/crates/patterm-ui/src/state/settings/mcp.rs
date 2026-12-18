@@ -383,10 +383,7 @@ impl Default for McpSettings {
 impl McpSettings {
     /// Offline demo fixtures for the MCP page.
     pub fn demo() -> Self {
-        let mut state = Self::default();
-        state.loaded = true;
-        state.redirect = McpRedirect::Origin;
-        state.servers = vec![
+        let servers = vec![
             demo_mcp(
                 "mcp_linear",
                 "linear",
@@ -430,7 +427,12 @@ impl McpSettings {
                 },
             ),
         ];
-        state
+        Self {
+            loaded: true,
+            redirect: McpRedirect::Origin,
+            servers,
+            ..Self::default()
+        }
     }
 
     pub fn has_modal_open(&self) -> bool {
@@ -700,7 +702,7 @@ fn fill_editor_from_server(ed: &mut McpEditor, server: &McpServerView) {
         McpTransport::Stdio { command, args, env } => {
             ed.kind = McpKind::Stdio;
             ed.command = TextEdit::new(command);
-            ed.args = TextEdit::new(&args.join("\n"));
+            ed.args = TextEdit::new(args.join("\n"));
             ed.env = env
                 .iter()
                 .map(|(key, value)| KeyValueField::new(key, value))
@@ -941,7 +943,7 @@ impl AppState {
     /// Deliver any pending OAuth sign-in page opens through the runtime. Authorization URLs
     /// can carry sensitive state, so they use the redacted open path.
     pub(crate) fn mcp_flush_actions(&mut self, tx: &mut rune::Tx) {
-        let actions: Vec<McpAction> = self.settings.mcp.actions.drain(..).collect();
+        let actions: Vec<McpAction> = std::mem::take(&mut self.settings.mcp.actions);
         for action in actions {
             match action {
                 McpAction::OpenUrl(url) => {

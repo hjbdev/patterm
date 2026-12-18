@@ -35,7 +35,7 @@ pub const DEFAULT_MODEL: &str = "";
 pub const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
 pub const EMOJI: [&str; 10] = ["🦊", "🐙", "🦉", "🐢", "🤖", "🌱", "⚡", "🧠", "🎩", "🍄"];
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
-const MAX_PICTURE_DATA_URL: usize = (MAX_PICTURE_BYTES * 4 + 2) / 3 + 64;
+const MAX_PICTURE_DATA_URL: usize = (MAX_PICTURE_BYTES * 4).div_ceil(3) + 64;
 /// Source files are copied once and rasterised in a bounded worker, never read
 /// unbounded on the UI thread.
 const MAX_PICTURE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1170,7 +1170,7 @@ impl AppState {
                     .presets
                     .presets
                     .iter()
-                    .find(|preset| &preset.id == id)
+                    .find(|preset| preset.id == id)
             });
         let (model, reasoning, service_tier) = match default_preset {
             Some(preset) => {

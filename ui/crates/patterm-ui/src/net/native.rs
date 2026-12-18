@@ -1195,7 +1195,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
 /// The debug timing label for a measured GET, or `None` for unrelated reads.
 /// Matches only the path shape; the record never includes the path itself.
 fn get_kind(path: &str) -> Option<&'static str> {
-    let path = path.split(|c| c == '?' || c == '#').next().unwrap_or(path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     if path == "/api/workbench" {
         Some("workbench")
     } else if path.starts_with("/api/agents/") && path.ends_with("/conversation") {

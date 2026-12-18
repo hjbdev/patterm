@@ -275,13 +275,14 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
                 .single_line(),
         );
 
-    let mut sections: Vec<El> = Vec::new();
-    sections.push(profile_section(s, k, fit, ed, bot));
-    sections.push(avatar_section(s, k, fit, ed, bot));
-    sections.push(model_section(s, k, fit, ed, bot, layer));
-    sections.push(projects_section(s, k, fit, ed, bot));
-    sections.push(behaviour_section(s, k, fit, ed, bot, layer));
-    sections.push(voice_section(s, k, fit, ed, bot, layer));
+    let mut sections: Vec<El> = vec![
+        profile_section(s, k, fit, ed, bot),
+        avatar_section(s, k, fit, ed, bot),
+        model_section(s, k, fit, ed, bot, layer),
+        projects_section(s, k, fit, ed, bot),
+        behaviour_section(s, k, fit, ed, bot, layer),
+        voice_section(s, k, fit, ed, bot, layer),
+    ];
     if s.settings.host.selected().is_none() {
         sections.push(discord_section(s, k, fit, ed, bot));
     }

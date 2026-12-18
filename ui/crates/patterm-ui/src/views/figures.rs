@@ -142,7 +142,6 @@ pub(crate) fn figure_ref(
             None,
         ),
         FigureCardData::Error(message) => {
-            let title = title;
             (
                 title,
                 error_card(format!("{key}:error"), &message),

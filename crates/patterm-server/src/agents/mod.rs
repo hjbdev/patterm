@@ -347,11 +347,11 @@ impl Agents {
         let Some(process_id) = self.process_of(session_id) else {
             return Ok(());
         };
-        if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
-            if followed.epoch != subscribed.epoch {
-                followed.epoch = subscribed.epoch.clone();
-                followed.task_revision = 0;
-            }
+        if let Some(followed) = lock(&self.sessions).get_mut(session_id)
+            && followed.epoch != subscribed.epoch
+        {
+            followed.epoch = subscribed.epoch.clone();
+            followed.task_revision = 0;
         }
         // Browsers drop what they hold and read the conversation again.
         app.sockets.send_to_subscribers(

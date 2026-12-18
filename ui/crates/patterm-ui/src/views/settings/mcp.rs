@@ -1190,8 +1190,7 @@ fn key_value_editor(
             .single_line(),
     );
     let mut row_elements = col().w_full().gap(8.0);
-    for index in 0..rows.len() {
-        let row_state = &rows[index];
+    for (index, row_state) in rows.iter().enumerate() {
         let key_edit = kind.key(row_state);
         let value_edit = kind.value(row_state);
         let key_input = TextInput::new(key_edit)

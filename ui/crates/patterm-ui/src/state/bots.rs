@@ -2381,7 +2381,6 @@ impl AppState {
             if !ok && self.bots.control.holds(process_id) {
                 self.bots.error = Some(error.unwrap_or_else(|| "Could not take control".into()));
             }
-            return;
         }
         // bot_unsub / bot_interrupt replies need no work.
     }

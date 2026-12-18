@@ -4592,8 +4592,7 @@ mod tests {
         let second = s.settings.notifications_ui.save_seq;
         assert!(second > first);
 
-        let mut stale = NotificationSettings::default();
-        stale.toasts = false;
+        let stale = NotificationSettings { toasts: false, ..Default::default() };
         let first_id = s
             .settings
             .host
@@ -4629,8 +4628,7 @@ mod tests {
         s.settings_notifications_toggle("toasts");
         assert!(!s.settings.notifications.toasts);
         let latest_seq = s.settings.notifications_ui.save_seq;
-        let mut spoof = NotificationSettings::default();
-        spoof.toasts = true;
+        let spoof = NotificationSettings { toasts: true, ..Default::default() };
         s.settings_on_net_reply(
             &format!("settings:notifications_save:{latest_seq}"),
             true,
@@ -6740,7 +6738,7 @@ mod tests {
         s.settings.section = SettingsSection::RemoteAccess;
         let original = s.settings.remote.clone().unwrap();
         assert!(!draft_changed(&original, &RemoteDraft::from_view(&original)));
-        assert_eq!(s.settings.access.session.as_ref().unwrap().password_set, true);
+        assert!(s.settings.access.session.as_ref().unwrap().password_set);
         assert_eq!(s.settings.access.nav_hint(Some(&original)), Some("Tailscale"));
 
         let tailscale = RemoteDraft {
@@ -6795,7 +6793,7 @@ mod tests {
         let mut saved_json = serde_json::to_value(&saved_view).unwrap();
         saved_json["restarting"] = json!(true);
         s.settings_on_net_reply(&second, true, Some(saved_json), None);
-        assert!(s.settings.access.applying_remote == false && s.settings.access.pending.is_empty());
+        assert!(!s.settings.access.applying_remote && s.settings.access.pending.is_empty());
         assert!(s.settings.access.remote_error.is_none());
         assert!(s.settings.access.remote_notice.as_deref().unwrap().contains("Restarting"));
         assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
@@ -8268,7 +8266,7 @@ mod tests {
             None,
         );
         assert!(!s.settings.summary_ui.saving);
-        assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().enabled, true);
+        assert!(s.settings.summary_ui.saved.as_ref().unwrap().enabled);
 
         // A new host fences old replies and drops pending summary state.
         let stale = s.settings.host.fence("settings:auto_summaries_save:2");

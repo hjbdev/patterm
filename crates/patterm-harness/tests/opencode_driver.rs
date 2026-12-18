@@ -1123,7 +1123,7 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
     assert_eq!(child.text, "Found it");
     let view_task = &view.tasks[0];
     assert_eq!(view_task.detail, None);
-    assert_eq!(view_task.stoppable, true);
+    assert!(view_task.stoppable);
     assert_eq!(
         view_task.native_agent,
         Some(patterm_harness::projection::NativeAgent {

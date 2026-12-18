@@ -382,6 +382,7 @@ fn resync(sockets: &crate::socket::Sockets, process_id: &str) {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
     use crate::socket::{Operations, Sockets};

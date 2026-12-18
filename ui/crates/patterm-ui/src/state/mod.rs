@@ -1261,7 +1261,6 @@ impl AppState {
         if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id) {
             if !proc_id.is_empty() && self.conn == ConnState::Live {
                 self.fetch_and_subscribe_agent(net, &proc_id);
-                return;
             }
         }
     }
@@ -2383,6 +2382,11 @@ fn build_demo_messages() -> Vec<ChatRow> {
             ..ChatRow::default()
         },
     ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AppState {
+    pub(crate) fn thread_intent(&mut self, _id: &str, _inside: bool, _tx: &mut rune::Tx) {}
 }
 
 
@@ -3513,9 +3517,4 @@ mod tests {
         assert!(app.processes.is_empty());
         assert!(app.context.todos.is_empty() && app.context.session_worktrees.is_empty());
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl AppState {
-    pub(crate) fn thread_intent(&mut self, _id: &str, _inside: bool, _tx: &mut rune::Tx) {}
 }

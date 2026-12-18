@@ -525,7 +525,7 @@ pub struct MatchSegment {
 
 pub fn match_segments(preview: &str) -> Vec<MatchSegment> {
     preview
-        .split(|ch| ch == '\u{2}' || ch == '\u{3}')
+        .split(['\u{2}', '\u{3}'])
         .enumerate()
         .filter(|(_, part)| !part.is_empty())
         .map(|(index, part)| MatchSegment {
@@ -1169,7 +1169,7 @@ impl ConversationUiState {
                 FormFieldType::Number => self
                     .custom_text(&key)
                     .parse::<f64>()
-                    .map(|n| Value::from(n))
+                    .map(Value::from)
                     .unwrap_or(Value::Null),
                 FormFieldType::Integer => self
                     .custom_text(&key)

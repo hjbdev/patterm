@@ -382,6 +382,7 @@ impl<'a> Visit<'a> for Scanner<'a> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
 
