@@ -201,9 +201,9 @@ const fonts = JSON.parse(readFileSync(path.join(root, 'resources/js/assets/fonts
   note: `Bundled WOFF2 font files from ${font.url}.`
 }));
 
-// Release targets, matching .github/workflows/release.yml; Windows builds for
-// the runner's default MSVC target. The crate list must not depend on the
-// build machine.
+// Linux and Windows release targets, matching .github/workflows/release.yml;
+// Windows builds for the runner's default MSVC target. The crate list must not
+// depend on the build machine.
 const platforms = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'x86_64-pc-windows-msvc'];
 const copyleft = /\b(A?GPL|LGPL|SSPL|EUPL|CDDL|EPL|OSL)\b/i;
 const licenceFile = /^(licen[cs]e|copying|notice|unlicense)([-._].*)?$/i;
@@ -305,7 +305,9 @@ function crates() {
   for (const platform of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) builds.push([platform, 'ui/Cargo.toml']);
   builds.push(['wasm32-unknown-unknown', 'ui/Cargo.toml']);
   builds.push(['aarch64-linux-android', 'ui/Cargo.toml']);
-  for (const [platform, manifest] of builds) {
+  // The Mac app ships only these two.
+  for (const platform of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) builds.push([platform, 'Cargo.toml', ['patterm-terminal', 'patterm-mcp-shim']]);
+  for (const [platform, manifest, only] of builds) {
     const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, manifest), '--filter-platform', platform];
     const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
     const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
@@ -315,7 +317,7 @@ function crates() {
     // Every workspace member is Patterm's own code; list what they pull in.
     const members = new Set(metadata.workspace_members);
     const reached = new Set();
-    const pending = [...members];
+    const pending = [...members].filter((id) => !only || only.includes(byId.get(id).name));
     while (pending.length) {
       const id = pending.pop();
       if (reached.has(id)) continue;
