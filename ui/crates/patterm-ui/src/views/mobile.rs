@@ -10,24 +10,26 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::activity::AgentActivity;
 use crate::components;
-use crate::components::status::{ProjectAgentState, WashSide};
-use crate::ds::{r, sz, ty};
+use crate::components::status::WashSide;
+use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
-use crate::state::shell::{MobileSection, session_attention, session_waiting};
+use crate::state::shell::{MobileSection, row_activity, session_attention, session_waiting};
 use crate::state::types::{native_task_activity, native_task_attention, native_task_working};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
-use crate::theme::{self, icons};
+use crate::views::notifications;
+use crate::views::project_logo::{self, ProjectAgentState};
 use patterm_protocol::projects::ProjectKind;
 
 use super::{bots, context_sidebar, workspace_card};
 
 pub(super) fn connection_status(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let offline = s.conn == crate::state::ConnState::Disconnected;
     let status = if s.workbench_retrying() {
         "Workspace unavailable · Retrying…"
@@ -81,7 +83,7 @@ pub(super) fn connection_status(s: &AppState) -> El {
 
 /// A saved summary is presentation only. Never hydrate the interactive workbench from disk.
 pub(super) fn startup(s: &AppState, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut root = col()
         .key("phone-startup")
         .instant_changes()
@@ -273,7 +275,7 @@ fn page(s: &AppState, content: El) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .w_full()
-            .fill(theme::c().frame)
+            .fill(ds::c().frame)
             .child(content.instant_changes()),
         position < previous,
         position.0 == 0 && previous.0 == 0,
@@ -281,7 +283,7 @@ fn page(s: &AppState, content: El) -> El {
 }
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let safe = cx.safe_area();
     let bottom_pad = safe[2].max(cx.keyboard_inset());
     let tabs_shown = phone_tabs_shown(s);
@@ -479,12 +481,13 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // A project opened from Projects lists its own agents; its header Back returns to Projects.
-    if s.shell.mobile_section == MobileSection::Threads && !s.nav.sidebar.all_agents {
-        if s.active_project().is_some() {
-            tx.animated();
-            s.open_mobile_section(MobileSection::Projects);
-            return true;
-        }
+    if s.shell.mobile_section == MobileSection::Threads
+        && !s.nav.sidebar.all_agents
+        && s.active_project().is_some()
+    {
+        tx.animated();
+        s.open_mobile_section(MobileSection::Projects);
+        return true;
     }
     // The Library's Terminals page has a Back to the Library.
     if s.shell.mobile_section == MobileSection::Terminals {
@@ -534,58 +537,38 @@ fn phone_action(
     strong: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            on_press(st);
-        })
-        .child(icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }))
+    let c = ds::c();
+    components::touch_icon_button(
+        key,
+        label,
+        icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }),
+    )
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        on_press(st);
+    })
 }
 
 /// `NotificationTray` with `trigger-class="h-11 w-11 rounded-lg"`: the same full 44×44 tap
 /// target as Search and `+` beside it (Vue's mobile tray branch drops that class and draws a
 /// 28px bell; Rune keeps the three equal). The badge keeps the rail bell's `14px` pill.
 fn phone_bell(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let count = s.shell.unread_total();
     let open = s.shell.notification_tray_open;
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
-    row()
-        .key("rail-bell")
-        .role("button")
-        .focusable(true)
-        .label(if count > 0 {
-            format!("Notifications, {count} unread")
-        } else {
-            "Notifications".to_owned()
-        })
+    let label = if count > 0 {
+        format!("Notifications, {count} unread")
+    } else {
+        "Notifications".to_owned()
+    };
+    let glyph = icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted });
+    components::touch_icon_button("rail-bell", label, glyph)
         .checked(open)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
         .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.shell.notification_tray_open = !st.shell.notification_tray_open;
         })
-        .child(icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
             crate::motion::badge(row().key("rail-bell-badge"))
                 .pin(None, Some(7.0), Some(6.0), None)
@@ -619,7 +602,7 @@ fn phone_list_header(
     new: El,
     options: Option<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let has_back = back.is_some();
     let heading = match options {
         Some(menu) => menu.ml(if has_back { 4.0 } else { 2.0 }).shrink().min_w(0.0),
@@ -663,7 +646,7 @@ fn phone_list_header(
 /// `PhonePageHeader.vue`: a `h-12` page header, its `15px` medium title, and Back only when the
 /// page sits under another (the Library is a tab's own page, so it has neither Back nor actions).
 fn phone_page_header(title: &str, back: Option<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let has_back = back.is_some();
     row()
         .key("mobile-page-header")
@@ -687,7 +670,7 @@ fn phone_page_header(title: &str, back: Option<El>) -> El {
 /// Vue `WorkbenchLayout.vue:45`: a phone list sits in a `bg-background` card
 /// (`mx-1.5 mt-1.5 rounded-xl border-t white/5`).
 fn phone_card(key: &'static str, body: El) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col().key(key).grow(1.0).min_w(0.0).min_h(0.0).w_full().px(6.0).pt(6.0).child(
         col()
             .grow(1.0)
@@ -704,32 +687,9 @@ fn phone_card(key: &'static str, body: El) -> El {
 
 // ── Threads: the sidebar's family tree on a phone ─────────────────────────
 
-/// A row's own activity as the list shows it: an agent asking to close is `closing` even at
-/// a prompt; real input stays permission/question.
-fn row_activity(sess: &SessionEntry) -> &str {
-    if crate::state::conversation::session_ended(&sess.status) {
-        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
-        "dead"
-    } else if sess.close_request.is_some() {
-        "closing"
-    } else if session_waiting(sess) {
-        if sess.activity == "permission" {
-            "permission"
-        } else {
-            "question"
-        }
-    } else {
-        sess.activity.as_str()
-    }
-}
-
-fn is_working(activity: &str) -> bool {
-    matches!(activity, "working" | "thinking")
-}
-
 /// `countInRing`: a subagent count sits inside the status ring unless a mark holds it.
-fn count_in_ring(activity: &str) -> bool {
-    !matches!(activity, "permission" | "question" | "error" | "closing" | "dead")
+fn count_in_ring(activity: AgentActivity) -> bool {
+    !activity.is_mark()
 }
 
 fn children_of<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionEntry> {
@@ -750,9 +710,15 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
 }
 
 /// `subagentPulse`: the most pressing prompt or failure among the subagents below.
-fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
-    let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
-    ["permission", "question", "error"].into_iter().find(|want| acts.contains(want))
+fn subagent_pulse(below: &[&SessionEntry]) -> Option<AgentActivity> {
+    let acts: Vec<AgentActivity> = below.iter().map(|x| row_activity(x)).collect();
+    [
+        AgentActivity::Permission,
+        AgentActivity::Question,
+        AgentActivity::Error,
+    ]
+    .into_iter()
+    .find(|want| acts.contains(want))
 }
 
 fn native_fold_id(session_id: &str, task_id: &str) -> String {
@@ -768,16 +734,19 @@ fn family_native_tasks<'a>(scope: &[&'a SessionEntry], sess: &'a SessionEntry) -
     tasks
 }
 
-fn native_pulse(tasks: &[&Task]) -> Option<&'static str> {
-    tasks.iter().any(|task| native_task_attention(task)).then_some("error")
+fn native_pulse(tasks: &[&Task]) -> Option<AgentActivity> {
+    tasks
+        .iter()
+        .any(|task| native_task_attention(task))
+        .then_some(AgentActivity::Error)
 }
 
 /// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
-fn subagent_count_color(pulse: Option<&str>) -> Color {
-    let c = theme::c();
+fn subagent_count_color(pulse: Option<AgentActivity>) -> Color {
+    let c = ds::c();
     match pulse {
-        Some("permission" | "question") => c.warning,
-        Some("error") => c.danger,
+        Some(AgentActivity::Permission | AgentActivity::Question) => c.warning,
+        Some(AgentActivity::Error) => c.danger,
         _ => c.text_muted,
     }
 }
@@ -812,8 +781,14 @@ fn row_urgency(
 }
 
 /// `RowStatus.vue`: the status ring, with the subagent count inside it (`RingCount.vue`).
-fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: String) -> El {
-    let ring = theme::status_dot(activity).key(key.clone());
+fn row_status(
+    activity: AgentActivity,
+    count: usize,
+    in_ring: bool,
+    color: Color,
+    key: String,
+) -> El {
+    let ring = components::status_dot(activity).key(key.clone());
     if count > 0 && in_ring {
         ring.child(components::chips::ring_count(count, color).key(format!("{key}-count")))
     } else {
@@ -826,7 +801,7 @@ fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: St
 /// them into a column. The chevron flips while the members show; `bare` drops the count when
 /// the status ring already holds it.
 fn member_toggle(id: &str, members: usize, folded: bool, bare: bool, color: Color) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = if members == 1 {
         "1 subagent".to_owned()
     } else {
@@ -884,15 +859,15 @@ fn unread_slot(id: &str, urgency: Option<NotificationUrgency>) -> El {
 /// column; in Threads the project's `15px` logo sits in its own slot beside the title, so it
 /// never paints over a working comet. The member toggle opens the family below.
 fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let folded = !family_open(s, &sess.id);
     let below = descendants(scope, &sess.id);
     let native_below = family_native_tasks(scope, sess);
     let members = below.len() + native_below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
-    let working = is_working(own)
-        || below.iter().any(|x| is_working(row_activity(x)))
+    let working = own.is_working()
+        || below.iter().any(|x| row_activity(x).is_working())
         || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let project = all.then(|| s.projects.iter().find(|p| p.id == sess.project_id)).flatten();
@@ -907,7 +882,11 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     };
 
     let leading = row_status(
-        if in_ring && working { "working" } else { own },
+        if in_ring && working {
+            AgentActivity::Working
+        } else {
+            own
+        },
         members,
         in_ring,
         subagent_count_color(pulse),
@@ -926,7 +905,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
                 .w(15.0)
                 .h(15.0)
                 .center()
-                .child(components::project_logo(s, p, 15.0))
+                .child(project_logo::project_logo(s, p, 15.0))
         }))
         .child(
             text(sess.title.clone())
@@ -940,7 +919,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .children(
             sess.status_label
                 .as_ref()
-                .map(|label| components::status_label_pill(label, true)),
+                .map(|label| components::status_label_pill(&label.name, label.color, true)),
         )
         .children(
             sess.host
@@ -1024,7 +1003,7 @@ fn member_tree(
 ) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
     const STUB_Y: f32 = PHONE_MEMBER_H / 2.0;
-    let c = theme::c();
+    let c = ds::c();
     let kids = children_of(scope, &parent.id);
     let natives = parent.native_root_tasks();
     let total = kids.len() + natives.len();
@@ -1123,7 +1102,7 @@ fn native_member_tree(
 ) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
     const STUB_Y: f32 = PHONE_MEMBER_H / 2.0;
-    let c = theme::c();
+    let c = ds::c();
     let kids = sess.native_children_of(&parent.id);
     if kids.is_empty() {
         return None;
@@ -1187,14 +1166,14 @@ fn member_row(
     parent_host: Option<&str>,
     folded: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let below = descendants(scope, &sess.id);
     let native_below = family_native_tasks(scope, sess);
     let members = below.len() + native_below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
-    let working = is_working(own)
-        || below.iter().any(|x| is_working(row_activity(x)))
+    let working = own.is_working()
+        || below.iter().any(|x| row_activity(x).is_working())
         || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let id = sess.id.clone();
@@ -1228,7 +1207,11 @@ fn member_row(
                 .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
         )
         .child(row_status(
-            if in_ring && working { "working" } else { own },
+            if in_ring && working {
+                AgentActivity::Working
+            } else {
+                own
+            },
             members,
             in_ring,
             subagent_count_color(pulse),
@@ -1246,7 +1229,7 @@ fn member_row(
         .children(
             sess.status_label
                 .as_ref()
-                .map(|label| components::status_label_pill(label, true)),
+                .map(|label| components::status_label_pill(&label.name, label.color, true)),
         )
         .children(
             sess.host
@@ -1273,11 +1256,11 @@ fn native_member_row(
     parent_host: Option<&str>,
     folded: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let below = sess.native_descendants_of(&task.id);
     let members = below.len();
     let own = native_task_activity(task);
-    let pulse = below.iter().any(|x| native_task_attention(x)).then_some("error");
+    let pulse = below.iter().any(|x| native_task_attention(x)).then_some(AgentActivity::Error);
     let working = native_task_working(task) || below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let selected = s.tab == Tab::Conversation
@@ -1321,7 +1304,11 @@ fn native_member_row(
                 .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
         )
         .child(row_status(
-            if in_ring && working { "working" } else { own },
+            if in_ring && working {
+                AgentActivity::Working
+            } else {
+                own
+            },
             members,
             in_ring,
             subagent_count_color(pulse),
@@ -1353,7 +1340,7 @@ fn native_member_row(
 /// text-[13px] font-medium`, muted, `amber-300` while pressed) with the question mark and the
 /// waiting count in `amber-400`; pressed, it reads "Show all".
 fn needs_you_button(only: bool, waiting: usize) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tone = if only { c.warning } else { c.text_muted };
     row()
         .key("m-needs-you")
@@ -1392,7 +1379,7 @@ fn needs_you_button(only: bool, waiting: usize) -> El {
 /// `SidebarList.vue:59-64`: the list's first line when it isn't grouped by day: what it lists
 /// (`All threads`, `Agents`, or `Needs you`) in `13px` muted, then the filter.
 fn triage_row(only: bool, all: bool, waiting: usize) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("m-triage")
         .w_full()
@@ -1426,7 +1413,7 @@ fn day_row(
     first: bool,
     needs: Option<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let open = !s.nav.sidebar.folded_days.contains(day.id());
     let waiting = roots
         .iter()
@@ -1498,7 +1485,7 @@ fn day_row(
                 row()
                     .gap(2.0)
                     .center_y()
-                    .children(logos.iter().take(3).map(|p| components::project_logo(s, p, 14.0))),
+                    .children(logos.iter().take(3).map(|p| project_logo::project_logo(s, p, 14.0))),
             )
         }))
         .child(fold(
@@ -1520,7 +1507,7 @@ fn day_row(
 /// `PhoneHome.vue` → `SidebarList.vue` (`placement="phone"`): Threads (every project's agents,
 /// by day) or one project's list opened from Projects, as families with their subagent trees.
 fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     // Threads lists every project's agents; a project opened from Projects lists its own.
     let all = s.nav.sidebar.all_agents || s.active_project().is_none();
     let only = s.nav.sidebar.only_waiting;
@@ -1554,23 +1541,15 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .unwrap_or_else(|| "Threads".into())
     };
     let back = (!all).then(|| {
-        row()
-            .key("mobile-back-projects")
-            .role("button")
-            .label("Back to Projects")
-            .focusable(true)
-            .w(sz::TOUCH_MIN_H)
-            .h(sz::TOUCH_MIN_H)
-            .radius(r::LG)
-            .center()
-            .fill(Color::TRANSPARENT)
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.animated();
-                st.open_mobile_section(MobileSection::Projects);
-            })
-            .child(icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted))
+        components::touch_icon_button(
+            "mobile-back-projects",
+            "Back to Projects",
+            icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted),
+        )
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
+            st.open_mobile_section(MobileSection::Projects);
+        })
     });
     let new = phone_action(
         "mobile-new-agent",
@@ -1651,7 +1630,7 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// A project sub-heading inside a day (Then by project): compact logo and name.
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
     let name =
         project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
@@ -1665,7 +1644,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .children(project.map(|p| components::project_logo(s, p, 14.0)))
+        .children(project.map(|p| project_logo::project_logo(s, p, 14.0)))
         .child(
             text(name)
                 .font(ty::caption())
@@ -1692,7 +1671,7 @@ fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> 
         if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= is_working(&sess.activity) || sess.native_tasks().any(native_task_working);
+        working |= sess.activity.is_working() || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1701,7 +1680,7 @@ fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> 
 /// name, a summary (`1 needs you` in `amber-300` · `1 working` · `1 idle`), the unread dot,
 /// its agent count and a chevron, in a `rounded-xl` row.
 fn project_row(s: &AppState, p: &ProjectEntry) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let hidden = s.closing_sessions();
     let sessions: Vec<&SessionEntry> = s
         .sessions
@@ -1718,7 +1697,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             || members.iter().any(|x| x.native_tasks().any(native_task_attention));
         if family_waiting {
             waiting += 1;
-        } else if members.iter().any(|x| is_working(&x.activity))
+        } else if members.iter().any(|x| x.activity.is_working())
             || members.iter().any(|x| x.native_tasks().any(native_task_working))
         {
             working += 1;
@@ -1781,7 +1760,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             st.nav.sidebar.all_agents = false;
             st.shell.mobile_section = MobileSection::Threads;
         })
-        .child(components::status::project_status_logo(
+        .child(project_logo::project_status_logo(
             s,
             p,
             32.0,
@@ -1864,7 +1843,7 @@ fn projects_section(s: &AppState) -> El {
 }
 
 fn terminals_section(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let count = s.processes.len();
     let mut list = col()
         .key("mobile-terminals-list")
@@ -1956,7 +1935,7 @@ fn terminals_section(s: &AppState) -> El {
 }
 
 fn bots_section(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key("mobile-bots")
         .grow(1.0)
@@ -1990,7 +1969,7 @@ fn library_row(
     count: usize,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key.into())
         .role("button")
@@ -2032,7 +2011,7 @@ fn library_row(
 /// so no Back, Search, Bell or `+`), the project's pages and Terminals, a calm divider, then
 /// Patterm's own Scheduled, Usage and Settings.
 fn context_section(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let pid = s.selected_project_id.as_deref();
     let personal = s.active_project().is_some_and(|p| p.kind == ProjectKind::Personal);
     let worktrees = s.worktrees.iter().filter(|w| pid.is_none_or(|id| w.project_id == id)).count();
@@ -2137,7 +2116,7 @@ fn phone_tab_item(
     badge: usize,
     on_press: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let badge_el = (badge > 0).then(|| {
         motion::badge(row().key(format!("{key}-badge")))
             .pin(None, Some(-2.0), Some(10.0), None)
@@ -2207,7 +2186,7 @@ fn short_bot_name(name: &str) -> String {
 /// 4 tabs (`Threads`, active bot avatar + name, `Projects`, `Library`) on `#080808` (`h-14` = 56px)
 /// with **no top border**!
 fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let threads_active = s.shell.mobile_section == MobileSection::Threads
         && s.nav.sidebar.all_agents
         && !s.project_menu_open;
@@ -2324,7 +2303,7 @@ fn project_sheet(s: &AppState, bottom_pad: f32) -> El {
 /// `PhoneTabBar.vue`'s bot sheet: "Switch bot", every bot, a calm divider, then Manage bots
 /// (`min-h-12 gap-3 rounded-lg px-3 text-[15px] text-muted-foreground`, an 18px `Settings2`).
 fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut items = bots::bot_picker_list(s);
     if items.is_empty() {
         items.push(components::empty_state(
@@ -2386,9 +2365,9 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
 /// The rows sit in the sheet's own scroll (a scroll nested in it lays out with no height and
 /// takes no taps), and a sentinel at their end pages older records in as it nears view.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let mut body = vec![components::notification_list_header(s, false).px(0.0)];
-    body.extend(components::tray_items(s, true));
-    body.extend(components::notification_sentinel(
+    let mut body = vec![notifications::list_header(s, false).px(0.0)];
+    body.extend(notifications::tray_items(s, true));
+    body.extend(notifications::tray_sentinel(
         s,
         "notif-sheet",
         "mobile-notifications-scroll",
@@ -2400,6 +2379,20 @@ fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
         |st: &mut AppState| st.shell.notification_tray_open = false,
         body,
     )
+}
+
+/// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
+pub fn mobile_back_button() -> El {
+    let c = ds::c();
+    components::touch_icon_button(
+        "mobile-back-btn",
+        "Back to home",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.animated();
+        st.open_mobile_home();
+    })
 }
 
 #[cfg(test)]
@@ -2556,7 +2549,7 @@ mod tests {
             });
         });
         settle(&mut rt);
-        let c = crate::theme::c();
+        let c = crate::ds::c();
         let status = find(&rt, "m-thread-status-sess_rune_spike").expect("phone root status");
         let elements = rt.elements();
         let tick = elements

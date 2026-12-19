@@ -5,6 +5,7 @@ mod android;
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 mod desktop;
 
+pub mod activity;
 pub mod comet;
 pub mod components;
 pub mod ds;
@@ -15,7 +16,6 @@ pub mod motion;
 pub mod net;
 pub mod state;
 pub mod terminal;
-pub mod theme;
 pub mod views;
 pub mod voice;
 
@@ -205,41 +205,33 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.drawer_open = false;
         s.composer = rune::TextEdit::new("");
         s.conversation = ConversationUiState::demo_shell();
-        if let Some(snap) = s.conversation.snapshot.as_mut() {
-            if let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model") {
-                sel.value = "claude-haiku-5.5".into();
-                sel.options = (0..50)
-                    .map(|i| {
-                        let (val, label, prov) = match i {
-                            0 => {
-                                ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode")
-                            }
-                            1 => (
-                                "subq-savant-1.4".into(),
-                                "SubQ Savant 1.4 Free".into(),
-                                "OpenCode Go",
-                            ),
-                            2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
-                            3 => (
-                                "claude-haiku-5.5".into(),
-                                "Claude Haiku 5.5".into(),
-                                "OpenCode Go",
-                            ),
-                            4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
-                            _ => (
-                                format!("model-{i:02}"),
-                                format!("Model Variant {i:02}"),
-                                if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
-                            ),
-                        };
-                        patterm_protocol::conversation::ControlOption {
-                            value: val,
-                            label,
-                            description: Some(prov.into()),
+        if let Some(snap) = s.conversation.snapshot.as_mut()
+            && let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model")
+        {
+            sel.value = "claude-haiku-5.5".into();
+            sel.options = (0..50)
+                .map(|i| {
+                    let (val, label, prov) = match i {
+                        0 => ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode"),
+                        1 => {
+                            ("subq-savant-1.4".into(), "SubQ Savant 1.4 Free".into(), "OpenCode Go")
                         }
-                    })
-                    .collect();
-            }
+                        2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
+                        3 => ("claude-haiku-5.5".into(), "Claude Haiku 5.5".into(), "OpenCode Go"),
+                        4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
+                        _ => (
+                            format!("model-{i:02}"),
+                            format!("Model Variant {i:02}"),
+                            if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
+                        ),
+                    };
+                    patterm_protocol::conversation::ControlOption {
+                        value: val,
+                        label,
+                        description: Some(prov.into()),
+                    }
+                })
+                .collect();
         }
         s.conversation.combo_mut("model").step(rune_kit::ComboboxEvent::Toggle {
             current: Some("claude-haiku-5.5"),
@@ -338,6 +330,21 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.ensure_session_context_loaded();
         s.nav.popover = Some(crate::state::palette::ContextPopover::Todos);
     }),
+    ("context-popover-secrets", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        seed_secrets(s);
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Secrets);
+    }),
+    ("secret-form", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        seed_secrets(s);
+        s.open_secret_form(Some("secret_stripe"));
+        s.secrets.form.value = rune::TextEdit::new("sk_test_example");
+    }),
     ("sidebar-all-agents", |s| {
         s.tab = Tab::Conversation;
         s.nav.sidebar.all_agents = true;
@@ -417,6 +424,31 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.ensure_context_loaded();
     }),
 ];
+
+/// Two secrets for the open agent, one still wanted, as the server lists them.
+fn seed_secrets(s: &mut AppState) {
+    let secret = |id: &str, name: &str, purpose: &str, status: &str, until: Option<&str>| {
+        serde_json::json!({
+            "id": id, "project_id": "p", "session_id": "s", "name": name, "kind": "api_key",
+            "purpose": purpose, "status": status, "allowed_hosts": ["api.stripe.com"],
+            "uses": ["proxy"], "injection": null, "expires_at": until,
+            "created_at": "2026-12-01T00:00:00.000Z", "updated_at": "2026-12-01T00:00:00.000Z",
+        })
+    };
+    s.secrets_follow();
+    s.secrets_on_net_reply(
+        "secrets:list:1",
+        true,
+        Some(serde_json::json!({
+            "keyring_protected": false,
+            "secrets": [
+                secret("secret_stripe", "stripe_test", "Run the checkout tests against Stripe", "requested", None),
+                secret("secret_sentry", "sentry_token", "", "ready", Some("2026-12-31T09:00:00.000Z")),
+            ],
+        })),
+        None,
+    );
+}
 
 fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     AppSpec {

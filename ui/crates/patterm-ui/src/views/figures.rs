@@ -5,11 +5,10 @@ use std::collections::HashSet;
 use rune::{Cx, El, TextStyle, col, row, text};
 
 use crate::components::forms;
-use crate::ds::r;
+use crate::ds::{self, r};
 use crate::figure::valid_figure_id;
 use crate::state::AppState;
 use crate::state::figures::{FigureAnswerConfirmation, FigureCardData, FigureDef};
-use crate::theme;
 
 /// One reply part split at top-level `[patterm_figure:id]` lines.
 pub(crate) enum ReplyFigurePart {
@@ -42,16 +41,18 @@ pub(crate) fn split_figure_tokens(source: &str) -> Vec<ReplyFigurePart> {
             (None, Some((marker_ch, marker_len, _))) => fence = Some((marker_ch, marker_len)),
             (None, None) => {}
         }
-        if !was_inside && fence.is_none() && marker.is_none() {
-            if let Some(id) = token_line(line) {
-                if !current.trim().is_empty() {
-                    parts.push(ReplyFigurePart::Text(std::mem::take(&mut current)));
-                } else {
-                    current.clear();
-                }
-                parts.push(ReplyFigurePart::Figure { id });
-                continue;
+        if !was_inside
+            && fence.is_none()
+            && marker.is_none()
+            && let Some(id) = token_line(line)
+        {
+            if !current.trim().is_empty() {
+                parts.push(ReplyFigurePart::Text(std::mem::take(&mut current)));
+            } else {
+                current.clear();
             }
+            parts.push(ReplyFigurePart::Figure { id });
+            continue;
         }
         current.push_str(raw_line);
     }
@@ -83,7 +84,6 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
 
 /// One transcript figure reference: the resolved native figure card, a
 /// loading placeholder, an error, or the muted missing-page text.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn figure_ref(
     s: &AppState,
     cx: &Cx<AppState>,
@@ -96,7 +96,7 @@ pub(crate) fn figure_ref(
     index: usize,
     token: &str,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = format!("{key_prefix}figure-{figure_id}-{index}");
     let Some(def) = def else {
         let legacy = s.html_figure_ids().any(|id| id == figure_id);
@@ -242,8 +242,8 @@ pub(crate) fn figure_ref(
 /// text comes from Patterm, never from the sandboxed script, and only these
 /// host buttons can send or cancel it.
 fn answer_confirmation(key: String, confirmation: FigureAnswerConfirmation) -> El {
-    let c = theme::c();
-    let k = theme::patterm_kit();
+    let c = ds::c();
+    let k = ds::patterm_kit();
     let token = confirmation.token;
     col()
         .key(key.clone())
@@ -303,7 +303,7 @@ fn answer_confirmation(key: String, confirmation: FigureAnswerConfirmation) -> E
 }
 
 fn error_card(key: String, message: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(key)
         .w_full()

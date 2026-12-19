@@ -22,49 +22,14 @@ const SEARCH_ROW_H: f32 = 62.0;
 /// `max-w-[55%]` back chip of the 640px search row.
 const BACK_CHIP_MAX_W: f32 = 352.0;
 
-/// Lucide `sparkles` (`SELECTOR_ICONS.model`).
-static SPARKLES: Icon = Icon {
-    name: "sparkles",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></g>"#,
-};
-
-/// Lucide `brain` (`SELECTOR_ICONS.effort`).
-static BRAIN: Icon = Icon {
-    name: "brain",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></g>"#,
-};
-
-/// Lucide `shield-check` (`SELECTOR_ICONS.mode`).
-static SHIELD_CHECK: Icon = Icon {
-    name: "shield-check",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></g>"#,
-};
-
-/// Lucide `zap` (`SELECTOR_ICONS.speed`).
-static ZAP: Icon = Icon {
-    name: "zap",
-    view: 24.0,
-    body: r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-/// Lucide `sliders-horizontal`, for selectors without their own icon.
-static SLIDERS_HORIZONTAL: Icon = Icon {
-    name: "sliders-horizontal",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></g>"#,
-};
-
 /// `SELECTOR_ICONS`, with the harnesses' reasoning selector names.
 fn selector_icon(id: &str) -> &'static Icon {
     match id {
-        "model" => &SPARKLES,
-        "effort" | "reasoning" | "variant" | "thought_level" => &BRAIN,
-        "mode" => &SHIELD_CHECK,
-        "speed" => &ZAP,
-        _ => &SLIDERS_HORIZONTAL,
+        "model" => &icons::SPARKLES,
+        "effort" | "reasoning" | "variant" | "thought_level" => &icons::BRAIN,
+        "mode" => &icons::SHIELD_CHECK,
+        "speed" => &icons::ZAP,
+        _ => &icons::SLIDERS_HORIZONTAL,
     }
 }
 
@@ -163,16 +128,16 @@ fn palette_row(
             .color(c.text_muted)
             .wrap(),
         );
-    } else if row_data.hint_below {
-        if let Some(hint) = &row_data.hint {
-            body = body.child(
-                text(hint.clone())
-                    .font(ty::meta_11())
-                    .color(c.text_muted_80)
-                    .w_full()
-                    .truncate(),
-            );
-        }
+    } else if row_data.hint_below
+        && let Some(hint) = &row_data.hint
+    {
+        body = body.child(
+            text(hint.clone())
+                .font(ty::meta_11())
+                .color(c.text_muted_80)
+                .w_full()
+                .truncate(),
+        );
     }
 
     let glyph = glyph_icon(&row_data.glyph).map(|g| {
@@ -421,12 +386,13 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .label("Commands")
         .scroll(ScrollSpec::default());
     if total == 0 {
-        let msg = if p.loading {
-            "Loading commands…"
-        } else {
-            "No matching commands."
-        };
-        list = list.child(text(msg).font(ty::ui_row()).color(c.text_muted).padding(16.0).wrap());
+        list = list.child(
+            text(s.palette_empty_message())
+                .font(ty::ui_row())
+                .color(c.text_muted)
+                .padding(16.0)
+                .wrap(),
+        );
     } else {
         list = list.children(
             groups

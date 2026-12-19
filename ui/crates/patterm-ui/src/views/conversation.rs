@@ -9,18 +9,18 @@ use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
-use crate::components::transcript::{
-    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
-};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
-use crate::theme::{self, icons};
 use crate::views::composer;
-use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
+use crate::views::context_sidebar as ctx;
 use crate::views::conversation_cards;
+use crate::views::message_text;
+use crate::views::transcript::{
+    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
+};
 
 /// Height a transcript row counts for until it's first laid out.
 const ROW_ESTIMATE: f32 = 80.0;
@@ -29,7 +29,7 @@ const ROW_ESTIMATE: f32 = 80.0;
 const TRANSCRIPT_GUTTER: f32 = 16.0;
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let header = header(s, k, mobile, layer);
 
     let md_style = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
@@ -60,9 +60,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     // is pending. Never mount Markdown links, media or action handlers here.
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
-        let working = s
-            .active_session()
-            .is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
+        let working = s.active_session().is_some_and(|s| s.activity.is_working());
         items
             .iter()
             .filter(|item| {
@@ -321,7 +319,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 && !s.conversation_ended()
                 && !conversation_cards::docked(s, mobile)
             {
-                components::next_waiting_pill(s)
+                next_waiting_pill(s)
             } else {
                 None
             },
@@ -354,7 +352,7 @@ const JUMP_TO_END_SIZE: f32 = 36.0;
 /// `MessageScrollerButton direction="end"`: a `ArrowDown` button centred
 /// `bottom-4` over the transcript once the reader scrolls up from the end.
 fn jump_to_end() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("conv-jump-row")
         .pin(Some(0.0), None, Some(0.0), Some(16.0))
@@ -391,7 +389,7 @@ fn jump_to_end() -> El {
 /// `ContextHeader.vue`: the agent's name, its goal line, then a chip per kind of thing attached
 /// to it in a fixed order (worktrees, links, servers, agents, todos, scratchpads) and `+`.
 fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let session = s.active_session();
     let title = session
         .map(|it| it.title.clone())
@@ -435,11 +433,9 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .truncate(),
             )
             .children(host.as_deref().map(components::host_badge))
-            .children(
-                status_label
-                    .as_ref()
-                    .map(|label| components::status_label_pill(label, false).ml(2.0)),
-            ),
+            .children(status_label.as_ref().map(|label| {
+                components::status_label_pill(&label.name, label.color, false).ml(2.0)
+            })),
     );
 
     // `PhoneAgentHeader.vue:8-17`: a trailing 44×44 `⋯` opens the agent's context and actions.
@@ -483,27 +479,18 @@ fn close_agent_menu(st: &mut AppState) {
 /// `PhoneAgentHeader.vue` `ACTION`: a 44×44 `rounded-lg` ghost holding a 20px `Ellipsis`,
 /// muted at rest and foreground while its menu is open.
 fn more_button(open: bool) -> El {
-    let c = theme::c();
-    row()
-        .key("conv-more")
-        .role("button")
-        .label("Context and agent actions")
-        .help("Context and agent actions")
-        .checked(open)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            set_agent_menu(st, !open);
-        })
-        .child(icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }))
+    let c = ds::c();
+    components::touch_icon_button(
+        "conv-more",
+        "Context and agent actions",
+        icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }),
+    )
+    .help("Context and agent actions")
+    .checked(open)
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        set_agent_menu(st, !open);
+    })
 }
 
 /// One row of the `⋯` sheet (`SidebarItemMenu` items as a phone sheet: `min-h-12 gap-3
@@ -515,7 +502,7 @@ fn agent_menu_row(
     danger: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tone = if danger { c.danger } else { c.primary };
     row()
         .key(key)
@@ -575,7 +562,7 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
     if s.browser_openable() {
         rows.push(agent_menu_row(
             "conv-more-browser",
-            &super::browser::GLOBE,
+            &icons::GLOBE,
             "Browser",
             false,
             |st| st.open_browser_peek(None),
@@ -632,7 +619,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
 
     if let Some(error) = &ctx_state.session_error {
         strip = strip
-            .child(text(error.clone()).role("alert").font(ty::caption()).color(theme::c().danger));
+            .child(text(error.clone()).role("alert").font(ty::caption()).color(ds::c().danger));
     }
     let mut chip = |which: ContextPopover,
                     glyph: &'static Icon,
@@ -661,6 +648,25 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
             layer,
         )
     };
+
+    // First, so a phone's scrolling strip shows it while the agent waits for one.
+    let secrets = s.secrets.secrets();
+    if !secrets.is_empty() && s.secrets_owner() == Some(sess.process_id.as_str()) {
+        let mut rows: Vec<El> = secrets
+            .iter()
+            .map(|secret| super::secrets::secret_row(secret, "ctx-pop-secret", true, mobile))
+            .collect();
+        rows.push(separator("ctx-pop-secret-sep"));
+        rows.push(add_row("ctx-pop-secret-add", "Add a secret", mobile, |st| {
+            st.open_secret_form(None);
+        }));
+        let label = match s.secrets.requested() {
+            0 => counted(secrets.len(), "secret", "secrets"),
+            1 => "Secret needed".to_owned(),
+            needed => format!("{needed} secrets needed"),
+        };
+        strip = strip.child(chip(ContextPopover::Secrets, &icons::KEY_ROUND, label, pinned, rows));
+    }
 
     if !ctx_state.session_worktrees.is_empty() {
         let rows = worktree_rows(s, mobile);
@@ -787,7 +793,7 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
     if mobile {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     let goal = s.active_session()?.goal.clone()?;
     let open = s.nav.goal_open;
     let label = text(goal)
@@ -830,11 +836,11 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
 /// The `+` chip (`ADD_CHIP`: `w-7 h-[30px]`, on a phone `w-8 h-8`) with a 16px `Plus` in
 /// `foreground/85`; it opens "Add to this agent".
 fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = if browser {
-        "Add a worktree, todo, scratchpad or link, or open the browser"
+        "Add a worktree, todo, scratchpad, link or secret, or open the browser"
     } else {
-        "Add a worktree, todo, scratchpad or link"
+        "Add a worktree, todo, scratchpad, link or secret"
     };
     row()
         .key("conv-chip-add")
@@ -861,7 +867,7 @@ fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
 /// `ROW` in `ContextList.vue` / `ContextHeader.vue`: `min-h-8 px-2 py-1 gap-2.5 rounded-md
 /// text-[13px] hover:bg-muted/40`, on a phone `min-h-11`.
 fn list_row(key: String, label: String, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -890,7 +896,7 @@ fn row_label(label: String, color: Color) -> El {
 
 /// `SEPARATOR`: `mx-2 my-1 h-px bg-white/[0.07]`.
 fn separator(key: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     el().key(key.to_owned())
         .mx(8.0)
         .my(4.0)
@@ -901,7 +907,7 @@ fn separator(key: &str) -> El {
 
 /// `ADD_ROW`: a muted `+` row at the foot of a list.
 fn add_row(key: &str, label: &str, mobile: bool, on_press: impl Fn(&mut AppState) + 'static) -> El {
-    let c = theme::c();
+    let c = ds::c();
     list_row(key.to_owned(), label.to_owned(), mobile)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
@@ -944,7 +950,7 @@ fn link_rows(s: &AppState, mobile: bool) -> Vec<El> {
 
 /// `ContextList.vue` servers: status, name and `:port`; Terminal logs and Open in browser.
 fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     servers
         .iter()
         .map(|server| {
@@ -953,7 +959,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             let open_pty = pty.clone();
             let open_url = url.clone();
             let lead = match &server.activity {
-                Some(activity) => theme::status_dot(activity),
+                Some(activity) => components::status_dot(*activity),
                 None => icon(&icons::MONITOR_PLAY, 14.0).color(c.text_muted),
             };
             let main = list_row(
@@ -984,7 +990,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                 text(format!(":{port}")).font(ty::mono_sm()).color(c.text_muted).single_line()
             }));
             let main = match &url {
-                Some(url) => components::overlay::link_hold(main, url, mobile),
+                Some(url) => message_text::link_hold(main, url, mobile),
                 None => main,
             };
             let action = |key: String, glyph: &'static Icon, label: String, help: &'static str| {
@@ -1033,7 +1039,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                         format!("Open {} in the browser", server.label),
                         "Open in browser",
                     );
-                    components::overlay::link_hold(button, &url, mobile).on_press(
+                    message_text::link_hold(button, &url, mobile).on_press(
                         move |_: &mut AppState, tx: &mut rune::Tx| {
                             let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
                         },
@@ -1045,7 +1051,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
 
 /// `ContextList.vue` agents: the rest of the family with their status and host.
 fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     agents
         .iter()
         .map(|member| {
@@ -1056,7 +1062,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
                     st.close_context_popover();
                     st.select_session(&id);
                 })
-                .child(theme::status_dot(&member.activity))
+                .child(components::status_dot(member.activity))
                 .child(row_label(member.title.clone(), c.primary).grow(1.0))
                 .children(
                     member
@@ -1071,7 +1077,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
 
 /// The `+` chip's list: Worktree, Todo, Scratchpad and Link, each opening its picker.
 fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let Some(step) = s.nav.add_step else {
         let item = |step: AddStep, glyph: &'static Icon, label: &str| {
             list_row(format!("ctx-add-{}", label.to_lowercase()), label.to_owned(), mobile)
@@ -1088,6 +1094,17 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
             item(AddStep::Scratchpad, &icons::NOTEBOOK_PEN, "Scratchpad"),
             item(AddStep::Link, &icons::LINK_2, "Link"),
         ];
+        if s.secrets_owner().is_some() {
+            rows.push(
+                list_row("ctx-add-secret".into(), "Secret".into(), mobile)
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                        tx.instant();
+                        st.open_secret_form(None);
+                    })
+                    .child(icon(&icons::KEY_ROUND, 14.0).color(c.text_muted))
+                    .child(row_label("Secret".to_owned(), c.primary)),
+            );
+        }
         // The agent's browser, before it has one too: the peek opens on its address bar,
         // and Chrome starts only for a page the user opens there.
         if s.browser_openable() {
@@ -1098,7 +1115,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                         st.close_context_popover();
                         st.open_browser_peek(None);
                     })
-                    .child(icon(&super::browser::GLOBE, 14.0).color(c.text_muted))
+                    .child(icon(&icons::GLOBE, 14.0).color(c.text_muted))
                     .child(row_label("Browser".to_owned(), c.primary)),
             );
         }
@@ -1190,7 +1207,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                     TextInput::new(&s.context.link_draft)
                         .placeholder("https://…")
                         .label("Link URL")
-                        .leading_icon(&ctx_icons::LINK)
+                        .leading_icon(&icons::CONTEXT_LINK)
                         .width(None)
                         .on_edit(|st: &mut AppState| &mut st.context.link_draft)
                         .on_submit(|st: &mut AppState, _| {
@@ -1222,7 +1239,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 /// (`h-9`, `border-b white/6%`). Full-bleed: the popover has no body padding, so the bar's
 /// hairline runs edge to edge (`-mx-1.5 -mt-1.5` in `ContextPinBar.vue:4`).
 fn pin_bar(which: ContextPopover) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let title = which.title();
     let action = |key: &str, glyph: &'static Icon, label: &str| {
         row()
@@ -1280,7 +1297,7 @@ fn context_popover(
     bottom_pad: f32,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = which.key();
     let title = which.title();
     if mobile {
@@ -1297,7 +1314,9 @@ fn context_popover(
     }
     let pinned_list = which != ContextPopover::Add;
     let width = match which {
-        ContextPopover::Worktrees | ContextPopover::Todos => sz::CONTEXT_POPOVER_W,
+        ContextPopover::Worktrees | ContextPopover::Todos | ContextPopover::Secrets => {
+            sz::CONTEXT_POPOVER_W
+        }
         ContextPopover::Add => 224.0,
         // `ResponsivePopover.vue:20`: `w-80`.
         _ => 320.0,
@@ -1342,7 +1361,7 @@ fn figure_notice(s: &AppState) -> Option<El> {
     if figures == 0 {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     Some(
         row()
             .key("conv-figures-unavailable")
@@ -1377,7 +1396,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     let owner = s.active_agent_process_id().map(str::to_owned);
     let viewer = s.media_viewer(owner.as_deref())?;
     let item = viewer.items.get(viewer.index)?.clone();
-    let c = theme::c();
+    let c = ds::c();
     let (window_w, window_h) = cx.window_size();
     let total = viewer.items.len();
     let title = item
@@ -1543,7 +1562,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
 }
 
 fn viewer_close_button() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("conv-media-close")
         .role("button")
@@ -1570,7 +1589,7 @@ fn viewer_step_button(
     label: &'static str,
     delta: isize,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -1589,6 +1608,51 @@ fn viewer_step_button(
             st.step_media_viewer(delta);
         })
         .child(icon(glyph, 18.0).color(c.text_soft))
+}
+
+/// On phones, move from a completed answer to another waiting family.
+fn next_waiting_pill(s: &AppState) -> Option<El> {
+    let c = ds::c();
+    let waiting = s.next_waiting_session()?;
+    let root = s.family_root_id(&waiting.id);
+    let title = s
+        .sessions
+        .iter()
+        .find(|entry| entry.id == root)
+        .unwrap_or(waiting)
+        .title
+        .clone();
+    Some(
+        row()
+            .key("next-waiting-pill")
+            .role("button")
+            .focusable(true)
+            .label(format!("Next waiting: {title}"))
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(8.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(c.warning.alpha(0.12))
+            .border(1.0, c.warning.alpha(0.28))
+            .hover_fill(c.warning.alpha(0.18))
+            .press_scale(0.98)
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.jump_to_next_waiting();
+            })
+            .child(components::status_dot(waiting.activity))
+            .child(
+                text(format!("Next waiting · {title}"))
+                    .font(ty::compact_125())
+                    .color(c.amber_badge)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(c.amber_badge)),
+    )
 }
 
 #[cfg(test)]

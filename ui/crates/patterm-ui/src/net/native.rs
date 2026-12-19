@@ -526,10 +526,10 @@ async fn run_loop(
             req.headers_mut().insert(ORIGIN, origin_hdr);
         }
         let sent = shared.cookie_header();
-        if let Some(cookie) = sent.as_deref() {
-            if let Ok(cookie_hdr) = HeaderValue::from_str(cookie) {
-                req.headers_mut().insert(COOKIE, cookie_hdr);
-            }
+        if let Some(cookie) = sent.as_deref()
+            && let Ok(cookie_hdr) = HeaderValue::from_str(cookie)
+        {
+            req.headers_mut().insert(COOKIE, cookie_hdr);
         }
 
         // A server that accepts the connection but never answers must not hold up the retry.
@@ -1473,17 +1473,19 @@ mod tests {
                 ));
                 let listener=tokio::net::TcpListener::from_std(listener).unwrap();
                 // Accept the DELETE but withhold its acknowledgement until after socket loss.
-                // If the cancelled upload had reached the server it would be first.
+                // If the cancelled upload had reached the server it would be first. It may have
+                // connected before it was cancelled, so skip connections that sent nothing.
                 let peer=tokio::select!{
                     _=writes.next()=>panic!("write completed before the response"),
                     _=tokio::time::sleep(Duration::from_secs(3))=>panic!("missing DELETE"),
                     peer=async {
-                        let (peer,_)=listener.accept().await.unwrap();
+                        let (mut peer,_)=listener.accept().await.unwrap();
                         let mut bytes=[0;512];
                         let mut n=0;
                         while n<12{
                             peer.readable().await.unwrap();
                             match peer.try_read(&mut bytes[n..]){
+                                Ok(0) if n==0=>(peer,_)=listener.accept().await.unwrap(),
                                 Ok(0)=>panic!("early EOF"),
                                 Ok(size)=>n+=size,
                                 Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>continue,

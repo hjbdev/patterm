@@ -3,15 +3,15 @@
 use rune::{El, Key, KeyEvent, Phase, PointerButton, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 
-use crate::components::forms;
-use crate::ds::{r, sz, ty};
+use crate::activity::AgentActivity;
+use crate::components::{self, forms};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
 use crate::state::terminal::MousePhase;
 use crate::terminal::{TERM_SLOT, cell_metrics_pt};
-use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let active_pty = s.selected_pty_id.as_deref();
     let active_proc = s.processes.iter().find(|p| active_pty == Some(p.pty_process_id.as_str()));
 
@@ -33,7 +33,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     if let Some(proc_item) = active_proc {
-        header = header.child(theme::status_dot("idle")).child(
+        header = header.child(components::status_dot(AgentActivity::Idle)).child(
             text(proc_item.name.clone())
                 .font(ty::ui_control())
                 .color(c.primary)
@@ -227,7 +227,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 
 /// Says the terminal's paired host is away, over the last screen it sent.
 pub(super) fn away_notice(host: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("term-away-notice")
         .w_full()
@@ -275,11 +275,11 @@ pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
             .radius(r::SM)
             .center_y()
             .fill(if case_sensitive {
-                theme::c().row_active
+                ds::c().row_active
             } else {
                 rune::Color::TRANSPARENT
             })
-            .hover_fill(theme::c().row_hover)
+            .hover_fill(ds::c().row_hover)
             .on_press(move |st: &mut AppState| {
                 let next = !st.terminal_grid.ui.search.case_sensitive;
                 st.terminal_grid.set_search_case_sensitive(next);
@@ -288,9 +288,9 @@ pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
                 text("Aa")
                     .font(ty::caption_medium())
                     .color(if case_sensitive {
-                        theme::c().primary
+                        ds::c().primary
                     } else {
-                        theme::c().text_muted
+                        ds::c().text_muted
                     })
                     .single_line(),
             ),
@@ -334,12 +334,15 @@ pub(crate) fn handle_terminal_key(
     }
 
     // Cmd+C on macOS copies; Ctrl+C stays the interrupt byte.
-    if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && is_key(ev, 'c') {
-        if let Some(text) = st.take_terminal_selection() {
-            tx.copy(text);
-            tx.instant();
-            return true;
-        }
+    if ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && is_key(ev, 'c')
+        && let Some(text) = st.take_terminal_selection()
+    {
+        tx.copy(text);
+        tx.instant();
+        return true;
     }
 
     // Ctrl/Cmd+V and Shift+Insert paste plain text; an image paste falls back to the
@@ -525,10 +528,10 @@ pub(crate) fn encode_key_to_vt(ev: &KeyEvent) -> Option<String> {
     }
 
     if let Key::Command(c) = &ev.key {
-        if ev.mods.ctrl || ev.mods.cmd {
-            if let Some(control) = control_input(*c) {
-                return Some(with_alt(ev, control));
-            }
+        if (ev.mods.ctrl || ev.mods.cmd)
+            && let Some(control) = control_input(*c)
+        {
+            return Some(with_alt(ev, control));
         }
         // A Command key without the control modifier still types its character.
         if !ev.mods.ctrl && !ev.mods.cmd {

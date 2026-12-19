@@ -11,7 +11,7 @@ use rune_psychoscript::{
 };
 use serde_json::Value;
 
-use crate::theme;
+use crate::ds;
 
 const DEMO_FIGURE_JS: &str = include_str!("demo_figure.js");
 
@@ -243,8 +243,8 @@ fn sources(js: &str) -> Sources {
 
 fn host_options() -> ScriptOptions {
     let mermaid_node = HostNode::new("mermaid", |args| {
-        let p = theme::c();
-        let kit = theme::patterm_kit();
+        let p = ds::c();
+        let kit = ds::patterm_kit();
         let src = args.content().or_else(|| args.string("src")).unwrap_or("").trim();
         if src.is_empty() {
             return Ok(col()
@@ -254,7 +254,7 @@ fn host_options() -> ScriptOptions {
                 .border(1.0, p.border_subtle)
                 .child(text("Empty mermaid diagram").font(kit.ty.small).color(kit.c.text_muted)));
         }
-        let style = theme::patterm_markdown_style(kit);
+        let style = ds::patterm_markdown_style(kit);
         let diagram = rune_kit::mermaid::render(src, &style).unwrap_or_else(|| {
             col()
                 .padding(12.0)
@@ -268,7 +268,7 @@ fn host_options() -> ScriptOptions {
     .props(|name| matches!(name, "src"));
 
     let bar_chart_node = HostNode::new("barChart", |args| {
-        let kit = theme::patterm_kit();
+        let kit = ds::patterm_kit();
         let key = args.string("key").unwrap_or("figure-bars").to_owned();
         let unit = args.string("unit").unwrap_or("").to_owned();
         let mut chart = BarChart::new(key);
@@ -293,7 +293,7 @@ fn host_options() -> ScriptOptions {
     .props(|name| matches!(name, "bars" | "horizontal" | "label" | "unit"));
 
     let badge_node = HostNode::new("badge", |args| {
-        let kit = theme::patterm_kit();
+        let kit = ds::patterm_kit();
         let label = args.content().or_else(|| args.string("label")).unwrap_or("badge");
         let variant = match args.string("variant").unwrap_or("neutral") {
             "success" => BadgeVariant::Success,
@@ -417,7 +417,7 @@ impl ValJson for Val {
 fn patterm_palette() -> Palette {
     let base = default_palette();
     Rc::new(move |name, dark| {
-        let p = theme::c();
+        let p = ds::c();
         Some(match name {
             "bg" => p.surface,
             "card" => p.composer_bg,

@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::mcp_servers::{
     McpAuth, McpCallbackPaste, McpCallbackUrl, McpDelivery, McpImportResult, McpRedirect,
     McpServerList, McpServerView, McpSignInStart, McpSignInVia, McpSignedIn, McpTestResult,
@@ -780,14 +781,9 @@ fn validate_editor(ed: &McpEditor) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn harness_label_for_import(id: &str) -> String {
-    match id {
-        "claude" => "Claude Code".into(),
-        "codex" => "Codex".into(),
-        "opencode" => "OpenCode".into(),
-        "agy" => "Antigravity".into(),
-        other => other.to_owned(),
-    }
+/// A harness's name, or its ID when this version doesn't know it.
+pub(crate) fn harness_label_for_import(id: &str) -> &str {
+    HarnessId::parse(id).map_or(id, |harness| harness.label())
 }
 
 impl AppState {
@@ -1181,46 +1177,52 @@ impl AppState {
     }
 
     pub fn settings_mcp_editor_add_header(&mut self) {
-        if let Some(ed) = self.settings.mcp.editor.as_mut() {
-            if !ed.busy && !ed.loading {
-                ed.headers.push(KeyValueField::empty());
-                ed.destination_confirmed = false;
-                ed.destination_review = None;
-                ed.error = None;
-            }
+        if let Some(ed) = self.settings.mcp.editor.as_mut()
+            && !ed.busy
+            && !ed.loading
+        {
+            ed.headers.push(KeyValueField::empty());
+            ed.destination_confirmed = false;
+            ed.destination_review = None;
+            ed.error = None;
         }
     }
 
     pub fn settings_mcp_editor_remove_header(&mut self, index: usize) {
-        if let Some(ed) = self.settings.mcp.editor.as_mut() {
-            if !ed.busy && !ed.loading && index < ed.headers.len() {
-                ed.headers.remove(index);
-                ed.destination_confirmed = false;
-                ed.destination_review = None;
-                ed.error = None;
-            }
+        if let Some(ed) = self.settings.mcp.editor.as_mut()
+            && !ed.busy
+            && !ed.loading
+            && index < ed.headers.len()
+        {
+            ed.headers.remove(index);
+            ed.destination_confirmed = false;
+            ed.destination_review = None;
+            ed.error = None;
         }
     }
 
     pub fn settings_mcp_editor_add_env(&mut self) {
-        if let Some(ed) = self.settings.mcp.editor.as_mut() {
-            if !ed.busy && !ed.loading {
-                ed.env.push(KeyValueField::empty());
-                ed.destination_confirmed = false;
-                ed.destination_review = None;
-                ed.error = None;
-            }
+        if let Some(ed) = self.settings.mcp.editor.as_mut()
+            && !ed.busy
+            && !ed.loading
+        {
+            ed.env.push(KeyValueField::empty());
+            ed.destination_confirmed = false;
+            ed.destination_review = None;
+            ed.error = None;
         }
     }
 
     pub fn settings_mcp_editor_remove_env(&mut self, index: usize) {
-        if let Some(ed) = self.settings.mcp.editor.as_mut() {
-            if !ed.busy && !ed.loading && index < ed.env.len() {
-                ed.env.remove(index);
-                ed.destination_confirmed = false;
-                ed.destination_review = None;
-                ed.error = None;
-            }
+        if let Some(ed) = self.settings.mcp.editor.as_mut()
+            && !ed.busy
+            && !ed.loading
+            && index < ed.env.len()
+        {
+            ed.env.remove(index);
+            ed.destination_confirmed = false;
+            ed.destination_review = None;
+            ed.error = None;
         }
     }
 
@@ -1660,11 +1662,11 @@ impl AppState {
         let key = permissions.server_key.clone();
         let pin = permissions.pin.clone();
         if self.conn == ConnState::Demo {
-            if let Some(permissions) = self.settings.mcp.permissions.as_mut() {
-                if let Some(tool) = permissions.tools.iter_mut().find(|t| t.name == tool_name) {
-                    tool.override_policy = policy;
-                    tool.effective_policy = policy.unwrap_or(tool.default_policy);
-                }
+            if let Some(permissions) = self.settings.mcp.permissions.as_mut()
+                && let Some(tool) = permissions.tools.iter_mut().find(|t| t.name == tool_name)
+            {
+                tool.override_policy = policy;
+                tool.effective_policy = policy.unwrap_or(tool.default_policy);
             }
             return;
         }
@@ -2317,26 +2319,26 @@ impl AppState {
         };
         let pending = self.settings.mcp.pending_perm_sets.remove(index);
         if ok {
-            if let Some(permissions) = self.settings.mcp.permissions.as_mut() {
-                if permissions.server_key == pending.server_key {
-                    if let Some(tool) =
-                        permissions.tools.iter_mut().find(|tool| tool.name == pending.tool_name)
-                    {
-                        tool.override_policy = pending.policy;
-                        tool.effective_policy = pending.policy.unwrap_or(tool.default_policy);
-                    }
-                    if permissions.saving.as_deref() == Some(pending.tool_name.as_str()) {
-                        permissions.saving = None;
-                    }
+            if let Some(permissions) = self.settings.mcp.permissions.as_mut()
+                && permissions.server_key == pending.server_key
+            {
+                if let Some(tool) =
+                    permissions.tools.iter_mut().find(|tool| tool.name == pending.tool_name)
+                {
+                    tool.override_policy = pending.policy;
+                    tool.effective_policy = pending.policy.unwrap_or(tool.default_policy);
                 }
-            }
-            self.mcp_reload_list();
-        } else if let Some(permissions) = self.settings.mcp.permissions.as_mut() {
-            if permissions.server_key == pending.server_key {
-                permissions.error = Some(error.unwrap_or_else(|| "Settings request failed".into()));
                 if permissions.saving.as_deref() == Some(pending.tool_name.as_str()) {
                     permissions.saving = None;
                 }
+            }
+            self.mcp_reload_list();
+        } else if let Some(permissions) = self.settings.mcp.permissions.as_mut()
+            && permissions.server_key == pending.server_key
+        {
+            permissions.error = Some(error.unwrap_or_else(|| "Settings request failed".into()));
+            if permissions.saving.as_deref() == Some(pending.tool_name.as_str()) {
+                permissions.saving = None;
             }
         }
     }

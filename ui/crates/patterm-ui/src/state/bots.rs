@@ -32,6 +32,7 @@ use serde_json::Value;
 use super::conversation::{ConversationUiState, answer_key};
 use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
 use super::{AppState, Tab, url_encode_component, uuid};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 use crate::voice::{self, SignalKind};
 
@@ -844,7 +845,7 @@ impl BotsState {
     /// The bot's agent is mid-turn (any turn, background ones included): the composer's
     /// Stop shows. This never turns the avatar's ring; [`AppState::bot_responding`] does.
     pub fn is_working(&self, bot: &BotItem) -> bool {
-        if bot.activity == "working" {
+        if bot.activity.is_working() {
             return true;
         }
         self.work_log.get(&bot.id).is_some_and(|rows| rows.iter().any(|m| m.streaming))
@@ -856,7 +857,7 @@ impl BotsState {
         let Some(bot) = self.bots.iter().find(|b| b.id == bot_id) else {
             return false;
         };
-        let live = bot.activity != "dead" && bot.process_id.is_some();
+        let live = bot.activity != AgentActivity::Dead && bot.process_id.is_some();
         live && self.presences.get(bot_id).is_some_and(|p| p.active)
     }
 
@@ -911,10 +912,10 @@ impl BotsState {
         if next == self.selected_bot_id {
             return;
         }
-        if let Some(id) = self.selected_bot_id.take() {
-            if !self.composer.text.is_empty() {
-                self.drafts.insert(id, std::mem::take(&mut self.composer));
-            }
+        if let Some(id) = self.selected_bot_id.take()
+            && !self.composer.text.is_empty()
+        {
+            self.drafts.insert(id, std::mem::take(&mut self.composer));
         }
         self.composer = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
         self.selected_bot_id = next;
@@ -1034,10 +1035,10 @@ impl BotsState {
             .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
             .collect();
         self.work_log.insert(bot_id.to_owned(), rows);
-        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-            if streaming {
-                bot.activity = "working".into();
-            }
+        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id)
+            && streaming
+        {
+            bot.activity = AgentActivity::Working;
         }
     }
 
@@ -1081,9 +1082,9 @@ impl BotsState {
                 Change::Status { status, .. } => {
                     if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                         bot.activity = if matches!(status, DeliveryStatus::Working) {
-                            "working".into()
+                            AgentActivity::Working
                         } else {
-                            "idle".into()
+                            AgentActivity::Idle
                         };
                     }
                     if !matches!(status, DeliveryStatus::Working) {
@@ -1121,7 +1122,7 @@ impl BotsState {
                 item.pinned = pinned;
             }
             if let Some(old) = previous.get(&item.id) {
-                item.activity = old.activity.clone();
+                item.activity = old.activity;
                 if item.process_id.is_none() {
                     item.process_id = old.process_id.clone();
                 }
@@ -1173,11 +1174,7 @@ impl BotsState {
             if live {
                 item.process_id = Some(session.process_id.clone());
                 item.session_id = Some(session.id.clone());
-                item.activity = if session.activity.is_empty() {
-                    "idle".into()
-                } else {
-                    session.activity.clone()
-                };
+                item.activity = session.activity;
                 if item.harness.is_empty() {
                     item.harness = session.harness.clone();
                 }
@@ -1187,7 +1184,7 @@ impl BotsState {
             } else if item.process_id.as_deref() == Some(session.process_id.as_str()) {
                 item.process_id = None;
                 item.session_id = Some(session.id.clone());
-                item.activity = "dead".into();
+                item.activity = AgentActivity::Dead;
             }
         }
         self.apply_pending_states();
@@ -1216,8 +1213,8 @@ impl BotsState {
         self.voice_available.insert(item.id.clone(), state.voice.available);
         item.enabled = state.enabled;
         item.process_id = state.process_id.clone();
-        if state.process_id.is_none() && item.activity == "working" {
-            item.activity = "idle".into();
+        if state.process_id.is_none() && item.activity.is_working() {
+            item.activity = AgentActivity::Idle;
         }
         changed_process
     }
@@ -1469,7 +1466,7 @@ impl AppState {
                 self.bots.work_log.insert(bot.id.clone(), Vec::new());
             }
             if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
-                item.activity = "idle".into();
+                item.activity = AgentActivity::Idle;
                 item.enabled = true;
                 if item.process_id.is_none() {
                     item.process_id = Some(format!("bot_proc_{}", item.id));
@@ -1535,18 +1532,18 @@ impl AppState {
         if !self.can_change() || !self.bot_controlling() {
             return;
         }
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone()) {
-                net.send(NetCommand::Rpc {
-                    id: format!("bot_interrupt:{process_id}"),
-                    tool: "patterm:agent:interrupt".into(),
-                    arguments: serde_json::json!({ "process_id": process_id }),
-                });
-                return;
-            }
+        if self.conn == ConnState::Live
+            && let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone())
+        {
+            net.send(NetCommand::Rpc {
+                id: format!("bot_interrupt:{process_id}"),
+                tool: "patterm:agent:interrupt".into(),
+                arguments: serde_json::json!({ "process_id": process_id }),
+            });
+            return;
         }
         if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
-            item.activity = "idle".into();
+            item.activity = AgentActivity::Idle;
         }
         if let Some(p) = self.bots.presences.get_mut(&bot.id) {
             p.active = false;
@@ -1847,10 +1844,15 @@ impl AppState {
         true
     }
 
-    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`).
-    pub fn open_bot_context(&mut self) {
+    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`), or over it on
+    /// a phone.
+    pub fn open_bot_context(&mut self, mobile: bool) {
         self.bots.menu_open = false;
-        self.context.sidebar_open = true;
+        if mobile {
+            self.context.mobile_sheet_open = true;
+        } else {
+            self.context.sidebar_open = true;
+        }
         self.ensure_context_loaded();
         self.ensure_session_context_loaded();
     }
@@ -2248,7 +2250,7 @@ impl AppState {
                 if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
                     item.process_id = state.process_id;
                     item.session_id = state.session_id.or(item.session_id.take());
-                    item.activity = "idle".into();
+                    item.activity = AgentActivity::Idle;
                 }
                 self.bots.subscribed_process = None;
                 self.bots_ensure_conversation();
@@ -2857,9 +2859,9 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
         process_id: state.and_then(|s| s.process_id.clone()),
         session_id: state.and_then(|s| s.session_id.clone()),
         activity: if state.and_then(|s| s.process_id.as_ref()).is_some() {
-            "idle".into()
+            AgentActivity::Idle
         } else {
-            "dead".into()
+            AgentActivity::Dead
         },
     }
 }
@@ -2897,11 +2899,9 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
             .then(|| session.process_id.clone()),
         session_id: Some(session.id.clone()),
         activity: if session.exited {
-            "dead".into()
-        } else if session.activity.is_empty() {
-            "idle".into()
+            AgentActivity::Dead
         } else {
-            session.activity.clone()
+            session.activity
         },
     }
 }
@@ -3560,7 +3560,7 @@ mod tests {
         let mut app = AppState::demo();
         app.bots.presences.clear();
         let catwalk = app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap();
-        catwalk.activity = "working".into();
+        catwalk.activity = AgentActivity::Working;
         let catwalk = catwalk.clone();
         assert!(app.bots.is_working(&catwalk), "Stop still shows for the turn");
         assert!(
@@ -3578,7 +3578,8 @@ mod tests {
             Some("Replying")
         );
 
-        app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap().activity = "dead".into();
+        app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap().activity =
+            AgentActivity::Dead;
         assert!(!app.bot_responding("catwalk"), "an exited bot never responds");
         assert!(!app.bot_responding("nobody"));
     }
@@ -3939,9 +3940,14 @@ mod tests {
         app.bots.composer = TextEdit::new("hello");
         app.send_bot_message();
         assert_eq!(app.bots.composer.text, "hello", "an observer doesn't send");
-        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().activity = "working".into();
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().activity =
+            AgentActivity::Working;
         app.interrupt_bot();
-        assert_eq!(app.bots.selected().unwrap().activity, "working", "nor stops");
+        assert_eq!(
+            app.bots.selected().unwrap().activity,
+            AgentActivity::Working,
+            "nor stops"
+        );
         app.restart_bot(false);
         assert!(!app.bots.busy, "nor restarts");
         assert!(app.bots.error.as_deref().is_some_and(|e| e.starts_with("Take control")));
@@ -3954,7 +3960,11 @@ mod tests {
         app.bots_on_control_change("proc_bot", true);
         assert!(app.bot_controlling() && !app.bot_observing());
         app.interrupt_bot();
-        assert_eq!(app.bots.selected().unwrap().activity, "idle", "the controller stops");
+        assert_eq!(
+            app.bots.selected().unwrap().activity,
+            AgentActivity::Idle,
+            "the controller stops"
+        );
     }
 
     #[test]

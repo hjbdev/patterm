@@ -719,10 +719,11 @@ impl AppState {
                 false
             }
         };
-        if want_form && !open_form {
-            if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
-                ui.error = Some(format!("Connect to {} to link projects.", peer.name));
-            }
+        if want_form
+            && !open_form
+            && let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id)
+        {
+            ui.error = Some(format!("Connect to {} to link projects.", peer.name));
         }
     }
 

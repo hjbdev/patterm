@@ -18,10 +18,12 @@ pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     };
     let mut attachments = m.attachments.iter().filter_map(attachment).collect();
     let mut text = m.text;
-    if m.role == Role::User && m.kind == MessageKind::Text && sender == RowSender::User {
-        if let Some(typed) = super::video_notes::take(&text, &mut attachments) {
-            text = typed;
-        }
+    if m.role == Role::User
+        && m.kind == MessageKind::Text
+        && sender == RowSender::User
+        && let Some(typed) = super::video_notes::take(&text, &mut attachments)
+    {
+        text = typed;
     }
 
     let mut row = ChatRow {
@@ -73,23 +75,22 @@ pub fn sender_of(text: &str) -> RowSender {
         };
 
     if had_newline {
-        if let Some(id) = inner.strip_prefix("message from ") {
-            if sender_id(id, false) {
-                return agent(id, None, None, false, strip_hint(rest, REPLY_HINT));
-            }
+        if let Some(id) = inner.strip_prefix("message from ")
+            && sender_id(id, false)
+        {
+            return agent(id, None, None, false, strip_hint(rest, REPLY_HINT));
         }
         if let Some(tail) = inner
             .strip_prefix("agent message from ")
             .and_then(|t| t.strip_suffix(", not the user"))
+            && let Some((id, name)) = split_sender(tail, true)
         {
-            if let Some((id, name)) = split_sender(tail, true) {
-                return agent(id, name, None, false, rest.to_owned());
-            }
+            return agent(id, name, None, false, rest.to_owned());
         }
-        if let Some(tail) = inner.strip_prefix("Close requested by ") {
-            if let Some((id, name)) = split_sender(tail, false) {
-                return agent(id, name, None, true, strip_hint(rest, CLOSE_HINT));
-            }
+        if let Some(tail) = inner.strip_prefix("Close requested by ")
+            && let Some((id, name)) = split_sender(tail, false)
+        {
+            return agent(id, name, None, true, strip_hint(rest, CLOSE_HINT));
         }
         for prefix in [
             "Attention requested by ",
@@ -117,12 +118,12 @@ pub fn sender_of(text: &str) -> RowSender {
         }
     }
 
-    if let Some(tail) = inner.strip_prefix("report from ") {
-        if let Some((id, status)) = tail.split_once(": ") {
-            let id_ok = !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == ':');
-            if id_ok && !status.is_empty() && !inner.contains(']') {
-                return agent(id, None, Some(status.trim().to_owned()), false, rest.to_owned());
-            }
+    if let Some(tail) = inner.strip_prefix("report from ")
+        && let Some((id, status)) = tail.split_once(": ")
+    {
+        let id_ok = !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == ':');
+        if id_ok && !status.is_empty() && !inner.contains(']') {
+            return agent(id, None, Some(status.trim().to_owned()), false, rest.to_owned());
         }
     }
 
@@ -700,10 +701,10 @@ fn executed_figures(
         candidates.push(parsed);
     }
     for value in candidates {
-        if let Some(found) = extract_execute_figures(&value, 0) {
-            if !found.is_empty() {
-                return found;
-            }
+        if let Some(found) = extract_execute_figures(&value, 0)
+            && !found.is_empty()
+        {
+            return found;
         }
     }
     Vec::new()
@@ -725,10 +726,10 @@ fn extract_execute_figures(
     }
     if let Value::Array(items) = value {
         for item in items {
-            if let Some(found) = extract_execute_figures(item, depth + 1) {
-                if !found.is_empty() {
-                    return Some(found);
-                }
+            if let Some(found) = extract_execute_figures(item, depth + 1)
+                && !found.is_empty()
+            {
+                return Some(found);
             }
         }
         return None;
@@ -739,12 +740,11 @@ fn extract_execute_figures(
         return Some(parse_execute_figure_refs(&entries));
     }
     for key in ["structuredContent", "content", "text", "result", "output"] {
-        if let Some(nested) = object.get(key) {
-            if let Some(found) = extract_execute_figures(nested, depth + 1) {
-                if !found.is_empty() {
-                    return Some(found);
-                }
-            }
+        if let Some(nested) = object.get(key)
+            && let Some(found) = extract_execute_figures(nested, depth + 1)
+            && !found.is_empty()
+        {
+            return Some(found);
         }
     }
     None
@@ -786,15 +786,15 @@ fn find_reply_value<T>(
     key: &str,
     accept: &impl Fn(&Value) -> Option<T>,
 ) -> Option<T> {
-    if !result.is_null() {
-        if let Some(found) = find_in_reply(result, key, 0, accept) {
-            return Some(found);
-        }
+    if !result.is_null()
+        && let Some(found) = find_in_reply(result, key, 0, accept)
+    {
+        return Some(found);
     }
-    if !state.is_null() {
-        if let Some(found) = find_in_reply(state, key, 0, accept) {
-            return Some(found);
-        }
+    if !state.is_null()
+        && let Some(found) = find_in_reply(state, key, 0, accept)
+    {
+        return Some(found);
     }
     parsed_output(output, state).and_then(|parsed| find_in_reply(&parsed, key, 0, accept))
 }
@@ -826,16 +826,16 @@ fn find_in_reply<T>(
         return None;
     }
     let object = value.as_object()?;
-    if let Some(candidate) = object.get(key) {
-        if let Some(found) = accept(candidate) {
-            return Some(found);
-        }
+    if let Some(candidate) = object.get(key)
+        && let Some(found) = accept(candidate)
+    {
+        return Some(found);
     }
     for nested_key in ["structuredContent", "content", "text", "result", "output"] {
-        if let Some(nested) = object.get(nested_key) {
-            if let Some(found) = find_in_reply(nested, key, depth + 1, accept) {
-                return Some(found);
-            }
+        if let Some(nested) = object.get(nested_key)
+            && let Some(found) = find_in_reply(nested, key, depth + 1, accept)
+        {
+            return Some(found);
         }
     }
     None
@@ -953,12 +953,12 @@ struct McpCall {
 }
 
 fn mcp_name_parts(name: &str) -> (Option<String>, Option<String>) {
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        if let Some((server, tool)) = rest.split_once("__") {
-            if !server.is_empty() && !tool.is_empty() {
-                return (Some(server.to_owned()), Some(tool.to_owned()));
-            }
-        }
+    if let Some(rest) = name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return (Some(server.to_owned()), Some(tool.to_owned()));
     }
     if let Some(tool) = name.strip_prefix("mcp_patterm_").filter(|t| !t.is_empty()) {
         return (Some("patterm".to_owned()), Some(tool.to_owned()));
@@ -969,15 +969,13 @@ fn mcp_name_parts(name: &str) -> (Option<String>, Option<String>) {
     if let Some(tool) = opencode_bridge_tool(name) {
         return (Some("patterm".to_owned()), Some(tool.to_owned()));
     }
-    if name.to_ascii_lowercase().starts_with("patterm") {
-        if let Some(idx) = name.find([':', '.']) {
-            let server = &name[..idx];
-            let tool = name[idx + 1..].trim_start();
-            if server.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                && !tool.is_empty()
-            {
-                return (Some(server.to_owned()), Some(tool.to_owned()));
-            }
+    if name.to_ascii_lowercase().starts_with("patterm")
+        && let Some(idx) = name.find([':', '.'])
+    {
+        let server = &name[..idx];
+        let tool = name[idx + 1..].trim_start();
+        if server.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') && !tool.is_empty() {
+            return (Some(server.to_owned()), Some(tool.to_owned()));
         }
     }
     (None, None)
@@ -1041,11 +1039,12 @@ fn unwrap_mcp(tool: &Tool, input: &Map<String, Value>) -> McpCall {
         m.remove("toolSummary");
         m
     };
-    if server.as_deref().is_some_and(is_patterm_server) && call_tool.as_deref() == Some("call") {
-        if let Some(inner) = args.get("tool").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-            call_tool = Some(inner.to_owned());
-            args = json_args(args.get("arguments").or_else(|| args.get("args")));
-        }
+    if server.as_deref().is_some_and(is_patterm_server)
+        && call_tool.as_deref() == Some("call")
+        && let Some(inner) = args.get("tool").and_then(Value::as_str).filter(|t| !t.is_empty())
+    {
+        call_tool = Some(inner.to_owned());
+        args = json_args(args.get("arguments").or_else(|| args.get("args")));
     }
     McpCall {
         server,
@@ -1207,10 +1206,10 @@ fn tool_args(family: ToolFamily, input: &Map<String, Value>) -> Vec<String> {
             ]) {
                 args.push(agent.to_owned());
             }
-            if let Some(model) = first_str(&[input.get("Model"), input.get("model")]) {
-                if model != "inherit" {
-                    args.push(model.to_owned());
-                }
+            if let Some(model) = first_str(&[input.get("Model"), input.get("model")])
+                && model != "inherit"
+            {
+                args.push(model.to_owned());
             }
         }
         _ => {}
@@ -1431,10 +1430,10 @@ fn quiet_memory_output(output: &str) -> bool {
         let from: String = tail.chars().take_while(char::is_ascii_digit).collect();
         if !from.is_empty() {
             let after = &tail[from.len()..];
-            if let Some(to_tail) = after.strip_prefix(" → ") {
-                if to_tail.starts_with(&format!("{from}.")) {
-                    return true;
-                }
+            if let Some(to_tail) = after.strip_prefix(" → ")
+                && to_tail.starts_with(&format!("{from}."))
+            {
+                return true;
             }
         }
         rest = tail;

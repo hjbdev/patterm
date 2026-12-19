@@ -298,10 +298,11 @@ impl AppState {
                     }
                 }
             };
-            if let Some(current) = self.settings.figures.example.as_mut() {
-                if current.name == name && current.version == version {
-                    current.status = status;
-                }
+            if let Some(current) = self.settings.figures.example.as_mut()
+                && current.name == name
+                && current.version == version
+            {
+                current.status = status;
             }
             return;
         }

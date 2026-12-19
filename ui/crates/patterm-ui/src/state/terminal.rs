@@ -227,26 +227,27 @@ impl AppState {
 
     fn resize_controlled_terminal(&mut self) {
         let (cols, rows) = self.terminal_cols_rows;
-        if self.conn == ConnState::Live && self.terminal_controlling {
-            if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-                self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
-                net.send(NetCommand::TerminalResize {
-                    process_id: pty_id.clone(),
-                    cols,
-                    rows,
-                    resize_seq: self.terminal_resize_seq,
-                });
-            }
+        if self.conn == ConnState::Live
+            && self.terminal_controlling
+            && let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id)
+        {
+            self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
+            net.send(NetCommand::TerminalResize {
+                process_id: pty_id.clone(),
+                cols,
+                rows,
+                resize_seq: self.terminal_resize_seq,
+            });
         }
     }
 
     pub fn claim_terminal_control(&mut self) {
-        if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-            if self.conn == ConnState::Live {
-                net.send(NetCommand::TerminalControlClaim {
-                    process_id: pty_id.clone(),
-                });
-            }
+        if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id)
+            && self.conn == ConnState::Live
+        {
+            net.send(NetCommand::TerminalControlClaim {
+                process_id: pty_id.clone(),
+            });
         }
     }
 
@@ -254,15 +255,14 @@ impl AppState {
         if data.is_empty() {
             return;
         }
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-                if self.terminal_controlling {
-                    net.send(NetCommand::TerminalInput {
-                        process_id: pty_id.clone(),
-                        data: data.to_owned(),
-                    });
-                }
-            }
+        if self.conn == ConnState::Live
+            && let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id)
+            && self.terminal_controlling
+        {
+            net.send(NetCommand::TerminalInput {
+                process_id: pty_id.clone(),
+                data: data.to_owned(),
+            });
         }
     }
 
