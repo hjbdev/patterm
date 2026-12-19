@@ -63,7 +63,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
             available.iter().map(|h| (h.label(), icons::harness_icon(h.as_str()))).collect();
         forms::segmented_icons(&items, harness_idx, "Harness", choose_harness, k)
     } else {
-        let labels: Vec<&str> = available.iter().map(|h| h.short_label()).collect();
+        let labels: Vec<&str> = available.iter().map(|h| h.label()).collect();
         forms::segmented(&labels, None, harness_idx, "Harness", choose_harness, k)
     }
     .key("launch-harness-row");
