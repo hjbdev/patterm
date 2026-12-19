@@ -324,6 +324,8 @@ pub struct BotItem {
     /// The bot's live session process, when it is running.
     pub process_id: Option<String>,
     pub session_id: Option<String>,
+    /// The bot's own hidden project, once it has had a session.
+    pub project_id: Option<String>,
     /// `idle`, `working`, `permission`, `question`, `error` or `dead`.
     pub activity: String,
 }

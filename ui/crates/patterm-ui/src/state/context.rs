@@ -392,6 +392,8 @@ pub struct ContextState {
     pub selected_scratchpad: Option<String>,
     pub scratch_editing: bool,
     pub scratch_open: bool,
+    /// The project pages show a record opened from the selected bot's context.
+    pub bot_records: bool,
 
     // Drafts.
     pub todo_draft: TextEdit,
@@ -480,6 +482,7 @@ impl ContextState {
             selected_scratchpad: None,
             scratch_editing: false,
             scratch_open: false,
+            bot_records: false,
             todo_draft: TextEdit::new(""),
             todo_priority: TodoPriority::Medium,
             todo_edit: RecordEdit::default(),
@@ -797,9 +800,43 @@ impl Default for ContextState {
 }
 
 impl AppState {
+    /// Context is the open bot's: on its page, and on the project page of a record opened
+    /// from there. A bot's records are in its own project, not the selected one.
+    pub fn context_is_bots(&self) -> bool {
+        match self.tab {
+            super::Tab::Bots => true,
+            super::Tab::ProjectPages => self.context.bot_records,
+            _ => false,
+        }
+    }
+
     /// The project whose todo/scratchpad/worktree/history pages are showing.
     pub fn context_project_id(&self) -> Option<String> {
-        self.selected_project_id.clone()
+        if self.context_is_bots() {
+            self.bots.selected().and_then(|bot| bot.project_id.clone())
+        } else {
+            self.selected_project_id.clone()
+        }
+    }
+
+    /// The session whose context is showing: the open bot's, else the selected agent's.
+    pub fn context_session_id(&self) -> Option<String> {
+        if self.context_is_bots() {
+            self.bots.selected().and_then(|bot| bot.session_id.clone())
+        } else {
+            self.selected_session_id.clone()
+        }
+    }
+
+    /// Opens a record from session context on its project page.
+    fn open_context_record(&mut self, page: ProjectPageKind) {
+        let bots = self.context_is_bots();
+        self.context.page = page;
+        self.open_tab(super::Tab::ProjectPages);
+        if bots {
+            self.context.bot_records = true;
+            self.ensure_context_loaded();
+        }
     }
 
     fn session_cache_epoch(&self, project_id: &str) -> Option<&str> {
@@ -817,7 +854,8 @@ impl AppState {
 
     /// Load the current project's context once per revision. Safe to call every frame.
     pub fn ensure_context_loaded(&mut self) {
-        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+        // A bot's page shows only its session's records, never its project's lists.
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) || self.tab == super::Tab::Bots {
             return;
         }
         let Some(project_id) = self.context_project_id() else {
@@ -910,7 +948,8 @@ impl AppState {
             self.tab == super::Tab::ProjectPages && self.context.page == ProjectPageKind::History;
         if !visible
             || self.context_project_id().is_none()
-            || self.context.loaded_key.as_ref().map(|(p, _)| p) != self.selected_project_id.as_ref()
+            || self.context.loaded_key.as_ref().map(|(p, _)| p)
+                != self.context_project_id().as_ref()
         {
             self.context.history_visible = false;
             return;
@@ -1368,6 +1407,30 @@ impl AppState {
         self.context.references.clear();
     }
 
+    /// Keeps session context on what is showing: moving between an agent and a bot, or
+    /// between bots, drops the last one's and reads the new one's.
+    pub(super) fn follow_session_context(&mut self) -> bool {
+        let shown = self.context.sidebar_open || self.tab == super::Tab::Conversation;
+        let Some((_, held, _)) = &self.context.session_key else {
+            return false;
+        };
+        if !shown || self.context_session_id().as_ref() == Some(held) {
+            return false;
+        }
+        self.show_session_context();
+        true
+    }
+
+    /// Shows the open bot's or agent's context, never another's while it loads.
+    pub(super) fn show_session_context(&mut self) {
+        let current = self.context_session_id();
+        let held = self.context.session_key.as_ref().map(|(_, held, _)| held);
+        if held.is_some() && held != current.as_ref() {
+            self.clear_session_context();
+        }
+        self.ensure_session_context_loaded();
+    }
+
     /// Load the current agent session's linked todos, scratchpads, links and worktrees.
     pub fn ensure_session_context_loaded(&mut self) {
         if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
@@ -1376,7 +1439,7 @@ impl AppState {
         let Some(project_id) = self.context_project_id() else {
             return;
         };
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         let key = (
@@ -1388,10 +1451,7 @@ impl AppState {
             return;
         }
         if self.conn == ConnState::Demo {
-            self.context.load_demo(
-                &project_id,
-                self.selected_session_id.as_deref().unwrap_or("sess_local"),
-            );
+            self.context.load_demo(&project_id, &key.1);
             self.context.session_key = Some(key);
             return;
         }
@@ -1439,6 +1499,7 @@ impl AppState {
         self.context.seq = self.context.seq.wrapping_add(1);
         self.context.session_seq = self.context.session_seq.wrapping_add(1);
         self.context.reset_for_live();
+        self.context.bot_records = false;
         self.context.history_query = TextEdit::new("");
         self.ensure_session_context_loaded();
     }
@@ -1466,16 +1527,16 @@ impl AppState {
         self.context.recent_sessions.clear();
         self.context.revision = self.context.revision.wrapping_add(1);
         if self.conn == ConnState::Live {
-            // Invalidate reads; the write's reply refetches once it lands.
+            // Invalidate reads; the write's reply refetches once it lands. The session's
+            // key holds the revision, so it's stale already and still says whose rows show.
             self.context.loaded_key = None;
-            self.context.session_key = None;
             return;
         }
         // Demo data is authoritative offline; keep it and just move the key.
         if let Some(project_id) = self.context_project_id() {
             let key = (project_id.clone(), self.context_revision_for(&project_id));
             self.context.loaded_key = Some(key);
-            if let Some(session_id) = self.selected_session_id.clone() {
+            if let Some(session_id) = self.context_session_id() {
                 self.context.session_key =
                     Some((project_id.clone(), session_id, self.context_revision_for(&project_id)));
             }
@@ -1484,9 +1545,8 @@ impl AppState {
 
     pub fn select_todo(&mut self, id: &str) {
         self.context.selected_todo = Some(id.to_owned());
-        self.context.page = ProjectPageKind::Todos;
         self.context.todo_edit.close();
-        self.open_tab(crate::state::Tab::ProjectPages);
+        self.open_context_record(ProjectPageKind::Todos);
         self.ensure_context_loaded();
         if self.conn != ConnState::Demo {
             self.load_todo();
@@ -1548,7 +1608,7 @@ impl AppState {
         }
         let priority = self.context.todo_priority;
         let project_id = self.context_project_id().unwrap_or_default();
-        let session_id = self.selected_session_id.clone().unwrap_or_default();
+        let session_id = self.context_session_id().unwrap_or_default();
 
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else { return };
@@ -1818,7 +1878,7 @@ impl AppState {
             return;
         }
         let project_id = self.context_project_id().unwrap_or_default();
-        let session_id = self.selected_session_id.clone().unwrap_or_default();
+        let session_id = self.context_session_id().unwrap_or_default();
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else { return };
             let mut body = json!({ "title": title, "body": "" });
@@ -1865,15 +1925,14 @@ impl AppState {
     pub fn select_scratchpad(&mut self, id: &str) {
         self.context.scratch_edit.close();
         self.context.selected_scratchpad = Some(id.to_owned());
-        self.context.page = ProjectPageKind::Scratchpads;
         self.context.scratch_open = true;
         self.context.scratch_editing = false;
+        self.open_context_record(ProjectPageKind::Scratchpads);
         let loaded = self.context.selected_scratchpad_record().filter(|pad| pad.body.is_some());
         match loaded.map(Version::from) {
             Some(pad) => self.context.scratch_edit.open(pad),
             None => self.load_scratchpad(),
         }
-        self.open_tab(crate::state::Tab::ProjectPages);
     }
 
     /// Reads the whole open scratchpad, a page of lines at a time.
@@ -2127,7 +2186,7 @@ impl AppState {
             self.context.error = Some("Links must start with http:// or https://".into());
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         let project_id = self.context_project_id().unwrap_or_default();
@@ -2174,7 +2233,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         let project_id = self.context_project_id().unwrap_or_default();
@@ -2908,7 +2967,7 @@ impl AppState {
 
         if id.starts_with("ctxs:") {
             if let Ok(ctx) = serde_json::from_value::<SessionContext>(value) {
-                if self.selected_session_id.as_ref() != Some(&ctx.session_id) {
+                if self.context_session_id().as_ref() != Some(&ctx.session_id) {
                     self.context.session_error =
                         Some("Received context for another session".into());
                     return;
@@ -3781,6 +3840,61 @@ mod tests {
         reply(&mut app, "todo_get", todo_json("a", 4, "Agent's"));
         assert_eq!(app.context.todo_edit.body.text, "Agent's");
         assert!(app.context.todo_edit.error.is_none() && !app.context.todo_edit.dirty());
+    }
+
+    #[test]
+    fn a_bots_session_context_is_its_own() {
+        use crate::state::Tab;
+        let session = |id: &str, worktree: &str| {
+            json!({
+                "session_id": id,
+                "worktrees": { "total": 1, "items": [{
+                    "id": worktree, "branch": null, "worktree_path": "/w", "repo_path": "/w",
+                    "linked_at": null, "own": true,
+                }] },
+                "todos": { "items": [], "total": 0 },
+                "scratchpads": { "items": [], "total": 0 },
+                "references": { "items": [], "total": 0 },
+            })
+        };
+        let read = |app: &mut AppState, value: Value| {
+            let id = format!("ctxs:{}:session", app.context.session_seq);
+            app.on_context_reply(&id, true, Some(value), None);
+        };
+        let shown = |app: &AppState| {
+            app.context.session_worktrees.iter().map(|w| w.id.clone()).collect::<Vec<_>>()
+        };
+        let mut app = live_records();
+        app.selected_session_id = Some("agent".into());
+        app.show_session_context();
+        read(&mut app, session("agent", "wt_agent"));
+        assert_eq!(shown(&app), ["wt_agent"]);
+
+        let mut bots = crate::state::BotsState::demo();
+        let bot = bots.bots.iter().find(|bot| bot.session_id.is_some()).unwrap().clone();
+        bots.selected_bot_id = Some(bot.id.clone());
+        app.bots = bots;
+        app.tab = Tab::Bots;
+        app.open_bot_context();
+        let (project, held, _) = app.context.session_key.clone().unwrap();
+        assert_eq!(
+            (Some(project), Some(held)),
+            (bot.project_id.clone(), bot.session_id.clone())
+        );
+        assert!(shown(&app).is_empty(), "the agent's context was still showing");
+        read(&mut app, session(bot.session_id.as_deref().unwrap(), "wt_bot"));
+        assert_eq!(shown(&app), ["wt_bot"]);
+
+        // A record opened from there is read from the bot's project until its page is left.
+        app.select_todo("todo");
+        assert_eq!(app.context_project_id(), bot.project_id);
+        app.open_tab(Tab::ProjectPages);
+        assert_eq!(app.context_project_id().as_deref(), Some("proj_a"));
+
+        app.tab = Tab::Conversation;
+        assert!(app.follow_session_context());
+        assert!(shown(&app).is_empty(), "the bot's context was still showing");
+        assert_eq!(app.context.session_key.as_ref().unwrap().1, "agent");
     }
 
     #[test]

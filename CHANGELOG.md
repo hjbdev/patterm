@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.
 - Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
 - A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
 - A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
