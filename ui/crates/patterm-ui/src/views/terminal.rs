@@ -3,6 +3,7 @@
 use rune::{El, Key, KeyEvent, Phase, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 
+use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -31,7 +32,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     }
 
     if let Some(proc_item) = active_proc {
-        header = header.child(components::status_dot("idle")).child(
+        header = header.child(components::status_dot(AgentActivity::Idle)).child(
             text(proc_item.name.clone())
                 .font(ty::ui_control())
                 .color(c.primary)

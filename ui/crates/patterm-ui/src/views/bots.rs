@@ -19,6 +19,7 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
+use crate::activity::AgentActivity;
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
@@ -219,13 +220,13 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
     let selected = s.bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
     let working = s.bots.is_working(bot);
     let responding = s.bot_responding(&bot.id);
-    let needs_you = bot.activity == "permission" || bot.activity == "question";
+    let needs_you = bot.activity.awaits_input();
     let id = bot.id.clone();
     let line = if working {
         "Working…".to_owned()
     } else if needs_you {
         "Needs you".to_owned()
-    } else if bot.activity == "dead" {
+    } else if bot.activity == AgentActivity::Dead {
         "Stopped".to_owned()
     } else {
         bot.scope_label.clone()
@@ -294,8 +295,8 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
 /// while it replies (pass [`AppState::bot_responding`], never background work), a `?` badge when it needs you, and dimmed once it has exited.
 pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> El {
     let c = ds::c();
-    let dead = bot.activity == "dead";
-    let badge = matches!(bot.activity.as_str(), "permission" | "question" | "error");
+    let dead = bot.activity == AgentActivity::Dead;
+    let badge = bot.activity.awaits_input() || bot.activity == AgentActivity::Error;
     let avatar = s.bot_avatar(&bot.id);
 
     let body = match avatar {
@@ -348,14 +349,14 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
                 .absolute(size - b + 3.0, size - b + 3.0)
                 .child(
                     icon(
-                        if bot.activity == "error" {
+                        if bot.activity == AgentActivity::Error {
                             &icons::CLOSE
                         } else {
                             &icons::QUESTION_MARK
                         },
                         b * 0.8,
                     )
-                    .color(if bot.activity == "error" {
+                    .color(if bot.activity == AgentActivity::Error {
                         c.danger
                     } else {
                         c.warning

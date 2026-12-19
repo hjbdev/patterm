@@ -68,7 +68,7 @@ pub fn view(s: &AppState) -> El {
                     tx.instant();
                     st.select_drawer_pty(&pty);
                 })
-                .child(components::status_dot(p.activity.as_str()))
+                .child(components::status_dot(p.activity))
                 .child(
                     text(p.name.clone())
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))

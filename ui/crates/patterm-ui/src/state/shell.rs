@@ -29,6 +29,7 @@ use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 
 /// Request IDs for sidebar row actions (snooze, timer, wake) handled by
@@ -1203,7 +1204,7 @@ fn window_focused() -> bool {
 
 /// Whether an agent asks for real input: a permission or a question.
 pub fn session_awaiting_input(sess: &SessionEntry) -> bool {
-    sess.asking.is_some() || matches!(sess.activity.as_str(), "permission" | "question")
+    sess.asking.is_some() || sess.activity.awaits_input()
 }
 
 /// Whether an agent needs the user in the sidebar: real input or a close request.
@@ -1216,8 +1217,27 @@ pub fn session_waiting(sess: &SessionEntry) -> bool {
 /// and project summaries.
 pub fn session_attention(sess: &SessionEntry) -> bool {
     session_awaiting_input(sess)
-        || sess.activity == "error"
+        || sess.activity == AgentActivity::Error
         || crate::state::conversation::session_ended(&sess.status)
+}
+
+/// A row's own activity as the sidebar shows it (`sidebar.activity` / `sessionPulse`): an
+/// agent asking to close is `closing` even at a prompt; real input stays permission/question.
+pub fn row_activity(sess: &SessionEntry) -> AgentActivity {
+    if super::conversation::session_ended(&sess.status) {
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        AgentActivity::Dead
+    } else if sess.close_request.is_some() {
+        AgentActivity::Closing
+    } else if session_waiting(sess) {
+        if sess.activity == AgentActivity::Permission {
+            AgentActivity::Permission
+        } else {
+            AgentActivity::Question
+        }
+    } else {
+        sess.activity
+    }
 }
 
 /// The `/api/agents` body a launch sends: the target host's selected harness, real preset
@@ -3883,7 +3903,7 @@ impl AppState {
     pub fn next_waiting_session(&self) -> Option<&SessionEntry> {
         let current = self.selected_session_id.as_deref().map(|id| self.family_root_id(id));
         self.sidebar_scope().into_iter().find(|sess| {
-            matches!(sess.activity.as_str(), "permission" | "question")
+            sess.activity.awaits_input()
                 && !super::conversation::session_ended(&sess.status)
                 && current.as_ref().is_none_or(|id| self.family_root_id(&sess.id) != *id)
         })
@@ -4038,7 +4058,7 @@ impl AppState {
     /// unread reply, `None` when quiet.
     pub fn bots_attention(&self) -> Option<bool> {
         let enabled = || self.bots.bots.iter().filter(|b| b.enabled);
-        if enabled().any(|b| matches!(b.activity.as_str(), "question" | "permission")) {
+        if enabled().any(|b| b.activity.awaits_input()) {
             return Some(true);
         }
         enabled()
