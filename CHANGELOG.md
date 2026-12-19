@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
 - Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
 - Choose a connected host when creating a project in Rune.
 - Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.

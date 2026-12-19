@@ -44,7 +44,7 @@ use patterm_protocol::agents::AgentConversation;
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::diffs::{DiffFileContents, DiffScope, DiffSummary};
 use patterm_protocol::projects::ProjectKind;
-use patterm_protocol::socket::{ControlChange, TerminalStreamFailed};
+use patterm_protocol::socket::{ControlChange, TerminalMouseMode, TerminalStreamFailed};
 use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::terminals::TerminalSubscribed;
 use patterm_protocol::workbench::{WorkbenchPatch, WorkbenchRead};
@@ -270,6 +270,7 @@ pub struct AppState {
     /// false while that isn't known, such as during a reconnect.
     pub terminal_shared: bool,
     terminal_control_seen: bool,
+    terminal_mouse: terminal::TerminalMouse,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -466,6 +467,7 @@ impl AppState {
             terminal_controlling: false,
             terminal_shared: false,
             terminal_control_seen: false,
+            terminal_mouse: terminal::TerminalMouse::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -774,6 +776,7 @@ impl AppState {
             terminal_controlling: true,
             terminal_shared: false,
             terminal_control_seen: false,
+            terminal_mouse: terminal::TerminalMouse::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -2033,6 +2036,14 @@ impl AppState {
                     {
                         self.set_terminal_control(sub.ok && sub.controlling);
                     }
+                } else if let Some(seq) = id.strip_prefix("term_status:") {
+                    // A push that came first is newer.
+                    if seq.parse().ok() == Some(self.terminal_subscribe_seq)
+                        && self.terminal_mouse.reporting.is_none()
+                    {
+                        self.terminal_mouse.reporting =
+                            serde_json::from_value(val["mouse"].clone()).ok();
+                    }
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -2073,7 +2084,13 @@ impl AppState {
                     }
                 }
                 "terminal-lifecycle" => {
-                    if let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) {
+                    if let Ok(mode) = serde_json::from_value::<TerminalMouseMode>(payload.clone()) {
+                        if self.subscribed_pty_process.as_ref() == Some(&mode.process_id) {
+                            self.terminal_mouse.reporting = Some(mode.mouse);
+                        }
+                    } else if let Ok(failed) =
+                        serde_json::from_value::<TerminalStreamFailed>(payload)
+                    {
                         let message = format!("Terminal stream stopped: {}", failed.message);
                         self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
                     }

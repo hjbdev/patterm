@@ -161,7 +161,8 @@ pub fn view(s: &AppState) -> El {
 
     let away = s.missing_terminal_host();
     let body_inner = if active.is_some() || away.is_some() {
-        el().key("term-drawer-canvas")
+        let canvas = el()
+            .key("term-drawer-canvas")
             .grow(1.0)
             .min_h(0.0)
             .w_full()
@@ -176,13 +177,8 @@ pub fn view(s: &AppState) -> El {
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                 super::terminal::handle_terminal_key(st, ev, tx, false)
-            })
-            .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-                super::terminal::selection_drag(st, drag, tx, false);
-            })
-            .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                super::terminal::wheel_scroll(st, &ev, false)
-            })
+            });
+        super::terminal::pointer(s, canvas, false)
     } else {
         col()
             .key("term-drawer-empty")
