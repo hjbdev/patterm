@@ -4,7 +4,8 @@
 
 use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, State, Switch,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, SegmentedMetrics, State,
+    Switch,
 };
 
 use crate::ds::{self, r, sz, ty};
@@ -295,7 +296,24 @@ pub fn radio_group(options: El, label: impl Into<String>) -> El {
     options.role("radiogroup").label(label.into()).focus_group().no_focus_follows()
 }
 
-/// Keyboard-navigable segmented control (`radiogroup`) with sliding raised indicator.
+/// The one look for segmented controls: each segment as wide as its label.
+fn segments<L: AsRef<str>>(
+    labels: &[L],
+    selected: Option<usize>,
+    accessible_label: impl Into<String>,
+) -> SegmentedControl {
+    let k = ds::kit::segmented_kit();
+    let m = k.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(k));
+    let gaps = labels.len().saturating_sub(1) as f32 * m.gap;
+    let width = labels.iter().fold(2.0 * m.inset + gaps, |width, label| {
+        width + 2.0 * m.padding_x + rune::text::measure(label.as_ref(), &[], k.ty.ui, None).0
+    });
+    SegmentedControl::new(labels, selected)
+        .label(accessible_label)
+        .width(Some(width))
+}
+
+/// Keyboard-navigable segmented control (`radiogroup`) with a sliding pill.
 /// Disabled, it shows its choice dimmed and can't be changed.
 pub fn segmented<S: 'static, L: AsRef<str>>(
     labels: &[L],
@@ -303,15 +321,32 @@ pub fn segmented<S: 'static, L: AsRef<str>>(
     accessible_label: impl Into<String>,
     disabled: bool,
     on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
-    k: &Kit,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(labels, selected).label(accessible_label).fit();
+    let mut ctrl = segments(labels, selected, accessible_label);
     if disabled {
         ctrl = (0..labels.len()).fold(ctrl, |ctrl, i| ctrl.segment_state(i, State::Disabled));
     } else {
         ctrl = ctrl.on_pick(on_pick);
     }
-    ctrl.build(k)
+    ctrl.build(ds::kit::segmented_kit())
+}
+
+/// [`segmented`] for options too wide for a phone, or named by the user, which scroll sideways
+/// when they don't all fit.
+pub fn segmented_scrolling<S: 'static, L: AsRef<str>>(
+    labels: &[L],
+    selected: Option<usize>,
+    accessible_label: impl Into<String>,
+    on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    segments(labels, selected, accessible_label)
+        .scrolls(true)
+        .on_pick(on_pick)
+        .build(ds::kit::segmented_kit())
+        .self_start()
+        .max_w_full()
+        // Scrolling clips the outline the groove draws around itself.
+        .border(0.5, ds::c().border)
 }
 
 /// Icon-only segmented control for narrow widths; each label stays as the segment's
@@ -321,7 +356,6 @@ pub fn segmented_icons<S: 'static, L: AsRef<str>>(
     selected: Option<usize>,
     accessible_label: impl Into<String>,
     on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
-    k: &Kit,
 ) -> El {
     let mut ctrl = SegmentedControl::icons_only(items, selected)
         .label(accessible_label)
@@ -330,21 +364,18 @@ pub fn segmented_icons<S: 'static, L: AsRef<str>>(
     for (i, (label, _)) in items.iter().enumerate() {
         ctrl = ctrl.help(i, label.as_ref());
     }
-    ctrl.build(k)
+    ctrl.build(ds::kit::segmented_kit())
 }
 
-/// Keyboard-navigable segmented tab bar (`tablist`) matching `TabsList.vue`.
+/// Keyboard-navigable segmented tab bar (`tablist`).
 pub fn segmented_tabs<S: 'static, L: AsRef<str>>(
     labels: &[L],
     selected: Option<usize>,
     accessible_label: impl Into<String>,
     on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
-    k: &Kit,
 ) -> El {
-    SegmentedControl::new(labels, selected)
-        .label(accessible_label)
+    segments(labels, selected, accessible_label)
         .as_tabs()
-        .fit()
         .on_pick(on_pick)
-        .build(k)
+        .build(ds::kit::segmented_kit())
 }

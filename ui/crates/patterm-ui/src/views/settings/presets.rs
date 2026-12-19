@@ -294,7 +294,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
     if ed.id.is_none() {
         body = body.child(field(
             "Harness",
-            harness_picker(ed.harness, |st, h| st.settings_preset_harness_chosen(h), k),
+            harness_picker(ed.harness, |st, h| st.settings_preset_harness_chosen(h)),
         ));
     }
     body = body

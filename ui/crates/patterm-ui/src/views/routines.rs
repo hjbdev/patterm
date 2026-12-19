@@ -1546,7 +1546,6 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 st.set_draft_trigger(*kind);
             }
         },
-        k,
     )
     .key("routine-trigger");
     let name = TextInput::new(&d.name)

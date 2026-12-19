@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Rune’s option buttons, such as the harness choice and most settings, now share one compact look: the chosen option is filled and every name shows in full. A long list of presets scrolls instead of cutting names short.
 - Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.
 - Conversation history lists load faster, most of all the first time, because counting each conversation’s messages no longer reads them.
 - Agents that abandon a worktree now delete its folder too, so finished worktrees no longer pile up on disk. Patterm refuses if the folder has uncommitted work or something is still running in it, and the branch always stays. “Unlink worktree” still keeps the files.
@@ -43,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
 - OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
 - Checking OpenCode’s history for changes no longer reads every message it has ever saved. On a large history this could keep the disk busy for seconds at a time.
-- In Rune, arrow keys move between options in Bots settings, the diff layout, label colours and a todo’s status and priority, and Space picks one. Tab now treats each set as one stop.
+- In Rune, arrow keys pick between options in Bots settings and the diff layout. For a bot’s harness, label colours and a todo’s status and priority, arrow keys move and Space picks. Tab now treats each set as one stop.
 - Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:

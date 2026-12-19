@@ -11,7 +11,6 @@ use crate::{
     },
 };
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
-use rune_kit::Kit;
 
 fn action(key: &str, label: &str, click: impl Fn(&mut AppState) + 'static) -> El {
     let c = ds::c();
@@ -45,7 +44,7 @@ fn picture(item: &Item) -> El {
     .grow(1.)
 }
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+pub fn view(s: &AppState, mobile: bool) -> El {
     let c = ds::c();
     let g = &s.gallery;
     if let Some(index) = g.selected
@@ -81,7 +80,6 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         Some(g.filter),
         "Show images",
         |st: &mut AppState, i, _| st.load_gallery(i, 0),
-        k,
     );
     let mut body = col()
         .key("media-list")
