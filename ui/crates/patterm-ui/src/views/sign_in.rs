@@ -49,22 +49,13 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .map(|err| text(err.clone()).font(ty::caption()).color(c.danger).wrap()),
         )
         .child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new("Sign in")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.submit_sign_in())
-                        .build(k),
-                )
-                .child(
-                    Button::new("Preview Demo")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Large)
-                        .on_press(|st: &mut AppState| st.load_demo_data())
-                        .build(k),
-                ),
+            row().child(
+                Button::new("Sign in")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Large)
+                    .on_press(|st: &mut AppState| st.submit_sign_in())
+                    .build(k),
+            ),
         );
 
     col().w_full().h_full().padding(16.0).fill(c.frame).center().child(card)

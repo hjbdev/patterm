@@ -572,7 +572,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                     .color(c.text_muted)
                     .single_line(),
             )
-            .child(value)
+            .child(value.grow(1.0).min_w(0.0))
     };
 
     let status = row().gap(2.0).flex_wrap().children(

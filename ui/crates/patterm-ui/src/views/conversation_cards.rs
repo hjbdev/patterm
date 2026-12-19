@@ -2967,6 +2967,25 @@ mod tests {
             s.conversation
                 .drafts
                 .insert("form_demo_1:endpoint".into(), rune::TextEdit::new("http://x"));
+            let form = &mut s.conversation.snapshot.as_mut().unwrap().forms[0];
+            let mut port = form.fields[0].clone();
+            port.key = "port".into();
+            port.kind = patterm_protocol::conversation::FormFieldType::Integer;
+            port.options.clear();
+            port.when.clear();
+            port.required = false;
+            form.fields.push(port);
+            s.conversation
+                .drafts
+                .insert("form_demo_1:port".into(), rune::TextEdit::new("80a"));
+        });
+        rt.click("form-send-form_demo_1");
+        settle(&mut rt);
+        assert!(live(&rt, "form-error-form_demo_1"), "a number that isn't one stays");
+        rt.update(|s, _| {
+            s.conversation
+                .drafts
+                .insert("form_demo_1:port".into(), rune::TextEdit::new("80"));
         });
         rt.click("form-send-form_demo_1");
         settle(&mut rt);

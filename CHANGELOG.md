@@ -29,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed several small problems in Rune:
+  - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
+  - A worktree’s diff goes away with the worktree.
+  - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.
+  - A form tells you when a number isn’t valid. It used to send nothing in its place.
+  - `@` no longer offers this computer’s bots to an agent on a paired host, which can’t reach them.
+  - The status choices in a todo wrap on a phone.
+  - An automation that ended before reporting gives the reason once.
+  - The sign-in screen no longer has a “Preview Demo” button.
 - Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
 - A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
 - A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
