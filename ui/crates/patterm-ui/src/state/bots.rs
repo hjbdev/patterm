@@ -443,23 +443,6 @@ impl BotControl {
         }
         self.requests.snapshot = Some(snapshot);
     }
-
-    /// Drop an answered request and the answers drafted for it.
-    fn forget(&mut self, key: &str) {
-        if let Some(snapshot) = &mut self.requests.snapshot {
-            snapshot.permissions.retain(|p| p.id != key);
-            snapshot.questions.retain(|q| q.id != key);
-            snapshot.forms.retain(|f| f.id != key);
-        }
-        let prefix = format!("{key}:");
-        self.requests.answers.retain(|k, _| !k.starts_with(&prefix));
-        self.requests.drafts.retain(|k, _| !k.starts_with(&prefix));
-        self.requests.question_other.retain(|k| !k.starts_with(&prefix));
-        self.requests.reject_notes.remove(key);
-        self.requests.question_step.remove(key);
-        self.requests.question_attempted.remove(key);
-        self.requests.form_errors.remove(key);
-    }
 }
 
 /// The option value a chosen label stands for (`formOptionValue`).
@@ -2540,7 +2523,7 @@ impl AppState {
             return false;
         }
         if self.conn == ConnState::Demo {
-            self.bots.control.forget(key);
+            self.bots.control.requests.forget_request(key);
             return true;
         }
         let (Some(net), Some(process_id)) =
@@ -2571,7 +2554,7 @@ impl AppState {
         };
         self.bots.control.requests.responding.remove(&key);
         if ok {
-            self.bots.control.forget(&key);
+            self.bots.control.requests.forget_request(&key);
         } else {
             self.bots.error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
         }
