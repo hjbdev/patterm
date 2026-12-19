@@ -23,7 +23,10 @@ pub use select::{
     SEARCH_SELECT_MAX_H, choice_sheet, inline_select, inline_trigger, mention_popup,
     mention_popup_mobile, searchable_select,
 };
-pub use status::{avatar_tile, host_badge, initials, snooze_indicator, status_label_pill};
+pub use status::{
+    avatar_tile, error_banner, error_line, host_badge, initials, snooze_indicator,
+    status_label_pill,
+};
 
 /// A state whose overlays report pointer presses to usage telemetry.
 pub trait UsageTelemetryHost: 'static {

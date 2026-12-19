@@ -12,32 +12,10 @@ use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text}
 use rune_kit::Kit;
 
 use crate::components;
-use crate::ds::{self, icons as kit_icons, r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::{AppState, Tab};
 use crate::views::message_text;
-
-pub(crate) mod icons {
-    use rune::Icon;
-
-    pub static NOTE: Icon = Icon {
-        name: "context-note",
-        view: 24.0,
-        body: r#"<path d="M6 3.5h8.5L19 8v12.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3.8V8h4.2M8.5 12.5h7M8.5 16h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-    };
-
-    pub static LINK: Icon = Icon {
-        name: "context-link",
-        view: 24.0,
-        body: r#"<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7L11.4 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    };
-
-    pub static CLOCK: Icon = Icon {
-        name: "context-clock",
-        view: 24.0,
-        body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-    };
-}
 
 /// `ROW` text: `text-[13px] leading-5`.
 fn row_text() -> TextStyle {
@@ -132,11 +110,7 @@ fn close_button() -> El {
         .press_fill(c.chip_active)
         .press_scale(0.95)
         .on_press(|st: &mut AppState| st.context.sidebar_open = false)
-        .child(
-            icon(&kit_icons::CLOSE, CLOSE_ICON_SIZE)
-                .color(c.text_muted)
-                .group_color(c.primary),
-        )
+        .child(icon(&icons::CLOSE, CLOSE_ICON_SIZE).color(c.text_muted).group_color(c.primary))
 }
 
 const CLOSE_ICON_SIZE: f32 = 16.0;
@@ -204,7 +178,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
             .collect();
         let add = row_action(
             "ctx-secret-add".to_owned(),
-            &kit_icons::PLUS,
+            &icons::PLUS,
             "Add a secret".to_owned(),
             "Add a secret",
             true,
@@ -219,8 +193,11 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         }
     }
 
-    if let Some(error) = s.context.session_error.as_ref().or(s.context.error.as_ref()) {
+    if let Some(error) = &s.context.session_error {
+        // The conversation's header announces this one.
         out.push(text(error.clone()).font(ty::caption()).color(c.danger).w_full().wrap());
+    } else if let Some(error) = &s.context.error {
+        out.push(components::error_line(error.clone()).w_full());
     }
     out
 }
@@ -354,7 +331,7 @@ pub(crate) fn worktree_row(
     } else {
         row_action(
             format!("{prefix}-unlink-{}", wt.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Unlink {name}"),
             "Unlink",
             mobile,
@@ -398,7 +375,7 @@ pub(crate) fn worktree_row(
                     st.close_context_popover();
                     st.open_session_worktree(&id);
                 })
-                .child(icon(&kit_icons::GIT_BRANCH, 14.0).color(c.text_muted))
+                .child(icon(&icons::GIT_BRANCH, 14.0).color(c.text_muted))
                 .child(text(name).font(row_text()).color(c.primary).grow(1.0).min_w(0.0).truncate())
                 .children(worktree_changes(s.nav.worktree_stats.get(&wt.id).copied())),
         )
@@ -410,13 +387,13 @@ fn todo_status_button(todo: &Todo) -> El {
     let c = ds::c();
     let id = todo.id.clone();
     let (glyph, color): (&'static Icon, Color) = if todo.blocked {
-        (&kit_icons::CIRCLE_SLASH, c.warning)
+        (&icons::CIRCLE_SLASH, c.warning)
     } else {
         match todo.status {
-            TodoStatus::InProgress => (&kit_icons::CIRCLE_DOT, c.primary),
-            TodoStatus::Completed => (&kit_icons::CIRCLE_CHECK, c.success),
-            TodoStatus::Backlog => (&kit_icons::CIRCLE_DASHED, c.text_muted),
-            TodoStatus::Open => (&kit_icons::CIRCLE, c.text_muted),
+            TodoStatus::InProgress => (&icons::CIRCLE_DOT, c.primary),
+            TodoStatus::Completed => (&icons::CIRCLE_CHECK, c.success),
+            TodoStatus::Backlog => (&icons::CIRCLE_DASHED, c.text_muted),
+            TodoStatus::Open => (&icons::CIRCLE, c.text_muted),
         }
     };
     row()
@@ -521,7 +498,7 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
         .child(body)
         .child(row_action(
             format!("{prefix}-unassign-{}", todo.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Unassign {}", todo.title),
             "Unassign",
             mobile,
@@ -565,7 +542,7 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
                     st.context.page = ProjectPageKind::Scratchpads;
                     st.open_tab(Tab::ProjectPages);
                 })
-                .child(icon(&icons::NOTE, 14.0).color(c.text_muted))
+                .child(icon(&icons::CONTEXT_NOTE, 14.0).color(c.text_muted))
                 .child(
                     text(pad.title.clone())
                         .font(row_text())
@@ -583,7 +560,7 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
         )
         .child(row_action(
             format!("{prefix}-detach-{}", pad.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Detach {}", pad.title),
             "Detach",
             mobile,
@@ -641,7 +618,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
                 .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
                 })
-                .child(icon(&icons::LINK, 14.0).color(c.text_muted))
+                .child(icon(&icons::CONTEXT_LINK, 14.0).color(c.text_muted))
                 .child(
                     text(label.clone())
                         .font(TextStyle::new(13.0, 500.0).lh(20.0))
@@ -662,7 +639,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
         )
         .child(row_action(
             format!("{prefix}-detach-{}", reference.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Detach {label}"),
             "Detach",
             mobile,

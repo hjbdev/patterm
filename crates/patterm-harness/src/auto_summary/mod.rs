@@ -384,7 +384,6 @@ fn claude_output(output: &str) -> Result<String, SummaryError> {
 mod tests {
     use std::fs;
     use std::future::{pending, ready};
-    use std::os::unix::fs::PermissionsExt as _;
 
     use patterm_protocol::auto_summaries::{SummaryModels, SummaryReasoning};
     use serde_json::json;
@@ -393,8 +392,15 @@ mod tests {
 
     fn fixture(directory: &Path, script: &str) -> PathBuf {
         let path = directory.join("summary-cli");
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // A child writes it. If this process did, a test starting something at that moment would
+        // inherit the open file, and Linux refuses to run a file that is open for writing.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\nset -eu\n{script}"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         path
     }
 

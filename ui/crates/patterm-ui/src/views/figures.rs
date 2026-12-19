@@ -84,7 +84,6 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
 
 /// One transcript figure reference: the resolved native figure card, a
 /// loading placeholder, an error, or the muted missing-page text.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn figure_ref(
     s: &AppState,
     cx: &Cx<AppState>,

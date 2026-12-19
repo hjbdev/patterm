@@ -14,6 +14,7 @@ use patterm_protocol::workbench::{
 use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
+use crate::notifications::activity::working;
 
 /// A session with its process's columns. The process is joined only when it
 /// sits in the session's project, as the TypeScript snapshot read them.
@@ -188,7 +189,7 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>, app: &App) -> Vec<
             let parent_process_id = row.parent_process_id.filter(|_| joined);
             let close_request = match (&row.close_requested_at, row.process_status.as_deref()) {
                 (Some(requested_at), Some("running"))
-                    if !matches!(row.activity.as_deref(), Some("working" | "thinking")) =>
+                    if !row.activity.as_deref().is_some_and(working) =>
                 {
                     Some(CloseRequestDto {
                         summary: row.close_request_summary.clone().unwrap_or_default(),

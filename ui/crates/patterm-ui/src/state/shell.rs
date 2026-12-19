@@ -339,7 +339,7 @@ pub enum ProjectAction {
     Snooze(ProjectSnoozeUi),
     Remove(ProjectRemoveUi),
     AgentSnooze(AgentSnoozeUi),
-    AgentTimer(AgentTimerUi),
+    AgentTimer(Box<AgentTimerUi>),
 }
 
 impl ProjectAction {
@@ -2897,7 +2897,7 @@ impl AppState {
         }
         self.close_project_action();
         self.shell.project_dialog_id = super::uuid::new_v4();
-        self.shell.project_action = Some(ProjectAction::AgentTimer(AgentTimerUi {
+        self.shell.project_action = Some(ProjectAction::AgentTimer(Box::new(AgentTimerUi {
             target,
             session_label,
             duration: TextEdit::new(""),
@@ -2905,7 +2905,7 @@ impl AppState {
             busy: false,
             attempt: None,
             error: None,
-        }));
+        })));
         true
     }
 
@@ -4153,6 +4153,9 @@ impl AppState {
             return false;
         }
         let back = self.shell.last_workbench_tab;
+        if back == Tab::Bots {
+            self.shell.mobile_section = MobileSection::Bots;
+        }
         self.open_tab(if back.is_standalone() {
             Tab::Conversation
         } else {
@@ -6363,12 +6366,8 @@ mod sidebar_action_tests {
         state.submit_sidebar_agent_timer();
         let first = form_attempt(&state);
         assert!(matches!(
-            state.shell.project_action,
-            Some(ProjectAction::AgentTimer(AgentTimerUi {
-                busy: true,
-                error: None,
-                ..
-            }))
+            &state.shell.project_action,
+            Some(ProjectAction::AgentTimer(form)) if form.busy && form.error.is_none()
         ));
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         // A duplicate submit while in flight is refused, not dispatched.

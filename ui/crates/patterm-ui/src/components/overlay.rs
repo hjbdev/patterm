@@ -96,7 +96,6 @@ pub fn bottom_sheet_passive<S: UsageTelemetryHost>(
     sheet_shell(key_prefix, title, bottom_pad, on_close, body, false, 0.35, true)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sheet_shell<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,

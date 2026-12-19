@@ -16,7 +16,7 @@ use patterm_protocol::notifications::CloseRequestDecision;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, SelectOption, TextInput};
 
-use crate::components::forms;
+use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::motion;
 use crate::state::AppState;
@@ -1328,14 +1328,10 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool, layer: &mu
 
     if let Some(error) = s.conversation.form_errors.get(&form.id) {
         body.push(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key(format!("form-error-{}", form.id))
-                .role("alert")
                 .w_full()
-                .mt(8.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .mt(8.0),
         );
     }
 

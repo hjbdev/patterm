@@ -15,7 +15,7 @@ use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
 use crate::views::composer;
-use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
+use crate::views::context_sidebar as ctx;
 use crate::views::conversation_cards;
 use crate::views::message_text;
 use crate::views::transcript::{
@@ -562,7 +562,7 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
     if s.browser_openable() {
         rows.push(agent_menu_row(
             "conv-more-browser",
-            &super::browser::GLOBE,
+            &icons::GLOBE,
             "Browser",
             false,
             |st| st.open_browser_peek(None),
@@ -1115,7 +1115,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                         st.close_context_popover();
                         st.open_browser_peek(None);
                     })
-                    .child(icon(&super::browser::GLOBE, 14.0).color(c.text_muted))
+                    .child(icon(&icons::GLOBE, 14.0).color(c.text_muted))
                     .child(row_label("Browser".to_owned(), c.primary)),
             );
         }
@@ -1207,7 +1207,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                     TextInput::new(&s.context.link_draft)
                         .placeholder("https://…")
                         .label("Link URL")
-                        .leading_icon(&ctx_icons::LINK)
+                        .leading_icon(&icons::CONTEXT_LINK)
                         .width(None)
                         .on_edit(|st: &mut AppState| &mut st.context.link_draft)
                         .on_submit(|st: &mut AppState, _| {

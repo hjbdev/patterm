@@ -624,12 +624,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             // `pb-3.5` under the fan; the floating name sits in the form's top padding.
             .child(col().w_full().pb(14.0).child(harness_fan(current, &harnesses)))
             .child(composer)
-            .children(
-                s.shell
-                    .launch_error
-                    .clone()
-                    .map(|err| text(err).font(ty::caption()).color(c.danger).pt(8.0).wrap()),
-            )
+            .children(s.shell.launch_error.clone().map(|err| components::error_line(err).pt(8.0)))
             .child(target_pickers(s, k, mobile, layer));
         super::composer::mount_mention_popup(
             s,
