@@ -54,6 +54,7 @@ fn lock_for(
 }
 
 /// A remote server that signs in with OAuth.
+#[derive(PartialEq)]
 pub(crate) struct OAuthServer {
     pub id: String,
     pub name: String,

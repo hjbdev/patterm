@@ -241,13 +241,14 @@ impl CodexNative {
 /// `enabled = true` wins over a same-named native entry that is turned
 /// off. A native entry with the other transport would merge `command` and
 /// `url` field by field, so Patterm's server goes under `patterm_<name>`.
+/// Without the proxy, HTTP servers are left out, so Codex still starts.
 pub fn codex_overrides(
     servers: &[ServerConfig],
     shim: &Shim,
     proxy: Option<&str>,
     socket: &str,
     native: &CodexNative,
-) -> Result<(Vec<String>, Vec<CodexHeadersHelper>), String> {
+) -> (Vec<String>, Vec<CodexHeadersHelper>) {
     // `--mcp-exec` inherits app-server's environment, which holds the socket
     // and the identity file the host wrote; only their names are passed.
     let inherited: Vec<String> = shim.env.keys().cloned().collect();
@@ -274,7 +275,13 @@ pub fn codex_overrides(
         let key = format!("mcp_servers.{name}");
         match &server.transport {
             Transport::Http { .. } => {
-                let proxy = proxy.ok_or("Patterm's MCP HTTP proxy is unavailable")?;
+                let Some(proxy) = proxy else {
+                    tracing::warn!(
+                        server = server.name,
+                        "Codex starts without an MCP server: Patterm's MCP proxy isn't running"
+                    );
+                    continue;
+                };
                 overrides.extend([
                     format!("{key}.url={}", toml_string(&proxied(proxy, &server.id))),
                     format!("{key}.enabled=true"),
@@ -308,7 +315,7 @@ pub fn codex_overrides(
             ]),
         }
     }
-    Ok((overrides, helpers))
+    (overrides, helpers)
 }
 
 fn unique_name(name: &str, used: &mut BTreeSet<String>) -> String {
@@ -511,8 +518,7 @@ pub async fn launch_entries(
                 ]),
             };
             let (overrides, headers_helpers) =
-                codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native)
-                    .map_err(crate::error::AppError::refused)?;
+                codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native);
             LaunchEntries::Codex {
                 overrides,
                 headers_helpers,
@@ -538,4 +544,47 @@ pub async fn launch_entries(
 fn proxy_url(app: &crate::app::App) -> Option<String> {
     let inner = app.external.get().ok()?;
     inner.proxy.as_ref().map(super::proxy::McpHttpProxy::url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_starts_without_http_servers_when_the_proxy_is_down() {
+        let server = |name: &str, transport| ServerConfig {
+            id: format!("mcpsrv_{name}"),
+            name: name.into(),
+            enabled: true,
+            transport,
+            delivery: patterm_mcp_client::Delivery::Direct,
+        };
+        let servers = [
+            server(
+                "docs",
+                Transport::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                    auth: patterm_mcp_client::Auth::None,
+                },
+            ),
+            server(
+                "files",
+                Transport::Stdio {
+                    command: "/files".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            ),
+        ];
+        let shim = Shim {
+            command: "/patterm".into(),
+            env: BTreeMap::new(),
+        };
+        let (overrides, helpers) =
+            codex_overrides(&servers, &shim, None, "/socket", &CodexNative::default());
+        assert!(helpers.is_empty());
+        assert!(!overrides.iter().any(|entry| entry.contains(".docs.")));
+        assert!(overrides.contains(&r#"mcp_servers.files.command="/files""#.to_owned()));
+    }
 }

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use patterm_mcp_client::{
-    DEFAULT_CLIENT_METADATA_URL, OAuth, OAuthOptions, ServerConfig, Tokens, TokensOptions, Via,
-    client_metadata_url_from_env,
+    Auth, DEFAULT_CLIENT_METADATA_URL, OAuth, OAuthOptions, ServerConfig, ServerSource, Tokens,
+    TokensOptions, Transport, Via, client_metadata_url_from_env,
 };
 use serde_json::Value;
 use support::*;
@@ -120,6 +120,60 @@ async fn loopback_sign_in_registers_and_completes_through_the_listener() {
     let headers = h.tokens.headers(&h.server, None).await.unwrap();
     assert_eq!(headers["Authorization"], "Bearer at-1");
     assert!(h.changes.load(Ordering::SeqCst) >= 2);
+}
+
+/// Gives the server new scopes once the mock has exchanged a code.
+struct EditedMidway {
+    mock: Mock,
+    server: ServerConfig,
+}
+
+#[async_trait::async_trait]
+impl ServerSource for EditedMidway {
+    async fn server(&self, _: &str) -> Option<ServerConfig> {
+        let mut server = self.server.clone();
+        if self.mock.with(|state| state.evidence.exchanges) > 0
+            && let Transport::Http {
+                auth: Auth::Oauth { scopes, .. },
+                ..
+            } = &mut server.transport
+        {
+            *scopes = Some("read".to_owned());
+        }
+        Some(server)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_for_changed_settings_is_dropped() {
+    let mock = Mock::start(Config::default()).await;
+    let store = Arc::new(MemoryStore::default());
+    let source = EditedMidway {
+        server: oauth_server(&mock, None),
+        mock: mock.clone(),
+    };
+    let tokens = Tokens::with_options(
+        store.clone(),
+        Arc::new(source),
+        TokensOptions {
+            on_changed: None,
+            clock: None,
+        },
+    );
+    let oauth = OAuth::new(
+        &tokens,
+        OAuthOptions {
+            public_origin: Some(PUBLIC_ORIGIN.to_owned()),
+            client_metadata_url: Some(CIMD_URL.to_owned()),
+        },
+    )
+    .unwrap();
+    let start = oauth.start(SERVER_ID, Via::Auto).await.unwrap();
+    let location = authorise(&start.authorization_url).await;
+    let error = oauth.complete(&location).await.unwrap_err().to_string();
+    assert!(error.contains("settings changed"), "{error}");
+    assert_eq!(mock.with(|state| state.evidence.exchanges), 1);
+    assert!(store.get().tokens.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

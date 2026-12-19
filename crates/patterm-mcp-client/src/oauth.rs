@@ -503,6 +503,12 @@ impl OAuth {
                     TokenError::OAuth { description, .. } => failed(description),
                     other => failed(other.to_string()),
                 })?;
+        // The browser's part can finish while the settings change.
+        if core.oauth_server(&server.id).await? != server {
+            return Err(failed(
+                "its settings changed. Start the sign-in again.".to_owned(),
+            ));
+        }
         core.save_tokens(&server.id, &flow.redirect_uri, None, response, &issuer)
             .await?;
         core.bump_identity(&server.id);
