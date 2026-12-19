@@ -4525,6 +4525,28 @@ mod verification {
                 "{what}: it ends at the bottom: {bottom}"
             );
             assert!(!rt.state.nav.transcript_far);
+            if what == "window moved" {
+                // The server's page replaces the saved copy's rows, gaps and all.
+                let pending = rt.state.conversation.older.pending.clone().expect("a page asked");
+                rt.update(|s, tx| {
+                    s.conversation.older.rows.retain(|row| row.kind == MessageKind::Text);
+                    let mut messages = all[..10].to_vec();
+                    messages.iter_mut().skip(1).for_each(|m| m.text = "all of it".into());
+                    s.on_net_event(
+                        NetEvent::RpcReply {
+                            id: format!("older:{pending}"),
+                            ok: true,
+                            error: None,
+                            result: Some(serde_json::json!({ "messages": messages })),
+                        },
+                        tx,
+                    )
+                });
+                let older = &rt.state.conversation.older.rows;
+                assert!(older[1..].iter().all(|row| row.text == "all of it"));
+                let ids = older.iter().chain(&rt.state.messages).map(|row| &row.id);
+                assert!(ids.eq(all[..50].iter().map(|m| &m.id)), "in the server's order");
+            }
         }
     }
 

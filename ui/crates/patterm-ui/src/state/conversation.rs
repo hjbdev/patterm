@@ -316,8 +316,7 @@ impl AppState {
             }
             return;
         };
-        let seen: HashSet<_> =
-            self.messages.iter().chain(&older.rows).map(|row| row.id.as_str()).collect();
+        let seen: HashSet<_> = self.messages.iter().map(|row| row.id.as_str()).collect();
         let mut rows: Vec<_> = page
             .archived_messages
             .into_iter()
@@ -327,10 +326,14 @@ impl AppState {
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
-        let added = rows.len();
+        let start = older.rows.first().or(self.messages.first()).map(|row| row.id.clone());
+        // The page is the server's own: it replaces rows kept from a saved copy, which may
+        // have gaps and shortened tool output.
+        older.rows.retain(|row| !unique.contains(&row.id));
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
+        let added = all.iter().position(|row| Some(&row.id) == start.as_ref()).unwrap_or(0);
         if let Some((old, new)) = crate::views::transcript::renamed_group(
             &all,
             added,
@@ -2774,6 +2777,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
         let slid = self.rows_before(&conv.snapshot);
+        let from_saved = self.messages.is_empty() && !slid.is_empty();
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
@@ -2837,6 +2841,10 @@ impl AppState {
 
         self.conversation.snapshot = Some(conv.snapshot);
         self.conversation.streamed.clear();
+        if from_saved {
+            // Swap the saved copy's rows for the server's.
+            self.load_older_rows();
+        }
         #[cfg(target_os = "android")]
         self.mark_checkpoint();
     }
