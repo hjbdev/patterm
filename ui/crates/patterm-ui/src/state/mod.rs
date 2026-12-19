@@ -1769,7 +1769,7 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
-                        self.receive_window(conv, tx);
+                        self.receive_window(conv, None, tx);
                         return;
                     } else {
                         self.conversation_read_failed(
@@ -1787,13 +1787,14 @@ impl AppState {
                         serde_json::from_value::<patterm_protocol::agents::AgentSubscribed>(v).ok()
                     });
                     self.conversation.reading = false;
-                    if let Some(sub) = sub {
+                    if let Some(mut sub) = sub {
+                        let wake_error = sub.wake_error.take();
                         if !self.conversation.control_seen {
                             self.conversation.observing = !sub.controlling;
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
-                            self.receive_window(conv, tx);
+                            self.receive_window(conv, wake_error, tx);
                         } else {
                             // Legacy servers, paired agents, evictions and oversized payloads.
                             self.refresh_conversation();
@@ -3993,7 +3994,10 @@ mod tests {
             assert!(!s.conversation.reading);
             assert!(s.conversation_error.is_some());
 
-            // A second restart with an unsuccessful wake must stop after one attempt.
+            // A second restart with an unsuccessful wake must stop after one attempt, and
+            // give the server's reason.
+            let mut empty = empty;
+            empty["wake_error"] = "its folder is missing".into();
             s.unsubscribe_agent();
             s.select_session(&id);
             for _ in 0..2 {
@@ -4008,7 +4012,7 @@ mod tests {
                 );
             }
             assert!(!s.conversation.reading);
-            assert!(s.conversation_error.is_some());
+            assert_eq!(s.conversation_error.as_deref(), Some("its folder is missing"));
         }
     }
 

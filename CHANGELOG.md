@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
 - A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.
 - In Rune, “Manage bots” and links to a settings page open that page even if you left an old search in Settings. On a phone, “Manage bots” and “Bot settings” now work from the Bots tab, where they used to do nothing you could see.
+- An idle agent whose folder has been deleted now says which folder is missing when it can’t wake. It used to say its CLI “could not start: No such file or directory”.
 - `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
 - OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
 - Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.

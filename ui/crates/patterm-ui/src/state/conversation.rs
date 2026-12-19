@@ -2649,7 +2649,13 @@ impl AppState {
     /// The server restores a hibernated process after restart with an empty
     /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
     /// reads passive, including paired deltas, and wake only a visible thread.
-    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+    /// `wake_error` is why a requested wake failed, when the server says.
+    pub(super) fn receive_window(
+        &mut self,
+        conv: AgentConversation,
+        wake_error: Option<String>,
+        tx: &mut Tx,
+    ) {
         if conv.epoch.is_empty()
             && conv.snapshot.revision == 0
             && conv.snapshot.messages.is_empty()
@@ -2658,9 +2664,9 @@ impl AppState {
         {
             if self.conversation.restart_wake == RestartWake::Requested {
                 self.conversation_loading = false;
-                self.conversation_error = Some(
-                    "Could not wake this thread. Switch threads and come back to try again.".into(),
-                );
+                self.conversation_error = Some(wake_error.unwrap_or_else(|| {
+                    "Could not wake this thread. Switch threads and come back to try again.".into()
+                }));
             } else if self.tab == super::Tab::Conversation
                 && !self.passive_library()
                 && let Some(net) = self.net.clone()
