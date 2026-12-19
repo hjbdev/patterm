@@ -537,6 +537,7 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<(Row, bool)> {
             || (existing.http()
                 && (existing.url != checked.url
                     || existing.oauth_client_id != checked.oauth_client_id
+                    || existing.oauth_scopes != checked.oauth_scopes
                     || existing.auth != checked.auth))
     });
     if reset {

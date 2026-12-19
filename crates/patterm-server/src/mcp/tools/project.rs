@@ -54,7 +54,7 @@ async fn project_status(call: Call, args: StatusArgs) -> AppResult<Value> {
     )
     .await?;
     let (remote, unavailable) =
-        super::hosts::remote_rows(&call.app, caller, Some(&caller.project_id), json!({})).await?;
+        super::hosts::remote_rows(&call.app, caller, project_id.as_deref(), json!({})).await?;
     let mut processes = processes
         .into_iter()
         .map(serde_json::to_value)

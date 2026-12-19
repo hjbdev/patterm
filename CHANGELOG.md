@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
+- Codex starts even if Patterm’s local MCP proxy can’t, and reaches your HTTP servers another way.
+- Importing MCP servers no longer skips an OpenCode config that has a comment after a trailing comma.
+- Bots see the right agents on paired hosts when they look at one project.
+- `get_process_output` returns the last 16,000 bytes of an agent’s conversation by default instead of all of it. Pass `max_bytes` for more.
 - Watching a busy terminal on a paired host no longer drops the connection between the two hosts when the network is slow.
 - A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead, and typing stays quick while it does.
 - Settings in Rune no longer shows a change as made when it couldn’t be sent, such as a new font, a deleted label or an unpaired host. It says Patterm isn’t connected and leaves the setting as it was.

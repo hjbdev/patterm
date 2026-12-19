@@ -55,7 +55,7 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&[
             "A point-in-time read of the end of the output, not a durable transcript or final-answer transport. To read what an agent said, use get_conversation_output.",
-            "Integrated agents return their recent conversation as [user], [assistant], [tool], and [notice] lines with mode conversation; max_lines and max_bytes keep the end.",
+            "Integrated agents return their recent conversation as [user], [assistant], [tool], and [notice] lines with mode conversation; max_lines and max_bytes (default 16000) keep the end.",
             "Do not loop get_process_output while waiting; use report timers for delegated agents and idle timers only for quietness/readiness checks.",
         ])
         .reads()
@@ -513,6 +513,10 @@ fn limit(
     fields
 }
 
+/// What a read of a conversation returns by default, as a page of
+/// `get_conversation_output` does.
+const CONVERSATION_BYTES: i64 = 16_000;
+
 const CONVERSATION_OUTPUT_HINT: &str = "Use get_conversation_output for the latest answer, turn state, last report, and older messages.";
 
 /// What a process shows: an Integrated agent's conversation as
@@ -555,7 +559,10 @@ async fn output(call: Call, args: Output) -> AppResult<Map<String, Value>> {
         .process_for(&call.app.db, &args.process_id)
         .await?;
     let fields = read_output(&call.app, &process_id, args.mode.as_str()).await?;
-    Ok(limit(fields, args.max_bytes, args.max_lines))
+    let max_bytes = args
+        .max_bytes
+        .or_else(|| (fields["mode"] == "conversation").then_some(CONVERSATION_BYTES));
+    Ok(limit(fields, max_bytes, args.max_lines))
 }
 
 async fn search(call: Call, args: Search) -> AppResult<Value> {

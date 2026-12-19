@@ -247,8 +247,8 @@ pub fn codex_overrides(
     proxy: Option<&str>,
     socket: &str,
     native: &CodexNative,
-) -> Result<(Vec<String>, Vec<CodexHeadersHelper>), String> {
-    // `--mcp-exec` inherits app-server's environment, which holds the socket
+) -> (Vec<String>, Vec<CodexHeadersHelper>) {
+    // A shim server inherits app-server's environment, which holds the socket
     // and the identity file the host wrote; only their names are passed.
     let inherited: Vec<String> = shim.env.keys().cloned().collect();
     let mut helpers = Vec::new();
@@ -260,6 +260,7 @@ pub fn codex_overrides(
     for server in servers {
         let transport = match server.transport {
             Transport::Stdio { .. } => "stdio",
+            Transport::Http { .. } if proxy.is_none() => "stdio",
             Transport::Http { .. } => "http",
         };
         let collides = native
@@ -272,9 +273,17 @@ pub fn codex_overrides(
             server.name.clone()
         };
         let key = format!("mcp_servers.{name}");
-        match &server.transport {
-            Transport::Http { .. } => {
-                let proxy = proxy.ok_or("Patterm's MCP HTTP proxy is unavailable")?;
+        let mut shimmed = |mode| {
+            overrides.extend([
+                format!("{key}.command={}", toml_string(&shim.command)),
+                format!("{key}.args={}", toml_array(&shim.args(mode, &server.id))),
+                format!("{key}.env_vars={}", toml_array(&inherited)),
+                format!("{key}.enabled=true"),
+            ]);
+        };
+        match (&server.transport, proxy) {
+            (Transport::Http { .. }, None) => shimmed(Mode::Bridge),
+            (Transport::Http { .. }, Some(proxy)) => {
                 overrides.extend([
                     format!("{key}.url={}", toml_string(&proxied(proxy, &server.id))),
                     format!("{key}.enabled=true"),
@@ -292,23 +301,15 @@ pub fn codex_overrides(
                     key,
                 });
             }
-            Transport::Stdio { command, args, env } if env.is_empty() => overrides.extend([
+            (Transport::Stdio { command, args, env }, _) if env.is_empty() => overrides.extend([
                 format!("{key}.command={}", toml_string(command)),
                 format!("{key}.args={}", toml_array(args)),
                 format!("{key}.enabled=true"),
             ]),
-            Transport::Stdio { .. } => overrides.extend([
-                format!("{key}.command={}", toml_string(&shim.command)),
-                format!(
-                    "{key}.args={}",
-                    toml_array(&shim.args(Mode::Exec, &server.id))
-                ),
-                format!("{key}.env_vars={}", toml_array(&inherited)),
-                format!("{key}.enabled=true"),
-            ]),
+            (Transport::Stdio { .. }, _) => shimmed(Mode::Exec),
         }
     }
-    Ok((overrides, helpers))
+    (overrides, helpers)
 }
 
 fn unique_name(name: &str, used: &mut BTreeSet<String>) -> String {
@@ -511,8 +512,7 @@ pub async fn launch_entries(
                 ]),
             };
             let (overrides, headers_helpers) =
-                codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native)
-                    .map_err(crate::error::AppError::refused)?;
+                codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native);
             LaunchEntries::Codex {
                 overrides,
                 headers_helpers,
@@ -538,4 +538,34 @@ pub async fn launch_entries(
 fn proxy_url(app: &crate::app::App) -> Option<String> {
     let inner = app.external.get().ok()?;
     inner.proxy.as_ref().map(super::proxy::McpHttpProxy::url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_bridges_http_servers_without_the_proxy() {
+        let server = ServerConfig {
+            id: "mcpsrv_1".into(),
+            name: "docs".into(),
+            enabled: true,
+            transport: Transport::Http {
+                url: "https://example.com/mcp".into(),
+                headers: BTreeMap::new(),
+                auth: patterm_mcp_client::Auth::None,
+            },
+            delivery: patterm_mcp_client::Delivery::Direct,
+        };
+        let shim = Shim {
+            command: "/patterm".into(),
+            env: BTreeMap::from([("SOCKET".to_owned(), String::new())]),
+        };
+        let (overrides, helpers) =
+            codex_overrides(&[server], &shim, None, "/socket", &CodexNative::default());
+        assert!(helpers.is_empty());
+        assert!(overrides.contains(&r#"mcp_servers.docs.command="/patterm""#.to_owned()));
+        assert!(overrides.contains(&r#"mcp_servers.docs.env_vars=["SOCKET"]"#.to_owned()));
+        assert!(!overrides.iter().any(|entry| entry.contains(".url=")));
+    }
 }

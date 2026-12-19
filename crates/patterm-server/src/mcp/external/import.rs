@@ -341,14 +341,13 @@ fn strip_jsonc(text: &str) -> String {
                 }
                 out.push(' ');
             }
-            ',' => {
-                let closes = chars
-                    .clone()
-                    .find(|next| !next.is_whitespace())
-                    .is_some_and(|next| matches!(next, '}' | ']'));
-                if !closes {
-                    out.push(c);
+            // Strings end in a quote, so a comma here is always JSON's own.
+            '}' | ']' => {
+                let end = out.trim_end().len();
+                if out[..end].ends_with(',') {
+                    out.remove(end - 1);
                 }
+                out.push(c);
             }
             _ => out.push(c),
         }
@@ -391,4 +390,23 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
         .iter()
         .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonc_keeps_only_json() {
+        let text = r#"{
+            "a": [1, 2, // last
+            ],
+            "b": "x,} // y", /* note */ "c": {"d": 1,
+                /* trailing */ },
+        }"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(&strip_jsonc(text)).expect("JSON"),
+            serde_json::json!({ "a": [1, 2], "b": "x,} // y", "c": { "d": 1 } })
+        );
+    }
 }
