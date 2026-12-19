@@ -54,7 +54,7 @@ impl Setting for UpdateSettings {
 
 /// What the updater remembers between launches: the releases it announced,
 /// and an update handed to an installer, which the next launch confirms.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRecord {
     #[serde(default)]
@@ -63,7 +63,7 @@ pub struct UpdateRecord {
     pub pending: Option<PendingUpdate>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingUpdate {
     pub version: String,
@@ -923,17 +923,22 @@ impl Updates {
     /// Each release is announced once, even across restarts and channel
     /// switches.
     async fn announce(&self, app: &App, version: String) -> AppResult<()> {
-        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
-        if record.notified_versions.contains(&version) {
+        let (before, _) = settings::modify::<UpdateRecord>(app, |stored| {
+            let mut record = stored.clone();
+            if !record.notified_versions.contains(&version) {
+                record.notified_versions.push(version.clone());
+                let excess = record
+                    .notified_versions
+                    .len()
+                    .saturating_sub(ANNOUNCED_VERSIONS);
+                record.notified_versions.drain(..excess);
+            }
+            record
+        })
+        .await?;
+        if before.notified_versions.contains(&version) {
             return Ok(());
         }
-        record.notified_versions.push(version.clone());
-        let excess = record
-            .notified_versions
-            .len()
-            .saturating_sub(ANNOUNCED_VERSIONS);
-        record.notified_versions.drain(..excess);
-        settings::update(app, record).await?;
         tracing::info!(%version, "updates.available");
         let can_apply = self.state(&app.db).await?.can_apply;
         events::dispatch(app, crate::events::UpdateAvailable { version, can_apply }).await;
@@ -1072,19 +1077,22 @@ impl Updates {
             log: log.to_owned(),
         };
         // Recorded first: the installer may stop this process before it returns.
-        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
-        record.pending = Some(pending(""));
-        settings::update(app, record).await?;
-        if let Err(error) = start_installer(&plan).await {
+        let started = match record_pending(app, pending("")).await {
+            Ok(()) => start_installer(&plan).await,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = started {
             remove_staged(&staged);
             self.failed(app, version, &started_at, &error).await?;
             return Err(AppError::refused(format!(
                 "Could not install Patterm {version}: {error}"
             )));
         }
-        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
-        record.pending = Some(pending(&plan.log));
-        settings::update(app, record).await?;
+        // The installer is running: without its log path the record still says
+        // what was installing.
+        if let Err(error) = record_pending(app, pending(&plan.log)).await {
+            tracing::warn!(%error, "updates.record_failed");
+        }
         let version = version.to_owned();
         let bg_app = app.clone();
         tokio::spawn(async move {
@@ -1114,10 +1122,9 @@ impl Updates {
     }
 
     async fn finished(&self, app: &App, started_at: &str) -> AppResult<()> {
-        self.settle(app, started_at).await?;
         self.lock()?.status = UpdateStatus::Idle;
         changed(app).await;
-        Ok(())
+        self.settle(app, started_at).await
     }
 
     async fn failed(
@@ -1127,14 +1134,13 @@ impl Updates {
         started_at: &str,
         error: &str,
     ) -> AppResult<()> {
-        self.settle(app, started_at).await?;
         {
             let mut inner = self.lock()?;
             inner.status = UpdateStatus::Error;
             inner.error = Some(format!("Could not install Patterm {version}: {error}"));
         }
         changed(app).await;
-        Ok(())
+        self.settle(app, started_at).await
     }
 }
 
@@ -1142,17 +1148,25 @@ impl Updates {
     /// Clears the pending record the install started at `started_at` wrote,
     /// and no other.
     async fn settle(&self, app: &App, started_at: &str) -> AppResult<()> {
-        let mut record = settings::read::<UpdateRecord>(&app.db).await?;
-        if record
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.started_at == started_at)
-        {
-            record.pending = None;
-            settings::update(app, record).await?;
-        }
-        Ok(())
+        settings::modify::<UpdateRecord>(app, |stored| {
+            let mut record = stored.clone();
+            record
+                .pending
+                .take_if(|pending| pending.started_at == started_at);
+            record
+        })
+        .await
+        .map(drop)
     }
+}
+
+async fn record_pending(app: &App, pending: PendingUpdate) -> AppResult<()> {
+    settings::modify::<UpdateRecord>(app, |stored| UpdateRecord {
+        pending: Some(pending),
+        ..stored.clone()
+    })
+    .await
+    .map(drop)
 }
 
 /// Why this install can't run its installer, if it can't. Only a Rust release

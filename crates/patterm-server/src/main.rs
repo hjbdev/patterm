@@ -352,8 +352,8 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     } else {
         None
     };
-    backup::before_migrations(&config.data_dir).await?;
     init_logging().map_err(|error| anyhow::anyhow!("the logger could not start: {error}"))?;
+    backup::before_migrations(&config.data_dir).await?;
     let overrides = AppOverrides {
         remote_status: plan
             .as_ref()

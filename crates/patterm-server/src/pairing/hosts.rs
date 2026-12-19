@@ -469,10 +469,11 @@ pub async fn update_peer_name(db: &Database, host_id: &str, value: &str) -> AppR
 
 pub async fn set_show_agents(db: &Database, host_id: &str, show: bool) -> AppResult<bool> {
     let value = i64::from(show);
+    let mut tx = db.begin().await?;
     let dialled = sqlx::query("update paired_hosts set show_agents = ? where host_id = ?")
         .bind(value)
         .bind(host_id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     let granted = sqlx::query(
@@ -480,9 +481,10 @@ pub async fn set_show_agents(db: &Database, host_id: &str, show: bool) -> AppRes
     )
     .bind(value)
     .bind(host_id)
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     Ok(dialled + granted > 0)
 }
 
@@ -492,20 +494,22 @@ pub async fn record_connection(db: &Database, host_id: &str, error: Option<&str>
     match error {
         None => {
             let stamp = now_iso();
+            let mut tx = db.begin().await?;
             sqlx::query(
                 "update paired_hosts set last_connected_at = ?, last_error = null where host_id = ?",
             )
             .bind(&stamp)
             .bind(host_id)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
             sqlx::query(
                 "update peer_grants set last_used_at = ? where host_id = ? and revoked_at is null",
             )
             .bind(&stamp)
             .bind(host_id)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
         }
         Some(error) => {
             let error: String = error.chars().take(500).collect();
