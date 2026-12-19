@@ -1385,7 +1385,7 @@ impl AppState {
             self.end_bot_voice();
         }
         if self.context.sidebar_open {
-            self.show_session_context();
+            self.ensure_session_context_loaded();
         }
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
@@ -1858,7 +1858,7 @@ impl AppState {
     pub fn open_bot_context(&mut self) {
         self.bots.menu_open = false;
         self.context.sidebar_open = true;
-        self.show_session_context();
+        self.ensure_session_context_loaded();
     }
 
     /// Open Settings › Bots on the selected bot (`openSettings`).

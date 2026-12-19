@@ -1071,7 +1071,7 @@ impl AppState {
         self.tab = Tab::Conversation;
         if self.selected_project_id.as_ref() == Some(&location.project) {
             self.switch_session(session);
-            self.show_session_context();
+            self.ensure_session_context_loaded();
         } else {
             self.bind_project(&location.project, session);
         }
@@ -1281,7 +1281,7 @@ impl AppState {
         }
         // The conversation header shows worktree/link/todo/scratchpad chips at rest, so load
         // the session context whether or not the sidebar is open (`ContextHeader.vue:161-171`).
-        self.show_session_context();
+        self.ensure_session_context_loaded();
         #[cfg(target_os = "android")]
         self.save_location();
     }
@@ -2414,7 +2414,7 @@ impl AppState {
                 self.ensure_bots_loaded();
                 self.bots_ensure_conversation();
                 if self.context.sidebar_open {
-                    self.show_session_context();
+                    self.ensure_session_context_loaded();
                 }
             }
         }
@@ -2428,7 +2428,7 @@ impl AppState {
             && self.active_session().is_some()
             && !self.passive_library()
         {
-            self.show_session_context();
+            self.ensure_session_context_loaded();
         }
     }
 }

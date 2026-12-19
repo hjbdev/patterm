@@ -1422,22 +1422,18 @@ impl AppState {
         if !shown || self.context_session_id().as_ref() == Some(held) {
             return false;
         }
-        self.show_session_context();
+        self.ensure_session_context_loaded();
         true
     }
 
-    /// Shows the open bot's or agent's context, never another's while it loads.
-    pub(super) fn show_session_context(&mut self) {
+    /// Load the open bot's or agent's linked todos, scratchpads, links and worktrees, never
+    /// showing another's meanwhile.
+    pub fn ensure_session_context_loaded(&mut self) {
         let current = self.context_session_id();
         let held = self.context.session_key.as_ref().map(|(_, held, _)| held);
         if held.is_some() && held != current.as_ref() {
             self.clear_session_context();
         }
-        self.ensure_session_context_loaded();
-    }
-
-    /// Load the current agent session's linked todos, scratchpads, links and worktrees.
-    pub fn ensure_session_context_loaded(&mut self) {
         if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
             return;
         }
@@ -1493,8 +1489,7 @@ impl AppState {
     /// Force the next `ensure_*` to re-read, e.g. after refreshing.
     pub fn refresh_context(&mut self) {
         self.context.recent_sessions.clear();
-        self.context.loaded_key = None;
-        self.context.session_key = None;
+        self.context.revision = self.context.revision.wrapping_add(1);
         self.ensure_context_loaded();
         self.ensure_session_context_loaded();
     }
@@ -3870,7 +3865,7 @@ mod tests {
         };
         let mut app = live_records();
         app.selected_session_id = Some("agent".into());
-        app.show_session_context();
+        app.ensure_session_context_loaded();
         read(&mut app, session("agent", "wt_agent"));
         assert_eq!(shown(&app), ["wt_agent"]);
 
@@ -3914,6 +3909,13 @@ mod tests {
         assert!(app.follow_session_context());
         assert!(shown(&app).is_empty(), "the bot's context was still showing");
         assert_eq!(app.context.session_key.as_ref().unwrap().1, "agent");
+
+        // Refresh reads again with the rows still showing.
+        list_pad(&mut app, 1);
+        let read = app.context.seq;
+        app.refresh_context();
+        assert_ne!(app.context.seq, read);
+        assert_eq!(app.context.scratchpads.len(), 1);
     }
 
     #[test]
