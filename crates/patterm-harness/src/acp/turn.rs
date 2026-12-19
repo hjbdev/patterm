@@ -220,17 +220,21 @@ impl State {
             return;
         }
         self.layout_checked = true;
-        let transcript = self
+        let logs = self
             .launch
             .brain
             .join(&self.session_id)
             .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if !transcript.is_file() {
-            tracing::error!(
-                "Antigravity wrote no brain/<id>/.system_generated/logs/transcript.jsonl for this session; agy may have changed its layout, so prompt receipts and subagents will not work"
-            );
+            .join("logs");
+        for (name, affected) in [
+            ("transcript.jsonl", "subagents"),
+            ("transcript_full.jsonl", "prompt receipts"),
+        ] {
+            if !logs.join(name).is_file() {
+                tracing::error!(
+                    "Antigravity wrote no brain/<id>/.system_generated/logs/{name} for this session; agy may have changed its layout, so {affected} will not work"
+                );
+            }
         }
     }
 
