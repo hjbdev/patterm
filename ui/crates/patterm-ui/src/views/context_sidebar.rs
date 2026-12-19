@@ -193,7 +193,10 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         }
     }
 
-    if let Some(error) = s.context.session_error.as_ref().or(s.context.error.as_ref()) {
+    if let Some(error) = &s.context.session_error {
+        // The conversation's header announces this one.
+        out.push(text(error.clone()).font(ty::caption()).color(c.danger).w_full().wrap());
+    } else if let Some(error) = &s.context.error {
         out.push(components::error_line(error.clone()).w_full());
     }
     out
