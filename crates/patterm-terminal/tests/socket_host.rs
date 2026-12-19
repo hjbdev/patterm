@@ -88,12 +88,13 @@ impl Host {
                 Err(error) => panic!("connect {:?}: {error}", self.socket),
             }
         };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        // macOS refuses a timeout once the host has closed the connection, as it does to a
+        // second controller; reads on it then end at once anyway.
+        for set in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
+            if let Err(error) = set(&stream, Some(Duration::from_secs(3))) {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            }
+        }
         stream
     }
 

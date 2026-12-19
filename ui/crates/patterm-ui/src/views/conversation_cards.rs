@@ -2401,22 +2401,6 @@ pub fn compact_tokens(value: u64) -> String {
     }
 }
 
-/// The agent's state as this view shows it: a pending card outranks the streamed status, so
-/// answering one immediately updates the composer.
-pub fn effective_status(s: &AppState) -> &'static str {
-    if s.conversation_status == "working" {
-        "working"
-    } else if s.conversation_status == "error" {
-        "error"
-    } else if !s.conversation.permissions().is_empty() {
-        "permission"
-    } else if !s.conversation.questions().is_empty() || !s.conversation.forms().is_empty() {
-        "question"
-    } else {
-        "idle"
-    }
-}
-
 /// Vue `docked`: on a phone a pending permission, question or form takes the composer's place,
 /// within a thumb's reach; the composer returns once it is answered.
 pub fn docked(s: &AppState, mobile: bool) -> bool {
