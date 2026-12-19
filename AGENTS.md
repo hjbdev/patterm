@@ -4,7 +4,7 @@ Project instructions for AI coding agents working in this repository.
 
 ## Product Direction
 
-Patterm is a project-based agent workbench with an Electron client and a Linux browser service. It hosts existing agent CLIs through supervised Integrated hosts/adapters (preserving their native workflows, permissions, and resume behavior) and uses PTYs for user shells and command processes.
+Patterm is a project-based agent workbench with a Rust server, a native Rune client, and browser access. It hosts existing agent CLIs through supervised Integrated hosts/adapters (preserving their native workflows, permissions, and resume behavior) and uses PTYs for user shells and command processes.
 
 Do not turn Patterm into an agent harness or direct LLM API client.
 
@@ -13,8 +13,8 @@ Do not turn Patterm into an agent harness or direct LLM API client.
 - Do not use `xterm.js`.
 - Do not introduce an `Attempt` or `Lane` model for v1.
 - Do not store raw PTY logs by default.
-- Do not put terminal output or high-frequency cell updates through Vue reactive state.
-- Do not put business logic in Vue components, Electron IPC handlers, or random scripts.
+- Do not put terminal output or high-frequency cell updates through UI state: Rune's `AppState` or Vue reactive state.
+- Do not put business logic in Rune views, Vue components, route or IPC handlers, or random scripts.
 - Do not mediate agent commits or PR creation automatically; agents may use their native CLI workflows.
 - Do not confidently make large decisions without data to back them up. If you need to use a sub-agent to investigate, do so.
 
@@ -28,8 +28,8 @@ UI -> command -> action -> services/models -> events/listeners
 
 Mappings:
 
-- Controller: IPC or MCP command handler.
-- Request: zod-validated payload.
+- Controller: HTTP route, socket operation, or MCP tool handler.
+- Request: a `patterm-protocol` type, validated before use.
 - Action: use case.
 - Model: SQLite-backed entity/domain shape.
 - Policy: permission or safety check.
@@ -42,19 +42,29 @@ Prefer small, direct implementation steps that preserve this flow.
 
 ## Stack
 
-- Electron shell.
-- Vue renderer.
-- TypeScript app backend.
-- SQLite through Electron/Node's built-in `node:sqlite`.
-- Rust terminal sidecar in `crates/patterm-terminal`.
-- `alacritty_terminal` as the first-choice terminal engine.
-- Custom WebGPU terminal renderer with WebGL fallback.
-- `@pierre/diffs` for local diff review.
-- pnpm v11 for package management.
+New work goes into the Rust server and the Rune client:
+
+- `crates/patterm-server`: the server, on Axum and SQLx. The installed Linux
+  service runs it.
+- `crates/patterm-protocol`: request, reply, and event types shared by the server
+  and its clients. Reuse them; never copy them.
+- `crates/patterm-host` and `crates/patterm-harness`: the supervised host
+  processes and the adapter for each agent CLI.
+- `crates/patterm-terminal`: PTYs and terminal state, on `alacritty_terminal`.
+- `crates/patterm-history`, `crates/patterm-mcp-client`, and
+  `crates/patterm-mcp-shim`: conversation history and search, connections to MCP
+  servers, and the `patterm-mcp` command that agents start.
+- `ui/`: the Rune client, in its own Cargo workspace. `ui/RUNE_GUIDE.md` covers
+  its layout, motion rules, and known pitfalls.
+
+The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
+(`app/`) are deprecated, but still in use: browsers open Vue by default, and the
+macOS and Windows builds use Electron. Don't add features there, and don't break
+the endpoints they call. They need Node >=24 <27 and pnpm v11.
 
 ## Terminal Implementation
 
-The Rust sidecar owns PTY/process runtime and terminal state for user shells and command processes. It should expose a stable protocol to the TypeScript app backend.
+`patterm-terminal` owns PTY/process runtime and terminal state for user shells and command processes. It runs inside a supervised host process, so a server restart doesn't end it. Keep its protocol stable: a new server reconnects to hosts an older version started.
 
 Required terminal capabilities:
 
@@ -68,7 +78,7 @@ Required terminal capabilities:
 
 Renderer requirements:
 
-- WebGPU first, WebGL fallback;
+- WebGPU first, WebGL fallback, in both Rune (`ui/crates/patterm-ui/src/terminal`) and Vue;
 - glyph atlas and batched cell quads;
 - cursor and selection layers;
 - resize without visible tearing;
@@ -76,7 +86,14 @@ Renderer requirements:
 
 ## UI Direction
 
-The current scaffold UI is placeholder quality. Redo UI work with proper `shadcn-vue` components and a deliberate visual system.
+Rune's UI is in layers under `ui/crates/patterm-ui/src/`. Look for an existing
+piece before drawing a new one:
+
+- `ds/`: colours, type, spacing, and every icon. Views take them from here.
+- `components/`: shared controls. They never use `state/` or `views/`.
+- `state/`: `AppState`, server calls, and rules about what the user may do.
+- `views/`: screens and product-specific pieces. They draw state and report
+  actions; they don't decide anything.
 
 The top bar holds the project switcher and a tab strip of the project's agents
 and processes, with subagents in each agent's popover. A session context sidebar
@@ -148,7 +165,7 @@ role, which grants that reach, and carry `bot_id = 'assistant'`. A caller-suppli
 exception: every local agent reads and adds to the same notes, whose project
 labels guide retrieval, not visibility.
 Administrative and owner-only tools (settings, MCP servers, assistant) are
-registered `hidden: true`, so agents can neither list nor call them.
+registered as hidden, so agents can neither list nor call them.
 
 Never edit a harness's own configuration (`~/.claude.json`,
 `~/.codex/config.toml`, OpenCode settings). Deliver Patterm's MCP servers
@@ -251,33 +268,33 @@ Update `CHANGELOG.md` for notable changes. Follow Keep a Changelog 1.1.0 section
 
 ## Server lifecycle
 
-Use Node >=24 <27. The headless server uses Node child processes for history
-imports; desktop uses Electron utility processes. Browser disconnection must not
-stop agents, processes, timers, or imports. Installed Linux services keep
-supervised Integrated agent hosts and PTYs in independent, versioned host units.
-App restart reconnects to live hosts; native processes and sleeps continue. Persist timer deadlines and deliver overdue
-callbacks after reconnection. Quit requires confirmation and stops all managed
-hosts, including older generations. Reboot still requires explicit native resume,
-except for bots: Patterm resumes each bot's conversation when it starts.
+Closing a client or losing its connection must not stop agents, processes,
+timers, or imports. Installed Linux services keep supervised Integrated agent
+hosts and PTYs in independent, versioned host units. App restart reconnects to
+live hosts; native processes and sleeps continue. Persist timer deadlines and
+deliver overdue callbacks after reconnection. Closing the Rune app leaves
+everything running; only an explicit Quit stops all managed hosts, including
+older generations. Reboot still requires explicit native resume, except for
+bots: Patterm resumes each bot's conversation when it starts.
 
 Bind the server to loopback and validate Host/Origin. Tailscale access must be
 restricted to the owner. Browser requests use the owner identity; do not accept
 a client-selected agent identity. Keep CLI MCP sockets local. Never enable Funnel.
 
-The browser and the desktop window can call only the tools in `BROWSER_TOOLS` (`app/Http/BrowserTools.ts`),
-plus `INTEGRATED_CONTROL_TOOLS`, which a browser sends only over its socket.
-Add UI tools there deliberately, and never push or credential channels. Gate every
-browser operation that writes to a terminal or Integrated session on
-controlling-browser ownership by adding it to `CONTROL_OPERATIONS` or
-`INTEGRATED_CONTROL_TOOLS`. Disconnect and resynchronise slow WebSocket consumers
-instead of buffering without a bound. When the connection drops, reject pending
-requests and never retry or replay terminal input or mutating commands; on
-reconnect, resubscribe and request a full terminal refresh before applying
-incremental frames.
+A paired host's UI can use only the routes and socket operations listed in
+`crates/patterm-server/src/relay/allowlist.rs`; anything missing is refused on
+both hosts. Add entries there deliberately, and never push or credential
+channels. Gate every operation that writes to a terminal or Integrated session
+on the client controlling that process, through the socket's `check_control`. In
+the TypeScript server the same rules live in `app/Http/BrowserTools.ts`.
+Disconnect and resynchronise slow WebSocket consumers instead of buffering
+without a bound. When the connection drops, reject pending requests and never
+retry or replay terminal input or mutating commands; on reconnect, resubscribe
+and request a full terminal refresh before applying incremental frames.
 
 Use `scripts/install-service.mjs --output-dir` for installer tests. Do not change
 live services, lingering, or Tailscale routes as a side effect of builds or tests.
-The live service runs `~/.local/share/patterm-desktop/dist/server/server/main.js`,
-so `pkill -f`/`pgrep -f` patterns such as `dist/server/server/main.js` match it.
+The live service runs `~/.local/share/patterm/current/target/release/patterm-server`,
+so `pkill`/`pgrep` patterns such as `patterm-server` match it.
 Stop throwaway servers by their own recorded PID, never by command-line pattern.
 The generated user service uses control-group cleanup and a bounded stop timeout.
