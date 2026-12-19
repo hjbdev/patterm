@@ -46,10 +46,11 @@ pub fn read_payload(payload: &[u8]) -> Option<usize> {
 pub async fn serve(
     mut socket: WebSocket,
     app: App,
+    name: Option<String>,
     still_valid: impl FnOnce() -> bool + Send + 'static,
 ) {
     let sockets = app.sockets.clone();
-    let (client, mut inbox) = match sockets.connect_browser(still_valid) {
+    let (client, mut inbox) = match sockets.connect_browser(name, still_valid) {
         Admission::Accepted(client, inbox) => (client, inbox),
         Admission::Busy => return,
         Admission::Refused => {
@@ -312,9 +313,12 @@ impl Connection {
                 if operation.access == Access::Controller {
                     let process_id = process_id.as_deref().unwrap_or_default();
                     let subject = super::Controlled::of(&app, &request.channel, process_id);
-                    sockets
-                        .check_control(client, process_id, subject)
-                        .map_err(Failed::Here)?;
+                    if let Err(refused) = sockets.check_control(client, process_id, subject) {
+                        return Err(match crate::relay::away(&app, process_id).await {
+                            Some(away) => Failed::There(away),
+                            None => Failed::Here(refused),
+                        });
+                    }
                 }
                 let caller = Caller {
                     app: app.clone(),

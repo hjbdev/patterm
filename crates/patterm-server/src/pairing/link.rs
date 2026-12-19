@@ -10,8 +10,8 @@ use tokio::time::Instant;
 use super::transport::{self, Hold, Incoming, Outgoing, Transport};
 use super::{
     BUSY, CLOSE_GRACE, CLOSE_INCOMPATIBLE, CLOSE_PROTOCOL, CLOSE_REPLACED, CLOSE_UNPAIRED,
-    EGRESS_BYTES, HEARTBEAT, HELLO_TIMEOUT, PEER_RUNNING, PROTOCOL_VERSION, PeerError, Peers,
-    hosts, lock, methods, pairing_blocked, until,
+    EGRESS_BYTES, HEARTBEAT, HELLO_TIMEOUT, MAX_MISSED_PINGS, PEER_RUNNING, PROTOCOL_VERSION,
+    PeerError, Peers, hosts, lock, methods, pairing_blocked, until,
 };
 use crate::app::App;
 use crate::error::AppResult;
@@ -266,20 +266,20 @@ impl Peers {
 
         let mut closed = link.closed.subscribe();
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
-        // After a scheduler stall, a burst of overdue ticks could send a
-        // ping and immediately close the link before the pong had a chance.
+        // After a scheduler stall, a burst of overdue ticks could count as
+        // missed pings before their pongs had a chance.
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut alive = true;
+        let mut missed = 0;
         let mut timed_out = false;
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
-                    if !alive {
+                    if missed == MAX_MISSED_PINGS {
                         timed_out = true;
                         link.terminate();
                         break;
                     }
-                    alive = false;
+                    missed += 1;
                     let _ = link.outgoing.send(Outgoing::Ping);
                 }
                 () = until(&mut closed) => {
@@ -304,7 +304,7 @@ impl Peers {
                         end.reason = reason;
                         break;
                     }
-                    Some(Incoming::Pong) => alive = true,
+                    Some(Incoming::Pong) => missed = 0,
                     // A terminal frame (Part B), charged until handled.
                     Some(Incoming::Binary(frame, _admission)) => {
                         if self.is_current(&link) {

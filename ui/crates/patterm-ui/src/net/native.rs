@@ -221,7 +221,9 @@ struct SharedHttp {
     launch: i64,
     server_url: String,
     origin: String,
-    http: reqwest::Client,
+    /// Replaced when the connection is lost: its idle connections may be just as dead, and
+    /// each would hold a request up until it timed out.
+    http: Mutex<reqwest::Client>,
     sink: EventSink,
     timings: Timings,
     /// The session cookie for this server, restored from the Android Keystore or the desktop
@@ -247,8 +249,13 @@ impl SharedHttp {
         }
     }
 
+    fn http(&self) -> reqwest::Client {
+        self.http.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn disconnected(&self, reason: String) {
         self.drop_reads();
+        *self.http.lock().unwrap_or_else(|e| e.into_inner()) = http_client(&self.origin);
         (self.sink)(NetEvent::Disconnected { reason });
     }
 
@@ -320,10 +327,43 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// The server pings every 15 seconds, so this long without a word is three missed pings.
-const SERVER_SILENCE: Duration = Duration::from_secs(50);
+/// The server pings every 15 seconds, so this long without a word is a missed ping.
+const SERVER_SILENCE: Duration = Duration::from_secs(25);
+/// A large message can take a slow network longer than that to send.
+const SEND_TIMEOUT: Duration = Duration::from_secs(50);
 /// The first retry after losing a connection; each failure doubles it, up to five seconds.
 const FIRST_RETRY_MS: u64 = 250;
+
+/// A client with no connections yet.
+fn http_client(origin: &str) -> reqwest::Client {
+    let builder = || {
+        let redirect_origin = origin.to_owned();
+        reqwest::Client::builder()
+            // Never hand the session to another origin, and never follow a redirect that would.
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "too many redirects",
+                    ));
+                }
+                if same_origin(&redirect_origin, attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refused a redirect off the server origin",
+                    ))
+                }
+            }))
+            .timeout(REQUEST_TIMEOUT)
+    };
+    let http = builder().build();
+    // A system store with no readable certificate fails the build; the bundled roots still work.
+    #[cfg(not(target_os = "android"))]
+    let http = http.or_else(|_| builder().tls_built_in_native_certs(false).build());
+    http.expect("reqwest client")
+}
 
 /// How long the keyring may take before the sign-in form is shown.
 const RESTORE_GRACE: Duration = Duration::from_millis(500);
@@ -345,34 +385,7 @@ async fn run_loop(
     #[cfg(target_os = "android")] launch: i64,
 ) {
     let origin = origin_of(&server_url);
-    let ws_url = ws_url_of(&server_url);
-    let http_client = || {
-        let redirect_origin = origin.clone();
-        reqwest::Client::builder()
-            // Never hand the session to another origin, and never follow a redirect that would.
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "too many redirects",
-                    ));
-                }
-                if same_origin(&redirect_origin, attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "refused a redirect off the server origin",
-                    ))
-                }
-            }))
-            .timeout(REQUEST_TIMEOUT)
-    };
-    let http = http_client().build();
-    // A system store with no readable certificate fails the build; the bundled roots still work.
-    #[cfg(not(target_os = "android"))]
-    let http = http.or_else(|_| http_client().tls_built_in_native_certs(false).build());
-    let http = http.expect("reqwest client");
+    let ws_url = ws_url_of(&server_url, &crate::state::uuid::new_v4());
     #[cfg(target_os = "android")]
     let restored = crate::android::load_cookie(&origin);
     // The keyring can ask to be unlocked, so it is read only once the server wants a sign-in.
@@ -387,8 +400,8 @@ async fn run_loop(
         #[cfg(target_os = "android")]
         launch,
         server_url: server_url.trim_end_matches('/').to_owned(),
+        http: Mutex::new(http_client(&origin)),
         origin,
-        http,
         sink: sink.clone(),
         timings: Timings::from_env(),
         auth: tokio::sync::watch::channel(()).0,
@@ -756,7 +769,7 @@ async fn send(
          ),
     message: Message,
 ) -> Result<(), String> {
-    match tokio::time::timeout(SERVER_SILENCE, socket.send(message)).await {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await {
         Ok(sent) => sent.map_err(|err| err.to_string()),
         Err(_) => Err("The server stopped responding".to_owned()),
     }
@@ -796,7 +809,7 @@ async fn check_session(
     sent: Option<&str>,
 ) -> Result<Option<ServerSession>, String> {
     let url = format!("{}/api/session", shared.server_url);
-    let mut request = shared.http.get(&url);
+    let mut request = shared.http().get(&url);
     if let Some(cookie) = sent {
         request = request.header(COOKIE, cookie);
     }
@@ -811,7 +824,7 @@ async fn check_session(
 async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> {
     let url = format!("{}/api/login", shared.server_url);
     let resp = shared
-        .http
+        .http()
         .post(&url)
         .header(ORIGIN, &shared.origin)
         .json(&json!({ "password": password }))
@@ -925,7 +938,7 @@ async fn http_send(
     let timeout = mutation_timeout(&method, &path);
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let mut req = shared.http.request(method, &url).header(ORIGIN, &shared.origin);
+    let mut req = shared.http().request(method, &url).header(ORIGIN, &shared.origin);
     if let Some(timeout) = timeout {
         req = req.timeout(timeout);
     }
@@ -1010,7 +1023,7 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     let trusted = same_origin_url(shared, &url);
     let body = upload_body(reader, size);
     let mut req = shared
-        .http
+        .http()
         .post(&url)
         .timeout(Duration::from_millis(UPLOAD_TIMEOUT_MS))
         .header(ORIGIN, &shared.origin)
@@ -1137,7 +1150,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
     let timing = shared.timings.start().and_then(|at| get_kind(&path).map(|kind| (kind, at)));
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let mut request = shared.http.get(&url);
+    let mut request = shared.http().get(&url);
     let sent = trusted.then(|| shared.cookie_header()).flatten();
     if let Some(cookie) = sent.as_deref() {
         request = request.header(COOKIE, cookie);
@@ -1384,7 +1397,7 @@ mod tests {
             launch: 0,
             server_url: "https://example.invalid".into(),
             origin: "https://example.invalid".into(),
-            http: reqwest::Client::new(),
+            http: Mutex::new(reqwest::Client::new()),
             sink: std::sync::Arc::new(|_| {}),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
@@ -1427,6 +1440,53 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_connection_takes_its_idle_http_connections_with_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let shared = SharedHttp {
+                    #[cfg(target_os = "android")]
+                    launch: 0,
+                    server_url: url.clone(),
+                    origin: url,
+                    http: Mutex::new(reqwest::Client::builder().no_proxy().build().unwrap()),
+                    sink: Arc::new(|_| {}),
+                    timings: Timings::disabled(),
+                    auth: tokio::sync::watch::channel(()).0,
+                    cookie: Mutex::new(None),
+                    gets: Mutex::new(GetScheduler::default()),
+                };
+                // Each connection answers once, then goes quiet, like one whose network has gone.
+                tokio::spawn(async move {
+                    let mut quiet = Vec::new();
+                    loop {
+                        let (mut peer, _) = listener.accept().await.unwrap();
+                        let mut request = [0; 1024];
+                        let _ = peer.read(&mut request).await;
+                        let body = r#"{"password_set":false,"signed_in":false,"tailnet":false}"#;
+                        let head =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:";
+                        let reply = format!("{head} {}\r\n\r\n{body}", body.len());
+                        peer.write_all(reply.as_bytes()).await.unwrap();
+                        quiet.push(peer);
+                    }
+                });
+                let check =
+                    || tokio::time::timeout(Duration::from_secs(2), check_session(&shared, None));
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
+                assert!(check().await.is_err(), "the idle connection should have been reused");
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
+                shared.disconnected("The server stopped responding".into());
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
+            });
+    }
+
+    #[test]
     fn session_rotation_and_socket_drop_cancel_pending_writes_once() {
         let (tx, rx) = std::sync::mpsc::channel();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1437,7 +1497,7 @@ mod tests {
             launch: 0,
             server_url: url.clone(),
             origin: url,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: Mutex::new(reqwest::Client::builder().no_proxy().build().unwrap()),
             sink: Arc::new(move |event| tx.send(event).unwrap()),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
