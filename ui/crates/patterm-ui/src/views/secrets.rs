@@ -250,15 +250,7 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
             .child(text(hints.join(" ")).font(ty::caption()).color(c.text_muted).w_full().wrap());
     }
     if let Some(error) = &form.error {
-        body = body.child(
-            text(error.clone())
-                .key("secret-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .w_full()
-                .wrap(),
-        );
+        body = body.child(components::error_line(error.clone()).key("secret-error").w_full());
     }
 
     let busy = s.secrets.busy();

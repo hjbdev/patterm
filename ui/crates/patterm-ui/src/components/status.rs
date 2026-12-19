@@ -31,6 +31,29 @@ pub fn status_label_pill(name: &str, color: StatusLabelColor, compact: bool) -> 
         .child(text(name.to_owned()).font(ty::compact()).color(pal.text).min_w(0.0).truncate())
 }
 
+/// Why something failed, as small red text that screen readers announce. Callers add the key and
+/// spacing.
+pub fn error_line(message: impl Into<String>) -> El {
+    text(message.into())
+        .role("alert")
+        .font(ty::caption())
+        .color(ds::c().danger)
+        .wrap()
+}
+
+/// An [`error_line`] in a red box, for a whole page.
+pub fn error_banner(message: &str) -> El {
+    let c = ds::c();
+    row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .radius(r::LG)
+        .fill(c.danger.alpha(0.10))
+        .border(1.0, c.danger.alpha(0.30))
+        .child(error_line(message).min_w(0.0))
+}
+
 /// `UnreadDot.vue`: a 6px (`h-1.5 w-1.5`) dot, `amber-400` for high urgency, `primary` for a
 /// normal unread and `muted-foreground/70` for a low one; nothing without an unread.
 pub fn urgency_dot(urgency: Option<NotificationUrgency>) -> Option<El> {

@@ -716,9 +716,14 @@ fn settings_panel(
         .key(format!("settings-panel-{}", section.slug()))
         .w_full()
         .min_w(0.0)
-        .child(col().w_full().pb(20.0).gap(8.0).child(head).children(
-            error.map(|e| text(e).role("alert").font(ty::caption()).color(c.danger).wrap()),
-        ))
+        .child(
+            col()
+                .w_full()
+                .pb(20.0)
+                .gap(8.0)
+                .child(head)
+                .children(error.map(components::error_line)),
+        )
         .child(divider());
     let count = sections.len();
     for (i, sec) in sections.into_iter().enumerate() {
@@ -841,6 +846,33 @@ fn settings_list(key: &str, items: Vec<El>, empty: &str) -> El {
     frame
 }
 
+/// A settings list item: `main` with its actions and trailing control beside it when roomy, or
+/// the actions on their own line below.
+fn item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
+    let actions_row =
+        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
+    let header = if fit.roomy {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(main)
+            .children(actions_row)
+            .children(control)
+    } else {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
+            .children(actions_row.map(|actions| actions.ml(-8.0)))
+    };
+    col().key(key).w_full().min_w(0.0).child(header)
+}
+
 /// `SettingsItem.vue`: title row, truncated meta, and actions inline when roomy or on their own
 /// line below otherwise; an optional trailing control (switch).
 fn settings_item(
@@ -858,28 +890,7 @@ fn settings_item(
         .gap(2.0)
         .child(title)
         .children(meta.map(|m| text(m).font(ty::caption()).color(c.text_muted).truncate()));
-    let actions_row = (!actions.is_empty()).then(|| row().gap(2.0).center_y().children(actions));
-    if fit.roomy {
-        row()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
-            .children(actions_row.map(|a| a.ml(-8.0)))
-    }
+    item_shell(key, main, actions, control, fit)
 }
 
 fn item_title(name: String) -> El {
@@ -1946,10 +1957,6 @@ fn dialog_footer(
         ))
 }
 
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
-}
-
 /// One 24px OKLCH swatch (`h-6 w-6 rounded-full border`, wash fill + 10px dot), with a
 /// `ring-2 ring-foreground/80 ring-offset-2` when chosen.
 fn swatch(color: StatusLabelColor, selected: bool) -> El {
@@ -2046,7 +2053,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             mobile,
         ))
         .child(form_row("Preview", row().pt(6.0).child(preview), mobile))
-        .children(error_line(&ed.error));
+        .children(ed.error.clone().map(components::error_line));
     components::modal_dialog(
         "status-label-dialog",
         if ed.id.is_some() {

@@ -1,14 +1,14 @@
 //! Bots settings pages (`BotSettings.vue` + `BotEditorSettings.vue` + `FaceMaker.vue`).
 
 use patterm_protocol::bots::{
-    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotVoiceAcknowledgements, BotVoiceName,
-    BotVoiceProfile, DiscordBotStatus, DiscordState,
+    ASSISTANT_BOT_ID, Bot, BotAvatarKind, BotVoiceAcknowledgements, BotVoiceName, BotVoiceProfile,
+    DiscordBotStatus, DiscordState,
 };
 use patterm_protocol::harnesses::{
     FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
     HarnessId, ProfileLook,
 };
-use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
@@ -22,28 +22,11 @@ use crate::state::settings::bots::{
     RestartNeed,
 };
 use crate::state::settings::{SettingsSection, purview_label};
+use crate::views::bots::{avatar_el, face_avatar};
 
 use super::{
-    Fit, choice_segmented, dialog_width, divider, error_line, field, settings_panel, settings_row,
+    Fit, choice_segmented, dialog_width, divider, field, settings_panel, settings_row,
     settings_section,
-};
-
-static SPARKLE: Icon = Icon {
-    name: "sparkle",
-    view: 24.0,
-    body: r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" fill="currentColor"/>"#,
-};
-
-static DICES: Icon = Icon {
-    name: "dices",
-    view: 24.0,
-    body: r#"<rect width="12" height="12" x="2" y="10" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6 18h.01M10 14h.01M15 6h.01M18 9h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-static LINK_ICON: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Whether a bot has a running process and a live session, as Vue's list status says.
@@ -280,9 +263,12 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(back)
                 .child(head.key("settings-bot-heading"))
-                .children(s.settings.error.clone().map(|e| {
-                    text(e).key("settings-bot-error").font(ty::caption()).color(c.danger).wrap()
-                }))
+                .children(
+                    s.settings
+                        .error
+                        .clone()
+                        .map(|e| components::error_line(e).key("settings-bot-error")),
+                )
                 .children(
                     s.settings
                         .bots_ui
@@ -352,13 +338,12 @@ fn restart_banner(s: &AppState, k: &Kit, fit: Fit, bot: &Bot, offer: &bots::Rest
         .grow(1.0)
         .min_w(0.0)
         .child(text(text_line).font(ty::caption()).color(c.text_muted).wrap())
-        .children(offer.error.clone().map(|error| {
-            text(error)
-                .key("settings-bot-restart-error")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }));
+        .children(
+            offer
+                .error
+                .clone()
+                .map(|error| components::error_line(error).key("settings-bot-restart-error")),
+        );
     let body = if fit.roomy {
         row().w_full().gap(12.0).center_y().child(msg).child(buttons)
     } else {
@@ -382,13 +367,11 @@ fn row_with_error(
         row_el = row_el.pl(24.0);
     }
     if let Some(error) = error {
-        col().w_full().gap(4.0).child(row_el).child(
-            text(error.clone())
-                .role("alert")
-                .font(ty::caption())
-                .color(ds::c().danger)
-                .wrap(),
-        )
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(row_el)
+            .child(components::error_line(error.clone()))
     } else {
         col().w_full().child(row_el)
     }
@@ -473,84 +456,20 @@ fn profile_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) -
 
 // ── Avatar + FaceMaker ───────────────────────────────────────────────────
 
-/// `BotAvatar.vue`: face SVG, emoji, square picture (drawn circularly), or Patterm mark.
-pub(crate) fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
-    let c = ds::c();
-    match avatar.kind {
-        BotAvatarKind::Mark => col()
-            .w(size)
-            .h(size)
-            .radius(r::FULL)
-            .center()
-            .fill(c.muted)
-            .child(icon(&SPARKLE, size * 0.55).color(c.primary.alpha(0.80)))
-            .a11y_hidden(),
-        BotAvatarKind::Emoji => {
-            let px = (size * 0.84).round();
-            col().w(size).h(size).center().child(
-                text(avatar.emoji.clone().unwrap_or_default())
-                    .font(rune::TextStyle::new(px, 400.0).lh(px))
-                    .single_line()
-                    .a11y_hidden(),
-            )
-        }
-        BotAvatarKind::Picture => {
-            if let Some(img) =
-                avatar.picture.as_deref().and_then(|url| s.decode_data_url(url, size.max(32.0)))
-            {
-                el().w(size)
-                    .h(size)
-                    .radius(r::FULL)
-                    .clip_rounded(size / 2.0)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
-                    .a11y_hidden()
-            } else {
-                face_el(s, &avatar.look, size)
-            }
-        }
-        BotAvatarKind::Face => face_el(s, &avatar.look, size),
-    }
-}
-
-fn face_el(s: &AppState, look: &ProfileLook, size: f32) -> El {
-    let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
-    el().w(size).h(size).pixels_fit(img.pixels(), SurfaceFit::Fit).a11y_hidden()
-}
-
-fn face_hue(color: FaceColor) -> f32 {
-    match color {
-        FaceColor::Red => 25.0,
-        FaceColor::Orange => 50.0,
-        FaceColor::Amber => 78.0,
-        FaceColor::Yellow => 102.0,
-        FaceColor::Lime => 128.0,
-        FaceColor::Green => 150.0,
-        FaceColor::Teal => 180.0,
-        FaceColor::Cyan => 205.0,
-        FaceColor::Sky => 232.0,
-        FaceColor::Blue => 258.0,
-        FaceColor::Indigo => 280.0,
-        FaceColor::Violet => 300.0,
-        FaceColor::Purple => 318.0,
-        FaceColor::Pink => 345.0,
-        FaceColor::White | FaceColor::Graphite => 0.0,
-    }
-}
-
 fn face_dot(color: FaceColor) -> El {
-    let fill = match color {
-        FaceColor::White => rune::oklcha(0.95, 0.0, 0.0, 1.0),
-        FaceColor::Graphite => rune::oklcha(0.45, 0.0, 0.0, 1.0),
-        _ => rune::oklcha(0.72, 0.16, face_hue(color), 1.0),
+    let fill = match ds::face_hue(color) {
+        Some(hue) => rune::oklcha(0.72, 0.16, hue, 1.0),
+        None if color == FaceColor::White => rune::oklcha(0.95, 0.0, 0.0, 1.0),
+        None => rune::oklcha(0.45, 0.0, 0.0, 1.0),
     };
     el().w(18.0).h(18.0).radius(9.0).fill(fill)
 }
 
 fn face_halo(color: FaceColor) -> Color {
-    match color {
-        FaceColor::White => rune::oklcha(0.8, 0.0, 0.0, 0.14),
-        FaceColor::Graphite => rune::oklcha(0.5, 0.0, 0.0, 0.16),
-        _ => rune::oklcha(0.6, 0.16, face_hue(color), 0.20),
+    match ds::face_hue(color) {
+        Some(hue) => rune::oklcha(0.6, 0.16, hue, 0.20),
+        None if color == FaceColor::White => rune::oklcha(0.8, 0.0, 0.0, 0.14),
+        None => rune::oklcha(0.5, 0.0, 0.0, 0.16),
     }
 }
 
@@ -592,7 +511,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         let shuffle = Button::new("Shuffle")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .icon(&DICES)
+            .icon(&icons::DICES)
             .on_press(|st: &mut AppState| st.settings_bot_shuffle_face())
             .build(k)
             .key("bot-avatar-shuffle");
@@ -621,14 +540,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         .child(controls);
     let mut body = col().w_full().gap(12.0).child(top);
     if let Some(error) = &ed.avatar_error {
-        body = body.child(
-            text(error.clone())
-                .key("bot-avatar-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        body = body.child(components::error_line(error.clone()).key("bot-avatar-error"));
     }
     match ed.avatar_kind {
         BotAvatarKind::Face => {
@@ -737,7 +649,7 @@ fn face_preview_option(
     let c = ds::c();
     let inner = match (swatch, preview) {
         (Some(color), _) => face_dot(color),
-        (_, Some(look)) => face_el(s, look, 24.0),
+        (_, Some(look)) => face_avatar(s, look, 24.0),
         _ => el(),
     };
     let size = if swatch.is_some() { 32.0 } else { 40.0 };
@@ -1290,7 +1202,6 @@ fn model_section(
     bot: &Bot,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = ds::c();
     let _ = bot;
     let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let harness_idx = HarnessId::ALL.iter().position(|h| *h == ed.model.harness).unwrap_or(0);
@@ -1468,14 +1379,7 @@ fn model_section(
             rows.child(settings_row("Speed", None, speed_control, false, fit).key("bot-speed-row"));
     }
     if let Some(error) = &ed.model_error {
-        rows = rows.child(
-            text(error.clone())
-                .key("bot-model-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        rows = rows.child(components::error_line(error.clone()).key("bot-model-error"));
     }
     settings_section("model", "Model", None, None, rows, fit)
 }
@@ -1940,15 +1844,8 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
             .pl(24.0),
         );
         if let Some(error) = &ed.discord_error {
-            rows = rows.child(
-                text(error.clone())
-                    .key("bot-discord-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap()
-                    .pl(24.0),
-            );
+            rows =
+                rows.child(components::error_line(error.clone()).key("bot-discord-error").pl(24.0));
         }
         if let Some(status) = &ed.discord_status {
             let (status_text, color) = discord_status_text(status);
@@ -1992,7 +1889,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
                                 .color(c.primary)
                                 .single_line(),
                         )
-                        .child(icon(&LINK_ICON, 14.0).color(c.text_muted)),
+                        .child(icon(&icons::EXTERNAL_LINK, 14.0).color(c.text_muted)),
                 );
             }
             let mut block = col()
@@ -2057,7 +1954,7 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .gap(14.0)
         .child(field("Name", name))
         .child(field("Harness", harness))
-        .children(error_line(&add.error));
+        .children(add.error.clone().map(components::error_line));
     components::modal_dialog(
         "bot-add-dialog",
         "Add bot",

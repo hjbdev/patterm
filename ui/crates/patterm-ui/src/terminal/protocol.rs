@@ -596,7 +596,6 @@ pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_test_frame(
         version: u16,
         kind: u8,

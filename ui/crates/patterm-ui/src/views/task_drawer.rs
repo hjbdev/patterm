@@ -8,6 +8,7 @@ use patterm_protocol::conversation::TaskStatus;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::Kit;
 
+use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::AppState;
@@ -805,12 +806,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     .child(muted(label))
             });
             let older_error = drawer.older_error.as_ref().map(|message| {
-                text(message.clone())
-                    .key("task-out-earlier-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap()
+                components::error_line(message.clone()).key("task-out-earlier-error")
             });
             Some(scroller(
                 "task-drawer-body",
