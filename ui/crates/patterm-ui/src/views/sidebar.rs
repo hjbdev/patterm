@@ -294,6 +294,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         },
         k,
         layer,
+        None,
     )
     .grow(1.0)
     .min_w(0.0);
@@ -395,7 +396,6 @@ pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Ve
                 "wake-error",
                 "Could not wake project",
                 None,
-                true,
                 if mobile { 320. } else { 384. },
                 text(message.clone()).wrap().role("alert").color(c.primary),
                 None,
@@ -480,7 +480,6 @@ fn rename_dialog(
         "project-rename-dialog",
         "Rename project",
         Some("Changes the name Patterm shows. The folder keeps its name.".into()),
-        true,
         width,
         body,
         Some(footer),
@@ -582,7 +581,6 @@ fn logo_dialog(
             "Shown beside {} in the project menu and on the projects page.",
             form.project_name
         )),
-        true,
         width,
         body,
         Some(footer),
@@ -681,7 +679,6 @@ fn snooze_dialog(
         "project-snooze-dialog",
         format!("Snooze {}", form.project_name),
         Some("Its notifications wait until then, and All agents tucks it away.".into()),
-        true,
         width,
         body,
         None,
@@ -748,7 +745,6 @@ fn remove_dialog(
         "project-remove-dialog",
         format!("Remove {}?", form.project_name),
         Some("This deletes everything Patterm holds for it and can’t be undone.".into()),
-        true,
         width,
         body,
         Some(footer),
@@ -808,7 +804,6 @@ fn agent_snooze_dialog(
         "agent-snooze-dialog",
         format!("Snooze {}", form.session_label),
         Some("It sleeps until its next message. Your reminder waits until it wakes.".into()),
-        true,
         width,
         body,
         Some(footer),
@@ -895,7 +890,6 @@ fn agent_timer_dialog(
             "Calls {} back after the delay with your message.",
             form.session_label
         )),
-        true,
         width,
         body,
         Some(footer),

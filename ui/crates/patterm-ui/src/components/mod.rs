@@ -18,15 +18,12 @@ pub use chips::{
 };
 pub use modal::{confirm_dialog, modal_dialog};
 pub use overlay::{bottom_sheet, bottom_sheet_passive, bottom_sheet_with_body, popover_card};
-pub use rows::{empty_state, section_label};
+pub use rows::empty_state;
 pub use select::{
-    SEARCH_SELECT_MAX_H, choice_sheet, inline_select, inline_select_mobile, inline_trigger,
-    mention_popup, mention_popup_mobile, searchable_select, searchable_select_mobile,
+    SEARCH_SELECT_MAX_H, choice_sheet, inline_select, inline_trigger, mention_popup,
+    mention_popup_mobile, searchable_select,
 };
-pub use status::{
-    avatar_tile, host_badge, initials, snooze_indicator, status_label_pill, unread_badge,
-    unread_dot, waiting_chip,
-};
+pub use status::{avatar_tile, host_badge, initials, snooze_indicator, status_label_pill};
 
 /// A state whose overlays report pointer presses to usage telemetry.
 pub trait UsageTelemetryHost: 'static {

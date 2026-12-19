@@ -256,30 +256,17 @@ fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
 /// host marked offline. `None` without paired hosts.
 fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
     let choose = |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host);
-    if mobile {
-        host_picker::host_picker_mobile(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        host_picker::host_picker(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "settings-host",
+        s,
+        HostList::Connected,
+        &s.settings.host,
+        |st: &mut AppState| &mut st.settings.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -1044,42 +1031,23 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     let ui_current = wire_name(&a.ui_font.preset);
     let ui_trigger = field_trigger(ui_label, trigger_w);
     let choose_ui_font = |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_ui_font(val);
-    let ui_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-        )
-    };
+    let ui_select = components::searchable_select(
+        "settings-ui-font",
+        &s.settings.ui_font_combo,
+        &ui_options,
+        |st: &mut AppState| &mut st.settings.ui_font_combo,
+        Some(ui_current.as_str()),
+        "Interface font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(ui_trigger),
+        None,
+        choose_ui_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
@@ -1230,42 +1198,23 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
     let term_trigger = field_trigger(term_label, trigger_w);
     let choose_term_font =
         |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_terminal_font(val);
-    let term_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-        )
-    };
+    let term_select = components::searchable_select(
+        "settings-terminal-font",
+        &s.settings.terminal_font_combo,
+        &term_options,
+        |st: &mut AppState| &mut st.settings.terminal_font_combo,
+        Some(term_current.as_str()),
+        "Terminal font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(term_trigger),
+        None,
+        choose_term_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     let mut term_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
         font_note(
@@ -2091,7 +2040,6 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Add status label"
         },
         Some("Shown beside an agent's name while it is pinned.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(dialog_footer(
@@ -2162,8 +2110,6 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_cancel_confirm(),
         |st: &mut AppState| st.settings_run_confirm(),

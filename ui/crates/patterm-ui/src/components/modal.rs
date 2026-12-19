@@ -19,7 +19,6 @@ pub fn modal_dialog<S: UsageTelemetryHost>(
     key: impl Into<String>,
     title: impl Into<String>,
     description: Option<String>,
-    open: bool,
     width: f32,
     body: El,
     footer: Option<El>,
@@ -43,7 +42,7 @@ pub fn modal_dialog<S: UsageTelemetryHost>(
     let stack = stack.on_any_press(S::observe_usage_press);
 
     let mut dlg = Dialog::new(key, title)
-        .open(open)
+        .open(true)
         .fit()
         .width(width)
         .on_close(on_close)
@@ -62,8 +61,6 @@ pub fn confirm_dialog<S: UsageTelemetryHost>(
     body: impl Into<String>,
     note: Option<String>,
     confirm_label: impl Into<String>,
-    danger: bool,
-    open: bool,
     mobile: bool,
     on_cancel: impl Fn(&mut S) + Clone + 'static,
     on_confirm: impl Fn(&mut S) + 'static,
@@ -78,23 +75,16 @@ pub fn confirm_dialog<S: UsageTelemetryHost>(
         .child(text(body.into()).font(ty::body()).color(c.text_muted).wrap())
         .children(note.map(|n| text(n).font(ty::caption()).color(c.text_muted_80).wrap()));
 
-    let confirm_btn = if danger {
-        forms::danger_button(confirm_label, false, on_confirm, k)
-    } else {
-        forms::primary_button(confirm_label, false, on_confirm, k)
-    };
-
     let footer = row()
         .gap(8.0)
         .center_y()
         .child(forms::secondary_button("Cancel", false, cancel_for_btn, k))
-        .child(confirm_btn);
+        .child(forms::danger_button(confirm_label, false, on_confirm, k));
 
     modal_dialog(
         key,
         heading,
         None,
-        open,
         if mobile { 356.0 } else { sz::CONFIRM_DIALOG_W },
         content,
         Some(footer),

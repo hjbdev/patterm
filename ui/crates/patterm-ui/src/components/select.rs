@@ -69,6 +69,9 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
 ///
 /// Used identically for Model, Reasoning, Agent, Project, Worktree, and Mode selectors so
 /// every picker shares the exact same `w-80` (320px), `#1C1C1C`, `1px #27272A`, `r=10.8` chrome.
+///
+/// On a phone, `sheet` is the bottom inset of the sheet that holds the list; `menu_width` and
+/// `placement` then don't apply.
 #[allow(clippy::too_many_arguments)]
 pub fn searchable_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
@@ -85,7 +88,25 @@ pub fn searchable_select<S: UsageTelemetryHost>(
     on_choose: impl Fn(&mut S, &str, &mut Tx) + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
+    sheet: Option<f32>,
 ) -> El {
+    if let Some(bottom_pad) = sheet {
+        return searchable_select_sheet(
+            key,
+            state,
+            options,
+            access,
+            current,
+            label,
+            search_placeholder,
+            trigger,
+            footer,
+            on_choose,
+            k,
+            layer,
+            bottom_pad,
+        );
+    }
     let c = ds::c();
     let label = label.into();
     let key = key.into();
@@ -137,6 +158,7 @@ pub fn searchable_select<S: UsageTelemetryHost>(
 }
 
 /// Compact keyboard-navigable form select (`SelectTrigger.vue` + `SelectContent.vue` — no search).
+/// On a phone, `sheet` is the bottom inset of the sheet that holds the options.
 #[allow(clippy::too_many_arguments)]
 pub fn inline_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
@@ -149,7 +171,13 @@ pub fn inline_select<S: UsageTelemetryHost>(
     on_choose: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
+    sheet: Option<f32>,
 ) -> El {
+    if let Some(bottom_pad) = sheet {
+        return inline_select_sheet(
+            key, state, options, access, current, label, placement, on_choose, k, layer, bottom_pad,
+        );
+    }
     let c = ds::c();
     Select::options(key, options)
         .appearance(SelectAppearance::Inline)
@@ -384,7 +412,7 @@ pub fn choice_sheet<S: UsageTelemetryHost>(
 /// bottom sheet with a pinned search field, the same filtered rows, keyboard contract and focus
 /// return as the desktop combobox.
 #[allow(clippy::too_many_arguments)]
-pub fn searchable_select_mobile<S: UsageTelemetryHost>(
+fn searchable_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
     options: &[ComboboxOption],
@@ -392,8 +420,6 @@ pub fn searchable_select_mobile<S: UsageTelemetryHost>(
     current: Option<&str>,
     label: impl Into<String>,
     search_placeholder: impl Into<String>,
-    _menu_width: f32,
-    _placement: Placement,
     trigger: Option<El>,
     footer: Option<El>,
     on_choose: impl Fn(&mut S, &str, &mut Tx) + 'static,
@@ -637,7 +663,7 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
 /// `inline_select` on a phone: same inline trigger and listbox semantics, with the options in a
 /// bottom sheet instead of an anchored popover.
 #[allow(clippy::too_many_arguments)]
-pub fn inline_select_mobile<S: UsageTelemetryHost>(
+fn inline_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
     options: &[SelectOption],

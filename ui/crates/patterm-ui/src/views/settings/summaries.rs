@@ -155,24 +155,6 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
         let trigger = field_trigger(&label, trigger_w);
         let control = if controls_disabled {
             field_trigger(&label, trigger_w).disabled(true).opacity(0.5)
-        } else if fit.mobile {
-            components::searchable_select_mobile(
-                "settings-summary-model-select",
-                &st.summary_ui.model_combo,
-                &options,
-                |st: &mut AppState| &mut st.settings.summary_ui.model_combo,
-                Some(current.as_str()),
-                "Summary model",
-                "Search models…",
-                trigger_w,
-                Placement::BottomEnd,
-                Some(trigger),
-                None,
-                |st: &mut AppState, value: &str, _| st.settings_set_summary_model(value),
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
         } else {
             components::searchable_select(
                 "settings-summary-model-select",
@@ -189,6 +171,7 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
                 |st: &mut AppState, value: &str, _| st.settings_set_summary_model(value),
                 k,
                 layer,
+                fit.mobile.then(|| s.sheet_bottom_inset()),
             )
         };
         (control, Some("settings-summary-model"), None)
@@ -245,24 +228,6 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
         let reasoning_trigger = field_trigger(&reasoning_label, trigger_w);
         let reasoning_control = if reasoning_disabled {
             field_trigger(&reasoning_label, trigger_w).disabled(true).opacity(0.5)
-        } else if fit.mobile {
-            components::searchable_select_mobile(
-                "settings-summary-reasoning-select",
-                &st.summary_ui.reasoning_combo,
-                &reasoning_options,
-                |st: &mut AppState| &mut st.settings.summary_ui.reasoning_combo,
-                Some(reasoning_current.as_str()),
-                "Summary reasoning",
-                "Search levels…",
-                trigger_w,
-                Placement::BottomEnd,
-                Some(reasoning_trigger),
-                None,
-                |st: &mut AppState, value: &str, _| st.settings_set_summary_reasoning(value),
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
         } else {
             components::searchable_select(
                 "settings-summary-reasoning-select",
@@ -279,6 +244,7 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
                 |st: &mut AppState, value: &str, _| st.settings_set_summary_reasoning(value),
                 k,
                 layer,
+                fit.mobile.then(|| s.sheet_bottom_inset()),
             )
         };
         summariser = summariser.child(

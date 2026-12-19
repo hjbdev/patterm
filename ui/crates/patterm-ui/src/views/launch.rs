@@ -88,81 +88,43 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     );
     let current_wt = s.shell.launch_worktree.as_deref().unwrap_or("");
     let mut picker_layer = Vec::new();
-    let target_picker = if mobile {
-        components::searchable_select_mobile(
-            "launch-target-picker",
-            &s.shell.launch_target_combo,
-            &target_options,
-            |st: &mut AppState| &mut st.shell.launch_target_combo,
-            Some(target_id.as_str()),
-            "Target",
-            "Search launch targets…",
-            320.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_target,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "launch-target-picker",
-            &s.shell.launch_target_combo,
-            &target_options,
-            |st: &mut AppState| &mut st.shell.launch_target_combo,
-            Some(target_id.as_str()),
-            "Target",
-            "Search launch targets…",
-            460.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_target,
-            k,
-            &mut picker_layer,
-        )
-    };
+    let target_picker = components::searchable_select(
+        "launch-target-picker",
+        &s.shell.launch_target_combo,
+        &target_options,
+        |st: &mut AppState| &mut st.shell.launch_target_combo,
+        Some(target_id.as_str()),
+        "Target",
+        "Search launch targets…",
+        460.0,
+        Placement::BottomStart,
+        None,
+        None,
+        choose_target,
+        k,
+        &mut picker_layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
     let choose_worktree = |st: &mut AppState, val: &str, _: &mut rune::Tx| {
         st.shell.launch_worktree = (!val.is_empty()).then(|| val.to_owned());
     };
-    let wt_picker = if mobile {
-        components::searchable_select_mobile(
-            "launch-worktree-picker",
-            &s.shell.launch_worktree_combo,
-            &wt_options,
-            |st: &mut AppState| &mut st.shell.launch_worktree_combo,
-            Some(current_wt),
-            "Worktree",
-            "Search worktrees…",
-            320.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_worktree,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "launch-worktree-picker",
-            &s.shell.launch_worktree_combo,
-            &wt_options,
-            |st: &mut AppState| &mut st.shell.launch_worktree_combo,
-            Some(current_wt),
-            "Worktree",
-            "Search worktrees…",
-            460.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_worktree,
-            k,
-            &mut picker_layer,
-        )
-    };
+    let wt_picker = components::searchable_select(
+        "launch-worktree-picker",
+        &s.shell.launch_worktree_combo,
+        &wt_options,
+        |st: &mut AppState| &mut st.shell.launch_worktree_combo,
+        Some(current_wt),
+        "Worktree",
+        "Search worktrees…",
+        460.0,
+        Placement::BottomStart,
+        None,
+        None,
+        choose_worktree,
+        k,
+        &mut picker_layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
 
     let body = col()
         .key("launch-form")
@@ -239,7 +201,6 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         "new-agent-dialog",
         "New agent",
         desc,
-        true,
         if mobile { 366.0 } else { 520.0 },
         body,
         Some(footer),
@@ -275,6 +236,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
             |st: &mut AppState, host, _: &mut rune::Tx| st.choose_project_host(host),
             k,
             &mut picker_layer,
+            None,
         )
     } else {
         None
@@ -365,7 +327,6 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
         "new-project-dialog",
         "New project",
         Some(desc),
-        true,
         if mobile { 366.0 } else { 480.0 },
         body,
         Some(footer),
@@ -389,8 +350,6 @@ pub fn mount_confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         dialog.body.clone(),
         note,
         dialog.confirm_label.clone(),
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.cancel_confirm(),
         |st: &mut AppState| st.accept_confirm(),

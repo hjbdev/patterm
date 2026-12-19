@@ -218,42 +218,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             st.nav.launcher.overrides = None;
             st.shell.launch_preset = v.parse().unwrap_or(0);
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-profile",
-                &s.nav.launcher.preset_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.preset_combo,
-                Some(&current.to_string()),
-                "Profile",
-                "Search profiles…",
-                menu_w,
-                Placement::Bottom,
-                Some(picker_trigger(label, None, None, open)),
-                None,
-                choose,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-profile",
-                &s.nav.launcher.preset_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.preset_combo,
-                Some(&current.to_string()),
-                "Profile",
-                "Search profiles…",
-                menu_w,
-                Placement::Bottom,
-                Some(picker_trigger(label, None, None, open)),
-                None,
-                choose,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-profile",
+            &s.nav.launcher.preset_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.preset_combo,
+            Some(&current.to_string()),
+            "Profile",
+            "Search profiles…",
+            menu_w,
+            Placement::Bottom,
+            Some(picker_trigger(label, None, None, open)),
+            None,
+            choose,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     // Keep the profile's model selectable even if it is a custom ID outside the catalogue.
@@ -280,42 +261,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let label =
         model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
     let choose_model = |st: &mut AppState, id: &str, _: &mut rune::Tx| st.choose_launch_model(id);
-    items.push(if mobile {
-        components::searchable_select_mobile(
-            "hero-model",
-            &launcher.model_combo,
-            &options,
-            |st: &mut AppState| &mut st.nav.launcher.model_combo,
-            Some(model.unwrap_or_default()),
-            "Model",
-            "Search models…",
-            menu_w,
-            Placement::Bottom,
-            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
-            None,
-            choose_model,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "hero-model",
-            &launcher.model_combo,
-            &options,
-            |st: &mut AppState| &mut st.nav.launcher.model_combo,
-            Some(model.unwrap_or_default()),
-            "Model",
-            "Search models…",
-            menu_w,
-            Placement::Bottom,
-            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
-            None,
-            choose_model,
-            k,
-            layer,
-        )
-    });
+    items.push(components::searchable_select(
+        "hero-model",
+        &launcher.model_combo,
+        &options,
+        |st: &mut AppState| &mut st.nav.launcher.model_combo,
+        Some(model.unwrap_or_default()),
+        "Model",
+        "Search models…",
+        menu_w,
+        Placement::Bottom,
+        Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
+        None,
+        choose_model,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    ));
 
     if let Some(id) = model {
         let mut levels = s.launch_reasoning_levels(harness, Some(id));
@@ -341,42 +303,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             let choose_thinking = |st: &mut AppState, level: &str, _: &mut rune::Tx| {
                 st.choose_launch_reasoning(level)
             };
-            items.push(if mobile {
-                components::searchable_select_mobile(
-                    "hero-thinking",
-                    &launcher.reasoning_combo,
-                    &options,
-                    |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
-                    Some(current),
-                    "Thinking",
-                    "Search thinking levels…",
-                    menu_w,
-                    Placement::Bottom,
-                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
-                    None,
-                    choose_thinking,
-                    k,
-                    layer,
-                    s.sheet_bottom_inset(),
-                )
-            } else {
-                components::searchable_select(
-                    "hero-thinking",
-                    &launcher.reasoning_combo,
-                    &options,
-                    |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
-                    Some(current),
-                    "Thinking",
-                    "Search thinking levels…",
-                    menu_w,
-                    Placement::Bottom,
-                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
-                    None,
-                    choose_thinking,
-                    k,
-                    layer,
-                )
-            });
+            items.push(components::searchable_select(
+                "hero-thinking",
+                &launcher.reasoning_combo,
+                &options,
+                |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
+                Some(current),
+                "Thinking",
+                "Search thinking levels…",
+                menu_w,
+                Placement::Bottom,
+                Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
+                None,
+                choose_thinking,
+                k,
+                layer,
+                mobile.then(|| s.sheet_bottom_inset()),
+            ));
         }
     }
 
@@ -417,42 +360,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             tx.instant();
             st.choose_launch_target(id);
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-project",
-                &s.nav.launcher.project_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(current_id.as_str()),
-                "Project",
-                "Search launch targets…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_target,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-project",
-                &s.nav.launcher.project_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(current_id.as_str()),
-                "Project",
-                "Search launch targets…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_target,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-project",
+            &s.nav.launcher.project_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.project_combo,
+            Some(current_id.as_str()),
+            "Project",
+            "Search launch targets…",
+            menu_w,
+            Placement::Bottom,
+            Some(trigger),
+            None,
+            choose_target,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     // Worktree — "Project checkout" or one of the target host's worktrees.
@@ -481,42 +405,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         let choose_worktree = |st: &mut AppState, v: &str, _: &mut rune::Tx| {
             st.shell.launch_worktree = (!v.is_empty()).then(|| v.to_owned());
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-worktree",
-                &s.nav.launcher.worktree_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
-                Some(current.as_str()),
-                "Worktree",
-                "Search worktrees…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_worktree,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-worktree",
-                &s.nav.launcher.worktree_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
-                Some(current.as_str()),
-                "Worktree",
-                "Search worktrees…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_worktree,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-worktree",
+            &s.nav.launcher.worktree_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
+            Some(current.as_str()),
+            "Worktree",
+            "Search worktrees…",
+            menu_w,
+            Placement::Bottom,
+            Some(trigger),
+            None,
+            choose_worktree,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     row()
