@@ -288,6 +288,13 @@ pub fn xs_ghost_danger_button<S: 'static>(
         .child(text(label).font(ty::compact()).color(c.danger).single_line())
 }
 
+/// Makes `options` one radio group: a single Tab stop whose arrow keys move between the
+/// options. Space picks, as a choice here can save at once. Tab lands on the option that sets
+/// `focus_selected`.
+pub fn radio_group(options: El, label: impl Into<String>) -> El {
+    options.role("radiogroup").label(label.into()).focus_group().no_focus_follows()
+}
+
 /// Keyboard-navigable segmented control (`radiogroup`) with sliding raised indicator.
 /// Disabled, it shows its choice dimmed and can't be changed.
 pub fn segmented<S: 'static, L: AsRef<str>>(
