@@ -8,13 +8,11 @@ use rune::{
     text,
 };
 
+use crate::components::{host_badge, popover_card};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::parse_iso;
 use crate::state::usage::ago_label;
 use crate::state::{AppState, shell::NotificationItem};
-
-use super::overlay::popover_card;
-use super::status::host_badge;
 
 fn badge_fill(s: &AppState) -> Color {
     let c = ds::c();

@@ -9,9 +9,6 @@ use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
-use crate::components::transcript::{
-    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
-};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
@@ -20,6 +17,10 @@ use crate::state::{AppState, SessionEntry};
 use crate::views::composer;
 use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
 use crate::views::conversation_cards;
+use crate::views::message_text;
+use crate::views::transcript::{
+    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
+};
 
 /// Height a transcript row counts for until it's first laid out.
 const ROW_ESTIMATE: f32 = 80.0;
@@ -320,7 +321,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 && !s.conversation_ended()
                 && !conversation_cards::docked(s, mobile)
             {
-                components::next_waiting_pill(s)
+                next_waiting_pill(s)
             } else {
                 None
             },
@@ -434,11 +435,9 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .truncate(),
             )
             .children(host.as_deref().map(components::host_badge))
-            .children(
-                status_label
-                    .as_ref()
-                    .map(|label| components::status_label_pill(label, false).ml(2.0)),
-            ),
+            .children(status_label.as_ref().map(|label| {
+                components::status_label_pill(&label.name, label.color, false).ml(2.0)
+            })),
     );
 
     // `PhoneAgentHeader.vue:8-17`: a trailing 44×44 `⋯` opens the agent's context and actions.
@@ -483,26 +482,17 @@ fn close_agent_menu(st: &mut AppState) {
 /// muted at rest and foreground while its menu is open.
 fn more_button(open: bool) -> El {
     let c = ds::c();
-    row()
-        .key("conv-more")
-        .role("button")
-        .label("Context and agent actions")
-        .help("Context and agent actions")
-        .checked(open)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            set_agent_menu(st, !open);
-        })
-        .child(icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }))
+    components::touch_icon_button(
+        "conv-more",
+        "Context and agent actions",
+        icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }),
+    )
+    .help("Context and agent actions")
+    .checked(open)
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        set_agent_menu(st, !open);
+    })
 }
 
 /// One row of the `⋯` sheet (`SidebarItemMenu` items as a phone sheet: `min-h-12 gap-3
@@ -1002,7 +992,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                 text(format!(":{port}")).font(ty::mono_sm()).color(c.text_muted).single_line()
             }));
             let main = match &url {
-                Some(url) => components::overlay::link_hold(main, url, mobile),
+                Some(url) => message_text::link_hold(main, url, mobile),
                 None => main,
             };
             let action = |key: String, glyph: &'static Icon, label: String, help: &'static str| {
@@ -1051,7 +1041,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                         format!("Open {} in the browser", server.label),
                         "Open in browser",
                     );
-                    components::overlay::link_hold(button, &url, mobile).on_press(
+                    message_text::link_hold(button, &url, mobile).on_press(
                         move |_: &mut AppState, tx: &mut rune::Tx| {
                             let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
                         },
@@ -1620,6 +1610,51 @@ fn viewer_step_button(
             st.step_media_viewer(delta);
         })
         .child(icon(glyph, 18.0).color(c.text_soft))
+}
+
+/// On phones, move from a completed answer to another waiting family.
+fn next_waiting_pill(s: &AppState) -> Option<El> {
+    let c = ds::c();
+    let waiting = s.next_waiting_session()?;
+    let root = s.family_root_id(&waiting.id);
+    let title = s
+        .sessions
+        .iter()
+        .find(|entry| entry.id == root)
+        .unwrap_or(waiting)
+        .title
+        .clone();
+    Some(
+        row()
+            .key("next-waiting-pill")
+            .role("button")
+            .focusable(true)
+            .label(format!("Next waiting: {title}"))
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(8.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(c.warning.alpha(0.12))
+            .border(1.0, c.warning.alpha(0.28))
+            .hover_fill(c.warning.alpha(0.18))
+            .press_scale(0.98)
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.jump_to_next_waiting();
+            })
+            .child(components::status_dot(&waiting.activity))
+            .child(
+                text(format!("Next waiting · {title}"))
+                    .font(ty::compact_125())
+                    .color(c.amber_badge)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(c.amber_badge)),
+    )
 }
 
 #[cfg(test)]

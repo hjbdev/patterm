@@ -15,6 +15,7 @@ use crate::components;
 use crate::ds::{self, icons as kit_icons, r, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::{AppState, Tab};
+use crate::views::message_text;
 
 pub(crate) mod icons {
     use rune::Icon;
@@ -624,7 +625,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .child(
-            crate::components::overlay::link_hold(row(), &reference.url, mobile)
+            message_text::link_hold(row(), &reference.url, mobile)
                 .key(format!("{prefix}-open-{}", reference.id))
                 .role("link")
                 .label(format!("Open {label}"))

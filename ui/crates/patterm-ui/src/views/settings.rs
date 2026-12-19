@@ -21,6 +21,7 @@ use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, Te
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
+use crate::views::host_picker;
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
@@ -30,7 +31,7 @@ use crate::state::settings::{
     UI_FONTS, bounded_value, idle_compaction_on, idle_minutes_for, sections_for_host, source_level,
     wire_name,
 };
-use crate::state::{AppState, ConnState, StatusLabelEntry};
+use crate::state::{AppState, ConnState};
 
 mod access;
 mod bots;
@@ -256,7 +257,7 @@ fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
 fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
     let choose = |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host);
     if mobile {
-        components::host_picker_mobile(
+        host_picker::host_picker_mobile(
             "settings-host",
             s,
             HostList::Connected,
@@ -268,7 +269,7 @@ fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool
             s.sheet_bottom_inset(),
         )
     } else {
-        components::host_picker(
+        host_picker::host_picker(
             "settings-host",
             s,
             HostList::Connected,
@@ -294,23 +295,15 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y();
     if in_page {
         bar = bar.child(
-            row()
-                .key("settings-back")
-                .role("button")
-                .label("All settings")
-                .focusable(true)
-                .w(sz::TOUCH_MIN_H)
-                .h(sz::TOUCH_MIN_H)
-                .radius(r::LG)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.settings.mobile_list_open = true)
-                .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary)),
+            components::touch_icon_button(
+                "settings-back",
+                "All settings",
+                icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+            )
+            .on_press(|st: &mut AppState| st.settings.mobile_list_open = true),
         );
     } else if mobile {
-        bar = bar.child(components::mobile_back_button());
+        bar = bar.child(crate::views::mobile::mobile_back_button());
     }
     let title = if in_page {
         s.settings.section.label()
@@ -1585,13 +1578,7 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .labels
         .iter()
         .map(|label| {
-            let pill = components::status_label_pill(
-                &StatusLabelEntry {
-                    name: label.name.clone(),
-                    color: label.color,
-                },
-                false,
-            );
+            let pill = components::status_label_pill(&label.name, label.color, false);
             let title = row().min_w(0.0).gap(8.0).center_y().flex_wrap().child(pill).children(
                 (label.created_by == patterm_protocol::status_labels::StatusLabelCreator::Agent)
                     .then(|| subtle_badge("Added by an agent", k)),
@@ -2050,14 +2037,12 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .children(faces::STATUS_COLORS.into_iter().map(|col| swatch(col, ed.color == col)));
     let preview_name = ed.name.text.trim();
     let preview = components::status_label_pill(
-        &StatusLabelEntry {
-            name: if preview_name.is_empty() {
-                "Label".into()
-            } else {
-                preview_name.to_owned()
-            },
-            color: ed.color,
+        if preview_name.is_empty() {
+            "Label"
+        } else {
+            preview_name
         },
+        ed.color,
         false,
     )
     .key("label-preview");

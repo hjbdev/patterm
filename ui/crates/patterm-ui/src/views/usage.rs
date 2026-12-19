@@ -16,6 +16,7 @@ use crate::state::usage::{
     processed_tokens, quota_groups, remaining_percent, series_color, until_label,
 };
 use crate::state::{AppState, ConnState};
+use crate::views::host_picker;
 
 /// `max-w-[44rem]`: 704px including the column's `px-4`, so 672px of content.
 const CONTENT_MAX_W: f32 = 704.0;
@@ -37,7 +38,7 @@ pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> 
         st.select_usage_host(host);
     };
     if mobile {
-        components::host_picker_mobile(
+        host_picker::host_picker_mobile(
             "usage-host",
             s,
             HostList::Connected,
@@ -49,7 +50,7 @@ pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> 
             s.sheet_bottom_inset(),
         )
     } else {
-        components::host_picker(
+        host_picker::host_picker(
             "usage-host",
             s,
             HostList::Connected,

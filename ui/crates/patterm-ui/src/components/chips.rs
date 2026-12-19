@@ -4,7 +4,6 @@
 use rune::{Color, El, Icon, LoopSpec, col, el, icon, row, text};
 
 use crate::ds::{self, icons, r, sz, ty};
-use crate::state::AppState;
 
 /// Activity indicator matching Vue's `StatusRing.vue` + `lib/statusIcons.ts` (Penpot Page 02 & 04):
 /// - Working/thinking: monochrome 16px rotating comet ring (`#FAFAFA` over `#D4D4D8 @ 22%`)
@@ -198,14 +197,14 @@ pub fn icon_button<S: 'static>(
         .child(icon(glyph, glyph_size).color(c.text_muted).group_color(c.primary))
 }
 
-/// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
-pub fn mobile_back_button() -> El {
+/// A phone-sized ghost icon button (44×44 `rounded-lg`). The caller adds `on_press`.
+pub fn touch_icon_button(key: impl Into<String>, label: impl Into<String>, glyph: El) -> El {
     let c = ds::c();
     row()
-        .key("mobile-back-btn")
+        .key(key.into())
         .role("button")
+        .label(label.into())
         .focusable(true)
-        .label("Back to home")
         .w(sz::TOUCH_MIN_H)
         .h(sz::TOUCH_MIN_H)
         .radius(r::LG)
@@ -213,9 +212,5 @@ pub fn mobile_back_button() -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.animated();
-            st.open_mobile_home();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary))
+        .child(glyph)
 }

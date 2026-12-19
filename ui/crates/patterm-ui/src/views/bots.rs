@@ -19,14 +19,15 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
-use crate::components::overlay::with_code_copy;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
 use crate::state::conversation::{answer_key, send_unconfirmed};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
+use crate::views::message_text::{self, with_code_copy};
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// Lucide `phone`, for a voice call marker that has ended.
 static PHONE: Icon = Icon {
@@ -744,24 +745,15 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
 
 fn back_to_picker() -> El {
     let c = ds::c();
-    row()
-        .key("bot-back")
-        .role("button")
-        .label("Back to bots")
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            st.show_bot_picker();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
+    components::touch_icon_button(
+        "bot-back",
+        "Back to bots",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        st.show_bot_picker();
+    })
 }
 
 /// The `⋯` (`h-8 w-8 rounded-tab`) bot actions menu (`DropdownMenuContent w-48`).
@@ -1356,7 +1348,7 @@ fn feed_row(
             .fill(c.composer_bg)
             .child(
                 with_code_copy(
-                    crate::components::overlay::markdown(&m.message.text, mobile),
+                    message_text::markdown(&m.message.text, mobile),
                     &m.message.text,
                     format!("bot-msg-{key}"),
                     copied_key,

@@ -11,7 +11,7 @@ use rune::{
 use rune_kit::Kit;
 
 use crate::components;
-use crate::components::status::{ProjectAgentState, WashSide};
+use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::context::ProjectPageKind;
@@ -21,6 +21,8 @@ use crate::state::settings::SettingsSection;
 use crate::state::shell::{MobileSection, session_attention, session_waiting};
 use crate::state::types::{native_task_activity, native_task_attention, native_task_working};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
+use crate::views::notifications;
+use crate::views::project_logo::{self, ProjectAgentState};
 use patterm_protocol::projects::ProjectKind;
 
 use super::{bots, context_sidebar, workspace_card};
@@ -535,24 +537,15 @@ fn phone_action(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let c = ds::c();
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            on_press(st);
-        })
-        .child(icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }))
+    components::touch_icon_button(
+        key,
+        label,
+        icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }),
+    )
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        on_press(st);
+    })
 }
 
 /// `NotificationTray` with `trigger-class="h-11 w-11 rounded-lg"`: the same full 44×44 tap
@@ -563,29 +556,18 @@ fn phone_bell(s: &AppState) -> El {
     let count = s.shell.unread_total();
     let open = s.shell.notification_tray_open;
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
-    row()
-        .key("rail-bell")
-        .role("button")
-        .focusable(true)
-        .label(if count > 0 {
-            format!("Notifications, {count} unread")
-        } else {
-            "Notifications".to_owned()
-        })
+    let label = if count > 0 {
+        format!("Notifications, {count} unread")
+    } else {
+        "Notifications".to_owned()
+    };
+    let glyph = icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted });
+    components::touch_icon_button("rail-bell", label, glyph)
         .checked(open)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
         .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.shell.notification_tray_open = !st.shell.notification_tray_open;
         })
-        .child(icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
             crate::motion::badge(row().key("rail-bell-badge"))
                 .pin(None, Some(7.0), Some(6.0), None)
@@ -926,7 +908,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
                 .w(15.0)
                 .h(15.0)
                 .center()
-                .child(components::project_logo(s, p, 15.0))
+                .child(project_logo::project_logo(s, p, 15.0))
         }))
         .child(
             text(sess.title.clone())
@@ -940,7 +922,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .children(
             sess.status_label
                 .as_ref()
-                .map(|label| components::status_label_pill(label, true)),
+                .map(|label| components::status_label_pill(&label.name, label.color, true)),
         )
         .children(
             sess.host
@@ -1246,7 +1228,7 @@ fn member_row(
         .children(
             sess.status_label
                 .as_ref()
-                .map(|label| components::status_label_pill(label, true)),
+                .map(|label| components::status_label_pill(&label.name, label.color, true)),
         )
         .children(
             sess.host
@@ -1498,7 +1480,7 @@ fn day_row(
                 row()
                     .gap(2.0)
                     .center_y()
-                    .children(logos.iter().take(3).map(|p| components::project_logo(s, p, 14.0))),
+                    .children(logos.iter().take(3).map(|p| project_logo::project_logo(s, p, 14.0))),
             )
         }))
         .child(fold(
@@ -1554,23 +1536,15 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .unwrap_or_else(|| "Threads".into())
     };
     let back = (!all).then(|| {
-        row()
-            .key("mobile-back-projects")
-            .role("button")
-            .label("Back to Projects")
-            .focusable(true)
-            .w(sz::TOUCH_MIN_H)
-            .h(sz::TOUCH_MIN_H)
-            .radius(r::LG)
-            .center()
-            .fill(Color::TRANSPARENT)
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.animated();
-                st.open_mobile_section(MobileSection::Projects);
-            })
-            .child(icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted))
+        components::touch_icon_button(
+            "mobile-back-projects",
+            "Back to Projects",
+            icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted),
+        )
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
+            st.open_mobile_section(MobileSection::Projects);
+        })
     });
     let new = phone_action(
         "mobile-new-agent",
@@ -1665,7 +1639,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .children(project.map(|p| components::project_logo(s, p, 14.0)))
+        .children(project.map(|p| project_logo::project_logo(s, p, 14.0)))
         .child(
             text(name)
                 .font(ty::caption())
@@ -1781,7 +1755,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             st.nav.sidebar.all_agents = false;
             st.shell.mobile_section = MobileSection::Threads;
         })
-        .child(components::status::project_status_logo(
+        .child(project_logo::project_status_logo(
             s,
             p,
             32.0,
@@ -2386,9 +2360,9 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
 /// The rows sit in the sheet's own scroll (a scroll nested in it lays out with no height and
 /// takes no taps), and a sentinel at their end pages older records in as it nears view.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let mut body = vec![components::notification_list_header(s, false).px(0.0)];
-    body.extend(components::tray_items(s, true));
-    body.extend(components::notification_sentinel(
+    let mut body = vec![notifications::list_header(s, false).px(0.0)];
+    body.extend(notifications::tray_items(s, true));
+    body.extend(notifications::tray_sentinel(
         s,
         "notif-sheet",
         "mobile-notifications-scroll",
@@ -2400,6 +2374,20 @@ fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
         |st: &mut AppState| st.shell.notification_tray_open = false,
         body,
     )
+}
+
+/// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
+pub fn mobile_back_button() -> El {
+    let c = ds::c();
+    components::touch_icon_button(
+        "mobile-back-btn",
+        "Back to home",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.animated();
+        st.open_mobile_home();
+    })
 }
 
 #[cfg(test)]

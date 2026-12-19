@@ -1,9 +1,8 @@
-//! Shared list section headers, subtitles, and empty states tuned to `ds::ty`.
+//! Shared list section headers and empty states tuned to `ds::ty`.
 
 use rune::{El, col, text};
 
 use crate::ds::{self, ty};
-use crate::state::SessionEntry;
 
 /// Section header inside sidebars and lists (`12.5px / 500` muted).
 pub fn section_label(label: &str) -> El {
@@ -39,18 +38,4 @@ pub fn empty_state(
                 .wrap(),
         )
         .children(subtitle.map(|sub| text(sub).font(ty::tool_row()).color(c.text_muted).wrap()))
-}
-
-/// Format `"harness · model · host"` consistently across desktop sidebar and phone home list.
-pub fn session_subtitle(sess: &SessionEntry) -> String {
-    let mut sub = sess.harness.clone();
-    if let Some(model) = &sess.model {
-        sub.push_str(" · ");
-        sub.push_str(model);
-    }
-    if let Some(host) = &sess.host {
-        sub.push_str(" · ");
-        sub.push_str(host);
-    }
-    sub
 }

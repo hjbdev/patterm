@@ -18,7 +18,6 @@ use rune_kit::{
 };
 
 use crate::components;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
     HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
@@ -26,6 +25,8 @@ use crate::state::context::{
 };
 use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
+use crate::views::message_text;
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// `max-w-[960px]` Todos column.
 pub const TODOS_MAX_W: f32 = 960.0;
@@ -1150,7 +1151,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.body)
             .build(k)
     } else {
-        crate::components::overlay::markdown(&body_text, mobile)
+        message_text::markdown(&body_text, mobile)
             .selectable(true)
             .scroll_wide(true)
             .wrap_anywhere(true)

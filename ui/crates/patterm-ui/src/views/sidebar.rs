@@ -10,7 +10,7 @@ use rune::{
 use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu};
 
 use crate::components;
-use crate::components::status::{ProjectAgentState, WashSide};
+use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::harness_names::harness_label;
@@ -25,6 +25,7 @@ use crate::state::types::{
     native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
+use crate::views::project_logo::{self, ProjectAgentState};
 
 pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
     let c = ds::c();
@@ -207,7 +208,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .hover_fill(c.chip_bg)
         .press_fill(c.row_active)
         .children(active_project.map(|p| {
-            components::status::project_status_logo(
+            project_logo::project_status_logo(
                 s,
                 p,
                 24.0,
@@ -1224,7 +1225,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
         .pr(8.0)
         .gap(6.0)
         .center_y()
-        .children(project.map(|p| components::status::project_logo(s, p, 14.0)))
+        .children(project.map(|p| project_logo::project_logo(s, p, 14.0)))
         .child(
             text(name)
                 .font(ty::caption())
@@ -2221,7 +2222,7 @@ fn row_details(
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(components::status_label_pill(label, true))
+                .child(components::status_label_pill(&label.name, label.color, true))
                 .child(quiet(label.name.clone())),
         );
     }
@@ -2308,7 +2309,7 @@ fn agent_row(
             .child(
                 // Under the comet the mark shrinks and dims a little, and springs back when
                 // the agents settle. Only the mark moves: the slot and its hit area stay 14px.
-                components::project_logo(s, p, 14.0)
+                project_logo::project_logo(s, p, 14.0)
                     .key(format!("sess-lead-mark-{}", sess.id))
                     .scale(if working { 0.88 } else { 1.0 })
                     .scale_motion(crate::motion::INDICATOR)
@@ -2346,7 +2347,7 @@ fn agent_row(
             .center_y()
             // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
             .children(project.filter(|_| marked).map(|p| {
-                components::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
+                project_logo::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
             }))
             .child(
                 text(sess.title.clone())

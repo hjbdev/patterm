@@ -17,6 +17,7 @@ use crate::state::routines::{
     parse_iso, routine_line, run_heading, run_result, run_time, running, until, zone_note,
 };
 use crate::state::{AppState, ConnState};
+use crate::views::{host_picker, message_text};
 
 const LIST_W: f32 = 320.0;
 /// Reading width for the open automation and the form.
@@ -39,7 +40,7 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
         st.select_routines_host(host);
     };
     if mobile {
-        components::host_picker_mobile(
+        host_picker::host_picker_mobile(
             "routines-host",
             s,
             ROUTINE_HOSTS,
@@ -51,7 +52,7 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
             s.sheet_bottom_inset(),
         )
     } else {
-        components::host_picker(
+        host_picker::host_picker(
             "routines-host",
             s,
             ROUTINE_HOSTS,
@@ -169,26 +170,18 @@ fn list_toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// the form.
 fn opened_toolbar(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let back = row()
-        .key("routines-back")
-        .role("button")
-        .focusable(true)
-        .label(if s.routines.editor_open {
+    let back = components::touch_icon_button(
+        "routines-back",
+        if s.routines.editor_open {
             "Close without saving"
         } else {
             "Back to automations"
-        })
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState| {
-            st.routines_step_back();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary));
+        },
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState| {
+        st.routines_step_back();
+    });
     let mut children = vec![back];
     if s.routines.editor_open {
         children.push(toolbar_title(&editor_title(s)));
@@ -812,7 +805,7 @@ fn run_body(
     if let Some(report) = report.filter(|r| !r.is_empty()) {
         out.push(
             col().key(format!("run-report-{}", run.id)).w_full().min_w(0.0).child(
-                components::overlay::markdown(report, mobile)
+                message_text::markdown(report, mobile)
                     .selectable(true)
                     .scroll_wide(true)
                     .wrap_anywhere(true)

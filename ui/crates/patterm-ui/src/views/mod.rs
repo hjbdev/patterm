@@ -12,11 +12,15 @@ pub mod figure;
 pub mod figures;
 pub mod gallery;
 pub mod host_edit;
+pub mod host_picker;
 pub mod launch;
+pub mod message_text;
 pub mod mobile;
 pub mod new_conversation;
+pub mod notifications;
 pub mod palette;
 pub mod project_folders;
+pub mod project_logo;
 pub mod project_pages;
 pub mod routines;
 pub mod secrets;
@@ -28,6 +32,7 @@ pub mod terminal;
 pub mod terminal_drawer;
 #[cfg(target_os = "android")]
 mod terminal_touch;
+pub mod transcript;
 pub mod usage;
 
 use rune::{Color, Cursor, Cx, El, col, el, icon, row, spacer, text};
@@ -204,7 +209,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let root = root.on_any_press(crate::state::telemetry::observe_press);
     if let Some(url) = &s.link_menu {
-        layer.push(components::overlay::link_sheet(url, s.sheet_bottom_inset()));
+        layer.push(message_text::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
     }
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
@@ -258,7 +263,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
         .child(context_sidebar::view(s, k, cx))
         .children((!s.shell.sidebar_collapsed).then(|| sidebar::resize_handle(s, window_w)));
     if s.shell.notification_tray_open {
-        root = root.child(components::notification_panel(s));
+        root = root.child(notifications::desktop_panel(s));
     }
     root
 }
@@ -352,7 +357,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
             CardEdge::Top,
         ));
     if s.shell.notification_tray_open {
-        root = root.child(components::notification_panel(s));
+        root = root.child(notifications::desktop_panel(s));
     }
     root
 }
@@ -422,7 +427,7 @@ fn mode_rail(s: &AppState) -> El {
                     s.nav.palette.open,
                     |st| st.open_palette(),
                 ))
-                .child(components::bell_button(s))
+                .child(notifications::bell_button(s))
                 .child(utility_btn(
                     "rail-scheduled",
                     &icons::CALENDAR_CLOCK,
@@ -723,7 +728,7 @@ fn card_chrome(card: El, edge: CardEdge) -> El {
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
 pub fn mobile_back_btn() -> El {
-    components::mobile_back_button()
+    crate::views::mobile::mobile_back_button()
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use crate::state::conversation::{
     task_count_parts, task_inline_detail, task_kind_label, task_latest,
 };
 use crate::state::types::ConnState;
+use crate::views::message_text;
 
 /// Every card above the composer, in Vue's order (`IntegratedConversation.vue:14-228`):
 /// recovery → permission → questions → forms → snooze → close → held queue → reconnecting →
@@ -551,7 +552,7 @@ fn permission_card(
                     .scroll(ScrollSpec::default())
                     .child(
                         col().w_full().min_w(0.0).px(12.0).py(8.0).child(
-                            crate::components::overlay::markdown(plan, mobile)
+                            message_text::markdown(plan, mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&md_style),
@@ -1265,7 +1266,7 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         );
     if !request.message.is_empty() {
         panel = panel.child(
-            crate::components::overlay::markdown(&request.message, cfg!(target_os = "android"))
+            message_text::markdown(&request.message, cfg!(target_os = "android"))
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(&md_style),
