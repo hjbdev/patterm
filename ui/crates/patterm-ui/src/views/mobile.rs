@@ -537,24 +537,15 @@ fn phone_action(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let c = ds::c();
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            on_press(st);
-        })
-        .child(icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }))
+    components::touch_icon_button(
+        key,
+        label,
+        icon(glyph, 19.0).color(if strong { c.primary } else { c.text_muted }),
+    )
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        on_press(st);
+    })
 }
 
 /// `NotificationTray` with `trigger-class="h-11 w-11 rounded-lg"`: the same full 44×44 tap
@@ -565,29 +556,18 @@ fn phone_bell(s: &AppState) -> El {
     let count = s.shell.unread_total();
     let open = s.shell.notification_tray_open;
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
-    row()
-        .key("rail-bell")
-        .role("button")
-        .focusable(true)
-        .label(if count > 0 {
-            format!("Notifications, {count} unread")
-        } else {
-            "Notifications".to_owned()
-        })
+    let label = if count > 0 {
+        format!("Notifications, {count} unread")
+    } else {
+        "Notifications".to_owned()
+    };
+    let glyph = icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted });
+    components::touch_icon_button("rail-bell", label, glyph)
         .checked(open)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
         .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.shell.notification_tray_open = !st.shell.notification_tray_open;
         })
-        .child(icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
             crate::motion::badge(row().key("rail-bell-badge"))
                 .pin(None, Some(7.0), Some(6.0), None)
@@ -1556,23 +1536,15 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .unwrap_or_else(|| "Threads".into())
     };
     let back = (!all).then(|| {
-        row()
-            .key("mobile-back-projects")
-            .role("button")
-            .label("Back to Projects")
-            .focusable(true)
-            .w(sz::TOUCH_MIN_H)
-            .h(sz::TOUCH_MIN_H)
-            .radius(r::LG)
-            .center()
-            .fill(Color::TRANSPARENT)
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                tx.animated();
-                st.open_mobile_section(MobileSection::Projects);
-            })
-            .child(icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted))
+        components::touch_icon_button(
+            "mobile-back-projects",
+            "Back to Projects",
+            icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted),
+        )
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
+            st.open_mobile_section(MobileSection::Projects);
+        })
     });
     let new = phone_action(
         "mobile-new-agent",
@@ -2407,23 +2379,15 @@ fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
 pub fn mobile_back_button() -> El {
     let c = ds::c();
-    row()
-        .key("mobile-back-btn")
-        .role("button")
-        .focusable(true)
-        .label("Back to home")
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.animated();
-            st.open_mobile_home();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary))
+    components::touch_icon_button(
+        "mobile-back-btn",
+        "Back to home",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.animated();
+        st.open_mobile_home();
+    })
 }
 
 #[cfg(test)]

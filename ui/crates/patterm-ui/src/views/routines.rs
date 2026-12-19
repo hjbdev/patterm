@@ -170,26 +170,18 @@ fn list_toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// the form.
 fn opened_toolbar(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let back = row()
-        .key("routines-back")
-        .role("button")
-        .focusable(true)
-        .label(if s.routines.editor_open {
+    let back = components::touch_icon_button(
+        "routines-back",
+        if s.routines.editor_open {
             "Close without saving"
         } else {
             "Back to automations"
-        })
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState| {
-            st.routines_step_back();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary));
+        },
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState| {
+        st.routines_step_back();
+    });
     let mut children = vec![back];
     if s.routines.editor_open {
         children.push(toolbar_title(&editor_title(s)));

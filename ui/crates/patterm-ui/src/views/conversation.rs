@@ -482,26 +482,17 @@ fn close_agent_menu(st: &mut AppState) {
 /// muted at rest and foreground while its menu is open.
 fn more_button(open: bool) -> El {
     let c = ds::c();
-    row()
-        .key("conv-more")
-        .role("button")
-        .label("Context and agent actions")
-        .help("Context and agent actions")
-        .checked(open)
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            set_agent_menu(st, !open);
-        })
-        .child(icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }))
+    components::touch_icon_button(
+        "conv-more",
+        "Context and agent actions",
+        icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }),
+    )
+    .help("Context and agent actions")
+    .checked(open)
+    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        set_agent_menu(st, !open);
+    })
 }
 
 /// One row of the `⋯` sheet (`SidebarItemMenu` items as a phone sheet: `min-h-12 gap-3

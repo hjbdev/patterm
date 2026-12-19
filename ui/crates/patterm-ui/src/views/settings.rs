@@ -295,20 +295,12 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y();
     if in_page {
         bar = bar.child(
-            row()
-                .key("settings-back")
-                .role("button")
-                .label("All settings")
-                .focusable(true)
-                .w(sz::TOUCH_MIN_H)
-                .h(sz::TOUCH_MIN_H)
-                .radius(r::LG)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.settings.mobile_list_open = true)
-                .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary)),
+            components::touch_icon_button(
+                "settings-back",
+                "All settings",
+                icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+            )
+            .on_press(|st: &mut AppState| st.settings.mobile_list_open = true),
         );
     } else if mobile {
         bar = bar.child(crate::views::mobile::mobile_back_button());

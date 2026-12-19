@@ -13,7 +13,9 @@ pub mod rows;
 pub mod select;
 pub mod status;
 
-pub use chips::{context_chip, diff_seg_groove, icon_button, seg_button, status_dot};
+pub use chips::{
+    context_chip, diff_seg_groove, icon_button, seg_button, status_dot, touch_icon_button,
+};
 pub use modal::{confirm_dialog, modal_dialog};
 pub use overlay::{bottom_sheet, bottom_sheet_passive, bottom_sheet_with_body, popover_card};
 pub use rows::{empty_state, section_label};

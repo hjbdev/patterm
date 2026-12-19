@@ -19,6 +19,7 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
+use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
@@ -744,24 +745,15 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
 
 fn back_to_picker() -> El {
     let c = ds::c();
-    row()
-        .key("bot-back")
-        .role("button")
-        .label("Back to bots")
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            st.show_bot_picker();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
+    components::touch_icon_button(
+        "bot-back",
+        "Back to bots",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        st.show_bot_picker();
+    })
 }
 
 /// The `⋯` (`h-8 w-8 rounded-tab`) bot actions menu (`DropdownMenuContent w-48`).

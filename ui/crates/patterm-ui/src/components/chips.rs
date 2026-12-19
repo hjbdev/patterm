@@ -196,3 +196,21 @@ pub fn icon_button<S: 'static>(
         .on_press(on_press)
         .child(icon(glyph, glyph_size).color(c.text_muted).group_color(c.primary))
 }
+
+/// A phone-sized ghost icon button (44×44 `rounded-lg`). The caller adds `on_press`.
+pub fn touch_icon_button(key: impl Into<String>, label: impl Into<String>, glyph: El) -> El {
+    let c = ds::c();
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label.into())
+        .focusable(true)
+        .w(sz::TOUCH_MIN_H)
+        .h(sz::TOUCH_MIN_H)
+        .radius(r::LG)
+        .center()
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .press_scale(0.95)
+        .child(glyph)
+}
