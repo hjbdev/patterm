@@ -57,14 +57,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
     let mut content = col().w_full().gap(20.0);
 
     if let Some(error) = &a.hosts_error {
-        content = content.child(
-            text(error.clone())
-                .key("settings-hosts-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        content = content.child(components::error_line(error.clone()).key("settings-hosts-error"));
     }
     if let Some(h) = h {
         if let Some(blocked) = &h.pairing_blocked {
@@ -160,14 +153,8 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         .key("settings-hosts-name");
     content = content.child(settings_row("Name", Some(name_desc), name_input, false, fit));
     if let Some(error) = &a.host_name_error {
-        content = content.child(
-            text(error.clone())
-                .key("settings-hosts-name-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        content =
+            content.child(components::error_line(error.clone()).key("settings-hosts-name-error"));
     }
 
     if let Some(h) = h
@@ -191,12 +178,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         ));
         if let Some(error) = &a.assistant_error {
             content = content.child(
-                text(error.clone())
-                    .key("settings-hosts-local-assistant-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap(),
+                components::error_line(error.clone()).key("settings-hosts-local-assistant-error"),
             );
         }
     }
@@ -327,12 +309,8 @@ fn pair_form(s: &AppState, fit: Fit, k: &Kit) -> El {
         )
         .child(fields)
         .children(a.pair_error.as_ref().map(|error| {
-            text(error.clone())
+            components::error_line(error.clone())
                 .key("settings-hosts-pair-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
         }))
 }
 
@@ -360,14 +338,7 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
 
     let mut reach = col().w_full().gap(20.0);
     if let Some(error) = &a.remote_error {
-        reach = reach.child(
-            text(error.clone())
-                .key("settings-remote-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        reach = reach.child(components::error_line(error.clone()).key("settings-remote-error"));
     }
     reach = reach.child(settings_row(
         "Open from",
@@ -582,14 +553,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
     let session_ready = a.session.is_some();
     let mut password_content = col().w_full().gap(20.0);
     if let Some(error) = &a.session_error {
-        password_content = password_content.child(
-            text(error.clone())
-                .key("settings-remote-session-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        password_content = password_content
+            .child(components::error_line(error.clone()).key("settings-remote-session-error"));
     }
     let password_desc = if password_set {
         "Set. Changing or removing it signs out every browser."
@@ -644,14 +609,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
             fit,
         ));
         if let Some(error) = &a.sign_out_error {
-            password_content = password_content.child(
-                text(error.clone())
-                    .key("settings-remote-signout-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap(),
-            );
+            password_content = password_content
+                .child(components::error_line(error.clone()).key("settings-remote-signout-error"));
         }
     }
     if a.session
@@ -738,14 +697,8 @@ fn password_form(s: &AppState, fit: Fit, k: &Kit) -> El {
             );
     }
     if let Some(error) = &a.password_error {
-        fields = fields.child(
-            text(error.clone())
-                .key("settings-remote-password-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        fields = fields
+            .child(components::error_line(error.clone()).key("settings-remote-password-error"));
     }
     let busy = a.password_pending;
     let ready = a.password_ready();

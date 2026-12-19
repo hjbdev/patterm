@@ -6,7 +6,7 @@ use rune::{El, col, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
-use crate::ds::{self, icons, ty};
+use crate::ds::icons;
 use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 use crate::views::host_picker;
@@ -17,7 +17,6 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     if !s.shell.new_agent_open {
         return;
     }
-    let c = ds::c();
     let available = s.launch_harnesses();
     let harness = s.shell.launch_harness;
     let presets = s.launch_profiles(harness);
@@ -161,12 +160,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                     .key("launch-prompt"),
             ),
         )
-        .children(
-            s.shell
-                .launch_error
-                .clone()
-                .map(|err| text(err).font(ty::caption()).color(c.danger).wrap()),
-        );
+        .children(s.shell.launch_error.clone().map(components::error_line));
 
     let footer = row()
         .gap(8.0)
@@ -216,7 +210,6 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
     if !s.shell.new_project_open {
         return;
     }
-    let c = ds::c();
     let selected_host = s.shell.project_host.selected().map(str::to_owned);
     let desc = if s.conn == ConnState::Demo {
         "Demo mode registers the project locally.".to_owned()
@@ -293,12 +286,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
                 |st: &mut AppState| st.shell.project_create_dir = !st.shell.project_create_dir,
                 k,
             ))
-            .children(
-                s.shell
-                    .project_error
-                    .clone()
-                    .map(|err| text(err).font(ty::caption()).color(c.danger).wrap()),
-            );
+            .children(s.shell.project_error.clone().map(components::error_line));
 
     let footer = row()
         .gap(8.0)

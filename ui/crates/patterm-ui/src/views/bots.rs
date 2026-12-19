@@ -130,12 +130,7 @@ fn picker_pane(s: &AppState, mobile: bool) -> El {
                 .color(c.text_muted)
                 .wrap(),
             )
-            .children(
-                s.bots
-                    .error
-                    .as_ref()
-                    .map(|error| text(error.clone()).font(ty::caption()).color(c.danger).wrap()),
-            )
+            .children(s.bots.error.as_ref().map(|error| components::error_line(error.clone())))
     } else {
         col()
             .key("bots-picker-scroll")
@@ -399,16 +394,12 @@ fn chat_pane(
 
     if let Some(error) = &s.bots.error {
         pane = pane.child(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key("bot-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
                 .w_full()
                 .px(16.0)
                 .py(6.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_subtle)
-                .wrap(),
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_subtle),
         );
     }
 
@@ -609,13 +600,9 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
     if failure {
         status = status
             .child(
-                text(call.failure.clone())
+                components::error_line(call.failure.clone())
                     .key("bot-voice-failure")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .max_w(360.0)
-                    .wrap(),
+                    .max_w(360.0),
             )
             .children(failed.then_some(retry));
     } else if !call.caption.is_empty() {
@@ -2284,25 +2271,17 @@ fn question_card(
     let error = form.and_then(|f| ui.form_errors.get(&f.id));
     if ui.question_attempted.contains(&id) && unanswered {
         footer = footer.child(
-            text("Answer this question to send.")
+            components::error_line("Answer this question to send.")
                 .key(format!("bot-question-missing-{id}"))
-                .role("alert")
                 .grow(1.0)
-                .min_w(0.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .min_w(0.0),
         );
     } else if let Some(error) = error {
         footer = footer.child(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key(format!("bot-form-error-{id}"))
-                .role("alert")
                 .grow(1.0)
-                .min_w(0.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .min_w(0.0),
         );
     } else if !mobile {
         footer = footer.child(rune::spacer());

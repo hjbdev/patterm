@@ -408,9 +408,7 @@ pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Ve
         return;
     };
     let error_line = |error: &Option<String>| {
-        error.as_ref().map(|message| {
-            text(message.clone()).role("alert").font(ty::caption()).color(c.danger).wrap()
-        })
+        error.as_ref().map(|message| components::error_line(message.clone()))
     };
     let narrow = if mobile { 356.0 } else { 384.0 };
     let wide = if mobile { 356.0 } else { 448.0 };

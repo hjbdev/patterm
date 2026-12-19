@@ -257,13 +257,11 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
         )
         .key("settings-summary-test"),
     );
-    let test_error = st.summary_ui.test_error.clone().map(|error| {
-        text(error)
-            .key("settings-summary-test-error")
-            .font(ty::caption())
-            .color(c.danger)
-            .wrap()
-    });
+    let test_error = st
+        .summary_ui
+        .test_error
+        .clone()
+        .map(|error| components::error_line(error).key("settings-summary-test-error"));
     summariser = summariser.child(settings_row_with(
         "Connection test",
         Some("Makes one model request using synthetic text only.".into()),
