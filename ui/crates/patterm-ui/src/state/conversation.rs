@@ -3611,7 +3611,7 @@ impl AppState {
         }
         if is_patterm_command(name) {
             // These send at once, so whatever holds Send holds them too.
-            if self.prompt_pending() || !self.conversation_controlling() {
+            if !self.can_change() || self.prompt_pending() || !self.conversation_controlling() {
                 return;
             }
             self.composer = TextEdit::new("");
