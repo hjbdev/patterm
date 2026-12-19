@@ -111,8 +111,7 @@ impl Shared {
                 // server may still be disabled or absent after a failed PUT.
                 // Retry those on launch, explicit reconnect or directory restore.
                 if !self.bridge_ready(&at, &install).await? {
-                    lock(&self.state)
-                        .installed_mcp
+                    lock(&self.config.installed_mcp)
                         .retain(|(directory, _), _| *directory != at.cwd);
                     self.start_mcp(&at, install, false).await?;
                 }
@@ -167,9 +166,6 @@ impl Shared {
             let _ = warmup.done.changed().await;
         }
         let listed = self.install_bridge(at, &install).await?;
-        if install.servers.is_empty() {
-            return Ok(());
-        }
         if reconnect {
             self.install_servers(at, &install, true, &listed).await?;
             return Ok(());
@@ -243,9 +239,14 @@ impl Shared {
             return Err(OpenCodeError::refused("OpenCode client was closed"));
         };
         let query = location(&at.cwd);
-        let mut failed = Vec::new();
-        // A missing bridge means OpenCode dropped the directory's services.
+        // A missing bridge means OpenCode dropped the directory's services, so
+        // what is there now came from the user's own config.
         let dropped = status(before, &bridge_name(&install.socket)).is_none();
+        if dropped {
+            lock(&self.config.installed_mcp).retain(|(directory, _), _| *directory != at.cwd);
+        }
+        self.disconnect_removed(at, install, before).await;
+        let mut failed = Vec::new();
         // Replacing a native client during its handshake holds OpenCode's
         // config lock until the handshake ends. Start the others first.
         let mut connects = JoinSet::new();
@@ -258,7 +259,8 @@ impl Shared {
                 let key = (at.cwd.clone(), name.clone());
                 let digest = hex::encode(Sha256::digest(config.to_string().as_bytes()));
                 let route = format!("/api/experimental/mcp/{}", component(name));
-                let changed = dropped || lock(&self.state).installed_mcp.get(&key) != Some(&digest);
+                let changed =
+                    dropped || lock(&self.config.installed_mcp).get(&key) != Some(&digest);
                 if changed {
                     let mut config = config.clone();
                     if let Some(config) = config.as_object_mut() {
@@ -294,7 +296,10 @@ impl Shared {
                         )
                         .await;
                     if put.is_err() {
-                        lock(&self.state).installed_mcp.remove(&key);
+                        // Still Patterm's to disconnect if an earlier one is there.
+                        if let Some(digest) = lock(&self.config.installed_mcp).get_mut(&key) {
+                            digest.clear();
+                        }
                         failed.push(name.clone());
                         continue;
                     }
@@ -326,15 +331,47 @@ impl Shared {
             }
         }
         while let Some(Ok((name, key, digest, connected))) = connects.join_next().await {
-            let mut state = lock(&self.state);
-            if connected {
-                state.installed_mcp.insert(key, digest);
+            let digest = if connected {
+                digest
             } else {
-                state.installed_mcp.remove(&key);
                 failed.push(name);
-            }
+                String::new()
+            };
+            lock(&self.config.installed_mcp).insert(key, digest);
         }
         Ok(failed)
+    }
+
+    /// Servers turned off or deleted in Patterm since it installed them here:
+    /// OpenCode keeps a directory's servers until told otherwise.
+    async fn disconnect_removed(&self, at: &Cli, install: &McpInstall, before: &Value) {
+        let removed: Vec<_> = lock(&self.config.installed_mcp)
+            .keys()
+            .filter(|(directory, name)| {
+                *directory == at.cwd && !install.servers.iter().any(|(kept, _)| kept == name)
+            })
+            .cloned()
+            .collect();
+        for key in removed {
+            if matches!(status(before, &key.1), None | Some("disabled")) {
+                lock(&self.config.installed_mcp).remove(&key);
+                continue;
+            }
+            let route = format!(
+                "/api/experimental/mcp/{}/disconnect?{}",
+                component(&key.1),
+                location(&at.cwd)
+            );
+            match self.api(at, Method::POST, &route, None).await {
+                Ok(_) => {
+                    lock(&self.config.installed_mcp).remove(&key);
+                }
+                // Still listed as installed, so the next launch tries again.
+                Err(error) => {
+                    tracing::warn!(%error, server = key.1, "OpenCode kept a removed MCP server")
+                }
+            }
+        }
     }
 
     async fn connect_bridge(

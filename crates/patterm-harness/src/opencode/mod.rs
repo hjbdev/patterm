@@ -90,7 +90,14 @@ pub struct DaemonConfig {
     pub stream_idle: Duration,
     /// How long an execution's end is held back in case work resumes.
     pub settle: Duration,
+    /// What Patterm has installed in the daemon, which outlives each client.
+    pub installed_mcp: InstalledMcp,
 }
+
+/// Digests of the server configs installed per directory and name, never the
+/// configs: they can hold the servers' credentials. One that could not be
+/// applied is blank.
+pub type InstalledMcp = Arc<Mutex<HashMap<(PathBuf, String), String>>>;
 
 impl DaemonConfig {
     pub fn new(
@@ -108,6 +115,7 @@ impl DaemonConfig {
             mcp,
             stream_idle: STREAM_IDLE,
             settle: SETTLE,
+            installed_mcp: InstalledMcp::default(),
         }
     }
 }
@@ -326,9 +334,6 @@ struct State {
     // Shells that ended before their owner was known, such as one started
     // before Patterm was watching that ends during the first snapshot's reads.
     unowned_shell_ends: Bounded<()>,
-    // Digests of the server configs installed per directory, never the
-    // configs: they can hold the servers' credentials.
-    installed_mcp: HashMap<(PathBuf, String), String>,
     warming_mcp: HashMap<PathBuf, mcp::Warmup>,
     // One installation at a time per directory, for launches and restores.
     directories: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
@@ -403,7 +408,6 @@ impl OpenCodeDaemon {
                 subagents: Bounded::default(),
                 shell_owners: Bounded::default(),
                 unowned_shell_ends: Bounded::default(),
-                installed_mcp: HashMap::new(),
                 warming_mcp: HashMap::new(),
                 directories: HashMap::new(),
                 cli_versions: HashMap::new(),

@@ -943,6 +943,7 @@ impl AppState {
             changed = true;
         }
         changed |= self.settings_left_behind();
+        changed |= self.follow_session_context();
         self.settings_updates_poll(now, tx);
         changed |= self.settings_usage_poll(now, tx);
         changed |= self.access_poll(tx);
@@ -1137,7 +1138,7 @@ impl AppState {
         }
     }
 
-    fn enter_mobile_detail(&mut self) {
+    pub(crate) fn enter_mobile_detail(&mut self) {
         if self.mobile_screen == MobileScreen::Home {
             self.mobile_screen = MobileScreen::Detail;
             crate::history::push_detail();
@@ -1160,6 +1161,7 @@ impl AppState {
             self.settings_on_leave();
         }
         self.tab = tab;
+        self.context.bot_records = false;
         self.sync_gallery();
         self.shell.notification_tray_open = false;
         match tab {
@@ -2460,6 +2462,9 @@ impl AppState {
             if self.tab == Tab::Bots {
                 self.ensure_bots_loaded();
                 self.bots_ensure_conversation();
+                if self.context.sidebar_open || self.context.mobile_sheet_open {
+                    self.ensure_session_context_loaded();
+                }
             }
         }
         self.sync_gallery();
