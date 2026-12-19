@@ -9,10 +9,9 @@ use rune::{Color, Cx, El, Icon, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, i
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextInput};
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::browser::{placeholder, short_url};
-use crate::theme::{self, icons};
 
 pub static GLOBE: Icon = Icon {
     name: "globe",
@@ -57,7 +56,7 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
                 .w(6.0)
                 .h(6.0)
                 .radius(r::FULL)
-                .fill(theme::c().primary)
+                .fill(ds::c().primary)
                 .label("needs you"),
         );
     }
@@ -72,7 +71,7 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
         return None;
     }
     let card = s.browser.card.as_ref()?;
-    let c = theme::c();
+    let c = ds::c();
     let button = |key: &'static str, label: String| {
         row()
             .key(key)
@@ -152,7 +151,7 @@ pub fn peek(
     if !s.browser.is_open() || s.browser.process != s.browser_owner() {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     let (window_w, _) = cx.window_size();
     let width = if mobile {
         window_w
@@ -407,7 +406,7 @@ pub fn peek(
 }
 
 fn action(key: &'static str, glyph: &'static Icon, label: &'static str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")

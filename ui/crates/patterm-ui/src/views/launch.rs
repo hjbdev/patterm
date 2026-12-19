@@ -6,10 +6,9 @@ use rune::{El, col, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
-use crate::ds::ty;
+use crate::ds::{self, icons, ty};
 use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
 use crate::views::project_folders::folder_list;
 
 /// Mounts the New Agent modal (`rune_kit::Dialog`) into `layer` when open.
@@ -17,7 +16,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     if !s.shell.new_agent_open {
         return;
     }
-    let c = theme::c();
+    let c = ds::c();
     let available = s.launch_harnesses();
     let harness = s.shell.launch_harness;
     let presets = s.launch_profiles(harness);
@@ -255,7 +254,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
     if !s.shell.new_project_open {
         return;
     }
-    let c = theme::c();
+    let c = ds::c();
     let selected_host = s.shell.project_host.selected().map(str::to_owned);
     let desc = if s.conn == ConnState::Demo {
         "Demo mode registers the project locally.".to_owned()

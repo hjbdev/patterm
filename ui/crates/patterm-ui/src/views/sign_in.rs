@@ -3,12 +3,11 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use crate::ds::{r, ty};
+use crate::ds::{self, r, ty};
 use crate::state::AppState;
-use crate::theme;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let server_label = if s.server_url.is_empty() {
         "Current Origin".to_owned()
     } else {

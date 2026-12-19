@@ -15,7 +15,6 @@ pub mod motion;
 pub mod net;
 pub mod state;
 pub mod terminal;
-pub mod theme;
 pub mod views;
 pub mod voice;
 
@@ -205,41 +204,33 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.drawer_open = false;
         s.composer = rune::TextEdit::new("");
         s.conversation = ConversationUiState::demo_shell();
-        if let Some(snap) = s.conversation.snapshot.as_mut() {
-            if let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model") {
-                sel.value = "claude-haiku-5.5".into();
-                sel.options = (0..50)
-                    .map(|i| {
-                        let (val, label, prov) = match i {
-                            0 => {
-                                ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode")
-                            }
-                            1 => (
-                                "subq-savant-1.4".into(),
-                                "SubQ Savant 1.4 Free".into(),
-                                "OpenCode Go",
-                            ),
-                            2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
-                            3 => (
-                                "claude-haiku-5.5".into(),
-                                "Claude Haiku 5.5".into(),
-                                "OpenCode Go",
-                            ),
-                            4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
-                            _ => (
-                                format!("model-{i:02}"),
-                                format!("Model Variant {i:02}"),
-                                if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
-                            ),
-                        };
-                        patterm_protocol::conversation::ControlOption {
-                            value: val,
-                            label,
-                            description: Some(prov.into()),
+        if let Some(snap) = s.conversation.snapshot.as_mut()
+            && let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model")
+        {
+            sel.value = "claude-haiku-5.5".into();
+            sel.options = (0..50)
+                .map(|i| {
+                    let (val, label, prov) = match i {
+                        0 => ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode"),
+                        1 => {
+                            ("subq-savant-1.4".into(), "SubQ Savant 1.4 Free".into(), "OpenCode Go")
                         }
-                    })
-                    .collect();
-            }
+                        2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
+                        3 => ("claude-haiku-5.5".into(), "Claude Haiku 5.5".into(), "OpenCode Go"),
+                        4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
+                        _ => (
+                            format!("model-{i:02}"),
+                            format!("Model Variant {i:02}"),
+                            if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
+                        ),
+                    };
+                    patterm_protocol::conversation::ControlOption {
+                        value: val,
+                        label,
+                        description: Some(prov.into()),
+                    }
+                })
+                .collect();
         }
         s.conversation.combo_mut("model").step(rune_kit::ComboboxEvent::Toggle {
             current: Some("claude-haiku-5.5"),

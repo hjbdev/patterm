@@ -273,17 +273,18 @@ fn composer_card(
                 .shrink(),
         );
     }
-    if !mobile && s.conversation.selectors().is_empty() {
-        if let Some(model) = active_model(s) {
-            toolbar = toolbar.child(
-                text(model)
-                    .font(ty::compact())
-                    .color(c.text_muted)
-                    .min_w(0.0)
-                    .shrink()
-                    .truncate(),
-            );
-        }
+    if !mobile
+        && s.conversation.selectors().is_empty()
+        && let Some(model) = active_model(s)
+    {
+        toolbar = toolbar.child(
+            text(model)
+                .font(ty::compact())
+                .color(c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
     }
 
     // The goal toggle and chip take the free space (`flex-1`); without them a spacer does.

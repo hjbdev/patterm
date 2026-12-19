@@ -7,10 +7,9 @@ use rune_kit::{Kit, Switch};
 
 use super::{Fit, settings_row, settings_section};
 use crate::components::forms;
-use crate::ds::{self, r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::settings::SettingsConfirm;
-use crate::theme::icons;
 
 const IMPORT_REMOTE_NOTE: &str = "History imports are managed directly on that host.";
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) -> Vec<El> {

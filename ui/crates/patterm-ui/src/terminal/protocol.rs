@@ -160,12 +160,12 @@ impl TerminalGrid {
         if same_process && frame.resize_seq < self.last_resize_seq {
             return false;
         }
-        if same_process && self.epoch == frame.epoch {
-            if let Some(prev) = self.last_frame_seq {
-                if frame.frame_seq <= prev {
-                    return false;
-                }
-            }
+        if same_process
+            && self.epoch == frame.epoch
+            && let Some(prev) = self.last_frame_seq
+            && frame.frame_seq <= prev
+        {
+            return false;
         }
         if !frame.is_snapshot
             && (!same_process

@@ -1601,16 +1601,16 @@ impl AppState {
         self.project_menu_open = false;
         self.shell.project_dialog_id = super::uuid::new_v4();
         self.shell.project_action = Some(ProjectAction::Logo(form));
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpGet {
-                    id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
-                    path: format!(
-                        "/api/projects/{}/logo-candidates",
-                        super::url_encode_component(project_id)
-                    ),
-                });
-            }
+        if self.conn == ConnState::Live
+            && let Some(net) = &self.net
+        {
+            net.send(NetCommand::HttpGet {
+                id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/logo-candidates",
+                    super::url_encode_component(project_id)
+                ),
+            });
         }
     }
 
@@ -3086,33 +3086,30 @@ impl AppState {
                 process_id
             }
         };
-        if let Some(net) = self.net.clone() {
-            if !process_id.is_empty() {
-                let token = self.next_close_token();
-                net.send(NetCommand::HttpPost {
-                    id: format!("close_process:{token}"),
-                    path: format!(
-                        "/api/processes/{}/close",
-                        super::url_encode_component(&process_id)
-                    ),
-                    body: None,
-                });
-                if let Some((session_id, process_id)) = optimistic {
-                    // The close's unsubscribe above already covers this process; don't let
-                    // the selection fallback send it a second time.
-                    if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
-                        self.subscribed_agent_process = None;
-                    }
-                    self.shell.pending_closes.push(PendingClose {
-                        token: token.to_string(),
-                        session_id,
-                        process_id,
-                        acked: false,
-                        restore_selection: None,
-                    });
-                    let index = self.shell.pending_closes.len() - 1;
-                    self.optimistic_selection_after_close(index);
+        if let Some(net) = self.net.clone()
+            && !process_id.is_empty()
+        {
+            let token = self.next_close_token();
+            net.send(NetCommand::HttpPost {
+                id: format!("close_process:{token}"),
+                path: format!("/api/processes/{}/close", super::url_encode_component(&process_id)),
+                body: None,
+            });
+            if let Some((session_id, process_id)) = optimistic {
+                // The close's unsubscribe above already covers this process; don't let
+                // the selection fallback send it a second time.
+                if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
+                    self.subscribed_agent_process = None;
                 }
+                self.shell.pending_closes.push(PendingClose {
+                    token: token.to_string(),
+                    session_id,
+                    process_id,
+                    acked: false,
+                    restore_selection: None,
+                });
+                let index = self.shell.pending_closes.len() - 1;
+                self.optimistic_selection_after_close(index);
             }
         }
     }
@@ -4066,13 +4063,11 @@ impl AppState {
                 .selected_pty_id
                 .as_deref()
                 .is_none_or(|id| !self.project_processes().iter().any(|p| p.pty_process_id == id))
-            {
-                if let Some(first) =
+                && let Some(first) =
                     self.project_processes().first().map(|p| p.pty_process_id.clone())
-                {
-                    self.bind_drawer_pty(&first);
-                    return;
-                }
+            {
+                self.bind_drawer_pty(&first);
+                return;
             }
             self.ensure_terminal_subscribed();
         }
@@ -4190,10 +4185,11 @@ impl AppState {
                 if epoch.parse().ok() != Some(self.shell.notif.epoch) {
                     return true;
                 }
-                if !ok && self.shell.notif.read_locally.remove(tag) {
-                    if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag) {
-                        item.read = false;
-                    }
+                if !ok
+                    && self.shell.notif.read_locally.remove(tag)
+                    && let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag)
+                {
+                    item.read = false;
                 }
                 self.refresh_notification_state();
                 true
@@ -4233,37 +4229,36 @@ impl AppState {
                 self.shell.project_pending = false;
                 let target = self.shell.pending_project_create.take();
                 if ok {
-                    if let Some(val) = result {
-                        if let Some(project) = val
+                    if let Some(val) = result
+                        && let Some(project) = val
                             .get("project")
                             .cloned()
                             .and_then(|v| serde_json::from_value::<Project>(v).ok())
-                        {
-                            let host = project
-                                .host
-                                .clone()
-                                .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
-                            let host_id = target
-                                .as_ref()
-                                .filter(|t| t.host.is_some() && t.host == host)
-                                .and_then(|t| t.host_id.clone())
-                                .or_else(|| {
-                                    host.as_deref().and_then(|name| self.project_peer_host_id(name))
-                                });
-                            if !self.projects.iter().any(|p| p.id == project.id) {
-                                self.projects.push(ProjectEntry {
-                                    id: project.id.clone(),
-                                    name: project.name.clone(),
-                                    path: project.path.clone(),
-                                    kind: project.kind,
-                                    host,
-                                    host_id,
-                                    remotes: Vec::new(),
-                                    logo: project.logo.clone(),
-                                });
-                            }
-                            self.select_project(&project.id);
+                    {
+                        let host = project
+                            .host
+                            .clone()
+                            .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
+                        let host_id = target
+                            .as_ref()
+                            .filter(|t| t.host.is_some() && t.host == host)
+                            .and_then(|t| t.host_id.clone())
+                            .or_else(|| {
+                                host.as_deref().and_then(|name| self.project_peer_host_id(name))
+                            });
+                        if !self.projects.iter().any(|p| p.id == project.id) {
+                            self.projects.push(ProjectEntry {
+                                id: project.id.clone(),
+                                name: project.name.clone(),
+                                path: project.path.clone(),
+                                kind: project.kind,
+                                host,
+                                host_id,
+                                remotes: Vec::new(),
+                                logo: project.logo.clone(),
+                            });
                         }
+                        self.select_project(&project.id);
                     }
                     self.shell.mobile_section = MobileSection::Threads;
                     self.close_new_project();

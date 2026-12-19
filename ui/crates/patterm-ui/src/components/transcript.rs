@@ -20,13 +20,12 @@ use rune_kit::diff as kdiff;
 use rune_kit::syntax::{self, Paint};
 
 use crate::components::overlay::with_code_copy;
-use crate::ds::{self, r};
+use crate::ds::{self, icons, r};
 use crate::motion;
 use crate::state::conversation::send_unconfirmed;
 use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
-use crate::theme::{self, icons};
 
 /// Key of the conversation transcript's scroll viewport, for the jump-to-end button and for
 /// loading images as they come near it.
@@ -706,14 +705,14 @@ fn quiet(el: El, on: bool) -> El {
 
 fn spinner(size: f32) -> El {
     icon(&icons::LOADER_CIRCLE, size)
-        .color(theme::c().text_muted)
+        .color(ds::c().text_muted)
         .looping(LoopSpec::rotation(1.1))
 }
 
 // ── Group (`ConversationTranscript.vue:101-126`) ───────────────────────────
 
 fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let first = rows[0].item.row;
     let group_key = format!("{p}grp-{}", first.id);
@@ -943,7 +942,7 @@ fn is_thinking(m: &ChatRow, ctx: &Ctx<'_>) -> bool {
 // ── Thought (`ConversationThoughtRow.vue`) ─────────────────────────────────
 
 fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let open = ctx.expanded.contains(&m.id);
     let thinking = is_thinking(m, ctx);
@@ -1030,7 +1029,7 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 const TOOL_ROW_BLEED: f32 = 8.0;
 
 fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let open = ctx.expanded.contains(&m.id);
     let title = tool_title(m);
@@ -1110,18 +1109,19 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
         }
         header = header.child(quiet(t, rest_quiet));
     }
-    if !children.is_empty() && !open {
-        if let Some(latest) = subagent_summary(children) {
-            header = header.child(quiet(
-                text(latest)
-                    .font(tool_text())
-                    .color(c.text_muted_80)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-                rest_quiet,
-            ));
-        }
+    if !children.is_empty()
+        && !open
+        && let Some(latest) = subagent_summary(children)
+    {
+        header = header.child(quiet(
+            text(latest)
+                .font(tool_text())
+                .color(c.text_muted_80)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+            rest_quiet,
+        ));
     }
     if let Some(d) = duration {
         header = header.child(
@@ -1247,10 +1247,10 @@ fn display_target(m: &ChatRow) -> (String, Option<String>) {
     };
     if path_tool {
         let trimmed = target.trim_end_matches(['/', '\\']);
-        if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|b| !b.is_empty()) {
-            if base != target {
-                return (tool_summary(base), Some(target.clone()));
-            }
+        if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|b| !b.is_empty())
+            && base != target
+        {
+            return (tool_summary(base), Some(target.clone()));
         }
     }
     let tip = (shown != target || shown.chars().count() > 48).then(|| target.clone());
@@ -1278,7 +1278,7 @@ fn subagent_summary(children: &[Node<'_, '_>]) -> Option<String> {
 fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> Option<El> {
     let session_id = ctx.session_id.clone()?;
     let task_id = entry.id.clone();
-    let c = theme::c();
+    let c = ds::c();
     let status = crate::state::conversation::task_status_label(entry.status);
     let label = format!("Open subagent {} ({status})", entry.label);
     Some(
@@ -1319,7 +1319,7 @@ fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> O
 /// A subagent's rows when the spawning row is outside the loaded window or the child cannot
 /// be opened. Styled as a labelled detail, never as parent prose.
 fn render_fallback(key: &str, label: &str, nodes: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let visible: Vec<&Node<'_, '_>> = nodes.iter().filter(|node| !hidden(node.item.row)).collect();
     col()
@@ -1360,7 +1360,7 @@ fn render_fallback(key: &str, label: &str, nodes: &[Node<'_, '_>], ctx: &Ctx<'_>
 /// Render a nested subagent row with its own children; depth is not capped because the
 /// parent transcript keeps copying deeper native descendants for older clients.
 fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let child = node.item.row;
     if child.kind == MessageKind::Tool {
@@ -1404,7 +1404,7 @@ fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
 }
 
 fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let has_output = !m.text.trim().is_empty();
     let has_plan = m.tool_plan.is_some();
@@ -1690,13 +1690,13 @@ fn output_text(s: String) -> El {
         .w_full()
         .min_w(0.0)
         .font(tool_mono())
-        .color(theme::c().tool_target)
+        .color(ds::c().tool_target)
         .wrap_anywhere()
         .selectable(true)
 }
 
 fn diff_line_color(line: &str) -> Color {
-    let c = theme::c();
+    let c = ds::c();
     if line.starts_with("@@") {
         c.text_muted
     } else if line.starts_with('+') && !line.starts_with("+++") {
@@ -1711,7 +1711,7 @@ fn diff_line_color(line: &str) -> Color {
 /// Read output with a line-number gutter (`<ToolCode numbered :lang-file>`): a right-aligned
 /// `4.5ch` number column, a `0.75rem` gap, then the file's lines in its language's colours.
 fn numbered_view(key: String, lines: &[(Option<u64>, String)], lang: Option<&str>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let shown = &lines[..lines.len().min(NUMBERED_MAX_LINES)];
     let digits = shown.iter().filter_map(|(n, _)| *n).max().map_or(1, |n| n.to_string().len());
     let gutter = (digits as f32).max(4.5) * MONO_CH;
@@ -2074,7 +2074,7 @@ fn normalise_patch(patch: &str, fallback: &str) -> (String, Vec<bool>) {
 /// a file bar per file when there are several, a muted bar per hunk, tinted added and removed
 /// rows with their old and new numbers, a `+`/`-` sign, syntax colours and word changes.
 fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let files = parse_patch(patch, path);
     let body = col()
         .key(key.clone())
@@ -2181,7 +2181,7 @@ fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
 
 /// `.tool-code-file`: the folder muted, the file name, then its `+N −N`.
 fn patch_file_bar(key: String, file: &PatchFile) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let path = file.path.clone().unwrap_or_else(|| "file".into());
     let (folder, base) = match path.rfind('/') {
         Some(i) => (path[..=i].to_owned(), path[i + 1..].to_owned()),
@@ -2229,7 +2229,7 @@ fn patch_file_bar(key: String, file: &PatchFile) -> El {
 
 /// A hunk's `@@ -a,b +c,d @@ section` on a muted bar.
 fn hunk_bar(key: String, h: &PatchHunk) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = if h.numbered {
         h.hunk.header()
     } else {
@@ -2254,9 +2254,7 @@ fn line_paint(kind: kdiff::LineKind) -> (Color, Color, Color, &'static str) {
     match kind {
         kdiff::LineKind::Added => (d.add_bg, d.add_word, d.add_bar, "+"),
         kdiff::LineKind::Removed => (d.del_bg, d.del_word, d.del_bar, "-"),
-        kdiff::LineKind::Context => {
-            (Color::TRANSPARENT, Color::TRANSPARENT, theme::c().line_num, " ")
-        }
+        kdiff::LineKind::Context => (Color::TRANSPARENT, Color::TRANSPARENT, ds::c().line_num, " "),
     }
 }
 
@@ -2270,13 +2268,13 @@ fn gutter_num(n: Option<u32>, numbered: bool, gutter: f32) -> El {
     .pr(8.0)
     .align(Align::End)
     .font(tool_mono())
-    .color(theme::c().line_num)
+    .color(ds::c().line_num)
     .single_line()
 }
 
 /// A line's code: syntax colours with its word changes marked.
 fn diff_code(line: &kdiff::Line, spans: &[Span], word: Color) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut code = rich(line.text.clone(), spans.to_vec())
         .grow(1.0)
         .min_w(0.0)
@@ -2322,7 +2320,7 @@ fn diff_line_row(
 fn split_half(h: &PatchHunk, line: Option<usize>, side: kdiff::Side, gutter: f32) -> El {
     let half = row().grow(1.0).min_w(0.0).items_start();
     let Some(i) = line else {
-        return half.fill(theme::c().muted.alpha(0.12));
+        return half.fill(ds::c().muted.alpha(0.12));
     };
     let l = &h.hunk.lines[i];
     let (bg, word, sign_color, sign) = line_paint(l.kind);
@@ -2344,7 +2342,7 @@ fn section_actions(actions: El, ctx: &Ctx<'_>) -> El {
 
 /// `.tool-action-text`: a small text button, transparent until hovered.
 fn text_action(key: String, label: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -2380,7 +2378,7 @@ fn copy_action(key: String, content: String, label: &str, ctx: &Ctx<'_>) -> El {
 // ── notify_user (`NotifyUserCard.vue`) ─────────────────────────────────────
 
 fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let title = m.title.clone().unwrap_or_else(|| "Needs your input".into());
     let when = m.created_at.as_deref().map(message_time).filter(|t| !t.is_empty());
@@ -2451,7 +2449,7 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 // ── Notices (`ConversationTranscript.vue:136-148`) ─────────────────────────
 
 fn render_notice(m: &ChatRow, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let level = m.level.unwrap_or(if m.tool_failed {
         NoticeLevel::Error
@@ -2645,7 +2643,7 @@ fn mention_text(body: &str, ctx: &Ctx<'_>) -> El {
 }
 
 fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let m = item.row;
     let max_w = if ctx.mobile {
@@ -2892,7 +2890,7 @@ fn attachment_size(mobile: bool) -> f32 {
 
 /// An image in a prompt still being sent.
 fn pending_image(key: String, a: &ChatAttachment, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let size = attachment_size(mobile);
     el().key(key)
         .w(size)
@@ -2973,7 +2971,7 @@ fn media_frame(
     (w, h): (f32, f32),
     fit: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let sized = |el: El| {
         if fit {
             el.aspect_fit(w / h).max_h(h)
@@ -3064,7 +3062,7 @@ fn media_frame(
 }
 
 fn attachment_chip(key: String, a: &ChatAttachment) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let glyph = match a.kind {
         AttachmentKind::Image => &icons::IMAGE,
         AttachmentKind::Mention => &icons::BOT,
@@ -3132,7 +3130,7 @@ fn footer(
     duration: Option<String>,
     end: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let time = created_at.map(message_time).filter(|t| !t.is_empty());
     let copy = copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message");
     let mut bits: Vec<El> = Vec::new();
@@ -3162,7 +3160,7 @@ fn render_patterm_message(
     body: &str,
     ctx: &Ctx<'_>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let has_body = !body.trim().is_empty();
     let open = has_body && ctx.expanded.contains(&m.id);
@@ -3238,7 +3236,7 @@ fn render_agent_message(
     body: &str,
     ctx: &Ctx<'_>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let open = ctx.expanded.contains(&m.id);
     let tall = body.lines().count() > 10 || body.chars().count() > 700;
@@ -3377,7 +3375,7 @@ fn render_agent_message(
 // ── Assistant replies ──────────────────────────────────────────────────────
 
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let p = ctx.hooks.key_prefix;
     let inline = ctx
         .hooks
@@ -3735,10 +3733,10 @@ fn turn_durations(rows: &[&ChatRow], working: bool) -> HashMap<String, i64> {
         let (Some(reply), Some(end)) = (reply, end) else {
             return;
         };
-        if let Some(start) = prompt.and_then(|p| p.created_at.as_deref()).and_then(iso_ms) {
-            if end >= start {
-                out.insert(reply.id.clone(), end - start);
-            }
+        if let Some(start) = prompt.and_then(|p| p.created_at.as_deref()).and_then(iso_ms)
+            && end >= start
+        {
+            out.insert(reply.id.clone(), end - start);
         }
     };
     for m in rows {
@@ -3754,10 +3752,10 @@ fn turn_durations(rows: &[&ChatRow], working: bool) -> HashMap<String, i64> {
             .as_deref()
             .and_then(iso_ms)
             .or_else(|| m.created_at.as_deref().and_then(iso_ms));
-        if let Some(f) = finished {
-            if end.is_none_or(|e| f > e) {
-                end = Some(f);
-            }
+        if let Some(f) = finished
+            && end.is_none_or(|e| f > e)
+        {
+            end = Some(f);
         }
         if m.kind == MessageKind::Text && !m.text.trim().is_empty() {
             reply = Some(m);
@@ -3879,7 +3877,7 @@ mod tests {
                 send: SendDelivery::Sent,
             })
             .collect();
-        let style = theme::patterm_markdown_style(theme::patterm_kit());
+        let style = ds::patterm_markdown_style(ds::patterm_kit());
         col().key("test-root").w_full().children(render_grouped(
             &items,
             &s.expanded_rows,

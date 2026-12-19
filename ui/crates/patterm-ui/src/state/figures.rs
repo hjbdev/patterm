@@ -439,10 +439,10 @@ impl AppState {
                 }
             }
         };
-        if let Some(command) = command {
-            if let Some(net) = &self.net {
-                net.send(command);
-            }
+        if let Some(command) = command
+            && let Some(net) = &self.net
+        {
+            net.send(command);
         }
         state
     }
@@ -475,10 +475,10 @@ impl AppState {
                 }
             }
         };
-        if let Some(command) = command {
-            if let Some(net) = &self.net {
-                net.send(command);
-            }
+        if let Some(command) = command
+            && let Some(net) = &self.net
+        {
+            net.send(command);
         }
         state
     }

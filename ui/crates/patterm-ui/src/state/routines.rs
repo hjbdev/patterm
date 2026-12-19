@@ -2584,10 +2584,10 @@ pub(super) fn local_iana_timezone() -> Option<String> {
         }
         if let Ok(link) = std::fs::read_link("/etc/localtime") {
             let text = link.to_string_lossy();
-            if let Some((_, zone)) = text.split_once("zoneinfo/") {
-                if !zone.is_empty() {
-                    return Some(zone.to_owned());
-                }
+            if let Some((_, zone)) = text.split_once("zoneinfo/")
+                && !zone.is_empty()
+            {
+                return Some(zone.to_owned());
             }
         }
         None

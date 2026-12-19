@@ -156,12 +156,12 @@ impl UsageTelemetryState {
 
     /// Close the current page's time slice at `now` and continue from `now` if visible.
     fn close_page(&mut self, now: f64, visible: bool) {
-        if let Some(page) = &self.page {
-            if let Some(since) = page.since {
-                let elapsed = (now - since).max(0.0);
-                if elapsed > 0.0 {
-                    add_seconds(&mut self.seconds, &page.name, elapsed);
-                }
+        if let Some(page) = &self.page
+            && let Some(since) = page.since
+        {
+            let elapsed = (now - since).max(0.0);
+            if elapsed > 0.0 {
+                add_seconds(&mut self.seconds, &page.name, elapsed);
             }
         }
         if let Some(page) = &mut self.page {
