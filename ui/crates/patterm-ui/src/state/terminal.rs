@@ -352,10 +352,15 @@ impl AppState {
         self.terminal_mouse.pressed_link.is_some()
     }
 
-    /// Forgets the pressed link, returning it if it's still at the cell.
-    pub fn take_pressed_terminal_link(&mut self, at: CellPoint) -> Option<String> {
+    /// Forgets the pressed link, returning it if a click on the cell would still open it.
+    pub fn take_pressed_terminal_link(
+        &mut self,
+        at: CellPoint,
+        mods: Mods,
+        touch: bool,
+    ) -> Option<String> {
         let link = self.terminal_mouse.pressed_link.take()?;
-        (self.terminal_grid.link_at(at) == Some(link.as_str())).then_some(link)
+        (self.terminal_link_at(Some(at), mods, touch) == Some(link.as_str())).then_some(link)
     }
 
     /// Whether the press under way went to the program.
@@ -657,6 +662,14 @@ mod tests {
         hold(&mut rt, ctrl);
         assert_eq!(click(&mut rt, 0.0), opened());
         assert!(!rt.state.terminal_mouse_held());
+
+        // Letting go of Ctrl first leaves the link alone.
+        rt.pointer_down(x, y);
+        rt.frame(0.3);
+        hold(&mut rt, Mods::default());
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(rt.take_url_requests().is_empty());
     }
 
     #[test]

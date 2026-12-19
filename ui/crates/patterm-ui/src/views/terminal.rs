@@ -464,7 +464,7 @@ fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile:
     let dragged = drag.dx.hypot(drag.dy) >= 4.0;
     if dragged || drag.phase == Phase::Up {
         let at = st.nearest_terminal_cell(drag.x, drag.y, mobile);
-        if let Some(link) = st.take_pressed_terminal_link(at)
+        if let Some(link) = st.take_pressed_terminal_link(at, tx.mods(), drag.touch())
             && !dragged
             && !drag.cancelled()
         {
