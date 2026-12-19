@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
+- A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
 - Watching a busy terminal on a paired host no longer drops the connection between the two hosts when the network is slow.
 - A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead, and typing stays quick while it does.
 - Settings in Rune no longer shows a change as made when it couldn’t be sent, such as a new font, a deleted label or an unpaired host. It says Patterm isn’t connected and leaves the setting as it was.

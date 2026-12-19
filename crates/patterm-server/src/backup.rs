@@ -229,15 +229,21 @@ fn backup_names(root: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn latest_manifest(
-    root: &Path,
-) -> Result<Option<Manifest>, Box<dyn std::error::Error + Send + Sync>> {
+/// The newest set's manifest. One that can't be read never stops Patterm
+/// starting: it counts as no earlier set, so a new one is made.
+fn latest_manifest(root: &Path) -> std::io::Result<Option<Manifest>> {
     let Some(name) = backup_names(root)?.pop() else {
         return Ok(None);
     };
-    let manifest: Manifest =
-        serde_json::from_slice(&std::fs::read(root.join(name).join(MANIFEST))?)?;
-    Ok((manifest.version == 2).then_some(manifest))
+    let read = std::fs::read(root.join(&name).join(MANIFEST))
+        .and_then(|json| Ok(serde_json::from_slice::<Manifest>(&json)?));
+    match read {
+        Ok(manifest) => Ok((manifest.version == 2).then_some(manifest)),
+        Err(error) => {
+            tracing::warn!(backup = name, %error, "a database backup's manifest could not be read");
+            Ok(None)
+        }
+    }
 }
 
 fn write_manifest(directory: &Path, manifest: &Manifest) -> std::io::Result<()> {
@@ -316,4 +322,19 @@ fn sha256(path: &Path) -> std::io::Result<String> {
         hash.update(&buffer[..read]);
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_manifest_counts_as_no_backup() {
+        let root = tempfile::tempdir().expect("directory");
+        let set = root.path().join(format!("{BACKUP_PREFIX}2026-12-19"));
+        std::fs::create_dir(&set).expect("set");
+        assert!(latest_manifest(root.path()).expect("missing").is_none());
+        std::fs::write(set.join(MANIFEST), "{\"version\": 2").expect("write");
+        assert!(latest_manifest(root.path()).expect("cut short").is_none());
+    }
 }
