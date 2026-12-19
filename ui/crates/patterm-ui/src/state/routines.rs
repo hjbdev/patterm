@@ -2701,7 +2701,6 @@ pub fn format_iso_offset(epoch: i64, offset: i64) -> String {
 fn demo_fixtures() -> (Vec<Routine>, HashMap<String, Vec<AutomationRunRecord>>) {
     let iso = |offset: i64| format_iso(DEMO_NOW + offset);
     let h = 3600;
-    #[allow(clippy::too_many_arguments)]
     let run = |automation: &str,
                id: &str,
                ago: i64,

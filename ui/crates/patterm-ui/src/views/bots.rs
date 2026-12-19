@@ -10,7 +10,7 @@
 //! the `⋯` › Work log drawer.
 
 use patterm_protocol::agents::PermissionChoice;
-use patterm_protocol::bots::{BotAvatarKind, BotMessageRole, default_assistant_look};
+use patterm_protocol::bots::{BotAvatar, BotAvatarKind, BotMessageRole, default_assistant_look};
 use patterm_protocol::conversation::{FormRequest, Permission, Question, QuestionRequest};
 use patterm_protocol::harnesses::ProfileLook;
 use rune::{
@@ -246,18 +246,7 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
     let avatar = s.bot_avatar(&bot.id);
 
     let body = match avatar {
-        Some(a) if a.kind == BotAvatarKind::Mark => mark_avatar(size),
-        Some(a) if a.kind == BotAvatarKind::Emoji && a.emoji.is_some() => {
-            emoji_avatar(a.emoji.as_deref().unwrap_or_default(), size)
-        }
-        // `object-cover` in a circle; a picture that won't decode falls back to its face.
-        Some(a) if a.kind == BotAvatarKind::Picture => a
-            .picture
-            .as_deref()
-            .and_then(|url| s.decode_data_url(url, size.max(32.0)))
-            .map(|img| picture_avatar(&img, size))
-            .unwrap_or_else(|| face_avatar(s, &a.look, size)),
-        Some(a) => face_avatar(s, &a.look, size),
+        Some(avatar) => avatar_el(s, avatar, size),
         // Before bot settings arrive, the assistant is still its little character.
         None if bot.assistant => face_avatar(s, &default_assistant_look(), size),
         None => monogram_avatar(bot, size),
@@ -313,6 +302,22 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
     stack
 }
 
+/// The avatar alone: Patterm's mark, an emoji, a picture or a face. An emoji that isn't set or a
+/// picture that won't decode falls back to the face.
+pub fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
+    let drawn = match avatar.kind {
+        BotAvatarKind::Mark => Some(mark_avatar(size)),
+        BotAvatarKind::Emoji => avatar.emoji.as_deref().map(|emoji| emoji_avatar(emoji, size)),
+        BotAvatarKind::Picture => avatar
+            .picture
+            .as_deref()
+            .and_then(|url| s.decode_data_url(url, size.max(32.0)))
+            .map(|img| picture_avatar(&img, size)),
+        BotAvatarKind::Face => None,
+    };
+    drawn.unwrap_or_else(|| face_avatar(s, &avatar.look, size))
+}
+
 /// `kind === 'mark'`: a muted disc with the sparkle at 55%, `text-foreground/80`.
 fn mark_avatar(size: f32) -> El {
     let c = ds::c();
@@ -359,7 +364,7 @@ fn picture_avatar(img: &rune::Image, size: f32) -> El {
 
 /// `ProfileFace.vue`: the look as SVG (`faceMarkup`), rasterised once at 32 pt or more so
 /// every 22–28 pt avatar shares a crisp cache entry and mips down.
-fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
+pub fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
     let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
     el().w(size).h(size).pixels_fit(img.pixels(), SurfaceFit::Fit).a11y_hidden()
 }

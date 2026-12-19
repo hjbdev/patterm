@@ -3226,7 +3226,6 @@ fn render_patterm_message(
     block
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_agent_message(
     m: &ChatRow,
     name: &str,

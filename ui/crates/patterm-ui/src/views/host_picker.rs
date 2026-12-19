@@ -13,7 +13,6 @@ use crate::state::hosts::{HostList, HostScope, THIS_HOST, host_from_value};
 /// `None` when there is nothing to choose. `on_choose` gets the host (`None` is this host)
 /// only when it changes; the page then clears its data and reloads. On a phone, `sheet` is the
 /// bottom inset of the sheet that holds the hosts.
-#[allow(clippy::too_many_arguments)]
 pub fn host_picker(
     key: impl Into<String>,
     s: &AppState,

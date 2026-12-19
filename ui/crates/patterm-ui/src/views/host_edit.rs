@@ -13,7 +13,6 @@ use crate::state::host_edit::{LinkForm, PeerUi, link_local_options, link_remote_
 
 /// `SettingsItem` list row with a multi-line linked-projects area. `self_name` is this
 /// host's name, shown in the "On …" column heading and project choice labels.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn peer_item(
     s: &AppState,
     overview: &HostOverview,
@@ -164,7 +163,6 @@ pub(crate) fn peer_item(
     item
 }
 
-#[allow(clippy::too_many_arguments)]
 fn links_area(
     s: &AppState,
     overview: &HostOverview,
@@ -261,7 +259,6 @@ fn links_area(
         .children(body)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn links_body(
     overview: &HostOverview,
     peer: &PeerHost,
@@ -397,7 +394,6 @@ fn links_body(
     body
 }
 
-#[allow(clippy::too_many_arguments)]
 fn link_form(
     overview: &HostOverview,
     peer: &PeerHost,

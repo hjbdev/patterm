@@ -11,7 +11,7 @@ use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
-use super::{Fit, settings_list};
+use super::{Fit, item_shell, settings_list};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -193,31 +193,6 @@ fn sign_in_status(server: &McpServerView) -> Option<(&'static str, Color)> {
     }
 }
 
-fn row_item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
-    let actions_row =
-        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
-    let header = if fit.roomy {
-        row()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
-            .children(actions_row.map(|actions| actions.ml(-8.0)))
-    };
-    col().key(key).w_full().min_w(0.0).child(header)
-}
-
 fn xs_ghost(
     key: String,
     label: impl Into<String>,
@@ -396,7 +371,7 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
     ));
 
     let control = toggle_switch(server, busy, k);
-    let mut item = row_item_shell(
+    let mut item = item_shell(
         format!("settings-mcp-{}", server.id),
         main,
         actions,
@@ -567,7 +542,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         |st: &mut AppState| st.mcp_open_permissions("patterm", "Patterm"),
         k,
     );
-    let item = row_item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
+    let item = item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
     let content = settings_list("mcp-patterm-tools", vec![item], "");
     super::settings_section(
         "mcp-permissions",
