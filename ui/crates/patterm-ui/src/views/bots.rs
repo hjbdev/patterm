@@ -303,7 +303,7 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
 }
 
 /// The avatar alone: Patterm's mark, an emoji, a picture or a face. An emoji that isn't set or a
-/// picture that won't decode falls back to the face.
+/// picture that won't decode falls back to the face. Screen readers skip it: the name is beside it.
 pub fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
     let drawn = match avatar.kind {
         BotAvatarKind::Mark => Some(mark_avatar(size)),
@@ -315,7 +315,7 @@ pub fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
             .map(|img| picture_avatar(&img, size)),
         BotAvatarKind::Face => None,
     };
-    drawn.unwrap_or_else(|| face_avatar(s, &avatar.look, size))
+    drawn.unwrap_or_else(|| face_avatar(s, &avatar.look, size)).a11y_hidden()
 }
 
 /// `kind === 'mark'`: a muted disc with the sparkle at 55%, `text-foreground/80`.
