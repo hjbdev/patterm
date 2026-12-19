@@ -16,6 +16,7 @@ pub mod launch;
 pub mod mobile;
 pub mod new_conversation;
 pub mod palette;
+pub mod project_folders;
 pub mod project_pages;
 pub mod routines;
 pub mod secrets;

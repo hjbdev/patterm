@@ -10,6 +10,7 @@ use crate::ds::ty;
 use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
+use crate::views::project_folders::folder_list;
 
 /// Mounts the New Agent modal (`rune_kit::Dialog`) into `layer` when open.
 pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -292,18 +293,24 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
                 col().w_full().gap(5.0).child(forms::field_label("Host")).child(picker)
             }))
             .child(
-                col().w_full().gap(5.0).child(forms::field_label(path_label)).child(
-                    TextInput::new(&s.shell.project_path)
-                        .placeholder("/path/to/repo")
-                        .label("Project path")
-                        .width(None)
-                        .height(32.0)
-                        .autofocus()
-                        .on_edit(|st: &mut AppState| &mut st.shell.project_path)
-                        .on_submit(|st: &mut AppState, _| st.create_project())
-                        .build(k)
-                        .key("project-path"),
-                ),
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(forms::field_label(path_label))
+                    .child(
+                        TextInput::new(&s.shell.project_path)
+                            .placeholder("/path/to/repo")
+                            .label("Project path")
+                            .width(None)
+                            .height(32.0)
+                            .autofocus()
+                            .on_edit(|st: &mut AppState| &mut st.shell.project_path)
+                            .on_change(|st: &mut AppState, _| st.refresh_project_folders())
+                            .on_submit(|st: &mut AppState, _| st.create_project())
+                            .build(k)
+                            .key("project-path"),
+                    )
+                    .children((s.conn == ConnState::Live).then(|| folder_list(s, mobile))),
             )
             .child(
                 col().w_full().gap(5.0).child(forms::field_label("Name (optional)")).child(

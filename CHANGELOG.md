@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
 - Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
 - Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
 - Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
