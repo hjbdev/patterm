@@ -189,7 +189,7 @@ async function main(): Promise<void> {
     // pipe after each reply, which the native shim's second request there
     // reports as a disconnect. Patterm's registry keeps the connection open.
     catalogue = [
-      ...descriptors.map((tool) => tool.name === 'whoami' ? { ...tool, usageNotes: ['Kept in full.'] } : tool),
+      ...descriptors.map((tool) => tool.name === 'spawn_process' ? { ...tool, usageNotes: ['Kept in full.'] } : tool),
       { name: 'execute', namespace: 'meta', description: 'Run JS in Patterm code mode.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }
     ];
     const native = path.resolve('target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
@@ -200,8 +200,10 @@ async function main(): Promise<void> {
       try {
         await codeMode.connect(new StdioClientTransport({ command, args, env: { PATTERM_MCP_SOCKET: socketPath, PATTERM_MCP_CODEMODE: '1' }, stderr: 'pipe' }));
         const listed = await codeMode.listTools();
-        assert.deepEqual(listed.tools.map(({ name }) => name), ['whoami', 'spawn_process', 'help', 'execute'], `the ${label} code-mode shim declares core tools, help and execute (and retires call)`);
-        assert.match(listed.tools.find(({ name }) => name === 'whoami')!.description!, /Kept in full\./, `${label} core tools keep their usage notes`);
+        // The deprecated JS shim keeps its older core list.
+        const core = [...(label === 'JS' ? ['whoami'] : []), 'spawn_process', 'help', 'execute'];
+        assert.deepEqual(listed.tools.map(({ name }) => name), core, `the ${label} code-mode shim declares core tools, help and execute (and retires call)`);
+        assert.match(listed.tools.find(({ name }) => name === 'spawn_process')!.description!, /Kept in full\./, `${label} core tools keep their usage notes`);
         assert.match(listed.tools.find(({ name }) => name === 'help')!.description!, /run them with execute/);
         const viaExecute = await codeMode.callTool({ name: 'execute', arguments: { code: 'return await patterm.todo_create({ title: "Through code mode" })' } });
         assert.notEqual(viaExecute.isError, true, `${label} execute succeeds: ${JSON.stringify(viaExecute.content)}`);

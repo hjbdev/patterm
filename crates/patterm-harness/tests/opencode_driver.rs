@@ -254,6 +254,15 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
     assert!(error.to_string().contains("does not match"), "{error}");
     assert!(!fake.log().iter().any(|called| called.contains("ses_else/")));
 
+    // A resumed session loses the saved notes an older version left in it.
+    let here = json!({ "data": { "location": { "directory": fake.scratch.0 } } });
+    fake.stub("GET /api/session/ses_old", here);
+    client.launch(&fake.launch(Some("ses_old"))).await.unwrap();
+    for key in ["patterm-memory", "patterm-memory-changes"] {
+        let route = format!("DELETE /api/experimental/session/ses_old/instructions/entries/{key}");
+        assert!(fake.log().contains(&route), "{route}");
+    }
+
     let (_attached, _events) = client.session(fake.spec("ses_new"));
     let error = client
         .launch(&fake.launch(Some("ses_new")))
