@@ -713,7 +713,6 @@ fn editor_body(
                 McpKind::Stdio
             })
         },
-        k,
     )
     .key("mcp-server-transport");
     body = body.child(super::field("Type", transport));
@@ -923,7 +922,6 @@ fn editor_body(
                 McpDelivery::Codemode
             })
         },
-        k,
     )
     .key("mcp-server-delivery");
     body = body.child(

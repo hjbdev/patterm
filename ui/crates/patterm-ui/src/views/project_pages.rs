@@ -70,7 +70,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
         ProjectPageKind::Worktrees => worktrees_page(s, k, mobile, layer),
         ProjectPageKind::History => history_page(s, k, mobile, layer),
-        ProjectPageKind::Media => super::gallery::view(s, k, mobile),
+        ProjectPageKind::Media => super::gallery::view(s, mobile),
     };
     col()
         .key("project-pages")

@@ -50,7 +50,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, fit: Fit) -> El {
     }
 
     let sections = vec![
-        sources_section(s, k, fit, loading),
+        sources_section(s, fit, loading),
         delivery_section(s, k, fit, loading),
         device_section(s, k, fit),
     ];
@@ -65,7 +65,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, fit: Fit) -> El {
     )
 }
 
-fn sources_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
+fn sources_section(s: &AppState, fit: Fit, loading: bool) -> El {
     let settings = &s.settings.notifications;
     let mut content = col().w_full().gap(20.0);
     for (key, label, hint) in NOTIFICATION_SOURCES {
@@ -87,7 +87,6 @@ fn sources_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
                 };
                 st.settings_notifications_set_source(key, level);
             },
-            k,
         );
         content = content.child(
             settings_row(
@@ -122,7 +121,6 @@ fn delivery_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
                 _ => NotificationUrgency::High,
             });
         },
-        k,
     )
     .key("settings-notifications-urgency");
 

@@ -1131,77 +1131,26 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         settings_row(
             "Layout",
             Some(diff_desc.into()),
-            choice_segmented(
-                "settings-diff-layout",
+            forms::segmented(
                 &["File tree", "Review deck"],
-                diff_idx,
+                Some(diff_idx),
                 "Diff review layout",
-                |st: &mut AppState, i| {
+                false,
+                |st: &mut AppState, i, _| {
                     st.settings_set_diff_viewer(if i == 0 {
                         DiffViewer::Drawer
                     } else {
                         DiffViewer::Deck
                     })
                 },
-            ),
+            )
+            .key("settings-diff-layout"),
             false,
             fit,
         ),
         fit,
     );
     vec![projects, interface, diff]
-}
-
-/// `SettingsChoice segmented` (`SettingsChoice.vue:4-21`): an `h-8` fit-width radio group
-/// in a `bg-white/[0.02]` groove with a `border-input` edge, whose checked option is
-/// filled `bg-white/[0.1]`.
-fn choice_segmented(
-    key: &str,
-    labels: &[&str],
-    selected: usize,
-    accessible_label: &str,
-    on_pick: impl Fn(&mut AppState, usize) + Clone + 'static,
-) -> El {
-    let c = ds::c();
-    forms::radio_group(row(), accessible_label)
-        .key(key.to_owned())
-        .h(32.0)
-        .padding(2.0)
-        .gap(2.0)
-        .radius(r::MD)
-        .fill(Color::WHITE.alpha(0.02))
-        .border(1.0, c.border)
-        .shrink_by(0.0)
-        .children(labels.iter().enumerate().map(|(i, label)| {
-            let on = selected == i;
-            let pick = on_pick.clone();
-            row()
-                .key(format!("{key}-{i}"))
-                .role("radio")
-                .label((*label).to_owned())
-                .checked(on)
-                .focus_selected(on)
-                .focusable(true)
-                .h_full()
-                .px(10.0)
-                .radius(r::SEG)
-                .center()
-                .fill(if on {
-                    Color::WHITE.alpha(0.10)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    pick(st, i);
-                })
-                .child(
-                    text((*label).to_owned())
-                        .font(ty::caption())
-                        .color(if on { c.primary } else { c.text_muted })
-                        .single_line(),
-                )
-        }))
 }
 
 // ── Terminal ──────────────────────────────────────────────────────────────
@@ -1440,7 +1389,6 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 "Prefetch conversations",
                 false,
                 |st: &mut AppState, index, _| st.set_prefetch_choice(index),
-                k,
             )
             .key("settings-conversation-prefetch"),
             false,
@@ -1471,7 +1419,6 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 st.settings_set_conversation_breakout(*b);
             }
         },
-        k,
     );
     vec![settings_section(
         "conversation-text",
@@ -1492,7 +1439,6 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                             st.settings_set_conversation_width(*w);
                         }
                     },
-                    k,
                 )
                 .key("settings-conversation-width"),
                 false,
@@ -1666,21 +1612,14 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         sources = sources.child(settings_row(
             label,
             None,
-            forms::segmented(
-                &levels,
-                Some(idx),
-                label,
-                false,
-                move |st: &mut AppState, i, _| {
-                    let level = match i {
-                        0 => DeliveryLevel::Off,
-                        1 => DeliveryLevel::InApp,
-                        _ => DeliveryLevel::All,
-                    };
-                    st.settings_set_source(key, level);
-                },
-                k,
-            )
+            forms::segmented(&levels, Some(idx), label, false, move |st: &mut AppState, i, _| {
+                let level = match i {
+                    0 => DeliveryLevel::Off,
+                    1 => DeliveryLevel::InApp,
+                    _ => DeliveryLevel::All,
+                };
+                st.settings_set_source(key, level);
+            })
             .key(format!("settings-source-{key}")),
             false,
             fit,
@@ -1709,7 +1648,6 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                         _ => NotificationUrgency::High,
                     })
                 },
-                k,
             ),
             false,
             fit,
@@ -2077,22 +2015,15 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 fn harness_picker(
     current: HarnessId,
     on_pick: impl Fn(&mut AppState, HarnessId) + Clone + 'static,
-    k: &Kit,
 ) -> El {
     let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
-    forms::segmented(
-        &labels,
-        idx,
-        "Harness",
-        false,
-        move |st: &mut AppState, i, _| {
-            if let Some(h) = HarnessId::ALL.get(i) {
-                on_pick(st, *h);
-            }
-        },
-        k,
-    )
+    // Four names don't fit across a phone's dialog.
+    forms::segmented_scrolling(&labels, idx, "Harness", move |st: &mut AppState, i, _| {
+        if let Some(h) = HarnessId::ALL.get(i) {
+            on_pick(st, *h);
+        }
+    })
 }
 
 fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -2408,12 +2339,29 @@ mod verification {
         let seg = find(&rt, "settings-diff-layout").expect("diff layout control");
         assert!(seg.target[2] < 190.0, "fit width: {:?}", seg.target);
         assert!((seg.target[3] - 32.0).abs() < 0.5);
-        assert_eq!(seg.fill, Color::WHITE.alpha(0.02));
-        let on = find(&rt, "settings-diff-layout-0").unwrap();
-        assert_eq!(on.fill, Color::WHITE.alpha(0.10));
+        let option = |rt: &Runtime<AppState>, name: &str| {
+            let [found] = &rt.find_all_by_role_in("settings-diff-layout", "radio", name)[..] else {
+                panic!("one {name} option");
+            };
+            found.clone()
+        };
+        let (tree, deck) = (option(&rt, "File tree"), option(&rt, "Review deck"));
+        assert!(tree.target[2] < deck.target[2], "each option is as wide as its label");
+        let pill = |rt: &Runtime<AppState>| {
+            let pill = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.path.contains("settings-diff-layout") && e.key.as_deref() == Some("indicator")
+                })
+                .expect("pill");
+            assert_eq!(pill.fill, Color::WHITE.alpha(0.10));
+            pill.target
+        };
+        assert_eq!(pill(&rt), tree.target, "the pill covers the chosen option");
 
-        // Arrow keys move between the options and Space picks one.
-        rt.click("settings-diff-layout-0");
+        // Arrow keys pick the next option, and the pill follows.
+        rt.click_by_role_in("settings-diff-layout", "radio", "File tree");
         let press = |rt: &mut Runtime<AppState>, key| {
             rt.key(KeyEvent {
                 key,
@@ -2422,13 +2370,11 @@ mod verification {
             settle(rt);
         };
         press(&mut rt, Key::Right);
-        assert!(find(&rt, "settings-diff-layout-1").unwrap().focused);
-        assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Drawer);
-        press(&mut rt, Key::Text(" ".into()));
+        assert!(option(&rt, "Review deck").focused);
         assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Deck);
         // Tab comes back to the chosen option, not the first.
         press(&mut rt, Key::Tab);
-        assert!(!find(&rt, "settings-diff-layout-1").unwrap().focused);
+        assert!(!option(&rt, "Review deck").focused);
         rt.key(KeyEvent {
             key: Key::Tab,
             mods: Mods {
@@ -2437,11 +2383,8 @@ mod verification {
             },
         });
         settle(&mut rt);
-        assert!(find(&rt, "settings-diff-layout-1").unwrap().focused);
-        assert_eq!(
-            find(&rt, "settings-diff-layout-1").unwrap().fill,
-            Color::WHITE.alpha(0.10)
-        );
+        assert!(option(&rt, "Review deck").focused);
+        assert_eq!(pill(&rt), option(&rt, "Review deck").target);
     }
 
     #[test]
@@ -3676,28 +3619,17 @@ mod verification {
                 "bot-name",
                 "bot-about",
                 "bot-pinned",
-                "bot-avatar-kind-0",
-                "bot-avatar-kind-1",
-                "bot-avatar-kind-2",
-                "bot-avatar-kind-3",
-                "bot-face-part-0",
-                "bot-face-part-1",
-                "bot-face-part-2",
-                "bot-face-part-3",
+                "bot-avatar-kind",
+                "bot-face-part",
                 "bot-face-color-red",
                 "bot-face-shape-circle",
                 "bot-face-finish-soft",
                 "bot-face-marking-none",
-                "bot-model-harness-0",
-                "bot-model-harness-1",
-                "bot-model-harness-2",
-                "bot-model-harness-3",
+                "bot-model-harness",
                 "bot-copy-profile-trigger",
                 "bot-model-trigger",
                 "bot-reasoning-trigger",
-                "bot-projects-kind-0",
-                "bot-projects-kind-1",
-                "bot-projects-kind-2",
+                "bot-projects-kind",
                 "bot-project-proj_patterm",
                 "bot-memory",
                 "bot-memory-budget-trigger",
@@ -3706,11 +3638,8 @@ mod verification {
                 "bot-requests",
                 "bot-voice",
                 "bot-voice-name-trigger",
-                "bot-voice-profile-0",
-                "bot-voice-profile-1",
-                "bot-voice-acknowledgements-0",
-                "bot-voice-acknowledgements-1",
-                "bot-voice-acknowledgements-2",
+                "bot-voice-profile",
+                "bot-voice-acknowledgements",
                 "bot-discord",
                 "bot-discord-token",
                 "bot-discord-users",
@@ -3786,6 +3715,23 @@ mod verification {
                 "bot-speed-trigger",
             ] {
                 check(&mut rt, key);
+            }
+
+            // Each harness pick starts a new conversation, so arrow keys only move.
+            let harness = |st: &AppState| st.settings.bot_editor.as_ref().unwrap().model.harness;
+            rt.focus_by_role_in("bot-model-harness", "radio", "Codex");
+            for (key, then) in [
+                (Key::Right, HarnessId::Codex),
+                (Key::Text(" ".into()), HarnessId::OpenCode),
+                (Key::Left, HarnessId::OpenCode),
+                (Key::Text(" ".into()), HarnessId::Codex),
+            ] {
+                rt.key(KeyEvent {
+                    key,
+                    mods: Mods::default(),
+                });
+                settle(&mut rt);
+                assert_eq!(harness(&rt.state), then);
             }
 
             // The model dropdown is a bottom drawer on a phone and an anchored menu on desktop.
@@ -3868,10 +3814,7 @@ mod verification {
             for key in [
                 "bot-add-dialog",
                 "bot-add-name",
-                "bot-add-harness-0",
-                "bot-add-harness-1",
-                "bot-add-harness-2",
-                "bot-add-harness-3",
+                "bot-add-harness",
                 "bot-add-cancel",
                 "bot-add-submit",
             ] {
@@ -4275,5 +4218,92 @@ module.exports = {
             assert!(text.contains("Connect to load this template's example."));
             assert_eq!(rt.state.settings.figures.example.as_ref().unwrap().host, None);
         }
+    }
+
+    #[test]
+    fn harness_pickers_stay_inside_their_dialogs_on_a_phone() {
+        let dialogs: [fn(&mut AppState); 2] = [
+            |s| s.settings_add_bot(),
+            |s| s.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude),
+        ];
+        for open in dialogs {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.mobile_list_open = false;
+            open(&mut s);
+            let mut rt = Runtime::new(s, crate::views::view, (360.0, 844.0), Env::new(true, 1.0));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
+            let hidden = rt.scroll_max_f64("segments").expect("the names scroll").0;
+            assert!(hidden > 0.0);
+            let names = patterm_protocol::harnesses::HarnessId::ALL.map(|h| h.label());
+            rt.focus_by_role_in("segments", "radio", names[0]);
+            for _ in 1..names.len() {
+                rt.key(KeyEvent {
+                    key: Key::Right,
+                    mods: Mods::default(),
+                });
+                settle(&mut rt);
+            }
+            let name = names[names.len() - 1];
+            let last = rt.find_all_by_role_in("segments", "radio", name).remove(0);
+            let view = find(&rt, "segments").unwrap().rect;
+            assert!(
+                last.rect[0] + last.rect[2] <= view[0] + view[2] + 0.5,
+                "{name} at {:?} is cut off by {view:?}",
+                last.rect
+            );
+        }
+    }
+
+    #[test]
+    fn choosing_a_harness_shows_its_selected_preset() {
+        let mut s = AppState::demo();
+        s.mobile_screen = crate::state::MobileScreen::Detail;
+        s.open_new_agent();
+        let from = s.shell.launch_harness;
+        let to = s.launch_harnesses().into_iter().find(|h| *h != from).unwrap();
+        s.settings.presets.presets.clear();
+        for harness in [from, to] {
+            s.settings.presets.default_preset_id_by_harness.set(harness, None);
+            for i in 0..8 {
+                s.settings.presets.presets.push(patterm_protocol::harnesses::HarnessPreset {
+                    id: format!("{}-{i}", harness.as_str()),
+                    harness,
+                    name: format!("Preset number {i}"),
+                    model: None,
+                    reasoning: None,
+                    service_tier: None,
+                    look: None,
+                });
+            }
+        }
+        let mut rt = Runtime::new(s, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        settle(&mut rt);
+        rt.focus_by_role_in("launch-preset-row", "radio", "Preset number 0");
+        for _ in 0..7 {
+            rt.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.shell.launch_preset, 7);
+        rt.click_by_role_in("launch-harness-row", "radio", to.label());
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_preset, 0);
+        let first = rt
+            .find_all_by_role_in("launch-preset-row", "radio", "Preset number 0")
+            .remove(0);
+        let row = find(&rt, "launch-preset-row").expect("presets").rect;
+        assert!(first.rect[0] >= row[0], "{:?} starts before {row:?}", first.rect);
     }
 }

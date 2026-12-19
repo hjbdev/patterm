@@ -45,7 +45,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 TelemetryHost::Eu
             });
         },
-        k,
     )
     .key("settings-telemetry-region");
     let enable_disabled = !loaded || (!telemetry.enabled && !telemetry.can_enable());
