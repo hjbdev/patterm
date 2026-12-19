@@ -178,7 +178,7 @@ impl AppState {
         self.conversation.observing = self.conn != ConnState::Demo;
         self.conversation_error = None;
         self.conversation_loading = false;
-        self.conversation_status = "idle".into();
+        self.conversation_status = DeliveryStatus::Idle;
         self.expanded_rows.clear();
         self.clear_session_context();
         self.ensure_mention_host_data();
@@ -1049,28 +1049,13 @@ impl ConversationUiState {
             .unwrap_or_default()
     }
 
-    /// The one-line detail for `state`, when the snapshot's status still matches it.
-    pub fn state_detail(&self, state: &str) -> Option<String> {
-        let fallback = match state {
-            "permission" => Some("Waiting for approval".to_owned()),
-            "question" => Some("Waiting for an answer".to_owned()),
-            _ => None,
-        };
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return fallback;
-        };
-        let matches = match state {
-            "working" => snapshot.status == DeliveryStatus::Working,
-            "permission" => snapshot.status == DeliveryStatus::Permission,
-            "question" => snapshot.status == DeliveryStatus::Question,
-            "error" => snapshot.status == DeliveryStatus::Error,
-            _ => false,
-        };
-        if matches {
-            snapshot.status_detail.clone().or(fallback)
-        } else {
-            fallback
-        }
+    /// What a working agent says it's doing, in one line.
+    pub fn working_detail(&self) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        snapshot
+            .status_detail
+            .clone()
+            .filter(|_| snapshot.status == DeliveryStatus::Working)
     }
 
     /// `None` while the send is in flight; `Some(error)` once it failed.
@@ -1664,20 +1649,20 @@ impl AppState {
             || self.conversation.starting_new
     }
 
-    /// What the open agent is doing, its pending prompts included: `working`, `error`,
-    /// `permission`, `question` or `idle`.
-    pub fn turn_status(&self) -> &'static str {
-        if self.conversation_status == "working" {
-            "working"
-        } else if self.conversation_status == "error" {
-            "error"
+    /// What the open agent is doing, its pending prompts included.
+    pub fn turn_status(&self) -> DeliveryStatus {
+        if matches!(
+            self.conversation_status,
+            DeliveryStatus::Working | DeliveryStatus::Error
+        ) {
+            self.conversation_status
         } else if !self.conversation.permissions().is_empty() {
-            "permission"
+            DeliveryStatus::Permission
         } else if !self.conversation.questions().is_empty() || !self.conversation.forms().is_empty()
         {
-            "question"
+            DeliveryStatus::Question
         } else {
-            "idle"
+            DeliveryStatus::Idle
         }
     }
 
@@ -1685,8 +1670,7 @@ impl AppState {
     /// and Stop.
     pub fn turn_running(&self) -> bool {
         !self.conversation_ended()
-            && (matches!(self.conversation_status.as_str(), "working" | "thinking")
-                || matches!(self.turn_status(), "working" | "permission" | "question"))
+            && !matches!(self.turn_status(), DeliveryStatus::Idle | DeliveryStatus::Error)
     }
 
     /// The composer holds a goal to set, not a message.
@@ -1929,7 +1913,7 @@ impl AppState {
             "patterm:agent:interrupt",
             serde_json::json!({}),
         ) {
-            self.conversation_status = "idle".into();
+            self.conversation_status = DeliveryStatus::Idle;
             for row in &mut self.messages {
                 row.streaming = false;
             }
@@ -2665,7 +2649,13 @@ impl AppState {
     /// The server restores a hibernated process after restart with an empty
     /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
     /// reads passive, including paired deltas, and wake only a visible thread.
-    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+    /// `wake_error` is why a requested wake failed, when the server says.
+    pub(super) fn receive_window(
+        &mut self,
+        conv: AgentConversation,
+        wake_error: Option<String>,
+        tx: &mut Tx,
+    ) {
         if conv.epoch.is_empty()
             && conv.snapshot.revision == 0
             && conv.snapshot.messages.is_empty()
@@ -2674,9 +2664,9 @@ impl AppState {
         {
             if self.conversation.restart_wake == RestartWake::Requested {
                 self.conversation_loading = false;
-                self.conversation_error = Some(
-                    "Could not wake this thread. Switch threads and come back to try again.".into(),
-                );
+                self.conversation_error = Some(wake_error.unwrap_or_else(|| {
+                    "Could not wake this thread. Switch threads and come back to try again.".into()
+                }));
             } else if self.tab == super::Tab::Conversation
                 && !self.passive_library()
                 && let Some(net) = self.net.clone()
@@ -2743,7 +2733,7 @@ impl AppState {
         self.conversation.read_retry_at = None;
         self.conversation.responding.clear();
         self.conversation.restarting = false;
-        self.conversation_status = status_key(conv.snapshot.status);
+        self.conversation_status = conv.snapshot.status;
         let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
 
         // A native row that carries one of our client ids replaces its optimistic row.
@@ -2872,7 +2862,7 @@ impl AppState {
                     }
                 }
                 Change::Status { status, detail } => {
-                    self.conversation_status = status_key(status);
+                    self.conversation_status = status;
                     if let Some(snapshot) = &mut self.conversation.snapshot {
                         snapshot.status = status;
                         snapshot.status_detail = detail;
@@ -2907,10 +2897,6 @@ impl AppState {
             !optimistic.contains_key(&row.id)
         });
     }
-}
-
-fn status_key(status: DeliveryStatus) -> String {
-    format!("{status:?}").to_lowercase()
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {

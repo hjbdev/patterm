@@ -512,6 +512,7 @@ impl Relay<'_> {
                 controlling: false,
                 conversation: None,
                 snapshot_error: None,
+                wake_error: None,
             })
             .map_err(|error| error.to_string());
         }
@@ -591,6 +592,7 @@ impl Relay<'_> {
             sync: None,
             conversation: None,
             snapshot_error: reply["snapshot_error"].as_str().map(str::to_owned),
+            wake_error: None,
         };
         let window = reply
             .get_mut("conversation")

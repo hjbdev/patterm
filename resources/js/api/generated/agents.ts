@@ -122,7 +122,11 @@ controlling: boolean, sync?: ConversationSync, conversation?: AgentConversation,
 /**
  * Why the conversation couldn't be read; the subscription still holds.
  */
-snapshot_error?: string, };
+snapshot_error?: string,
+/**
+ * Why the sleeping agent couldn't wake; `conversation` is what it had.
+ */
+wake_error?: string, };
 
 export type AgentTask = { process_id: string, task_id: string, };
 

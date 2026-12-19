@@ -288,6 +288,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
             controlling: false,
             conversation: None,
             snapshot_error: None,
+            wake_error: None,
         });
     }
     // Subscribed first: events that race the read carry later revisions.
@@ -301,16 +302,19 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
             controlling,
             conversation: None,
             snapshot_error: None,
+            wake_error: None,
         });
     }
     let agents = &caller.app.agents;
     // The pane opening a hibernated agent's conversation wakes it, as TS's
     // controls read did; prefetches read it over HTTP and leave it asleep.
     // One that can't wake shows what it had.
+    let mut wake_error = None;
     if request.snapshot == Some(true) && agents.is_hibernated(&request.process_id) {
         let start = std::time::Instant::now();
         if let Err(error) = agents.ensure_awake(&caller.app, &request.process_id).await {
             tracing::warn!(%error, process = %request.process_id, "a hibernated agent could not wake for its conversation");
+            wake_error = Some(error.to_string());
         }
         tracing::debug!(
             target: "patterm::thread_load",
@@ -331,26 +335,31 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
                     sync: None,
                     conversation: None,
                     snapshot_error: None,
+                    wake_error,
                 });
             }
-            agents.receipts.bundle(
+            let mut reply = agents.receipts.bundle(
                 conversation,
                 request.sync.as_deref().unwrap_or_default(),
                 controlling,
                 request.text_deltas == Some(true),
-            )
+            )?;
+            reply.wake_error = wake_error;
+            Ok(reply)
         }
         Ok(conversation) => Ok(AgentSubscribed {
             sync: None,
             controlling,
             conversation: Some(conversation),
             snapshot_error: None,
+            wake_error,
         }),
         Err(error) => Ok(AgentSubscribed {
             sync: None,
             controlling,
             conversation: None,
             snapshot_error: Some(error.to_string()),
+            wake_error,
         }),
     }
 }

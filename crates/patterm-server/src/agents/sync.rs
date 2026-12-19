@@ -368,6 +368,7 @@ impl Receipts {
             conversation: None,
             sync: None,
             snapshot_error: None,
+            wake_error: None,
         };
         tail(&mut conversation);
         let mut encoded = serde_json::to_vec(&conversation)?;

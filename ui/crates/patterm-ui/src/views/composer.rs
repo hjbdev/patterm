@@ -12,7 +12,7 @@
 //!   shelf docked flush on its top edge, and on phones the Gauge button that opens the
 //!   `IntegratedControlDrawer` sheet (`views::control_drawer`).
 
-use patterm_protocol::conversation::{ControlSelector, GoalStatus};
+use patterm_protocol::conversation::{ControlSelector, DeliveryStatus, GoalStatus};
 use rune::{
     Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, SurfaceFit, TextStyle,
     col, el, icon, row, spacer, text,
@@ -130,14 +130,13 @@ fn composer_card(
     layer: &mut Vec<El>,
 ) -> El {
     let c = ds::c();
-    let state = s.turn_status();
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
     let offline =
         s.reconnecting() || s.workbench_missing() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
     let busy = s.turn_running();
-    let working = state == "working" && !ended;
+    let working = s.turn_status() == DeliveryStatus::Working && !ended;
     let goal_mode = s.composing_goal();
     let restartable = s.can_restart_agent();
     let can_send = s.can_send_message();
@@ -282,7 +281,7 @@ fn composer_card(
         };
         // `IntegratedConversation.vue` `#status` slot: a muted `Working…`, then the meter.
         if busy {
-            let detail = s.conversation.state_detail(state).filter(|_| working && !compact_bar);
+            let detail = s.conversation.working_detail().filter(|_| working && !compact_bar);
             toolbar = toolbar.child(
                 text(detail.unwrap_or_else(|| "Working…".into()))
                     .key("conv-working-label")
@@ -1486,6 +1485,8 @@ fn usage_ring(percent: u32, tone: Color, track: Color) -> El {
 mod tests {
     use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
+    use patterm_protocol::conversation::DeliveryStatus;
+
     use crate::state::conversation::ConversationUiState;
     use crate::state::{AppState, MobileScreen, Tab};
 
@@ -1525,7 +1526,7 @@ mod tests {
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
         state.conversation = ConversationUiState::demo_shell();
-        state.conversation_status = "idle".into();
+        state.conversation_status = DeliveryStatus::Idle;
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         // The TextArea's key is generated: focus it with a real press on its centre.
@@ -2170,7 +2171,7 @@ mod tests {
     }
 
     /// A phone at 390×844 with a long model name, idle and then working.
-    fn phone(status: &str) -> Runtime<AppState> {
+    fn phone(status: DeliveryStatus) -> Runtime<AppState> {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
@@ -2182,7 +2183,7 @@ mod tests {
                 option.label = format!("{} with an exceptionally long model name", option.label);
             }
         }
-        state.conversation_status = status.into();
+        state.conversation_status = status;
         state.composer = rune::TextEdit::new("");
         let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -2191,7 +2192,7 @@ mod tests {
 
     #[test]
     fn phone_slash_and_mention_menus_are_passive_bottom_drawers() {
-        let mut rt = phone("idle");
+        let mut rt = phone(DeliveryStatus::Idle);
         // Focus the composer as a phone tap does.
         let field = rt
             .elements()
@@ -2287,7 +2288,7 @@ mod tests {
 
     #[test]
     fn phone_goal_chip_opens_a_bottom_sheet() {
-        let mut rt = phone("idle");
+        let mut rt = phone(DeliveryStatus::Idle);
         assert!(live(&rt, "conv-goal-chip"), "demo agent has an open goal");
         rt.click("conv-goal-chip");
         settle(&mut rt);
@@ -2308,27 +2309,30 @@ mod tests {
 
     #[test]
     fn phone_toolbar_keeps_every_control_inside_the_composer() {
-        for (status, action) in [("idle", "conv-send-btn"), ("working", "conv-stop-btn")] {
+        for (status, action) in [
+            (DeliveryStatus::Idle, "conv-send-btn"),
+            (DeliveryStatus::Working, "conv-stop-btn"),
+        ] {
             let rt = phone(status);
             let [cx, _, cw, _] = rect(&rt, "conv-composer-card");
             let right = cx + cw;
-            assert!(right <= 390.0 - 6.0, "{status}: composer reaches {right}");
+            assert!(right <= 390.0 - 6.0, "{status:?}: composer reaches {right}");
             assert!(
                 live(&rt, "conv-usage"),
-                "{status}: phones lead the bar with the usage meter"
+                "{status:?}: phones lead the bar with the usage meter"
             );
             assert!(
                 !live(&rt, "conv-harness"),
-                "{status}: the harness slot is desktop-only"
+                "{status:?}: the harness slot is desktop-only"
             );
-            assert!(!live(&rt, "conv-status-pill"), "{status}: no invented status pill");
+            assert!(!live(&rt, "conv-status-pill"), "{status:?}: no invented status pill");
 
             for key in [action, "conv-attach-btn", "conv-drawer-btn"] {
                 let [x, _, w, _] = rect(&rt, key);
-                assert!(w >= 31.5, "{status}: {key} keeps its 32px ({w})");
+                assert!(w >= 31.5, "{status:?}: {key} keeps its 32px ({w})");
                 assert!(
                     x >= cx && x + w <= right,
-                    "{status}: {key} [{x}, {w}] escapes {right}"
+                    "{status:?}: {key} [{x}, {w}] escapes {right}"
                 );
             }
             // Every control in the bar, the shrinking model picker included.
@@ -2337,12 +2341,12 @@ mod tests {
                 .into_iter()
                 .filter(|e| !e.exiting && e.path.contains("conv-composer-bar") && e.target[2] > 0.0)
                 .collect();
-            assert!(bar.len() >= 4, "{status}: toolbar children found");
+            assert!(bar.len() >= 4, "{status:?}: toolbar children found");
             for e in bar {
                 let [x, _, w, _] = e.target;
                 assert!(
                     x >= cx - 0.5 && x + w <= right + 0.5,
-                    "{status}: {:?} [{x}, {w}] escapes {right}",
+                    "{status:?}: {:?} [{x}, {w}] escapes {right}",
                     e.key.as_deref().or(e.label.as_deref())
                 );
             }
@@ -2699,7 +2703,7 @@ mod tests {
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
         state.conversation = ConversationUiState::demo_interactive();
-        state.conversation_status = "working".into();
+        state.conversation_status = DeliveryStatus::Working;
         state.composer = rune::TextEdit::new("");
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -2710,7 +2714,7 @@ mod tests {
         assert!(!live(&rt, "conv-status-pill"));
 
         // A pending approval still reads as Working…, without the old pill.
-        rt.update(|s, _| s.conversation_status = "idle".into());
+        rt.update(|s, _| s.conversation_status = DeliveryStatus::Idle);
         settle(&mut rt);
         assert!(live(&rt, "conv-working-label") && live(&rt, "conv-stop-btn"));
 
@@ -2760,7 +2764,7 @@ mod tests {
 
     #[test]
     fn working_comet_follows_the_composer_and_stills_under_reduced_motion() {
-        let mut rt = phone("working");
+        let mut rt = phone(DeliveryStatus::Working);
         let card = rect(&rt, "conv-composer-card");
         assert_eq!(
             rect(&rt, "conv-working-comet"),

@@ -44,7 +44,7 @@ pub mod workbench;
 use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::agents::AgentConversation;
-use patterm_protocol::conversation::{MessageKind, Role};
+use patterm_protocol::conversation::{DeliveryStatus, MessageKind, Role};
 use patterm_protocol::diffs::{DiffFileContents, DiffScope, DiffSummary};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::socket::{ControlChange, TerminalMouseMode, TerminalStreamFailed};
@@ -250,7 +250,7 @@ pub struct AppState {
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
-    pub conversation_status: String,
+    pub conversation_status: DeliveryStatus,
     pub conversation_loading: bool,
     pub conversation_error: Option<String>,
     pub conversation: ConversationUiState,
@@ -455,7 +455,7 @@ impl AppState {
             mention_hosts: hosts::MentionPresetsState::default(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
-            conversation_status: "idle".into(),
+            conversation_status: DeliveryStatus::Idle,
             conversation_loading: false,
             conversation_error: None,
             conversation: ConversationUiState::default(),
@@ -765,7 +765,7 @@ impl AppState {
             mention_hosts: hosts::MentionPresetsState::demo(),
             messages,
             expanded_rows: HashSet::new(),
-            conversation_status: "streaming".into(),
+            conversation_status: DeliveryStatus::Idle,
             conversation_loading: false,
             conversation_error: None,
             conversation: ConversationUiState::default(),
@@ -1769,7 +1769,7 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
-                        self.receive_window(conv, tx);
+                        self.receive_window(conv, None, tx);
                         return;
                     } else {
                         self.conversation_read_failed(
@@ -1787,13 +1787,14 @@ impl AppState {
                         serde_json::from_value::<patterm_protocol::agents::AgentSubscribed>(v).ok()
                     });
                     self.conversation.reading = false;
-                    if let Some(sub) = sub {
+                    if let Some(mut sub) = sub {
+                        let wake_error = sub.wake_error.take();
                         if !self.conversation.control_seen {
                             self.conversation.observing = !sub.controlling;
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
-                            self.receive_window(conv, tx);
+                            self.receive_window(conv, wake_error, tx);
                         } else {
                             // Legacy servers, paired agents, evictions and oversized payloads.
                             self.refresh_conversation();
@@ -2195,7 +2196,7 @@ impl AppState {
         self.selected_worktree_id = None;
         self.messages.clear();
         self.expanded_rows.clear();
-        self.conversation_status = "idle".into();
+        self.conversation_status = DeliveryStatus::Idle;
         self.conversation_loading = false;
         self.conversation_error = None;
         self.conversation = ConversationUiState::default();
@@ -3063,7 +3064,6 @@ mod tests {
 
         // A tail caught mid-stream draws the text as it will be, not its source markers,
         // on this host and a paired one alike.
-        use patterm_protocol::conversation::DeliveryStatus;
         for (label, partial, marker, paired, idle_after) in [
             ("open emphasis", "Draft **unfinished", "**unfinished", false, false),
             ("open code span", "Run `cargo test", "`cargo", false, false),
@@ -3553,7 +3553,7 @@ mod tests {
     #[test]
     fn unseen_untyped_append_refreshes_instead_of_rendering_prose() {
         use patterm_protocol::agents::ConversationEvents;
-        use patterm_protocol::conversation::{DeliveryStatus, Message, Tool};
+        use patterm_protocol::conversation::{Message, Tool};
         use patterm_protocol::tool_family::ToolFamily;
 
         let mut app = AppState::demo();
@@ -3774,14 +3774,14 @@ mod tests {
             snoozed_at: Some("2026-12-14T09:00:00Z".into()),
             reminder: Some("Look again".into()),
         });
-        s.conversation_status = "working".into();
+        s.conversation_status = DeliveryStatus::Working;
         s.demo_failed_send();
         s.select_bot("assistant");
         s.ask_close_session(&session);
         let todo = s.context.todos[0].id.clone();
         let shown = |s: &AppState| {
             format!(
-                "{:?} {:?} {} {:?} {:?} {:?} {} {} {}",
+                "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {}",
                 s.sessions[index],
                 s.conversation.snapshot,
                 s.conversation_status,
@@ -3994,7 +3994,10 @@ mod tests {
             assert!(!s.conversation.reading);
             assert!(s.conversation_error.is_some());
 
-            // A second restart with an unsuccessful wake must stop after one attempt.
+            // A second restart with an unsuccessful wake must stop after one attempt, and
+            // give the server's reason.
+            let mut empty = empty;
+            empty["wake_error"] = "its folder is missing".into();
             s.unsubscribe_agent();
             s.select_session(&id);
             for _ in 0..2 {
@@ -4009,7 +4012,7 @@ mod tests {
                 );
             }
             assert!(!s.conversation.reading);
-            assert!(s.conversation_error.is_some());
+            assert_eq!(s.conversation_error.as_deref(), Some("its folder is missing"));
         }
     }
 
