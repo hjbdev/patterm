@@ -991,7 +991,6 @@ struct Form<'a, 'l> {
 
 impl Form<'_, '_> {
     /// A searchable choice in the sentence.
-    #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
         key: &str,

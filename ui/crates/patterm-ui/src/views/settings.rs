@@ -846,6 +846,33 @@ fn settings_list(key: &str, items: Vec<El>, empty: &str) -> El {
     frame
 }
 
+/// A settings list item: `main` with its actions and trailing control beside it when roomy, or
+/// the actions on their own line below.
+fn item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
+    let actions_row =
+        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
+    let header = if fit.roomy {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(main)
+            .children(actions_row)
+            .children(control)
+    } else {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
+            .children(actions_row.map(|actions| actions.ml(-8.0)))
+    };
+    col().key(key).w_full().min_w(0.0).child(header)
+}
+
 /// `SettingsItem.vue`: title row, truncated meta, and actions inline when roomy or on their own
 /// line below otherwise; an optional trailing control (switch).
 fn settings_item(
@@ -863,28 +890,7 @@ fn settings_item(
         .gap(2.0)
         .child(title)
         .children(meta.map(|m| text(m).font(ty::caption()).color(c.text_muted).truncate()));
-    let actions_row = (!actions.is_empty()).then(|| row().gap(2.0).center_y().children(actions));
-    if fit.roomy {
-        row()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
-            .children(actions_row.map(|a| a.ml(-8.0)))
-    }
+    item_shell(key, main, actions, control, fit)
 }
 
 fn item_title(name: String) -> El {
