@@ -231,10 +231,18 @@ fn reconnect_preserves_sleep_output_and_exit_status() {
         request(&mut controller, "terminal.host.handshake", json!({})),
         handshake
     );
-    let inventory = request(&mut controller, "terminal.process.list", json!({}));
-    assert_eq!(inventory["processes"].as_array().unwrap().len(), 1);
-    assert_eq!(inventory["processes"][0]["process_id"], id);
-    assert_eq!(inventory["processes"][0]["status"], "exited");
+    // A busy machine can take longer than `duration` to finish the command.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let inventory = loop {
+        let inventory = request(&mut controller, "terminal.process.list", json!({}));
+        assert_eq!(inventory["processes"].as_array().unwrap().len(), 1);
+        assert_eq!(inventory["processes"][0]["process_id"], id);
+        if inventory["processes"][0]["status"] == "exited" {
+            break inventory;
+        }
+        assert!(Instant::now() < deadline, "command exited: {inventory}");
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(inventory["processes"][0]["exit_code"], 7);
     assert_eq!(inventory["processes"][0]["activity"], "idle");
     let output = request(
