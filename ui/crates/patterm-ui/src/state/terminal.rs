@@ -338,8 +338,12 @@ impl AppState {
             return;
         };
         if phase != MousePhase::Move {
-            // It carries its own place, so a move still waiting is out of date.
-            self.terminal_mouse.next_move = None;
+            // Programs such as tmux resize on the drag, not on the release, so the end of a
+            // drag goes first. A press carries its own place.
+            let last = self.terminal_mouse.next_move.take();
+            if let Some(last) = last.filter(|_| phase == MousePhase::Up) {
+                self.send_mouse_event("term_mouse", last);
+            }
             self.send_mouse_event("term_mouse", arguments);
         } else if self.terminal_mouse.moving {
             self.terminal_mouse.next_move = Some(arguments);
@@ -621,5 +625,15 @@ mod tests {
         assert_eq!(count("term_mouse"), 1);
         s.on_net_event(reply("term_move", Some(json!({ "ok": true }))), tx);
         assert_eq!(count("term_move"), 3);
+
+        // Letting go sends the end of the drag first: the waiting move, then the release.
+        hover(&mut s, 53);
+        hover(&mut s, 60);
+        assert_eq!((count("term_move"), count("term_mouse")), (4, 1));
+        let at = CellPoint::new(1, 60);
+        s.send_terminal_mouse(MousePhase::Up, PointerButton::Primary, at, Mods::default());
+        assert_eq!(count("term_mouse"), 3);
+        s.on_net_event(reply("term_move", Some(json!({ "ok": true }))), tx);
+        assert_eq!(count("term_move"), 4);
     }
 }
