@@ -239,10 +239,14 @@ impl Shared {
             return Err(OpenCodeError::refused("OpenCode client was closed"));
         };
         let query = location(&at.cwd);
+        // A missing bridge means OpenCode dropped the directory's services, so
+        // what is there now came from the user's own config.
+        let dropped = status(before, &bridge_name(&install.socket)).is_none();
+        if dropped {
+            lock(&self.config.installed_mcp).retain(|(directory, _), _| *directory != at.cwd);
+        }
         self.disconnect_removed(at, install, before).await;
         let mut failed = Vec::new();
-        // A missing bridge means OpenCode dropped the directory's services.
-        let dropped = status(before, &bridge_name(&install.socket)).is_none();
         // Replacing a native client during its handshake holds OpenCode's
         // config lock until the handshake ends. Start the others first.
         let mut connects = JoinSet::new();
