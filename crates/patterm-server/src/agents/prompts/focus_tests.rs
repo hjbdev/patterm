@@ -1186,6 +1186,64 @@ async fn focus_dispatch_revokes_project_during_memory_barrier() {
 }
 
 #[tokio::test]
+async fn a_slow_output_search_does_not_hold_up_other_timers() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "workspace", "held body").await?;
+        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
+        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        // The host answers one request at a time, so the search waits here.
+        let dispatch = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.agents
+                    .focus_dispatch(&app, "assistant", "process_assistant", &digest)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            .await
+            .expect("memory barrier")
+            .expect("memory sender");
+
+        app.timers.activate();
+        let owner = || "process_assistant".to_owned();
+        let search = app
+            .timers
+            .set_output(
+                &app,
+                crate::timers::OutputWait {
+                    process_id: owner(),
+                    pattern: "never printed".to_owned(),
+                    owner_process_id: owner(),
+                    body: "found".to_owned(),
+                    max_wait_seconds: None,
+                    label: None,
+                },
+            )
+            .await?;
+        let delay = app
+            .timers
+            .set_delay(&app, 0.0, Some(owner()), "timer body".to_owned(), None)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), app.timers.fire_due_now(&app))
+            .await
+            .expect("the search held up the loop")?;
+        assert!(app.timers.find(&delay.id).is_none());
+        assert!(app.timers.find(&search.id).is_some());
+
+        release.send(()).expect("release memory");
+        dispatch.await.expect("dispatch")?;
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("slow search");
+}
+
+#[tokio::test]
 async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
     let (app, _data, script) = test_app().await;
     async {

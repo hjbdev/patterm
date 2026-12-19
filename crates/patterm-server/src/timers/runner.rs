@@ -55,6 +55,8 @@ impl Timers {
                 });
                 let poll = match timer.kind {
                     TimerKind::Delay => None,
+                    // The search wakes the loop when it ends.
+                    TimerKind::Output if entry.searching => None,
                     TimerKind::Output => Some(entry.searched_at.map_or(now, |at| at + OUTPUT_POLL)),
                     _ => Some(now + WATCH_POLL),
                 };
@@ -73,9 +75,11 @@ impl Timers {
                 .iter_mut()
                 .filter(|entry| entry.saved.timer.status == TimerStatus::Pending && !entry.held)
                 .map(|entry| {
-                    // Output watches search each second, never overlapping.
+                    // Output watches search each second, never overlapping,
+                    // until their deadline fires them instead.
                     let search = entry.saved.timer.kind == TimerKind::Output
                         && !entry.searching
+                        && entry.saved.timer.fires_at_unix_ms.is_none_or(|at| at > now)
                         && entry
                             .searched_at
                             .is_none_or(|at| instant >= at + OUTPUT_POLL);
@@ -88,37 +92,43 @@ impl Timers {
                 .collect()
         };
         for (saved, version, search) in pending {
-            let id = saved.timer.id.clone();
-            let result = self.check(app, saved, version, search, now).await;
-            if search
-                && let Some(entry) = lock(&self.state)
-                    .timers
-                    .iter_mut()
-                    .find(|entry| entry.saved.timer.id == id)
-            {
-                entry.searching = false;
+            if search {
+                // A busy host can take seconds to answer, so searches run
+                // beside the loop rather than holding up every other timer.
+                let app = app.clone();
+                tokio::spawn(async move { app.timers.search(&app, saved, version).await });
+                continue;
             }
-            if let Err(error) = result {
+            let id = saved.timer.id.clone();
+            if let Err(error) = self.check(app, saved, version, now).await {
                 tracing::warn!(timer_id = id, %error, "checking a timer failed");
             }
         }
         Ok(())
     }
 
-    async fn check(
-        &self,
-        app: &App,
-        mut saved: Saved,
-        version: u64,
-        search: bool,
-        now: i64,
-    ) -> AppResult<()> {
+    async fn search(&self, app: &App, saved: Saved, version: u64) {
+        let id = saved.timer.id.clone();
+        if let Err(error) = self.check_output(app, saved, version).await {
+            tracing::warn!(timer_id = id, %error, "checking a timer failed");
+        }
+        if let Some(entry) = lock(&self.state)
+            .timers
+            .iter_mut()
+            .find(|entry| entry.saved.timer.id == id)
+        {
+            entry.searching = false;
+        }
+        self.wake.notify_one();
+    }
+
+    async fn check(&self, app: &App, mut saved: Saved, version: u64, now: i64) -> AppResult<()> {
         let kind = saved.timer.kind;
         if saved.timer.fires_at_unix_ms.is_some_and(|at| at <= now) {
             return self.fire(app, saved, version, Trigger::Timeout, None).await;
         }
         match kind {
-            TimerKind::Delay => Ok(()),
+            TimerKind::Delay | TimerKind::Output => Ok(()),
             TimerKind::IdleAny | TimerKind::IdleAll => {
                 if saved.timer.watched.is_empty() {
                     return Ok(());
@@ -145,31 +155,28 @@ impl Timers {
                 }
                 Ok(())
             }
-            TimerKind::Output => {
-                if !search {
-                    return Ok(());
-                }
-                if self.cancel_if_owner_gone(app, &saved, version).await? {
-                    return Ok(());
-                }
-                let (Some(target), Some(pattern)) =
-                    (saved.timer.watched.first(), &saved.timer.pattern)
-                else {
-                    return Ok(());
-                };
-                let state = match watched_process(&app.db, target).await? {
-                    None => Some(Watched::Missing {
-                        process_id: target.clone(),
-                    }),
-                    Some(row) => output_watched(app, row, pattern).await?,
-                };
-                if let Some(state) = state {
-                    self.fire(app, saved, version, Trigger::Condition, Some(vec![state]))
-                        .await?;
-                }
-                Ok(())
-            }
         }
+    }
+
+    async fn check_output(&self, app: &App, saved: Saved, version: u64) -> AppResult<()> {
+        if self.cancel_if_owner_gone(app, &saved, version).await? {
+            return Ok(());
+        }
+        let (Some(target), Some(pattern)) = (saved.timer.watched.first(), &saved.timer.pattern)
+        else {
+            return Ok(());
+        };
+        let state = match watched_process(&app.db, target).await? {
+            None => Some(Watched::Missing {
+                process_id: target.clone(),
+            }),
+            Some(row) => output_watched(app, row, pattern).await?,
+        };
+        if let Some(state) = state {
+            self.fire(app, saved, version, Trigger::Condition, Some(vec![state]))
+                .await?;
+        }
+        Ok(())
     }
 
     /// An output watch can wait indefinitely, so it ends with the agent

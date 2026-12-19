@@ -12760,6 +12760,8 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     running.stop().await;
 
     // A terminal opened while the link is down waits for it to return.
+    // B takes no new link, so A's redial can't bring this one back first.
+    host_b.app.peers.stop();
     host_a.app.peers.retire(&host_b_id, 1000, "Dropped");
     let reply = client
         .call(
