@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pinch to zoom images in Rune’s conversation lightbox on a phone, then drag to see more of the image.
 - Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
 - Click a link in a Rune terminal to open it, or tap it on a phone. Pointing at one shows its address. When a program is using the mouse, hold Ctrl or Cmd as you click.
 - Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
