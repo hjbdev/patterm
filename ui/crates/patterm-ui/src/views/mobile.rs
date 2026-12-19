@@ -2340,9 +2340,8 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
             .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.shell.bot_picker_open = false;
-                st.settings.section = SettingsSection::Bots;
-                st.settings.mobile_list_open = false;
-                st.open_mobile_tab(Tab::Settings);
+                st.enter_mobile_detail();
+                st.open_settings(SettingsSection::Bots);
             })
             .child(icon(&icons::SETTINGS, 18.0).color(c.text_muted))
             .child(
@@ -2428,6 +2427,32 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn settings_links_leave_the_bots_section() {
+        let links: [&[&str]; 2] = [
+            &["mobile-nav-Bots", "bot-picker-manage"],
+            &["bot-menu-trigger", "bot-menu-settings"],
+        ];
+        for link in links {
+            let mut rt = threads();
+            rt.update(|s, _| s.settings.search = rune::TextEdit::new("font"));
+            tap(&mut rt, "mobile-nav-Bots");
+            assert!(find(&rt, "bots-mobile").is_some());
+            for key in link {
+                tap(&mut rt, key);
+            }
+            assert!(find(&rt, "settings-scroll").is_some(), "{link:?}");
+            assert!(find(&rt, "bots-mobile").is_none(), "{link:?}");
+            assert!(!rt.state.settings.searching(), "{link:?}");
+
+            rt.update(|s, _| assert!(s.leave_standalone_page()));
+            settle(&mut rt);
+            assert!(find(&rt, "bots-mobile").is_some(), "{link:?}");
+            tap(&mut rt, "mobile-nav-Bots");
+            assert!(find(&rt, "bot-picker-manage").is_some(), "{link:?}");
+        }
     }
 
     #[test]

@@ -37,8 +37,6 @@ struct Source {
     service_tier: Option<String>,
     cwd: Option<String>,
     worktree_id: Option<String>,
-    status: String,
-    activity: Option<String>,
 }
 
 pub async fn new_session(
@@ -51,7 +49,7 @@ pub async fn new_session(
     }
     let source = sqlx::query_as::<_, Source>(
         "select sessions.harness, sessions.model, sessions.reasoning, sessions.service_tier,
-           sessions.cwd, sessions.worktree_id, processes.status, processes.activity
+           sessions.cwd, sessions.worktree_id
          from sessions join processes on processes.id = sessions.process_id
          where sessions.process_id = ? and sessions.project_id = ?
          order by sessions.started_at desc limit 1",
@@ -71,7 +69,7 @@ pub async fn new_session(
             })?;
 
     // Decided before the launch, so the new agent can't affect the check.
-    let replace = replaceable(&app.db, process_id, &source).await?;
+    let replace = replaceable(&app.db, process_id).await?;
     let worktree_id =
         super::restart::live_worktree(&app.db, source.worktree_id.as_deref(), project_id)
             .await?
@@ -93,8 +91,18 @@ pub async fn new_session(
     )
     .await?;
     let replaced_process_id = if replace {
-        crate::processes::close(app, process_id).await?;
-        Some(process_id.to_owned())
+        // It may have been given work while the new one started. Prompts wait
+        // for this, so none starts between the check and the close.
+        let chain = app.agents.send_chain(process_id);
+        let _admission = chain.lock().await;
+        if replaceable(&app.db, process_id).await?
+            && !app.agents.prompt_pending(&app.db, process_id).await?
+        {
+            crate::processes::close(app, process_id).await?;
+            Some(process_id.to_owned())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -109,11 +117,19 @@ pub async fn new_session(
 
 /// An ended agent, or an idle or failed one without running children. A
 /// failed turn has finished; anything else may still be running.
-async fn replaceable(db: &Database, process_id: &str, source: &Source) -> AppResult<bool> {
-    if source.status != "running" {
+async fn replaceable(db: &Database, process_id: &str) -> AppResult<bool> {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("select status, activity from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(db.read())
+            .await?;
+    let Some((status, activity)) = row else {
+        return Ok(false);
+    };
+    if status != "running" {
         return Ok(true);
     }
-    if !matches!(source.activity.as_deref(), Some("idle" | "error")) {
+    if !matches!(activity.as_deref(), Some("idle" | "error")) {
         return Ok(false);
     }
     let child: Option<i64> = sqlx::query_scalar(
