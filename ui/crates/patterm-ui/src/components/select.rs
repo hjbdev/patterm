@@ -19,8 +19,8 @@ use rune_kit::{
 };
 
 use crate::components;
+use crate::components::UsageTelemetryHost;
 use crate::ds::{self, icons, r, sz, ty};
-use crate::state::telemetry::UsageTelemetryHost;
 
 /// Searchable combobox result lists stop at Vue's `CommandList max-h-72` (288px); the search
 /// field sits above them.
@@ -69,7 +69,9 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
 ///
 /// Used identically for Model, Reasoning, Agent, Project, Worktree, and Mode selectors so
 /// every picker shares the exact same `w-80` (320px), `#1C1C1C`, `1px #27272A`, `r=10.8` chrome.
-#[allow(clippy::too_many_arguments)]
+///
+/// On a phone, `sheet` is the bottom inset of the sheet that holds the list; `menu_width` and
+/// `placement` then don't apply.
 pub fn searchable_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
@@ -85,7 +87,25 @@ pub fn searchable_select<S: UsageTelemetryHost>(
     on_choose: impl Fn(&mut S, &str, &mut Tx) + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
+    sheet: Option<f32>,
 ) -> El {
+    if let Some(bottom_pad) = sheet {
+        return searchable_select_sheet(
+            key,
+            state,
+            options,
+            access,
+            current,
+            label,
+            search_placeholder,
+            trigger,
+            footer,
+            on_choose,
+            k,
+            layer,
+            bottom_pad,
+        );
+    }
     let c = ds::c();
     let label = label.into();
     let key = key.into();
@@ -137,7 +157,7 @@ pub fn searchable_select<S: UsageTelemetryHost>(
 }
 
 /// Compact keyboard-navigable form select (`SelectTrigger.vue` + `SelectContent.vue` — no search).
-#[allow(clippy::too_many_arguments)]
+/// On a phone, `sheet` is the bottom inset of the sheet that holds the options.
 pub fn inline_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
@@ -149,7 +169,13 @@ pub fn inline_select<S: UsageTelemetryHost>(
     on_choose: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
+    sheet: Option<f32>,
 ) -> El {
+    if let Some(bottom_pad) = sheet {
+        return inline_select_sheet(
+            key, state, options, access, current, label, placement, on_choose, k, layer, bottom_pad,
+        );
+    }
     let c = ds::c();
     Select::options(key, options)
         .appearance(SelectAppearance::Inline)
@@ -164,53 +190,10 @@ pub fn inline_select<S: UsageTelemetryHost>(
         .build(k, layer)
 }
 
-/// A page's host picker (`SettingsChoice aria-label="Host"` on Vue's Usage, Routines and
-/// Settings pages): This host, each host `list` offers, and the chosen host marked offline.
-/// `None` when there is nothing to choose. `on_choose` gets the host (`None` is this host)
-/// only when it changes; the page then clears its data and reloads.
-#[allow(clippy::too_many_arguments)]
-pub fn host_picker(
-    key: impl Into<String>,
-    s: &crate::state::AppState,
-    list: crate::state::hosts::HostList,
-    scope: &crate::state::hosts::HostScope,
-    access: impl for<'a> Fn(&'a mut crate::state::AppState) -> &'a mut crate::state::hosts::HostScope
-    + Clone
-    + 'static,
-    on_choose: impl Fn(&mut crate::state::AppState, Option<String>, &mut Tx) + Clone + 'static,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> Option<El> {
-    use crate::state::hosts::{THIS_HOST, host_from_value};
-    let options = s.host_options(list, scope.selected());
-    if options.is_empty() {
-        return None;
-    }
-    let picker_access = access.clone();
-    Some(inline_select(
-        key,
-        &scope.picker,
-        &options,
-        move |st: &mut crate::state::AppState| &mut picker_access(st).picker,
-        Some(scope.selected().unwrap_or(THIS_HOST)),
-        "Host",
-        Placement::BottomEnd,
-        move |st: &mut crate::state::AppState, value: &str, tx: &mut Tx| {
-            let host = host_from_value(value);
-            if access(st).selected() != host.as_deref() {
-                on_choose(st, host, tx);
-            }
-        },
-        k,
-        layer,
-    ))
-}
-
 /// The composer's `@` mention and `/` command menu (`IntegratedComposer.vue:16-129`):
 /// `absolute inset-x-2 bottom-full mb-2 max-h-80 rounded-xl border bg-popover p-1`, as wide
 /// as the composer card less its `inset-x-2`. Focus stays in the text field while open; rows
 /// are `rounded-md`.
-#[allow(clippy::too_many_arguments)]
 pub fn mention_popup<S: UsageTelemetryHost>(
     key: impl Into<String>,
     anchor: impl Into<String>,
@@ -425,8 +408,7 @@ pub fn choice_sheet<S: UsageTelemetryHost>(
 /// `searchable_select` on a phone: the trigger stays in place and the searchable list opens as a
 /// bottom sheet with a pinned search field, the same filtered rows, keyboard contract and focus
 /// return as the desktop combobox.
-#[allow(clippy::too_many_arguments)]
-pub fn searchable_select_mobile<S: UsageTelemetryHost>(
+fn searchable_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
     options: &[ComboboxOption],
@@ -434,8 +416,6 @@ pub fn searchable_select_mobile<S: UsageTelemetryHost>(
     current: Option<&str>,
     label: impl Into<String>,
     search_placeholder: impl Into<String>,
-    _menu_width: f32,
-    _placement: Placement,
     trigger: Option<El>,
     footer: Option<El>,
     on_choose: impl Fn(&mut S, &str, &mut Tx) + 'static,
@@ -495,7 +475,6 @@ pub fn searchable_select_mobile<S: UsageTelemetryHost>(
     trigger
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mobile_combobox_sheet<S: UsageTelemetryHost>(
     key: &str,
     state: &ComboboxState,
@@ -678,8 +657,7 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
 
 /// `inline_select` on a phone: same inline trigger and listbox semantics, with the options in a
 /// bottom sheet instead of an anchored popover.
-#[allow(clippy::too_many_arguments)]
-pub fn inline_select_mobile<S: UsageTelemetryHost>(
+fn inline_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
     options: &[SelectOption],
@@ -724,50 +702,8 @@ pub fn inline_select_mobile<S: UsageTelemetryHost>(
     trigger
 }
 
-/// `host_picker` on a phone: the same host choices through the mobile bottom-sheet select.
-#[allow(clippy::too_many_arguments)]
-pub fn host_picker_mobile(
-    key: impl Into<String>,
-    s: &crate::state::AppState,
-    list: crate::state::hosts::HostList,
-    scope: &crate::state::hosts::HostScope,
-    access: impl for<'a> Fn(&'a mut crate::state::AppState) -> &'a mut crate::state::hosts::HostScope
-    + Clone
-    + 'static,
-    on_choose: impl Fn(&mut crate::state::AppState, Option<String>, &mut Tx) + Clone + 'static,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    bottom_pad: f32,
-) -> Option<El> {
-    use crate::state::hosts::{THIS_HOST, host_from_value};
-    let options = s.host_options(list, scope.selected());
-    if options.is_empty() {
-        return None;
-    }
-    let picker_access = access.clone();
-    Some(inline_select_mobile(
-        key,
-        &scope.picker,
-        &options,
-        move |st: &mut crate::state::AppState| &mut picker_access(st).picker,
-        Some(scope.selected().unwrap_or(THIS_HOST)),
-        "Host",
-        Placement::BottomEnd,
-        move |st: &mut crate::state::AppState, value: &str, tx: &mut Tx| {
-            let host = host_from_value(value);
-            if access(st).selected() != host.as_deref() {
-                on_choose(st, host, tx);
-            }
-        },
-        k,
-        layer,
-        bottom_pad,
-    ))
-}
-
 /// Mobile composer `@` / `/` menu: a non-modal bottom drawer that keeps focus and typing in the
 /// composer, keeps the same rows and keyboard contract, and dismisses on outside press/Escape.
-#[allow(clippy::too_many_arguments)]
 pub fn mention_popup_mobile<S: UsageTelemetryHost>(
     key: impl Into<String>,
     open: bool,

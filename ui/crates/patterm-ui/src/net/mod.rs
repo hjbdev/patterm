@@ -352,15 +352,15 @@ pub(crate) fn parse_ws_text(text: &str, pending: &mut HashMap<u64, String>) -> O
         });
     }
 
-    if let Some(result) = val.get("result") {
-        if let Some(id) = client_id {
-            return Some(NetEvent::RpcReply {
-                id,
-                ok: true,
-                result: Some(result.clone()),
-                error: None,
-            });
-        }
+    if let Some(result) = val.get("result")
+        && let Some(id) = client_id
+    {
+        return Some(NetEvent::RpcReply {
+            id,
+            ok: true,
+            result: Some(result.clone()),
+            error: None,
+        });
     }
 
     None

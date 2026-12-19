@@ -8,13 +8,11 @@ use rune::{
     text,
 };
 
+use crate::components::{error_line, host_badge, popover_card};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::parse_iso;
 use crate::state::usage::ago_label;
 use crate::state::{AppState, shell::NotificationItem};
-
-use super::overlay::popover_card;
-use super::status::host_badge;
 
 fn badge_fill(s: &AppState) -> Color {
     let c = ds::c();
@@ -85,27 +83,6 @@ pub fn bell_button(s: &AppState) -> El {
     }
 }
 
-/// Lucide `shield-alert`, for permission requests.
-static SHIELD_ALERT: Icon = Icon {
-    name: "shield-alert",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></g>"#,
-};
-
-/// Lucide `bell-off`, for the empty list.
-static BELL_OFF: Icon = Icon {
-    name: "bell-off",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/></g>"#,
-};
-
-/// Lucide `message-square`, for agent requests and messages.
-static MESSAGE_SQUARE: Icon = Icon {
-    name: "message-square",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/></g>"#,
-};
-
 /// What a notification is about, as its icon shows it (`kindIcon` in `NotificationHistory.vue`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationKind {
@@ -133,10 +110,10 @@ fn kind_glyph(item: &NotificationItem) -> (&'static Icon, Color) {
     let kind = notification_kind(item);
     let glyph = match kind {
         NotificationKind::Failure => &icons::ALERT_TRIANGLE,
-        NotificationKind::Permission => &SHIELD_ALERT,
+        NotificationKind::Permission => &icons::SHIELD_ALERT,
         NotificationKind::Finished => &icons::CIRCLE_CHECK,
         NotificationKind::Bell => &icons::BELL,
-        NotificationKind::Message => &MESSAGE_SQUARE,
+        NotificationKind::Message => &icons::MESSAGE_SQUARE,
     };
     let tone = if !item.unread() {
         c.text_muted.alpha(0.6)
@@ -296,15 +273,11 @@ pub fn tray_items_prefixed(s: &AppState, _compact: bool, prefix: &str) -> Vec<El
     let unread_only = s.nav.notifications_unread_only;
     if let Some(error) = s.shell.notifications_error() {
         return vec![
-            text(error.to_owned())
+            error_line(error.to_owned())
                 .key(format!("{prefix}-error"))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
                 .w_full()
                 .px(16.0)
-                .py(24.0)
-                .wrap(),
+                .py(24.0),
         ];
     }
     let items: Vec<&NotificationItem> =
@@ -319,7 +292,7 @@ pub fn tray_items_prefixed(s: &AppState, _compact: bool, prefix: &str) -> Vec<El
                 .py(40.0)
                 .items_center()
                 .gap(8.0)
-                .child(icon(&BELL_OFF, 20.0).color(c.text_muted.alpha(0.6)))
+                .child(icon(&icons::BELL_OFF, 20.0).color(c.text_muted.alpha(0.6)))
                 .child(
                     text(if unread_only {
                         "You're all caught up."

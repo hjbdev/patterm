@@ -11,6 +11,7 @@ pub mod conversation;
 pub mod diff;
 pub mod figures;
 pub mod gallery;
+pub mod harness_names;
 pub mod history_source;
 pub mod host_edit;
 pub mod hosts;
@@ -20,9 +21,11 @@ pub mod launch_targets;
 pub mod palette;
 #[cfg(target_arch = "wasm32")]
 mod preview;
+pub mod project_folders;
 pub mod record_edit;
 pub mod resume;
 pub mod routines;
+pub mod secrets;
 pub mod settings;
 pub mod shell;
 pub mod sidebar_width;
@@ -226,6 +229,7 @@ pub struct AppState {
     pub bots: BotsState,
     pub gallery: gallery::Gallery,
     pub browser: browser::BrowserPeek,
+    pub secrets: secrets::SecretsState,
     pub context: context::ContextState,
     pub resume: resume::ResumeState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
@@ -435,6 +439,7 @@ impl AppState {
             bots: BotsState::live(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            secrets: secrets::SecretsState::default(),
             resume: Default::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
@@ -743,6 +748,7 @@ impl AppState {
             bots: BotsState::demo(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            secrets: secrets::SecretsState::default(),
             resume: Default::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
@@ -916,6 +922,7 @@ impl AppState {
         self.import_notices_poll(now, tx);
         changed |= self.history_search_poll(now, tx);
         changed |= self.resume_poll(now, tx);
+        changed |= self.palette_search_poll(now, tx);
         changed |= self.resume_picker_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
@@ -940,6 +947,7 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
+        changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
@@ -1163,10 +1171,9 @@ impl AppState {
             Tab::Conversation => {
                 if let (Some(net), Some(proc_id)) =
                     (self.net.clone(), self.active_agent_process_id().map(str::to_owned))
+                    && self.conn == ConnState::Live
                 {
-                    if self.conn == ConnState::Live {
-                        self.fetch_and_subscribe_agent(net, &proc_id);
-                    }
+                    self.fetch_and_subscribe_agent(net, &proc_id);
                 }
             }
             Tab::Figure => {}
@@ -1222,10 +1229,10 @@ impl AppState {
         self.project_menu_open = false;
         self.shell.project_combo.close();
         self.switch_session(session);
-        if self.tab == Tab::Conversation {
-            if let Some(id) = self.selected_session_id.clone() {
-                self.bind_session(&id);
-            }
+        if self.tab == Tab::Conversation
+            && let Some(id) = self.selected_session_id.clone()
+        {
+            self.bind_session(&id);
         }
         if let Some(pty_id) = self
             .processes
@@ -1292,10 +1299,11 @@ impl AppState {
         let proc_id =
             self.sessions.iter().find(|s| s.id == session_id).map(|s| s.process_id.clone());
 
-        if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id) {
-            if !proc_id.is_empty() && self.conn == ConnState::Live {
-                self.fetch_and_subscribe_agent(net, &proc_id);
-            }
+        if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id)
+            && !proc_id.is_empty()
+            && self.conn == ConnState::Live
+        {
+            self.fetch_and_subscribe_agent(net, &proc_id);
         }
     }
 
@@ -1547,6 +1555,7 @@ impl AppState {
                 self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.secrets_on_disconnect();
                 self.routines_on_disconnect();
                 self.media = self.media.emptied();
                 self.conversation.older = Default::default();
@@ -1610,6 +1619,8 @@ impl AppState {
                 }
                 self.request_notifications();
                 self.browser_on_connected();
+                self.read_secrets();
+                self.restart_project_folders();
             }
             NetEvent::Disconnected { reason } => {
                 if let Some(net) = &self.net {
@@ -1643,6 +1654,7 @@ impl AppState {
                 self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.secrets_on_disconnect();
                 self.routines_on_disconnect();
                 self.media.disconnect();
                 // The next snapshot invalidates previous pages if its epoch changed.
@@ -1809,6 +1821,10 @@ impl AppState {
                     }
                     return;
                 }
+                if id.starts_with("secrets:") {
+                    self.secrets_on_net_reply(&id, ok, result, error);
+                    return;
+                }
                 if id.starts_with("browser:") {
                     self.browser_on_net_reply(&id, ok, result, error);
                     return;
@@ -1896,6 +1912,10 @@ impl AppState {
                     self.sidebar_action_on_reply(&id, ok, result, error);
                     return;
                 }
+                if id.starts_with(palette::PALETTE_SEARCH_ID) {
+                    self.palette_search_on_reply(&id, ok, result);
+                    return;
+                }
                 if id.starts_with(palette::PALETTE_LIST_ID)
                     || id == palette::PALETTE_RUN_ID
                     || id.starts_with(palette::PALETTE_RENAME_ID)
@@ -1921,6 +1941,10 @@ impl AppState {
                     self.gallery_reply(key, result.filter(|_| ok), error);
                     return;
                 }
+                if let Some(rest) = id.strip_prefix("ctxh:") {
+                    self.on_history_page_reply(rest, ok, result, error, tx);
+                    return;
+                }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
                     return;
@@ -1931,6 +1955,10 @@ impl AppState {
                 }
                 if id.starts_with("usage:") {
                     self.on_usage_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with(project_folders::PROJECT_FOLDERS_ID) {
+                    self.project_folders_on_reply(&id, ok, result, error);
                     return;
                 }
                 if matches!(
@@ -1997,10 +2025,10 @@ impl AppState {
                         }
                         return;
                     }
-                    if let Some(err) = error {
-                        if let Some(message_id) = id.strip_prefix("agent_send:") {
-                            self.on_agent_send_failed(message_id, err);
-                        }
+                    if let Some(err) = error
+                        && let Some(message_id) = id.strip_prefix("agent_send:")
+                    {
+                        self.on_agent_send_failed(message_id, err);
                     }
                     return;
                 }
@@ -2027,14 +2055,13 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
-                } else if let Some(seq) = id.strip_prefix("__term_sub:") {
-                    if seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                        && !self.terminal_control_seen
-                        && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
-                        && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
-                    {
-                        self.set_terminal_control(sub.ok && sub.controlling);
-                    }
+                } else if let Some(seq) = id.strip_prefix("__term_sub:")
+                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
+                    && !self.terminal_control_seen
+                    && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
+                    && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
+                {
+                    self.set_terminal_control(sub.ok && sub.controlling);
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -2082,6 +2109,7 @@ impl AppState {
                 }
                 "notifications-changed" => {
                     self.apply_shell_push(kind.as_str(), payload);
+                    self.secrets_on_notifications_changed();
                 }
                 "data-changed" => {
                     if payload
@@ -2102,6 +2130,7 @@ impl AppState {
                     self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
+                    self.secrets_on_data_changed(&payload);
                 }
                 _ => {}
             },
@@ -2124,6 +2153,7 @@ impl AppState {
             || self.shell.wake_error.is_some()
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
+            || self.secrets.form_open
             || self.settings.has_modal_open()
             || self.routines.confirm_delete.is_some()
     }
@@ -2159,6 +2189,7 @@ impl AppState {
         self.supplemental_files.clear();
         self.bots.reset_for_live();
         self.browser = browser::BrowserPeek::default();
+        self.secrets = secrets::SecretsState::default();
         self.context.reset_for_live();
         self.settings.reset_for_live();
         self.routines.reset_for_live();
@@ -2369,16 +2400,15 @@ impl AppState {
                 self.restore_location(location);
             }
         }
-        if let Some(pending) = self.shell.pending_drawer_process.clone() {
-            if let Some(pty) = self
+        if let Some(pending) = self.shell.pending_drawer_process.clone()
+            && let Some(pty) = self
                 .processes
                 .iter()
                 .find(|p| p.id == pending || p.pty_process_id == pending)
                 .map(|p| p.pty_process_id.clone())
-            {
-                self.shell.pending_drawer_process = None;
-                self.bind_drawer_pty(&pty);
-            }
+        {
+            self.shell.pending_drawer_process = None;
+            self.bind_drawer_pty(&pty);
         }
         self.resume_after_sync();
         self.rebind_live_subscriptions();
@@ -2413,7 +2443,7 @@ impl AppState {
             if self.tab == Tab::Bots {
                 self.ensure_bots_loaded();
                 self.bots_ensure_conversation();
-                if self.context.sidebar_open {
+                if self.context.sidebar_open || self.context.mobile_sheet_open {
                     self.ensure_session_context_loaded();
                 }
             }

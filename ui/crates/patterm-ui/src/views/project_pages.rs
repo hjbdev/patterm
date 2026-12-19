@@ -10,6 +10,7 @@
 //! - History: `HistoryTree.vue` day groups beside `HistoryTranscriptPane.vue`.
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::worktrees::Worktree;
 use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -18,14 +19,15 @@ use rune_kit::{
 };
 
 use crate::components;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
-    HISTORY_PROVIDERS, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
     todo_status_label,
 };
+use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
+use crate::views::message_text;
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// `max-w-[960px]` Todos column.
 pub const TODOS_MAX_W: f32 = 960.0;
@@ -45,41 +47,6 @@ const FIELD_PAD_X: f32 = 12.0;
 /// `sm:max-w-lg` worktree dialog.
 const WORKTREE_DIALOG_W: f32 = 512.0;
 
-mod glyphs {
-    use rune::Icon;
-
-    macro_rules! lucide {
-        ($name:ident, $id:literal, $body:literal) => {
-            pub static $name: Icon = Icon {
-                name: $id,
-                view: 24.0,
-                body: concat!(
-                    r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
-                    $body,
-                    "</g>"
-                ),
-            };
-        };
-    }
-
-    lucide!(
-        ARCHIVE,
-        "archive",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
-    );
-    lucide!(
-        ARCHIVE_RESTORE,
-        "archive-restore",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>"#
-    );
-    lucide!(
-        NOTEBOOK_TEXT,
-        "notebook-text",
-        r#"<path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/>"#
-    );
-    lucide!(PLAY, "play", r#"<polygon points="6 3 20 12 6 21 6 3"/>"#);
-}
-
 /// The page, with its dialogs mounted inside it. Prefer [`view_layered`], which mounts them
 /// at the window root like every other dialog.
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -97,7 +64,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 
 /// The page, pushing its dialogs (todo detail, Create / Link worktree) into `layer`.
 pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let body = match s.context.page {
         ProjectPageKind::Todos => todos_page(s, k, mobile, layer),
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
@@ -119,7 +86,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
 
 /// Phones: `h-11` back + page title; the page itself follows.
 fn phone_header(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("project-phone-header")
         .w_full()
@@ -172,15 +139,7 @@ fn error_line(s: &AppState) -> Option<El> {
 }
 
 fn alert_line(key: &'static str, message: String) -> El {
-    let c = theme::c();
-    text(message)
-        .key(key)
-        .role("alert")
-        .mt(8.0)
-        .px(8.0)
-        .font(ty::caption())
-        .color(c.danger)
-        .wrap()
+    components::error_line(message).key(key).mt(8.0).px(8.0)
 }
 
 /// `SearchField.vue`: a search icon, `h-8`/`h-9`, filling `width` (or the parent).
@@ -226,7 +185,7 @@ fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 
 fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     // `TodoQuickAdd.vue`: `h-9 rounded-md px-2`, Plus + bare input, `hover:bg-muted/30`.
     let quick_add = row()
         .key("todo-quick-add")
@@ -363,7 +322,7 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
 /// `TODO_STATUSES` / `TODO_BLOCKED` icon and colour.
 fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
-    let c = theme::c();
+    let c = ds::c();
     if todo.blocked && todo.status != TodoStatus::Completed {
         return (&icons::CIRCLE_SLASH, c.warning);
     }
@@ -419,7 +378,7 @@ fn priority_bars(priority: TodoPriority, color: Color) -> El {
 /// `TodosPage.vue` row: `h-9`-tall grid of status, title (+ waiting on), assignees (`10rem`),
 /// priority (`4.5rem`) and time (`5rem`); `hover:bg-muted/40`, open `bg-muted/60`.
 fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let status_id = todo.id.clone();
     let open = s.context.selected_todo.as_deref() == Some(todo.id.as_str());
@@ -552,7 +511,7 @@ fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
 /// `TodoDetail.vue` in a `sm:max-w-2xl` dialog: title, Status / Priority / Assignees
 /// properties, notes, what it waits on, and Save.
 fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let c = theme::c();
+    let c = ds::c();
     let Some(todo) = s.context.selected_todo_record() else {
         return;
     };
@@ -771,7 +730,7 @@ fn property_option(
     glyph: El,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("radio")
@@ -811,7 +770,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
     if s.context.scratch_open {
         return scratchpad_document(s, k, mobile);
     }
-    let c = theme::c();
+    let c = ds::c();
     let active_n = s
         .context
         .scratchpads
@@ -959,7 +918,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
 /// `h-10` row (`py-2.5`): NotebookText, title, relative time, and the Archive / Restore
 /// action revealed on hover.
 fn scratchpad_row(pad: &Scratchpad) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = pad.id.clone();
     let archive_id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
@@ -980,7 +939,7 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .on_press(move |st: &mut AppState| st.select_scratchpad(&id))
-        .child(icon(&glyphs::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
+        .child(icon(&icons::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
         .child(
             text(pad.title.clone())
                 .font(ty::ui_row())
@@ -1016,9 +975,9 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
                 .child(
                     icon(
                         if archived {
-                            &glyphs::ARCHIVE_RESTORE
+                            &icons::ARCHIVE_RESTORE
                         } else {
-                            &glyphs::ARCHIVE
+                            &icons::ARCHIVE
                         },
                         14.0,
                     )
@@ -1030,7 +989,7 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
 /// The scratchpad as a `max-w-[72ch]` document: back, title, meta, then the Markdown body,
 /// which turns into an editor on Edit.
 fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let Some(pad) = s.context.selected_scratchpad_record() else {
         return components::empty_state(
             "scratchpad-detail-empty",
@@ -1108,9 +1067,9 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(components::icon_button(
             "scratch-doc-archive",
             if archived {
-                &glyphs::ARCHIVE_RESTORE
+                &icons::ARCHIVE_RESTORE
             } else {
-                &glyphs::ARCHIVE
+                &icons::ARCHIVE
             },
             if archived { "Restore" } else { "Archive" },
             sz::BTN_XS,
@@ -1150,11 +1109,11 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.body)
             .build(k)
     } else {
-        crate::components::overlay::markdown(&body_text, mobile)
+        message_text::markdown(&body_text, mobile)
             .selectable(true)
             .scroll_wide(true)
             .wrap_anywhere(true)
-            .render(&theme::patterm_markdown_style(k))
+            .render(&ds::patterm_markdown_style(k))
     };
 
     let mut doc = col()
@@ -1170,7 +1129,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .mt(24.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&glyphs::ARCHIVE, 14.0).color(c.text_muted))
+                .child(icon(&icons::ARCHIVE, 14.0).color(c.text_muted))
                 .child(text("Archived ·").font(ty::caption()).color(c.text_muted).single_line())
                 .child(
                     row()
@@ -1222,7 +1181,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
 // ---------------------------------------------------------------------------
 
 fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let actions = row()
         .gap(4.0)
         .child(components::icon_button(
@@ -1269,7 +1228,7 @@ fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
 /// `rounded-xl border border-border/70 bg-card/40 p-4`: branch, mono path, diff stats,
 /// badges and actions.
 fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = wt.id.clone();
     let shell_id = wt.id.clone();
     let unlink_id = wt.id.clone();
@@ -1440,7 +1399,6 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Link worktree"
         },
         Some(description),
-        true,
         if mobile { 356.0 } else { WORKTREE_DIALOG_W },
         body,
         Some(footer),
@@ -1453,16 +1411,6 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 // ---------------------------------------------------------------------------
 // History
 // ---------------------------------------------------------------------------
-
-fn harness_name(provider: &str) -> &'static str {
-    match provider {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" | "antigravity" => "Antigravity",
-        _ => "Agent",
-    }
-}
 
 fn history_provider_access(st: &mut AppState) -> &mut rune_kit::SelectState {
     &mut st.context.history_provider_select
@@ -1495,7 +1443,7 @@ fn history_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
 /// `HistoryTree.vue`: day headings (`h-7 text-[12.5px] font-medium` + count) over `34px`
 /// rows of harness icon, title and corner time.
 fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let today = today_days();
     let groups = s.context.history_groups(today);
     let mut rows = col().key("history-groups").w_full().px(6.0).pb(16.0);
@@ -1511,14 +1459,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         && let Some(error) = s.history_resume_error()
     {
         rows = rows.child(
-            text(error.to_owned())
+            components::error_line(error.to_owned())
                 .key("history-resume-error")
-                .role("alert")
                 .px(10.0)
-                .py(6.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .py(6.0),
         );
     }
     if groups.is_empty() && !s.context.pending_lists.contains("search") {
@@ -1593,37 +1537,21 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         ));
     }
     let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
-    provider_options
-        .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
+    provider_options.extend(HarnessId::ALL.map(|id| SelectOption::new(id.as_str(), id.label())));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
-    let provider_select = if mobile {
-        components::inline_select_mobile(
-            "history-provider-filter",
-            &s.context.history_provider_select,
-            &provider_options,
-            history_provider_access,
-            Some(current_provider),
-            "Filter history",
-            Placement::BottomStart,
-            history_choose_provider,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::inline_select(
-            "history-provider-filter",
-            &s.context.history_provider_select,
-            &provider_options,
-            history_provider_access,
-            Some(current_provider),
-            "Filter history",
-            Placement::BottomStart,
-            history_choose_provider,
-            k,
-            layer,
-        )
-    };
+    let provider_select = components::inline_select(
+        "history-provider-filter",
+        &s.context.history_provider_select,
+        &provider_options,
+        history_provider_access,
+        Some(current_provider),
+        "Filter history",
+        Placement::BottomStart,
+        history_choose_provider,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
     let filters = row()
         .key("history-filters")
         .w_full()
@@ -1671,12 +1599,12 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
     if mobile {
         list.grow(1.0).w_full()
     } else {
-        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], theme::c().border_60)
+        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], ds::c().border_60)
     }
 }
 
 fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = entry.id.clone();
     let resume_id = entry.id.clone();
     let active = s.context.history_open.as_deref() == Some(entry.id.as_str());
@@ -1775,7 +1703,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
             .key(format!("history-resume-{}", entry.id))
             .role("button")
             .label(format!("Resume {}", entry.display_title()))
-            .help(format!("Resume in a new {} agent", harness_name(provider)))
+            .help(format!("Resume in a new {} agent", harness_label(provider)))
             .pin(None, Some(0.0), Some(0.0), Some(0.0))
             .w(24.0)
             .radius(r::BASE)
@@ -1783,7 +1711,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
             .group_opacity(0.0, 1.0)
-            .child(icon(&glyphs::PLAY, 12.0).color(c.text_muted));
+            .child(icon(&icons::PLAY, 12.0).color(c.text_muted));
         if resume_busy {
             resume = resume.opacity(0.5);
         } else {
@@ -1812,9 +1740,8 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
 
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
 fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
-    let entry = s.context.history_open.as_deref().and_then(|id| s.context.history_entry(id));
-    let Some(entry) = entry else {
+    let c = ds::c();
+    let Some(open) = s.context.history_open.as_deref() else {
         return col().key("history-reader").grow(1.0).min_w(0.0).h_full().center().child(
             text("Choose a conversation to read it.")
                 .font(ty::body())
@@ -1822,6 +1749,12 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .single_line(),
         );
     };
+    // Search can open a conversation the list doesn't hold. Until it loads, only its ID is known.
+    let unknown = HistoryEntry {
+        id: open.to_owned(),
+        ..HistoryEntry::default()
+    };
+    let entry = s.context.history_entry(open).unwrap_or(&unknown);
     let provider = if entry.provider.is_empty() {
         "agent"
     } else {
@@ -1855,7 +1788,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             Button::new(if resume_busy { "Resuming…" } else { "Resume" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .icon(&glyphs::PLAY)
+                .icon(&icons::PLAY)
                 .disabled(resume_busy)
                 .on_press(move |st: &mut AppState| st.resume_from_history(&resume_id))
                 .build(k)
@@ -1872,7 +1805,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .center_y()
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
         .child(
-            text(harness_name(provider))
+            text(harness_label(provider))
                 .font(ty::tool_row())
                 .color(c.text_muted)
                 .single_line(),
@@ -1892,7 +1825,11 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
     let mut first = !started.is_empty();
     for part in [
         started,
-        format!("{} messages", entry.message_count),
+        if entry.message_count > 0 {
+            format!("{} messages", entry.message_count)
+        } else {
+            String::new()
+        },
         entry.cwd.clone().unwrap_or_default(),
     ] {
         if part.is_empty() {
@@ -1900,8 +1837,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         }
         meta = meta.child(text("·").font(ty::tool_row()).color(c.text_muted).single_line());
         if first {
-            meta =
-                meta.child(icon(&super::context_sidebar::icons::CLOCK, 12.0).color(c.text_muted));
+            meta = meta.child(icon(&icons::CONTEXT_CLOCK, 12.0).color(c.text_muted));
             first = false;
         }
         meta = meta.child(
@@ -1922,14 +1858,9 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .pb(12.0)
         .child(title_row)
         .child(meta)
-        .children(resume_error.map(|error| {
-            text(error)
-                .key("history-resume-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }))
+        .children(
+            resume_error.map(|error| components::error_line(error).key("history-resume-error")),
+        )
         .children(
             s.context
                 .notice
@@ -1937,7 +1868,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .map(|notice| text(notice).font(ty::caption()).color(c.text_muted).wrap()),
         );
 
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let items: Vec<TranscriptItem<'_>> = s
         .context
         .history_rows
@@ -1957,7 +1888,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             copied_key: s.shell.copied_key(),
             media: None,
             cx: None,
-            key_prefix: "history-",
+            key_prefix: HISTORY_ROW_PREFIX,
             show_working_dot: false,
             bot_bubbles: false,
             tool_names: s.settings.appearance.conversation_tool_names,
@@ -1987,15 +1918,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .single_line(),
         )
     } else if let Some(error) = &s.context.history_older_error {
-        Some(
-            text(error.clone())
-                .key("history-older-error")
-                .role("alert")
-                .py(16.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        )
+        Some(components::error_line(error.clone()).key("history-older-error").py(16.0))
     } else if s.context.history_window_offset > 0 {
         Some(
             components::forms::xs_ghost_button(
@@ -2073,6 +1996,60 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, size, Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn an_unlisted_conversation_opens_at_its_matched_message() {
+        use crate::net::{NetClient, NetEvent};
+        for size in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = open(ProjectPageKind::History, size);
+            rt.state.conn = crate::state::ConnState::Live;
+            let net = NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {}));
+            rt.state.net = Some(net);
+            rt.state.open_history_at("conv_old", Some("msg_151"));
+            settle(&mut rt);
+            assert!(
+                live(&rt, "history-transcript-status").is_some(),
+                "it says it's loading"
+            );
+
+            // The match is a folded step, so the message before it is shown.
+            let messages: Vec<_> = (50..250)
+                .map(|i| {
+                    let (role, kind) = if i == 151 {
+                        ("assistant", "tool")
+                    } else {
+                        ("user", "text")
+                    };
+                    serde_json::json!({
+                        "id": format!("msg_{i}"), "role": role, "kind": kind,
+                        "text": format!("Message {i}"),
+                    })
+                })
+                .collect();
+            let page = serde_json::json!({
+                "conversation": { "id": "conv_old", "title": "Old work", "messageCount": 300 },
+                "offset": 50, "messages": messages,
+            });
+            let id = format!("ctxh:{}:conv_old", rt.state.context.history_read_seq);
+            rt.update(|st, tx| {
+                let reply = NetEvent::RpcReply {
+                    id,
+                    ok: true,
+                    result: Some(page),
+                    error: None,
+                };
+                st.on_net_event(reply, tx);
+            });
+            settle(&mut rt);
+            let view = live(&rt, "history-transcript").expect("the reader").rect;
+            let row = live(&rt, "history-row-msg_150").expect("the message").rect;
+            assert!(
+                row[1] >= view[1] && row[1] + row[3] <= view[1] + view[3],
+                "{row:?} in {view:?}"
+            );
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Old work")));
+        }
     }
 
     #[test]

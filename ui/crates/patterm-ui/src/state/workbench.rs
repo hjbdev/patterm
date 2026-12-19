@@ -150,7 +150,7 @@ pub fn project_snapshot(
                             s.resume_status.clone()
                         }
                     }),
-                activity: s.activity.clone(),
+                activity: s.activity.as_str().into(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
@@ -182,21 +182,22 @@ pub fn project_snapshot(
         }
 
         for p in &pw.processes {
-            if p.kind == ProcessKind::Command && p.status.as_str() == "running" {
-                if let Some(pty) = &p.pty_process_id {
-                    processes.push(ProcessEntry {
-                        id: p.id.clone(),
-                        owner_process_id: p.parent_process_id.clone(),
-                        project_id: proj_id.clone(),
-                        name: p.name.clone(),
-                        command: p.command.clone(),
-                        status: p.status.as_str().to_owned(),
-                        activity: format!("{:?}", p.activity).to_lowercase(),
-                        pty_process_id: pty.clone(),
-                        worktree_id: p.worktree_id.clone(),
-                        host: p.host.clone(),
-                    });
-                }
+            if p.kind == ProcessKind::Command
+                && p.status.as_str() == "running"
+                && let Some(pty) = &p.pty_process_id
+            {
+                processes.push(ProcessEntry {
+                    id: p.id.clone(),
+                    owner_process_id: p.parent_process_id.clone(),
+                    project_id: proj_id.clone(),
+                    name: p.name.clone(),
+                    command: p.command.clone(),
+                    status: p.status.as_str().to_owned(),
+                    activity: p.activity.into(),
+                    pty_process_id: pty.clone(),
+                    worktree_id: p.worktree_id.clone(),
+                    host: p.host.clone(),
+                });
             }
         }
 
@@ -242,7 +243,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
                     .or_else(|| s.last_title.clone())
                     .unwrap_or_else(|| "Bot".into()),
                 status: s.process_status.clone().unwrap_or_else(|| s.resume_status.clone()),
-                activity: s.activity.clone(),
+                activity: s.activity.as_str().into(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),

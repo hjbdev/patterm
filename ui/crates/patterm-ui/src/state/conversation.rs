@@ -291,7 +291,7 @@ impl AppState {
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
-        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
+        if let Some((old, new)) = crate::views::transcript::renamed_group(&all, added)
             && self.expanded_rows.remove(&old)
         {
             self.expanded_rows.insert(new);
@@ -861,16 +861,6 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
-fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static str {
-    use patterm_protocol::harnesses::HarnessId;
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
-    }
-}
-
 /// Session statuses that mean the agent's process is gone.
 pub fn session_ended(status: &str) -> bool {
     matches!(
@@ -1355,7 +1345,7 @@ impl AppState {
                     id: format!("preset:{}", preset.id),
                     label: preset.name.clone(),
                     name: preset.name.clone(),
-                    detail: Some(format!("{} preset", harness_label(preset.harness))),
+                    detail: Some(format!("{} preset", preset.harness.short_label())),
                     kind: MentionKind::Preset(harness.into()),
                     token: launch_token("preset", &value),
                 }
@@ -1363,8 +1353,8 @@ impl AppState {
             .collect();
         rows.extend(installed.into_iter().map(|harness| MentionCandidate {
             id: format!("launch:{}", harness.as_str()),
-            label: harness_label(harness).into(),
-            name: harness_label(harness).into(),
+            label: harness.short_label().into(),
+            name: harness.short_label().into(),
             detail: Some("New agent".into()),
             kind: MentionKind::Launcher(harness.as_str().into()),
             token: launch_token("harness", harness.as_str()),
@@ -1476,7 +1466,7 @@ impl AppState {
         let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
         let (name, harness) = if kind == "harness" {
             let harness = parse(value);
-            (harness.map(harness_label).unwrap_or(value), harness)
+            (harness.map(HarnessId::short_label).unwrap_or(value), harness)
         } else if let Some((harness, name)) = value.split_once('/')
             && let Some(harness) = parse(harness)
         {
@@ -1505,10 +1495,7 @@ impl AppState {
         edit.pills()
             .filter_map(|(_, token)| {
                 let chip = self.mention_chip(token)?;
-                Some((
-                    token.to_owned(),
-                    crate::components::transcript::mention_pill_style(&chip),
-                ))
+                Some((token.to_owned(), crate::views::transcript::mention_pill_style(&chip)))
             })
             .collect()
     }
@@ -2069,10 +2056,10 @@ impl AppState {
         if !self.send_interaction("close", "patterm:agent:close-answer", arguments) {
             return;
         }
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.close_request = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.close_request = None;
         }
         self.conversation.close_feedback = TextEdit::new("");
     }
@@ -2098,10 +2085,10 @@ impl AppState {
             return;
         }
         self.process_delete("agent_unsnooze".into(), "/snooze");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.snooze = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.snooze = None;
         }
     }
 
@@ -2112,14 +2099,13 @@ impl AppState {
             return;
         }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                if let Some(snooze) = &mut session.snooze {
-                    snooze.reminder = None;
-                    if snooze.snoozed_at.is_none() {
-                        session.snooze = None;
-                    }
-                }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && let Some(snooze) = &mut session.snooze
+        {
+            snooze.reminder = None;
+            if snooze.snoozed_at.is_none() {
+                session.snooze = None;
             }
         }
     }
@@ -2473,11 +2459,11 @@ impl AppState {
                 .iter()
                 .any(|task| task.id == task_id && task.native_agent.is_some())
         });
-        if listed_native {
-            if let Some(session_id) = self.active_session().map(|session| session.id.clone()) {
-                self.open_native_agent(&session_id, task_id);
-                return;
-            }
+        if listed_native
+            && let Some(session_id) = self.active_session().map(|session| session.id.clone())
+        {
+            self.open_native_agent(&session_id, task_id);
+            return;
         }
         self.task_drawer_open(task_id);
     }
@@ -2522,11 +2508,11 @@ impl AppState {
             "patterm:agent:task-stop",
             serde_json::json!({ "task_id": task_id }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
-                task.status = TaskStatus::Stopped;
-                task.stoppable = false;
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
         }
     }
 
@@ -2539,11 +2525,10 @@ impl AppState {
             "patterm:agent:configure",
             serde_json::json!({ "selector": selector, "value": value }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
-            {
-                control.value = value.to_owned();
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
+        {
+            control.value = value.to_owned();
         }
         self.conversation.close_all_pickers();
     }

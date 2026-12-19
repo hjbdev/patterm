@@ -21,16 +21,17 @@ use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, Te
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
+use crate::views::host_picker;
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
 use crate::state::settings::{
     CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
     NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm, SettingsSection, TERMINAL_FONTS,
-    UI_FONTS, bounded_value, harness_label, idle_compaction_on, idle_minutes_for,
-    sections_for_host, source_level, wire_name,
+    UI_FONTS, bounded_value, idle_compaction_on, idle_minutes_for, sections_for_host, source_level,
+    wire_name,
 };
-use crate::state::{AppState, ConnState, StatusLabelEntry};
+use crate::state::{AppState, ConnState};
 
 mod access;
 mod bots;
@@ -255,30 +256,17 @@ fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
 /// host marked offline. `None` without paired hosts.
 fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
     let choose = |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host);
-    if mobile {
-        components::host_picker_mobile(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::host_picker(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "settings-host",
+        s,
+        HostList::Connected,
+        &s.settings.host,
+        |st: &mut AppState| &mut st.settings.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -294,23 +282,15 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y();
     if in_page {
         bar = bar.child(
-            row()
-                .key("settings-back")
-                .role("button")
-                .label("All settings")
-                .focusable(true)
-                .w(sz::TOUCH_MIN_H)
-                .h(sz::TOUCH_MIN_H)
-                .radius(r::LG)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.settings.mobile_list_open = true)
-                .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary)),
+            components::touch_icon_button(
+                "settings-back",
+                "All settings",
+                icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+            )
+            .on_press(|st: &mut AppState| st.settings.mobile_list_open = true),
         );
     } else if mobile {
-        bar = bar.child(components::mobile_back_button());
+        bar = bar.child(crate::views::mobile::mobile_back_button());
     }
     let title = if in_page {
         s.settings.section.label()
@@ -736,9 +716,14 @@ fn settings_panel(
         .key(format!("settings-panel-{}", section.slug()))
         .w_full()
         .min_w(0.0)
-        .child(col().w_full().pb(20.0).gap(8.0).child(head).children(
-            error.map(|e| text(e).role("alert").font(ty::caption()).color(c.danger).wrap()),
-        ))
+        .child(
+            col()
+                .w_full()
+                .pb(20.0)
+                .gap(8.0)
+                .child(head)
+                .children(error.map(components::error_line)),
+        )
         .child(divider());
     let count = sections.len();
     for (i, sec) in sections.into_iter().enumerate() {
@@ -801,13 +786,26 @@ fn settings_row(
     toggle: bool,
     fit: Fit,
 ) -> El {
+    settings_row_with(label, description, None, control, toggle, fit)
+}
+
+/// [`settings_row`] with a note, such as an error, under its description.
+fn settings_row_with(
+    label: &str,
+    description: Option<String>,
+    below: Option<El>,
+    control: El,
+    toggle: bool,
+    fit: Fit,
+) -> El {
     let c = ds::c();
     let left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
         .child(text(label.to_owned()).font(ty::tool_row()).color(c.primary).wrap())
-        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()));
+        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()))
+        .children(below);
     if toggle || fit.roomy {
         row()
             .w_full()
@@ -848,6 +846,33 @@ fn settings_list(key: &str, items: Vec<El>, empty: &str) -> El {
     frame
 }
 
+/// A settings list item: `main` with its actions and trailing control beside it when roomy, or
+/// the actions on their own line below.
+fn item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
+    let actions_row =
+        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
+    let header = if fit.roomy {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(main)
+            .children(actions_row)
+            .children(control)
+    } else {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
+            .children(actions_row.map(|actions| actions.ml(-8.0)))
+    };
+    col().key(key).w_full().min_w(0.0).child(header)
+}
+
 /// `SettingsItem.vue`: title row, truncated meta, and actions inline when roomy or on their own
 /// line below otherwise; an optional trailing control (switch).
 fn settings_item(
@@ -865,28 +890,7 @@ fn settings_item(
         .gap(2.0)
         .child(title)
         .children(meta.map(|m| text(m).font(ty::caption()).color(c.text_muted).truncate()));
-    let actions_row = (!actions.is_empty()).then(|| row().gap(2.0).center_y().children(actions));
-    if fit.roomy {
-        row()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
-            .children(actions_row.map(|a| a.ml(-8.0)))
-    }
+    item_shell(key, main, actions, control, fit)
 }
 
 fn item_title(name: String) -> El {
@@ -1027,6 +1031,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             forms::switch_only(
                 a.personal_project,
                 "Personal project",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.personal_project;
                     st.settings_set_personal_project(on);
@@ -1051,42 +1056,23 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     let ui_current = wire_name(&a.ui_font.preset);
     let ui_trigger = field_trigger(ui_label, trigger_w);
     let choose_ui_font = |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_ui_font(val);
-    let ui_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-        )
-    };
+    let ui_select = components::searchable_select(
+        "settings-ui-font",
+        &s.settings.ui_font_combo,
+        &ui_options,
+        |st: &mut AppState| &mut st.settings.ui_font_combo,
+        Some(ui_current.as_str()),
+        "Interface font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(ui_trigger),
+        None,
+        choose_ui_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
@@ -1237,42 +1223,23 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
     let term_trigger = field_trigger(term_label, trigger_w);
     let choose_term_font =
         |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_terminal_font(val);
-    let term_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-        )
-    };
+    let term_select = components::searchable_select(
+        "settings-terminal-font",
+        &s.settings.terminal_font_combo,
+        &term_options,
+        |st: &mut AppState| &mut st.settings.terminal_font_combo,
+        Some(term_current.as_str()),
+        "Terminal font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(term_trigger),
+        None,
+        choose_term_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     let mut term_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
         font_note(
@@ -1358,6 +1325,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
             forms::switch_only(
                 a.terminal_container,
                 "Frame terminals",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.terminal_container;
                     st.settings_set_terminal_container(on);
@@ -1469,9 +1437,9 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
-                None,
                 Some(s.prefetch_choice()),
                 "Prefetch conversations",
+                false,
                 |st: &mut AppState, index, _| st.set_prefetch_choice(index),
                 k,
             )
@@ -1494,22 +1462,18 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     };
     let breakout_labels: Vec<&str> = CONVERSATION_BREAKOUTS.iter().map(|(_, l, _)| *l).collect();
     // The saved choice stays, and applies again once the column is narrower than the pane.
-    let breakout = if full {
-        forms::segmented_disabled(&breakout_labels, breakout_idx, "Wide tables and media", k)
-    } else {
-        forms::segmented(
-            &breakout_labels,
-            None,
-            breakout_idx,
-            "Wide tables and media",
-            |st: &mut AppState, i, _| {
-                if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
-                    st.settings_set_conversation_breakout(*b);
-                }
-            },
-            k,
-        )
-    };
+    let breakout = forms::segmented(
+        &breakout_labels,
+        breakout_idx,
+        "Wide tables and media",
+        full,
+        |st: &mut AppState, i, _| {
+            if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
+                st.settings_set_conversation_breakout(*b);
+            }
+        },
+        k,
+    );
     vec![settings_section(
         "conversation-text",
         "Text and width",
@@ -1521,9 +1485,9 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 Some(width_desc.into()),
                 forms::segmented(
                     &width_labels,
-                    None,
                     width_idx,
                     "Conversation width",
+                    false,
                     |st: &mut AppState, i, _| {
                         if let Some((w, _, _)) = CONVERSATION_WIDTHS.get(i) {
                             st.settings_set_conversation_width(*w);
@@ -1548,6 +1512,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 forms::switch_only(
                     a.conversation_tool_names,
                     "Tool names",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.conversation_tool_names;
                         st.settings_set_tool_names(on);
@@ -1564,6 +1529,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 forms::switch_only(
                     a.history_import_toasts,
                     "Import notices",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.history_import_toasts;
                         st.settings_set_import_toasts(on);
@@ -1585,13 +1551,7 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .labels
         .iter()
         .map(|label| {
-            let pill = components::status_label_pill(
-                &StatusLabelEntry {
-                    name: label.name.clone(),
-                    color: label.color,
-                },
-                false,
-            );
+            let pill = components::status_label_pill(&label.name, label.color, false);
             let title = row().min_w(0.0).gap(8.0).center_y().flex_wrap().child(pill).children(
                 (label.created_by == patterm_protocol::status_labels::StatusLabelCreator::Agent)
                     .then(|| subtle_badge("Added by an agent", k)),
@@ -1673,6 +1633,7 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             forms::switch_only(
                 idle_compaction_on(&st.idle_compaction, harness),
                 format!("Compact idle {label} agents"),
+                false,
                 move |st: &mut AppState| st.settings_toggle_idle_compaction(harness),
                 k,
             )
@@ -1708,9 +1669,9 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             None,
             forms::segmented(
                 &levels,
-                None,
                 Some(idx),
                 label,
+                false,
                 move |st: &mut AppState, i, _| {
                     let level = match i {
                         0 => DeliveryLevel::Off,
@@ -1739,9 +1700,9 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             Some("Quieter notifications stay in the app.".into()),
             forms::segmented(
                 &["Low", "Normal", "High"],
-                None,
                 Some(urgency_idx),
                 "Minimum urgency",
+                false,
                 |st: &mut AppState, i, _| {
                     st.settings_set_urgency(match i {
                         0 => NotificationUrgency::Low,
@@ -1805,6 +1766,7 @@ fn toggle_row(label: &str, desc: &str, on: bool, key: &'static str, k: &Kit, fit
         forms::switch_only(
             on,
             label.to_owned(),
+            false,
             move |st: &mut AppState| st.settings_toggle_notification(key),
             k,
         ),
@@ -1995,10 +1957,6 @@ fn dialog_footer(
         ))
 }
 
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
-}
-
 /// One 24px OKLCH swatch (`h-6 w-6 rounded-full border`, wash fill + 10px dot), with a
 /// `ring-2 ring-foreground/80 ring-offset-2` when chosen.
 fn swatch(color: StatusLabelColor, selected: bool) -> El {
@@ -2050,14 +2008,12 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .children(faces::STATUS_COLORS.into_iter().map(|col| swatch(col, ed.color == col)));
     let preview_name = ed.name.text.trim();
     let preview = components::status_label_pill(
-        &StatusLabelEntry {
-            name: if preview_name.is_empty() {
-                "Label".into()
-            } else {
-                preview_name.to_owned()
-            },
-            color: ed.color,
+        if preview_name.is_empty() {
+            "Label"
+        } else {
+            preview_name
         },
+        ed.color,
         false,
     )
     .key("label-preview");
@@ -2097,7 +2053,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             mobile,
         ))
         .child(form_row("Preview", row().pt(6.0).child(preview), mobile))
-        .children(error_line(&ed.error));
+        .children(ed.error.clone().map(components::error_line));
     components::modal_dialog(
         "status-label-dialog",
         if ed.id.is_some() {
@@ -2106,7 +2062,6 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Add status label"
         },
         Some("Shown beside an agent's name while it is pinned.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(dialog_footer(
@@ -2126,13 +2081,13 @@ fn harness_picker(
     on_pick: impl Fn(&mut AppState, HarnessId) + Clone + 'static,
     k: &Kit,
 ) -> El {
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
+    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
     forms::segmented(
         &labels,
-        None,
         idx,
         "Harness",
+        false,
         move |st: &mut AppState, i, _| {
             if let Some(h) = HarnessId::ALL.get(i) {
                 on_pick(st, *h);
@@ -2177,8 +2132,6 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_cancel_confirm(),
         |st: &mut AppState| st.settings_run_confirm(),

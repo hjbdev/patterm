@@ -10,8 +10,7 @@ use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Tx, col, text};
 use serde::Deserialize;
 
 use crate::components::forms::primary_button;
-use crate::ds::ty;
-use crate::theme;
+use crate::ds::{self, ty};
 
 /// The server a default install runs on this machine (`PATTERM_PORT`).
 const LOCAL_SERVER: &str = "http://127.0.0.1:8787";
@@ -152,8 +151,8 @@ fn show_problem() {
 }
 
 fn problem_view(_: &(), cx: &mut Cx<()>) -> El {
-    let kit = theme::patterm_kit();
-    let c = theme::c();
+    let kit = ds::patterm_kit();
+    let c = ds::c();
     cx.foreground(kit.c.text_base);
     col()
         .role("alert")

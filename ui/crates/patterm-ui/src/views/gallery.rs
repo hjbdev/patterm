@@ -2,19 +2,19 @@
 //! from the image so viewing a thumbnail never navigates away from the gallery.
 use crate::{
     components::forms,
+    ds,
     ds::{r, ty},
     state::{
         AppState, Tab,
         context::ProjectPageKind,
         gallery::{Item, PAGE},
     },
-    theme,
 };
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 use rune_kit::Kit;
 
 fn action(key: &str, label: &str, click: impl Fn(&mut AppState) + 'static) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key.to_owned())
         .label(label.to_owned())
@@ -41,12 +41,12 @@ fn picture(item: &Item) -> El {
         "Loading…"
     })
     .font(ty::compact())
-    .color(theme::c().text_muted)
+    .color(ds::c().text_muted)
     .grow(1.)
 }
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let g = &s.gallery;
     if let Some(index) = g.selected
         && let Some(item) = g.items.get(index)

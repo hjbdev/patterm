@@ -74,25 +74,21 @@ fn sources_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
             DeliveryLevel::InApp => 1,
             DeliveryLevel::Off => 2,
         };
-        let control = if loading {
-            forms::segmented_disabled(&DELIVERY, Some(index), label, k)
-        } else {
-            forms::segmented(
-                &DELIVERY,
-                None,
-                Some(index),
-                label,
-                move |st: &mut AppState, index, _| {
-                    let level = match index {
-                        0 => DeliveryLevel::All,
-                        1 => DeliveryLevel::InApp,
-                        _ => DeliveryLevel::Off,
-                    };
-                    st.settings_notifications_set_source(key, level);
-                },
-                k,
-            )
-        };
+        let control = forms::segmented(
+            &DELIVERY,
+            Some(index),
+            label,
+            loading,
+            move |st: &mut AppState, index, _| {
+                let level = match index {
+                    0 => DeliveryLevel::All,
+                    1 => DeliveryLevel::InApp,
+                    _ => DeliveryLevel::Off,
+                };
+                st.settings_notifications_set_source(key, level);
+            },
+            k,
+        );
         content = content.child(
             settings_row(
                 label,
@@ -114,24 +110,20 @@ fn delivery_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
         NotificationUrgency::Normal => 1,
         NotificationUrgency::High => 2,
     };
-    let urgency = if loading {
-        forms::segmented_disabled(&URGENCY, Some(urgency_index), "Minimum urgency", k)
-    } else {
-        forms::segmented(
-            &URGENCY,
-            None,
-            Some(urgency_index),
-            "Minimum urgency",
-            |st: &mut AppState, index, _| {
-                st.settings_notifications_set_urgency(match index {
-                    0 => NotificationUrgency::Low,
-                    1 => NotificationUrgency::Normal,
-                    _ => NotificationUrgency::High,
-                });
-            },
-            k,
-        )
-    }
+    let urgency = forms::segmented(
+        &URGENCY,
+        Some(urgency_index),
+        "Minimum urgency",
+        loading,
+        |st: &mut AppState, index, _| {
+            st.settings_notifications_set_urgency(match index {
+                0 => NotificationUrgency::Low,
+                1 => NotificationUrgency::Normal,
+                _ => NotificationUrgency::High,
+            });
+        },
+        k,
+    )
     .key("settings-notifications-urgency");
 
     let mut content = col()
@@ -218,21 +210,13 @@ fn notification_toggle(
     k: &Kit,
     fit: Fit,
 ) -> El {
-    let switch = if loading {
-        rune_kit::Switch::new(value)
-            .flat()
-            .label(label.to_owned())
-            .hide_label()
-            .disabled(true)
-            .build(k)
-    } else {
-        forms::switch_only(
-            value,
-            label.to_owned(),
-            move |st: &mut AppState| st.settings_notifications_toggle(key),
-            k,
-        )
-    }
+    let switch = forms::switch_only(
+        value,
+        label.to_owned(),
+        loading,
+        move |st: &mut AppState| st.settings_notifications_toggle(key),
+        k,
+    )
     .key(format!("settings-notifications-{key}"));
     settings_row(label, Some(description.to_owned()), switch, true, fit)
         .key(format!("settings-notifications-{key}-row"))

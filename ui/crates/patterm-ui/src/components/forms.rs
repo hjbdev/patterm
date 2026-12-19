@@ -4,8 +4,7 @@
 
 use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, RadioGroup, RadioItem, RadioSurface,
-    SegmentedControl, State, Switch,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, State, Switch,
 };
 
 use crate::ds::{self, r, sz, ty};
@@ -59,38 +58,6 @@ pub fn compact_primary_icon_button<S: 'static>(
         .control_size(ControlSize::Regular)
         .icon(glyph)
         .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
-}
-
-/// Small secondary button with a leading Lucide icon (`variant="outline" size="sm"` + icon).
-pub fn compact_secondary_icon_button<S: 'static>(
-    label: impl Into<String>,
-    glyph: &'static Icon,
-    disabled: bool,
-    on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
-        .icon(glyph)
-        .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
-}
-
-/// Extra-compact ghost button with a leading Lucide icon (`h-7` 28px row actions).
-pub fn xs_ghost_icon_button<S: 'static>(
-    label: impl Into<String>,
-    glyph: &'static Icon,
-    on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .icon(glyph)
         .on_press(on_press)
         .build(k)
 }
@@ -270,6 +237,7 @@ pub fn switch<S: 'static>(
 pub fn switch_only<S: 'static>(
     checked: bool,
     accessible_label: impl Into<String>,
+    disabled: bool,
     on_toggle: impl Fn(&mut S) + 'static,
     k: &Kit,
 ) -> El {
@@ -277,19 +245,9 @@ pub fn switch_only<S: 'static>(
         .flat()
         .label(accessible_label)
         .hide_label()
+        .disabled(disabled)
         .on_toggle(on_toggle)
         .build(k)
-}
-
-/// List-row switch (`Switch.vue` inside a row): same flat monochrome track, with the
-/// label kept for assistive tech only so the row's own text names it.
-pub fn row_switch<S: 'static>(
-    checked: bool,
-    accessible_label: impl Into<String>,
-    on_toggle: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    switch_only(checked, accessible_label, on_toggle, k)
 }
 
 /// Small outline button (`variant="outline" size="sm"`, `h-8` 32px).
@@ -329,59 +287,24 @@ pub fn xs_ghost_danger_button<S: 'static>(
         .on_press(on_press)
         .child(text(label).font(ty::compact()).color(c.danger).single_line())
 }
-/// Keyboard-navigable radio group backed by `rune_kit::RadioGroup` (roving arrow keys).
-pub fn radio_group<S: 'static>(
-    label: Option<String>,
-    items: Vec<(String, Option<String>, bool, Box<dyn Fn(&mut S)>)>,
-    k: &Kit,
-) -> El {
-    let mut group = RadioGroup::new().surface(RadioSurface::Layer1);
-    if let Some(l) = label {
-        group = group.label(l);
-    }
-    for (item_label, desc, checked, cb) in items {
-        let mut item = RadioItem::new(item_label, checked).on_select(move |s: &mut S| cb(s));
-        if let Some(d) = desc {
-            item = item.description(d);
-        }
-        group = group.item(item);
-    }
-    group.build(k)
-}
 
 /// Keyboard-navigable segmented control (`radiogroup`) with sliding raised indicator.
+/// Disabled, it shows its choice dimmed and can't be changed.
 pub fn segmented<S: 'static, L: AsRef<str>>(
     labels: &[L],
-    icons: Option<&[Option<&'static Icon>]>,
     selected: Option<usize>,
     accessible_label: impl Into<String>,
+    disabled: bool,
     on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
     k: &Kit,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(labels, selected)
-        .label(accessible_label)
-        .fit()
-        .on_pick(on_pick);
-    if let Some(ic) = icons {
-        ctrl = ctrl.icons(ic);
+    let mut ctrl = SegmentedControl::new(labels, selected).label(accessible_label).fit();
+    if disabled {
+        ctrl = (0..labels.len()).fold(ctrl, |ctrl, i| ctrl.segment_state(i, State::Disabled));
+    } else {
+        ctrl = ctrl.on_pick(on_pick);
     }
     ctrl.build(k)
-}
-
-/// A segmented control that shows its choice dimmed and can't be changed for now.
-pub fn segmented_disabled<L: AsRef<str>>(
-    labels: &[L],
-    selected: Option<usize>,
-    accessible_label: impl Into<String>,
-    k: &Kit,
-) -> El {
-    (0..labels.len())
-        .fold(SegmentedControl::new(labels, selected), |ctrl, i| {
-            ctrl.segment_state(i, State::Disabled)
-        })
-        .label(accessible_label)
-        .fit()
-        .build(k)
 }
 
 /// Icon-only segmented control for narrow widths; each label stays as the segment's

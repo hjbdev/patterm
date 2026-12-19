@@ -21,8 +21,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::history_source::{
-    HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_local_matches,
-    history_provider_matches, merge_history_recents, merge_history_search,
+    HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_host_of,
+    history_local_matches, history_provider_matches, merge_history_recents, merge_history_search,
 };
 use super::record_edit::{RecordEdit, Version};
 use super::types::{ChatRow, ConnState};
@@ -84,7 +84,7 @@ pub enum ScratchTab {
     Archived,
 }
 
-pub use super::history_source::{HISTORY_PROVIDERS, HistoryEntry, HistoryMatch, HistoryRoot};
+pub use super::history_source::{HistoryEntry, HistoryMatch, HistoryRoot};
 
 pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -210,6 +210,9 @@ pub struct HistoryMessage {
     #[serde(default)]
     pub created_at: Option<String>,
 }
+
+/// Keys the reader's rows, apart from the open conversation's.
+pub const HISTORY_ROW_PREFIX: &str = "history-";
 
 impl HistoryMessage {
     /// A read-only transcript row (`archiveTranscript` without media or reasoning).
@@ -416,6 +419,8 @@ pub struct ContextState {
     pub worktree_path_draft: TextEdit,
     /// The imported conversation open in the reader.
     pub history_open: Option<String>,
+    /// The open conversation as its own read describes it, for one the lists don't hold.
+    history_opened: Option<Box<HistoryEntry>>,
     pub history_rows: Vec<ChatRow>,
     pub history_rows_loading: bool,
     pub history_rows_error: Option<String>,
@@ -426,7 +431,7 @@ pub struct ContextState {
     pub history_window_offset: i64,
     pub history_older_loading: bool,
     pub history_older_error: Option<String>,
-    history_read_seq: u64,
+    pub(crate) history_read_seq: u64,
 }
 
 impl ContextState {
@@ -497,6 +502,7 @@ impl ContextState {
             worktree_form: None,
             worktree_path_draft: TextEdit::new(""),
             history_open: None,
+            history_opened: None,
             history_rows: Vec::new(),
             history_rows_loading: false,
             history_rows_error: None,
@@ -583,6 +589,7 @@ impl ContextState {
     pub fn close_history(&mut self) {
         self.history_read_seq = self.history_read_seq.wrapping_add(1);
         self.history_open = None;
+        self.history_opened = None;
         self.history_rows.clear();
         self.history_rows_loading = false;
         self.history_rows_error = None;
@@ -740,7 +747,11 @@ impl ContextState {
         {
             return Some(hit);
         }
-        self.history.iter().chain(&self.search_hits).find(|row| row.id == id)
+        self.history
+            .iter()
+            .chain(&self.search_hits)
+            .chain(self.history_opened.as_deref())
+            .find(|row| row.id == id)
     }
 
     pub fn showing_search(&self) -> bool {
@@ -1415,7 +1426,9 @@ impl AppState {
     /// Keeps session context on what is showing: moving between an agent and a bot, or
     /// between bots, drops the last one's and reads the new one's.
     pub(super) fn follow_session_context(&mut self) -> bool {
-        let shown = self.context.sidebar_open || self.tab == super::Tab::Conversation;
+        let shown = self.context.sidebar_open
+            || self.context.mobile_sheet_open
+            || self.tab == super::Tab::Conversation;
         let Some((_, held, _)) = &self.context.session_key else {
             return false;
         };
@@ -2493,12 +2506,13 @@ impl AppState {
         }
     }
 
-    fn on_history_page_reply(
+    pub(super) fn on_history_page_reply(
         &mut self,
         rest: &str,
         ok: bool,
         result: Option<Value>,
         error: Option<String>,
+        tx: &mut rune::Tx,
     ) {
         let Some((token, conversation)) = rest.split_once(':') else {
             return;
@@ -2546,8 +2560,26 @@ impl AppState {
                 return;
             }
         }
+        self.context.history_opened = page.conversation.map(|mut entry| {
+            AppState::attach_history_source(&mut entry, history_host_of(conversation));
+            Box::new(entry)
+        });
         self.context.history_rows =
             page.messages.iter().filter_map(HistoryMessage::to_row).collect();
+        if let Some(anchor) = &self.context.history_open_anchor {
+            // Steps are folded, so a match in one shows the message before it.
+            let end = page.messages.iter().position(|message| message.id == *anchor);
+            if let Some(row) = end.and_then(|end| {
+                page.messages[..=end]
+                    .iter()
+                    .rev()
+                    .filter_map(HistoryMessage::to_row)
+                    .find(|row| row.kind == MessageKind::Text)
+            }) {
+                let key = format!("{HISTORY_ROW_PREFIX}row-{}", row.id);
+                tx.scroll_center_in_instant("history-transcript", key);
+            }
+        }
         self.context.history_window_offset = page.offset.unwrap_or(0);
         self.context.history_rows_error = None;
         self.context.history_older_error = None;
@@ -2819,10 +2851,6 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        if let Some(rest) = id.strip_prefix("ctxh:") {
-            self.on_history_page_reply(rest, ok, result, error);
-            return;
-        }
         if let Some(rest) = id.strip_prefix("ctxo:") {
             self.on_history_older_reply(rest, ok, result, error);
             return;
@@ -3131,7 +3159,6 @@ fn demo_todos(project_id: &str) -> Vec<Todo> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn demo_todo(
     project_id: &str,
     id: &str,
@@ -3874,7 +3901,7 @@ mod tests {
         bots.selected_bot_id = Some(bot.id.clone());
         app.bots = bots;
         app.tab = Tab::Bots;
-        app.open_bot_context();
+        app.open_bot_context(true);
         let (project, held, _) = app.context.session_key.clone().unwrap();
         assert_eq!(
             (Some(project), Some(held)),
@@ -3883,6 +3910,13 @@ mod tests {
         assert!(shown(&app).is_empty(), "the agent's context was still showing");
         read(&mut app, session(bot.session_id.as_deref().unwrap(), "wt_bot"));
         assert_eq!(shown(&app), ["wt_bot"]);
+        // On a phone only the sheet is open, and it follows the bot to a new session too.
+        app.context.sidebar_open = false;
+        assert!(!app.follow_session_context());
+        app.bots.bots.iter_mut().find(|b| b.id == bot.id).unwrap().session_id = Some("next".into());
+        assert!(app.follow_session_context() && shown(&app).is_empty());
+        read(&mut app, session("next", "wt_bot"));
+        app.context.mobile_sheet_open = false;
 
         // A record opened from there is read from the bot's project until its page is left,
         // and neither project's lists show under the other.
@@ -4264,13 +4298,14 @@ mod tests {
         app.open_history("desk:conv_1");
         assert_eq!(app.context.history_open_anchor.as_deref(), Some("msg_9"));
         let read = app.context.history_read_seq;
-        app.on_context_reply(
-            &format!("ctxh:{read}:desk:conv_1"),
+        app.on_history_page_reply(
+            &format!("{read}:desk:conv_1"),
             true,
             Some(json!({"offset": 10, "messages": [{
                 "id": "m2", "role": "user", "kind": "text", "text": "newer"
             }]})),
             None,
+            &mut rune::Tx::default(),
         );
         assert_eq!(app.context.history_rows.len(), 1);
         assert_eq!(app.context.history_window_offset, 10);

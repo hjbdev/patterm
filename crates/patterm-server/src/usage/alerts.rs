@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patterm_history::History;
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{NotificationKind, NotificationSource, NotificationUrgency};
 use patterm_protocol::usage::{QuotaThread, UsageLimit, UsagePlanSettings};
 use sqlx::SqliteConnection;
@@ -222,12 +223,7 @@ fn dedupe_key(limit: &UsageLimit, start: &str, thread: &QuotaThread) -> String {
 }
 
 fn provider_name(harness: &str) -> &str {
-    match harness {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "agy" => "Antigravity",
-        other => other,
-    }
+    HarnessId::parse(harness).map_or(harness, |id| id.short_label())
 }
 
 fn title(harness: &str, thread_title: Option<&str>) -> String {

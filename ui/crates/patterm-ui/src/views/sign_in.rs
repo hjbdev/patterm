@@ -3,12 +3,12 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use crate::ds::{r, ty};
+use crate::components;
+use crate::ds::{self, r, ty};
 use crate::state::AppState;
-use crate::theme;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let server_label = if s.server_url.is_empty() {
         "Current Origin".to_owned()
     } else {
@@ -43,11 +43,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .on_submit(|st: &mut AppState, _| st.submit_sign_in())
                 .build(k),
         )
-        .children(
-            s.auth_error
-                .as_ref()
-                .map(|err| text(err.clone()).font(ty::caption()).color(c.danger).wrap()),
-        )
+        .children(s.auth_error.as_ref().map(|err| components::error_line(err.clone())))
         .child(
             row().child(
                 Button::new("Sign in")

@@ -23,8 +23,6 @@ serde_json = "1"
 
 [workspace.lints.clippy]
 # Style lints this code predates. Remove each as the views are split up.
-collapsible_if = "allow"
-large_enum_variant = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 

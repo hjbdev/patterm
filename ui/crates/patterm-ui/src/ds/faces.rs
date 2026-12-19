@@ -104,7 +104,7 @@ fn solid(l: f32, ch: f32, h: f32) -> String {
 }
 
 /// `HUE_ANGLES` for face colours; white and graphite are the neutrals.
-fn face_hue(color: FaceColor) -> Option<f32> {
+pub fn face_hue(color: FaceColor) -> Option<f32> {
     let label = match color {
         FaceColor::White | FaceColor::Graphite => return None,
         FaceColor::Red => StatusLabelColor::Red,
