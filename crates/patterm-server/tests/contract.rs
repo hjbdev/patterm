@@ -8469,19 +8469,29 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     std::fs::create_dir_all(&hooks).expect("hooks");
     let hook = format!("{hooks}/post-checkout");
     let wait = held.display();
-    std::fs::write(
-        &hook,
-        format!("#!/bin/sh\ntouch {wait}\nwhile [ -e {wait} ]; do sleep 0.02; done\n"),
-    )
-    .expect("hook");
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("executable");
+    let script = |body: &str| {
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("executable");
+    };
     git(&late, &["config", "core.hooksPath", &hooks]);
     let deleted: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": late }))
         .await
         .assert_ok()
         .json();
     let deleted = deleted["project"]["id"].as_str().expect("id");
+    // A failing hook fails the request once the folder exists, so it's listed.
+    script("exit 1");
+    let path = format!("/api/projects/{deleted}/worktrees");
+    let failed = send("POST", path.clone(), json!({ "name": "Bad Hook" })).await;
+    assert!(!failed.status.is_success());
+    let listed: serde_json::Value = get(path).await.assert_ok().json();
+    let bad_hook = format!("{late}/.worktrees/bad-hook");
+    assert_eq!(listed["worktrees"][0]["worktreePath"], bad_hook);
+
+    script(&format!(
+        "touch {wait}; while [ -e {wait} ]; do sleep 0.02; done"
+    ));
     let (made, ()) = tokio::join!(
         async {
             send(
@@ -8505,7 +8515,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         "Something this needs, such as its project, has been deleted. Refresh and try again." }));
     assert!(!std::path::Path::new(&format!("{late}/.worktrees/too-late")).exists());
     let branches = std::process::Command::new("git")
-        .args(["-C", &late, "branch", "--list", "patterm/*"])
+        .args(["-C", &late, "branch", "--list", "patterm/too-late"])
         .output()
         .expect("git branch");
     assert!(branches.stdout.is_empty(), "{branches:?}");

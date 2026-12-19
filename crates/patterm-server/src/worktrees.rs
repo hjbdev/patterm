@@ -127,7 +127,13 @@ pub async fn create(
     )
     .await
     {
-        forget(app, &row.id).await?;
+        // Git can fail after making the folder, as when a hook does. It stays
+        // listed then, rather than left on disk unseen.
+        if tokio::fs::try_exists(&worktree_path).await? {
+            changed(app).await;
+        } else {
+            forget(app, &row.id).await?;
+        }
         return Err(error.into_http());
     }
     let finished = async {
