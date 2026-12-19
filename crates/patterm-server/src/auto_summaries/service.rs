@@ -352,7 +352,9 @@ impl AutoSummaries {
         };
         self.prune(&threads);
         let now = Instant::now();
-        let mut earliest = now + TICK;
+        // New history wakes the scheduler, so threads with nothing to summarise
+        // wait for that or the recovery sweep.
+        let mut earliest = now + IDLE_RECOVERY;
         let attempts: HashMap<String, Option<Instant>> = self
             .state()
             .pending

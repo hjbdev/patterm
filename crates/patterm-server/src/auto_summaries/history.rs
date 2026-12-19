@@ -674,6 +674,9 @@ impl SummarySnapshot<'_> {
                 .filter(|end| *end > 0)
                 .unwrap_or(source.message_count),
         );
+        if state.position >= end {
+            return Ok(None);
+        }
         let first = self
             .history()?
             .first_user_text(&source.conversation_id, mask)
