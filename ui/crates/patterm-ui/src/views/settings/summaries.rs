@@ -90,7 +90,6 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
                 st.settings_set_summary_provider(*provider);
             }
         },
-        k,
     )
     .key("settings-summary-provider");
 
@@ -222,7 +221,6 @@ pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<
                 st.settings_set_summary_interval(*seconds);
             }
         },
-        k,
     )
     .key("settings-summary-interval");
     summariser = summariser.child(settings_row(

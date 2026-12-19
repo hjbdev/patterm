@@ -24,10 +24,7 @@ use crate::state::settings::bots::{
 use crate::state::settings::{SettingsSection, purview_label};
 use crate::views::bots::{avatar_el, face_avatar};
 
-use super::{
-    Fit, choice_segmented, dialog_width, divider, field, settings_panel, settings_row,
-    settings_section,
-};
+use super::{Fit, dialog_width, divider, field, settings_panel, settings_row, settings_section};
 
 /// Whether a bot has a running process and a live session, as Vue's list status says.
 pub fn status_label(s: &AppState, bot: &Bot) -> &'static str {
@@ -491,12 +488,8 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         BotAvatarKind::Picture => 2,
         BotAvatarKind::Mark => 3,
     };
-    let kind_control = choice_segmented(
-        "bot-avatar-kind",
-        &kinds,
-        kind_idx,
-        "Avatar",
-        |st: &mut AppState, i| {
+    let kind_control =
+        forms::segmented(&kinds, Some(kind_idx), "Avatar", false, |st: &mut AppState, i, _| {
             let kind = match i {
                 0 => BotAvatarKind::Face,
                 1 => BotAvatarKind::Emoji,
@@ -504,8 +497,8 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
                 _ => BotAvatarKind::Mark,
             };
             st.settings_bot_choose_avatar_kind(kind);
-        },
-    );
+        })
+        .key("bot-avatar-kind");
     let mut controls = col().min_w(0.0).items_start().gap(8.0).child(kind_control);
     if ed.avatar_kind == BotAvatarKind::Face {
         let shuffle = Button::new("Shuffle")
@@ -545,12 +538,12 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
     match ed.avatar_kind {
         BotAvatarKind::Face => {
             let part_labels = ["Body", "Face", "Hat", "Motion"];
-            let part_control = choice_segmented(
-                "bot-face-part",
+            let part_control = forms::segmented(
                 &part_labels,
-                ed.avatar_part.index(),
+                Some(ed.avatar_part.index()),
                 "Face part",
-                |st: &mut AppState, i| {
+                false,
+                |st: &mut AppState, i, _| {
                     st.settings_bot_set_avatar_part(match i {
                         0 => FacePart::Body,
                         1 => FacePart::Face,
@@ -558,7 +551,8 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
                         _ => FacePart::Motion,
                     });
                 },
-            );
+            )
+            .key("bot-face-part");
             body = body
                 .child(row().key("bot-face-part-row").w_full().child(part_control))
                 .children(face_maker_rows(s, ed));
@@ -1213,17 +1207,20 @@ fn model_section(
     let _ = bot;
     let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let harness_idx = HarnessId::ALL.iter().position(|h| *h == ed.model.harness).unwrap_or(0);
-    let harness = choice_segmented(
-        "bot-model-harness",
+    let harness = forms::segmented(
         &harness_labels,
-        harness_idx,
+        Some(harness_idx),
         "Harness",
-        |st: &mut AppState, i| {
+        false,
+        |st: &mut AppState, i, _| {
             if let Some(h) = HarnessId::ALL.get(i) {
                 st.settings_bot_choose_harness(*h);
             }
         },
-    );
+    )
+    .key("bot-model-harness")
+    // Each pick starts a new conversation, so arrow keys only move and Space picks.
+    .no_focus_follows();
     let mut rows = col().w_full().gap(20.0).child(
         settings_row(
             "Harness",
@@ -1417,19 +1414,20 @@ fn projects_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
         BotPurviewDraft::All => "It lists in every project.",
         BotPurviewDraft::None => "It only talks, and starts no agents.",
     };
-    let control = choice_segmented(
-        "bot-projects-kind",
+    let control = forms::segmented(
         &["None", "Chosen", "All"],
-        ed.purview_kind.index(),
+        Some(ed.purview_kind.index()),
         "Projects",
-        |st: &mut AppState, i| {
+        false,
+        |st: &mut AppState, i, _| {
             st.settings_bot_choose_purview(match i {
                 0 => BotPurviewDraft::None,
                 1 => BotPurviewDraft::Named,
                 _ => BotPurviewDraft::All,
             });
         },
-    );
+    )
+    .key("bot-projects-kind");
     let row_el =
         settings_row("Works in", Some(desc.into()), control, false, fit).key("bot-projects-row");
     let mut body = col().w_full().gap(12.0).child(row_el);
@@ -1667,19 +1665,20 @@ fn voice_section(
         } else {
             0
         };
-        let profile = choice_segmented(
-            "bot-voice-profile",
+        let profile = forms::segmented(
             &["Codex default", "Patterm"],
-            profile_idx,
+            Some(profile_idx),
             "Voice profile",
-            |st: &mut AppState, i| {
+            false,
+            |st: &mut AppState, i, _| {
                 st.settings_bot_set_voice_profile(if i == 0 {
                     BotVoiceProfile::Codex
                 } else {
                     BotVoiceProfile::Patterm
                 });
             },
-        );
+        )
+        .key("bot-voice-profile");
         rows = rows.child(
             settings_row(
                 "Voice profile",
@@ -1699,19 +1698,20 @@ fn voice_section(
             BotVoiceAcknowledgements::On => 1,
             BotVoiceAcknowledgements::Off => 2,
         };
-        let ack = choice_segmented(
-            "bot-voice-acknowledgements",
+        let ack = forms::segmented(
             &["Default", "On", "Off"],
-            ack_idx,
+            Some(ack_idx),
             "Acknowledgements",
-            |st: &mut AppState, i| {
+            false,
+            |st: &mut AppState, i, _| {
                 st.settings_bot_set_voice_acknowledgements(match i {
                     0 => BotVoiceAcknowledgements::Default,
                     1 => BotVoiceAcknowledgements::On,
                     _ => BotVoiceAcknowledgements::Off,
                 });
             },
-        );
+        )
+        .key("bot-voice-acknowledgements");
         rows = rows.child(
             settings_row(
                 "Acknowledge",
@@ -1951,11 +1951,12 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .build(k)
         .key("bot-add-name");
     let harness =
-        choice_segmented("bot-add-harness", &labels, idx, "Harness", |st: &mut AppState, i| {
+        forms::segmented(&labels, Some(idx), "Harness", false, |st: &mut AppState, i, _| {
             if let Some(h) = HarnessId::ALL.get(i) {
                 st.settings_add_bot_choose_harness(*h);
             }
-        });
+        })
+        .key("bot-add-harness");
     let body = col()
         .key("bot-add-dialog")
         .w_full()
