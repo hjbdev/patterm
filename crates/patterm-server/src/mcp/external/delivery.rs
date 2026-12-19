@@ -241,6 +241,7 @@ impl CodexNative {
 /// `enabled = true` wins over a same-named native entry that is turned
 /// off. A native entry with the other transport would merge `command` and
 /// `url` field by field, so Patterm's server goes under `patterm_<name>`.
+/// Without the proxy, HTTP servers are left out, so Codex still starts.
 pub fn codex_overrides(
     servers: &[ServerConfig],
     shim: &Shim,
@@ -248,7 +249,7 @@ pub fn codex_overrides(
     socket: &str,
     native: &CodexNative,
 ) -> (Vec<String>, Vec<CodexHeadersHelper>) {
-    // A shim server inherits app-server's environment, which holds the socket
+    // `--mcp-exec` inherits app-server's environment, which holds the socket
     // and the identity file the host wrote; only their names are passed.
     let inherited: Vec<String> = shim.env.keys().cloned().collect();
     let mut helpers = Vec::new();
@@ -260,7 +261,6 @@ pub fn codex_overrides(
     for server in servers {
         let transport = match server.transport {
             Transport::Stdio { .. } => "stdio",
-            Transport::Http { .. } if proxy.is_none() => "stdio",
             Transport::Http { .. } => "http",
         };
         let collides = native
@@ -273,17 +273,15 @@ pub fn codex_overrides(
             server.name.clone()
         };
         let key = format!("mcp_servers.{name}");
-        let mut shimmed = |mode| {
-            overrides.extend([
-                format!("{key}.command={}", toml_string(&shim.command)),
-                format!("{key}.args={}", toml_array(&shim.args(mode, &server.id))),
-                format!("{key}.env_vars={}", toml_array(&inherited)),
-                format!("{key}.enabled=true"),
-            ]);
-        };
-        match (&server.transport, proxy) {
-            (Transport::Http { .. }, None) => shimmed(Mode::Bridge),
-            (Transport::Http { .. }, Some(proxy)) => {
+        match &server.transport {
+            Transport::Http { .. } => {
+                let Some(proxy) = proxy else {
+                    tracing::warn!(
+                        server = server.name,
+                        "Codex starts without an MCP server: Patterm's MCP proxy isn't running"
+                    );
+                    continue;
+                };
                 overrides.extend([
                     format!("{key}.url={}", toml_string(&proxied(proxy, &server.id))),
                     format!("{key}.enabled=true"),
@@ -301,12 +299,20 @@ pub fn codex_overrides(
                     key,
                 });
             }
-            (Transport::Stdio { command, args, env }, _) if env.is_empty() => overrides.extend([
+            Transport::Stdio { command, args, env } if env.is_empty() => overrides.extend([
                 format!("{key}.command={}", toml_string(command)),
                 format!("{key}.args={}", toml_array(args)),
                 format!("{key}.enabled=true"),
             ]),
-            (Transport::Stdio { .. }, _) => shimmed(Mode::Exec),
+            Transport::Stdio { .. } => overrides.extend([
+                format!("{key}.command={}", toml_string(&shim.command)),
+                format!(
+                    "{key}.args={}",
+                    toml_array(&shim.args(Mode::Exec, &server.id))
+                ),
+                format!("{key}.env_vars={}", toml_array(&inherited)),
+                format!("{key}.enabled=true"),
+            ]),
         }
     }
     (overrides, helpers)
@@ -545,27 +551,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_bridges_http_servers_without_the_proxy() {
-        let server = ServerConfig {
-            id: "mcpsrv_1".into(),
-            name: "docs".into(),
+    fn codex_starts_without_http_servers_when_the_proxy_is_down() {
+        let server = |name: &str, transport| ServerConfig {
+            id: format!("mcpsrv_{name}"),
+            name: name.into(),
             enabled: true,
-            transport: Transport::Http {
-                url: "https://example.com/mcp".into(),
-                headers: BTreeMap::new(),
-                auth: patterm_mcp_client::Auth::None,
-            },
+            transport,
             delivery: patterm_mcp_client::Delivery::Direct,
         };
+        let servers = [
+            server(
+                "docs",
+                Transport::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                    auth: patterm_mcp_client::Auth::None,
+                },
+            ),
+            server(
+                "files",
+                Transport::Stdio {
+                    command: "/files".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                },
+            ),
+        ];
         let shim = Shim {
             command: "/patterm".into(),
-            env: BTreeMap::from([("SOCKET".to_owned(), String::new())]),
+            env: BTreeMap::new(),
         };
         let (overrides, helpers) =
-            codex_overrides(&[server], &shim, None, "/socket", &CodexNative::default());
+            codex_overrides(&servers, &shim, None, "/socket", &CodexNative::default());
         assert!(helpers.is_empty());
-        assert!(overrides.contains(&r#"mcp_servers.docs.command="/patterm""#.to_owned()));
-        assert!(overrides.contains(&r#"mcp_servers.docs.env_vars=["SOCKET"]"#.to_owned()));
-        assert!(!overrides.iter().any(|entry| entry.contains(".url=")));
+        assert!(!overrides.iter().any(|entry| entry.contains(".docs.")));
+        assert!(overrides.contains(&r#"mcp_servers.files.command="/files""#.to_owned()));
     }
 }

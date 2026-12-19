@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
-- Codex starts even if Patterm’s local MCP proxy can’t, and reaches your HTTP servers another way.
+- Codex starts even if Patterm’s local MCP proxy can’t, without your HTTP servers. It used to refuse to start.
 - Importing MCP servers no longer skips an OpenCode config that has a comment after a trailing comma.
 - Bots see the right agents on paired hosts when they look at one project.
 - `get_process_output` returns the last 16,000 bytes of an agent’s conversation by default instead of all of it. Pass `max_bytes` for more.
