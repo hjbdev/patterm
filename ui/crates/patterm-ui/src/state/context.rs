@@ -84,7 +84,7 @@ pub enum ScratchTab {
     Archived,
 }
 
-pub use super::history_source::{HISTORY_PROVIDERS, HistoryEntry, HistoryMatch, HistoryRoot};
+pub use super::history_source::{HistoryEntry, HistoryMatch, HistoryRoot};
 
 pub(super) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

@@ -31,6 +31,7 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, ActivityChanged, DataChanged};
 use crate::history::Action;
+use crate::notifications::activity::{awaiting_user, working};
 use crate::time::now_iso;
 
 const TICK: Duration = Duration::from_secs(1);
@@ -512,7 +513,7 @@ impl AutoSummaries {
             return Decision::Wait(pending.changed + BATCH_QUIET);
         }
         let started = *pending.batch_started.get_or_insert(now);
-        if matches!(thread.activity.as_str(), "working" | "thinking")
+        if working(&thread.activity)
             && batch.text().len() < SMALL_BATCH_BYTES
             && now.duration_since(started) < TURN_QUIET
         {
@@ -904,11 +905,7 @@ struct Target {
 /// An activity change can end a turn or leave an agent waiting on the owner.
 pub async fn activity_changed(app: &App, event: &ActivityChanged) {
     let waiting = awaiting_user(&event.activity);
-    if !matches!(
-        event.previous.as_str(),
-        "permission" | "question" | "working" | "thinking"
-    ) && !waiting
-    {
+    if !awaiting_user(&event.previous) && !working(&event.previous) && !waiting {
         return;
     }
     if waiting {
@@ -920,10 +917,6 @@ pub async fn activity_changed(app: &App, event: &ActivityChanged) {
         // Moving off a request lets the thread be prepared again.
         app.auto_summaries.touch(&event.process_id);
     }
-}
-
-fn awaiting_user(activity: &str) -> bool {
-    matches!(activity, "permission" | "question")
 }
 
 fn has_in_flight_job(state: &State, process_id: &str) -> bool {

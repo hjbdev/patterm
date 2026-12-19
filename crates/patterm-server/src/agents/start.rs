@@ -69,7 +69,7 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
     if selection.service_tier.is_some() && !AgentCapabilities::of(harness).features.service_tier {
         return Err(AppError::refused(format!(
             "{} does not support service tier overrides",
-            launch::display_name(harness.as_str())
+            harness.label()
         )));
     }
     let executable = crate::harnesses::executable(&app.db, harness)
