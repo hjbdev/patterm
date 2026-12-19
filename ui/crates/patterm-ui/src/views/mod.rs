@@ -5078,7 +5078,9 @@ module.exports = {
             for sess in s.sessions.iter_mut() {
                 sess.asking = None;
                 sess.close_request = None;
-                if matches!(sess.activity.as_str(), "permission" | "question" | "error") {
+                if sess.activity.awaits_input()
+                    || sess.activity == crate::activity::AgentActivity::Error
+                {
                     sess.activity = "idle".into();
                 }
             }

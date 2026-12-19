@@ -3,6 +3,7 @@
 
 use rune::{Color, El, Icon, LoopSpec, col, el, icon, row, text};
 
+use crate::activity::AgentActivity;
 use crate::ds::{self, icons, r, sz, ty};
 
 /// Activity indicator matching Vue's `StatusRing.vue` + `lib/statusIcons.ts` (Penpot Page 02 & 04):
@@ -15,22 +16,24 @@ use crate::ds::{self, icons, r, sz, ty};
 ///   as `StatusRing.vue`'s mask draws it.
 ///
 /// Never uses filled green dots.
-pub fn status_dot(activity: &str) -> El {
+pub fn status_dot(activity: AgentActivity) -> El {
     let p = ds::c();
     let glyph = match activity {
-        "working" | "thinking" => icon(&icons::STATUS_RING_WORKING, 16.0)
+        AgentActivity::Working | AgentActivity::Thinking => icon(&icons::STATUS_RING_WORKING, 16.0)
             .color(p.primary)
             .looping(LoopSpec::rotation(1.1)),
-        "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
-        "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
-        "closing" => row().w(14.0).h(14.0).center().child(
+        AgentActivity::Permission | AgentActivity::Question => {
+            icon(&icons::QUESTION_MARK, 16.0).color(p.warning)
+        }
+        AgentActivity::Error => icon(&icons::CLOSE, 16.0).color(p.danger),
+        AgentActivity::Closing => row().w(14.0).h(14.0).center().child(
             text("✓")
                 .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
                 .color(p.primary.alpha(0.75))
                 .single_line(),
         ),
-        "dead" => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
-        _ => el()
+        AgentActivity::Dead => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
+        AgentActivity::Idle | AgentActivity::Unknown => el()
             .w(IDLE_RING_D)
             .h(IDLE_RING_D)
             .radius(IDLE_RING_D / 2.0)

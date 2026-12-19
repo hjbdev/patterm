@@ -10,6 +10,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::activity::AgentActivity;
 use crate::components;
 use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
@@ -18,7 +19,7 @@ use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
-use crate::state::shell::{MobileSection, session_attention, session_waiting};
+use crate::state::shell::{MobileSection, row_activity, session_attention, session_waiting};
 use crate::state::types::{native_task_activity, native_task_attention, native_task_working};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::views::notifications;
@@ -686,32 +687,9 @@ fn phone_card(key: &'static str, body: El) -> El {
 
 // ── Threads: the sidebar's family tree on a phone ─────────────────────────
 
-/// A row's own activity as the list shows it: an agent asking to close is `closing` even at
-/// a prompt; real input stays permission/question.
-fn row_activity(sess: &SessionEntry) -> &str {
-    if crate::state::conversation::session_ended(&sess.status) {
-        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
-        "dead"
-    } else if sess.close_request.is_some() {
-        "closing"
-    } else if session_waiting(sess) {
-        if sess.activity == "permission" {
-            "permission"
-        } else {
-            "question"
-        }
-    } else {
-        sess.activity.as_str()
-    }
-}
-
-fn is_working(activity: &str) -> bool {
-    matches!(activity, "working" | "thinking")
-}
-
 /// `countInRing`: a subagent count sits inside the status ring unless a mark holds it.
-fn count_in_ring(activity: &str) -> bool {
-    !matches!(activity, "permission" | "question" | "error" | "closing" | "dead")
+fn count_in_ring(activity: AgentActivity) -> bool {
+    !activity.is_mark()
 }
 
 fn children_of<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionEntry> {
@@ -732,9 +710,15 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
 }
 
 /// `subagentPulse`: the most pressing prompt or failure among the subagents below.
-fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
-    let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
-    ["permission", "question", "error"].into_iter().find(|want| acts.contains(want))
+fn subagent_pulse(below: &[&SessionEntry]) -> Option<AgentActivity> {
+    let acts: Vec<AgentActivity> = below.iter().map(|x| row_activity(x)).collect();
+    [
+        AgentActivity::Permission,
+        AgentActivity::Question,
+        AgentActivity::Error,
+    ]
+    .into_iter()
+    .find(|want| acts.contains(want))
 }
 
 fn native_fold_id(session_id: &str, task_id: &str) -> String {
@@ -750,16 +734,19 @@ fn family_native_tasks<'a>(scope: &[&'a SessionEntry], sess: &'a SessionEntry) -
     tasks
 }
 
-fn native_pulse(tasks: &[&Task]) -> Option<&'static str> {
-    tasks.iter().any(|task| native_task_attention(task)).then_some("error")
+fn native_pulse(tasks: &[&Task]) -> Option<AgentActivity> {
+    tasks
+        .iter()
+        .any(|task| native_task_attention(task))
+        .then_some(AgentActivity::Error)
 }
 
 /// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
-fn subagent_count_color(pulse: Option<&str>) -> Color {
+fn subagent_count_color(pulse: Option<AgentActivity>) -> Color {
     let c = ds::c();
     match pulse {
-        Some("permission" | "question") => c.warning,
-        Some("error") => c.danger,
+        Some(AgentActivity::Permission | AgentActivity::Question) => c.warning,
+        Some(AgentActivity::Error) => c.danger,
         _ => c.text_muted,
     }
 }
@@ -794,7 +781,13 @@ fn row_urgency(
 }
 
 /// `RowStatus.vue`: the status ring, with the subagent count inside it (`RingCount.vue`).
-fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: String) -> El {
+fn row_status(
+    activity: AgentActivity,
+    count: usize,
+    in_ring: bool,
+    color: Color,
+    key: String,
+) -> El {
     let ring = components::status_dot(activity).key(key.clone());
     if count > 0 && in_ring {
         ring.child(components::chips::ring_count(count, color).key(format!("{key}-count")))
@@ -873,8 +866,8 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     let members = below.len() + native_below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
-    let working = is_working(own)
-        || below.iter().any(|x| is_working(row_activity(x)))
+    let working = own.is_working()
+        || below.iter().any(|x| row_activity(x).is_working())
         || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let project = all.then(|| s.projects.iter().find(|p| p.id == sess.project_id)).flatten();
@@ -889,7 +882,11 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     };
 
     let leading = row_status(
-        if in_ring && working { "working" } else { own },
+        if in_ring && working {
+            AgentActivity::Working
+        } else {
+            own
+        },
         members,
         in_ring,
         subagent_count_color(pulse),
@@ -1175,8 +1172,8 @@ fn member_row(
     let members = below.len() + native_below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below).or_else(|| native_pulse(&native_below));
-    let working = is_working(own)
-        || below.iter().any(|x| is_working(row_activity(x)))
+    let working = own.is_working()
+        || below.iter().any(|x| row_activity(x).is_working())
         || native_below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let id = sess.id.clone();
@@ -1210,7 +1207,11 @@ fn member_row(
                 .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
         )
         .child(row_status(
-            if in_ring && working { "working" } else { own },
+            if in_ring && working {
+                AgentActivity::Working
+            } else {
+                own
+            },
             members,
             in_ring,
             subagent_count_color(pulse),
@@ -1259,7 +1260,7 @@ fn native_member_row(
     let below = sess.native_descendants_of(&task.id);
     let members = below.len();
     let own = native_task_activity(task);
-    let pulse = below.iter().any(|x| native_task_attention(x)).then_some("error");
+    let pulse = below.iter().any(|x| native_task_attention(x)).then_some(AgentActivity::Error);
     let working = native_task_working(task) || below.iter().any(|x| native_task_working(x));
     let in_ring = count_in_ring(own);
     let selected = s.tab == Tab::Conversation
@@ -1303,7 +1304,11 @@ fn native_member_row(
                 .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End))),
         )
         .child(row_status(
-            if in_ring && working { "working" } else { own },
+            if in_ring && working {
+                AgentActivity::Working
+            } else {
+                own
+            },
             members,
             in_ring,
             subagent_count_color(pulse),
@@ -1666,7 +1671,7 @@ fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> 
         if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= is_working(&sess.activity) || sess.native_tasks().any(native_task_working);
+        working |= sess.activity.is_working() || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1692,7 +1697,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             || members.iter().any(|x| x.native_tasks().any(native_task_attention));
         if family_waiting {
             waiting += 1;
-        } else if members.iter().any(|x| is_working(&x.activity))
+        } else if members.iter().any(|x| x.activity.is_working())
             || members.iter().any(|x| x.native_tasks().any(native_task_working))
         {
             working += 1;

@@ -150,7 +150,7 @@ pub fn project_snapshot(
                             s.resume_status.clone()
                         }
                     }),
-                activity: s.activity.clone(),
+                activity: s.activity.as_str().into(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
@@ -193,7 +193,7 @@ pub fn project_snapshot(
                     name: p.name.clone(),
                     command: p.command.clone(),
                     status: p.status.as_str().to_owned(),
-                    activity: format!("{:?}", p.activity).to_lowercase(),
+                    activity: p.activity.into(),
                     pty_process_id: pty.clone(),
                     worktree_id: p.worktree_id.clone(),
                     host: p.host.clone(),
@@ -243,7 +243,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
                     .or_else(|| s.last_title.clone())
                     .unwrap_or_else(|| "Bot".into()),
                 status: s.process_status.clone().unwrap_or_else(|| s.resume_status.clone()),
-                activity: s.activity.clone(),
+                activity: s.activity.as_str().into(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),

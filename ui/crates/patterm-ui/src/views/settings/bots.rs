@@ -13,6 +13,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
+use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
@@ -63,7 +64,9 @@ pub fn status_label(s: &AppState, bot: &Bot) -> &'static str {
     });
     match item {
         None => "Starting",
-        Some(item) if item.process_id.is_some() && item.activity != "dead" => "Running",
+        Some(item) if item.process_id.is_some() && item.activity != AgentActivity::Dead => {
+            "Running"
+        }
         Some(item) if item.session_id.is_some() => "Stopped",
         Some(_) => "Starting",
     }

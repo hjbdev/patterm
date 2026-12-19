@@ -9,6 +9,7 @@ use rune::{
 };
 use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu};
 
+use crate::activity::AgentActivity;
 use crate::components;
 use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
@@ -19,7 +20,7 @@ use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
     ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, describe_project_wake,
-    next_workday_start, parse_timer_seconds, session_attention, session_waiting,
+    next_workday_start, parse_timer_seconds, row_activity, session_attention, session_waiting,
 };
 use crate::state::types::{
     native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
@@ -1278,8 +1279,7 @@ fn bots_list(s: &AppState) -> El {
     let active = (s.tab == Tab::Bots).then_some(s.bots.selected_bot_id.as_deref()).flatten();
     list = list.children(bots.into_iter().map(|bot| {
         let selected = active == Some(bot.id.as_str());
-        let asking =
-            matches!(bot.activity.as_str(), "question" | "permission") || s.bot_waiting_helper(bot);
+        let asking = bot.activity.awaits_input() || s.bot_waiting_helper(bot);
         let unread = if selected {
             None
         } else {
@@ -1530,25 +1530,6 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
     out
 }
 
-/// A row's own activity as the sidebar shows it (`sidebar.activity` / `sessionPulse`): an
-/// agent asking to close is `closing` even at a prompt; real input stays permission/question.
-fn row_activity(sess: &SessionEntry) -> &str {
-    if crate::state::conversation::session_ended(&sess.status) {
-        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
-        "dead"
-    } else if sess.close_request.is_some() {
-        "closing"
-    } else if session_waiting(sess) {
-        if sess.activity == "permission" {
-            "permission"
-        } else {
-            "question"
-        }
-    } else {
-        sess.activity.as_str()
-    }
-}
-
 /// `projectOverview.ts` `agentState` folded over a project's agents for its logo's status bar:
 /// any agent at a prompt or failed makes the project wait; otherwise any working agent makes
 /// it work. Native children contribute to their owning session's state.
@@ -1563,8 +1544,7 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
         if session_attention(sess) || sess.native_tasks().any(native_task_attention) {
             return Some(ProjectAgentState::Waiting);
         }
-        working |= matches!(sess.activity.as_str(), "working" | "thinking")
-            || sess.native_tasks().any(native_task_working);
+        working |= sess.activity.is_working() || sess.native_tasks().any(native_task_working);
     }
     working.then_some(ProjectAgentState::Working)
 }
@@ -1578,7 +1558,7 @@ fn family_open(s: &AppState, id: &str) -> bool {
 
 /// Whether a subagent keeps its row in a folded family: it is at work or needs the user.
 fn holds_row(sess: &SessionEntry) -> bool {
-    session_attention(sess) || matches!(row_activity(sess), "working" | "thinking")
+    session_attention(sess) || row_activity(sess).is_working()
 }
 
 fn native_fold_id(session_id: &str, task_id: &str) -> String {
@@ -2040,13 +2020,17 @@ fn native_row(
     let own = native_task_activity(task);
     let working = native_task_working(task)
         || sess.native_descendants_of(&task.id).iter().any(|x| native_task_working(x));
-    let marked = matches!(own, "error" | "dead");
+    let marked = own.is_mark();
     let selected = s.tab == Tab::Conversation
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
         && s.selected_native_agent() == Some(task.id.as_str());
     let on_path = native_path.is_some_and(|p| p.contains(&task.id));
-    let leading = components::status_dot(if !marked && working { "working" } else { own })
-        .key(format!("native-status-{}-{}", sess.id, task.id));
+    let leading = components::status_dot(if !marked && working {
+        AgentActivity::Working
+    } else {
+        own
+    })
+    .key(format!("native-status-{}-{}", sess.id, task.id));
     let title_color = if selected {
         c.primary
     } else if subagent && path.is_some() && !on_path {
@@ -2124,7 +2108,7 @@ fn native_row(
         .children(
             components::status::tab_wash(
                 if native_task_attention(task) {
-                    "error"
+                    AgentActivity::Error
                 } else {
                     own
                 },
@@ -2281,10 +2265,10 @@ fn agent_row(
 ) -> El {
     let c = ds::c();
     let own = row_activity(sess);
-    let marked = matches!(own, "permission" | "question" | "error" | "closing" | "dead");
+    let marked = own.is_mark();
     let below = descendants(scope, &sess.id);
-    let working = matches!(own, "working" | "thinking")
-        || below.iter().any(|x| matches!(row_activity(x), "working" | "thinking"))
+    let working = own.is_working()
+        || below.iter().any(|x| row_activity(x).is_working())
         || std::iter::once(sess).chain(below.iter().copied()).any(family_native_holds);
     let selected = s.tab == Tab::Conversation
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
@@ -2320,8 +2304,12 @@ fn agent_row(
                     .looping(LoopSpec::rotation(1.1))
             }))
     } else {
-        components::status_dot(if !marked && working { "working" } else { own })
-            .key(format!("sess-lead-status-{}", sess.id))
+        components::status_dot(if !marked && working {
+            AgentActivity::Working
+        } else {
+            own
+        })
+        .key(format!("sess-lead-status-{}", sess.id))
     };
 
     let title_color = if selected {

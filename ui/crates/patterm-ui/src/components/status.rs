@@ -5,6 +5,7 @@ use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::status_labels::StatusLabelColor;
 use rune::{El, el, icon, row, text};
 
+use crate::activity::AgentActivity;
 use crate::ds::{self, icons, r, status_label_palette, ty};
 
 /// A status label matching `StatusLabelPill.vue` (Penpot Page 02 & 04):
@@ -62,11 +63,11 @@ pub enum WashSide {
 /// `TabWash.vue`: the amber (permission/question) or red (error) gradient wash a row needing
 /// the user carries under its content: `warning/20 → transparent 70%` from the start, or
 /// `warning/18 → transparent 60%` from the end. Pin it behind the row's children.
-pub fn tab_wash(activity: &str, side: WashSide) -> Option<El> {
+pub fn tab_wash(activity: AgentActivity, side: WashSide) -> Option<El> {
     let c = ds::c();
     let tone = match activity {
-        "permission" | "question" => c.warning,
-        "error" => c.danger,
+        AgentActivity::Permission | AgentActivity::Question => c.warning,
+        AgentActivity::Error => c.danger,
         _ => return None,
     };
     let (angle, strength, reach) = match side {

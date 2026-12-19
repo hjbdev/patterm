@@ -60,9 +60,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     // is pending. Never mount Markdown links, media or action handlers here.
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
-        let working = s
-            .active_session()
-            .is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
+        let working = s.active_session().is_some_and(|s| s.activity.is_working());
         items
             .iter()
             .filter(|item| {
@@ -961,7 +959,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             let open_pty = pty.clone();
             let open_url = url.clone();
             let lead = match &server.activity {
-                Some(activity) => components::status_dot(activity),
+                Some(activity) => components::status_dot(*activity),
                 None => icon(&icons::MONITOR_PLAY, 14.0).color(c.text_muted),
             };
             let main = list_row(
@@ -1064,7 +1062,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
                     st.close_context_popover();
                     st.select_session(&id);
                 })
-                .child(components::status_dot(&member.activity))
+                .child(components::status_dot(member.activity))
                 .child(row_label(member.title.clone(), c.primary).grow(1.0))
                 .children(
                     member
@@ -1644,7 +1642,7 @@ fn next_waiting_pill(s: &AppState) -> Option<El> {
                 tx.instant();
                 st.jump_to_next_waiting();
             })
-            .child(components::status_dot(&waiting.activity))
+            .child(components::status_dot(waiting.activity))
             .child(
                 text(format!("Next waiting · {title}"))
                     .font(ty::compact_125())

@@ -5,6 +5,7 @@ mod android;
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 mod desktop;
 
+pub mod activity;
 pub mod comet;
 pub mod components;
 pub mod ds;

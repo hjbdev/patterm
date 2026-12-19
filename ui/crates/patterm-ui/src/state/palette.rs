@@ -22,6 +22,7 @@ use super::harness_names::harness_label;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
 use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 
 mod paired_commands;
@@ -668,7 +669,7 @@ pub struct FamilyServer {
     pub port: Option<String>,
     /// The process's terminal, for its Logs button.
     pub pty_process_id: Option<String>,
-    pub activity: Option<String>,
+    pub activity: Option<AgentActivity>,
     pub url: Option<String>,
 }
 
@@ -911,9 +912,9 @@ fn session_subject(sess: &SessionEntry) -> String {
     let state = if session_awaiting_input(sess) {
         "Needs you"
     } else {
-        match sess.activity.as_str() {
-            "working" | "thinking" => "Working",
-            "error" => "Failed",
+        match sess.activity {
+            activity if activity.is_working() => "Working",
+            AgentActivity::Error => "Failed",
             _ => "Idle",
         }
     };
@@ -1886,10 +1887,7 @@ impl AppState {
                 rows.push(parent);
             } else {
                 // Vue's `RESPONDING`: working, thinking, a permission prompt, or a question.
-                let responding = matches!(
-                    sess.activity.as_str(),
-                    "working" | "thinking" | "permission" | "question"
-                );
+                let responding = sess.activity.is_working() || sess.activity.awaits_input();
                 if responding {
                     rows.push(row(
                         format!("integrated:interrupt:{}", sess.process_id),
@@ -3786,8 +3784,7 @@ impl AppState {
     /// `working`): a family waiting on the user never counts.
     pub fn family_working(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn busy(x: &SessionEntry) -> bool {
-            matches!(x.activity.as_str(), "working" | "thinking")
-                || x.native_tasks().any(native_task_working)
+            x.activity.is_working() || x.native_tasks().any(native_task_working)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope
@@ -4001,7 +3998,7 @@ impl AppState {
                 label: p.name.clone(),
                 port: command_port(&p.command).map(str::to_owned),
                 pty_process_id: Some(p.pty_process_id.clone()),
-                activity: Some(p.activity.clone()),
+                activity: Some(p.activity),
                 url: None,
             })
             .collect();
