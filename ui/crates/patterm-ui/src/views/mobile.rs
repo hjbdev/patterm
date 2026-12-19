@@ -2446,6 +2446,12 @@ mod tests {
             assert!(find(&rt, "settings-scroll").is_some(), "{link:?}");
             assert!(find(&rt, "bots-mobile").is_none(), "{link:?}");
             assert!(!rt.state.settings.searching(), "{link:?}");
+
+            rt.update(|s, _| assert!(s.leave_standalone_page()));
+            settle(&mut rt);
+            assert!(find(&rt, "bots-mobile").is_some(), "{link:?}");
+            tap(&mut rt, "mobile-nav-Bots");
+            assert!(find(&rt, "bot-picker-manage").is_some(), "{link:?}");
         }
     }
 
