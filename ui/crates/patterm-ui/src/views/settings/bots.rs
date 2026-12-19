@@ -8,7 +8,7 @@ use patterm_protocol::harnesses::{
     FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
     HarnessId, ProfileLook,
 };
-use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
@@ -26,24 +26,6 @@ use crate::state::settings::{SettingsSection, purview_label};
 use super::{
     Fit, choice_segmented, dialog_width, divider, error_line, field, settings_panel, settings_row,
     settings_section,
-};
-
-static SPARKLE: Icon = Icon {
-    name: "sparkle",
-    view: 24.0,
-    body: r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" fill="currentColor"/>"#,
-};
-
-static DICES: Icon = Icon {
-    name: "dices",
-    view: 24.0,
-    body: r#"<rect width="12" height="12" x="2" y="10" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6 18h.01M10 14h.01M15 6h.01M18 9h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-static LINK_ICON: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Whether a bot has a running process and a live session, as Vue's list status says.
@@ -483,7 +465,7 @@ pub(crate) fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
             .radius(r::FULL)
             .center()
             .fill(c.muted)
-            .child(icon(&SPARKLE, size * 0.55).color(c.primary.alpha(0.80)))
+            .child(icon(&icons::SPARKLE, size * 0.55).color(c.primary.alpha(0.80)))
             .a11y_hidden(),
         BotAvatarKind::Emoji => {
             let px = (size * 0.84).round();
@@ -592,7 +574,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         let shuffle = Button::new("Shuffle")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .icon(&DICES)
+            .icon(&icons::DICES)
             .on_press(|st: &mut AppState| st.settings_bot_shuffle_face())
             .build(k)
             .key("bot-avatar-shuffle");
@@ -1992,7 +1974,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
                                 .color(c.primary)
                                 .single_line(),
                         )
-                        .child(icon(&LINK_ICON, 14.0).color(c.text_muted)),
+                        .child(icon(&icons::EXTERNAL_LINK, 14.0).color(c.text_muted)),
                 );
             }
             let mut block = col()
