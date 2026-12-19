@@ -357,6 +357,7 @@ impl Agents {
             && followed.epoch != subscribed.epoch
         {
             followed.epoch = subscribed.epoch.clone();
+            followed.status_revision = 0;
             followed.task_revision = 0;
         }
         // Browsers drop what they hold and read the conversation again.

@@ -1913,10 +1913,17 @@ impl AppState {
             self.conversation.answered_interaction = true;
         }
         // A snapshot can restore an optimistically hidden card before the ack.
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.permissions.retain(|p| p.id != key);
-            snapshot.questions.retain(|q| q.id != key);
-            snapshot.forms.retain(|f| f.id != key);
+        self.conversation.forget_request(&key);
+    }
+
+    /// Hides a card whose answer is on its way. What was typed stays until
+    /// the answer is taken, so a refused one can be sent again.
+    fn request_answered(&mut self, request_id: &str) {
+        if self.conn == ConnState::Demo {
+            self.conversation.forget_request(request_id);
+            self.conversation.answered_interaction = true;
+        } else {
+            self.conversation.hide_request(request_id);
         }
     }
 
@@ -1939,13 +1946,7 @@ impl AppState {
         if !self.send_interaction(request_id, "patterm:agent:permission", arguments) {
             return;
         }
-        self.conversation.reject_notes.remove(request_id);
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.permissions.retain(|p| p.id != request_id);
-        }
-        if self.conn == ConnState::Demo {
-            self.conversation.answered_interaction = true;
-        }
+        self.request_answered(request_id);
     }
 
     pub fn reply_question(&mut self, request: &QuestionRequest) {
@@ -1960,20 +1961,7 @@ impl AppState {
         ) {
             return;
         }
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.questions.retain(|q| q.id != request.id);
-        }
-        for question in &request.questions {
-            let key = answer_key(&request.id, &question.key);
-            self.conversation.answers.remove(&key);
-            self.conversation.drafts.remove(&key);
-            self.conversation.question_other.remove(&key);
-        }
-        self.conversation.question_step.remove(&request.id);
-        self.conversation.question_attempted.remove(&request.id);
-        if self.conn == ConnState::Demo {
-            self.conversation.answered_interaction = true;
-        }
+        self.request_answered(&request.id);
     }
 
     pub fn reply_form(&mut self, form: &FormRequest, action: FormChoice) {
@@ -1988,17 +1976,7 @@ impl AppState {
         ) {
             return;
         }
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.forms.retain(|f| f.id != form.id);
-        }
-        for field in &form.fields {
-            let key = field_key(&form.id, &field.key);
-            self.conversation.answers.remove(&key);
-            self.conversation.drafts.remove(&key);
-        }
-        if self.conn == ConnState::Demo {
-            self.conversation.answered_interaction = true;
-        }
+        self.request_answered(&form.id);
     }
 
     /// Submit a form, or say which required field is still empty.
@@ -5321,6 +5299,27 @@ impl ConversationUiState {
         }
     }
 
+    fn hide_request(&mut self, key: &str) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.permissions.retain(|p| p.id != key);
+            snapshot.questions.retain(|q| q.id != key);
+            snapshot.forms.retain(|f| f.id != key);
+        }
+    }
+
+    /// Drop an answered request and the answers drafted for it.
+    pub(super) fn forget_request(&mut self, key: &str) {
+        self.hide_request(key);
+        let prefix = format!("{key}:");
+        self.answers.retain(|k, _| !k.starts_with(&prefix));
+        self.drafts.retain(|k, _| !k.starts_with(&prefix));
+        self.question_other.retain(|k| !k.starts_with(&prefix));
+        self.reject_notes.remove(key);
+        self.question_step.remove(key);
+        self.question_attempted.remove(key);
+        self.form_errors.remove(key);
+    }
+
     /// Requests the owner has not acknowledged yet.
     pub fn visible_notifies(&self) -> impl Iterator<Item = &NotifyRequest> {
         self.notifies.iter().filter(|n| !self.notify_dismissed.contains(&n.id))
@@ -5351,6 +5350,32 @@ mod interaction_tests {
         assert!(!app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
         assert_eq!(app.conversation.reject_notes["other"].text, "other note");
         assert!(!app.conversation.is_responding("perm_demo_1"));
+    }
+
+    #[test]
+    fn a_refused_answer_keeps_what_was_typed() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_prompts();
+        app.conversation
+            .reject_notes
+            .insert("perm_demo_1".into(), TextEdit::new("keep it"));
+        let question = app.conversation.questions()[0].clone();
+        let key = answer_key(&question.id, &question.questions[0].key);
+        app.conversation.drafts.insert(key.clone(), TextEdit::new("mine"));
+        let (note, question) = ("perm_demo_1".to_owned(), question.id);
+        for (token, id) in [("t1", &note), ("t2", &question)] {
+            app.conversation.pending_interactions.insert(token.into(), id.clone());
+            app.interaction_reply(token, false, Some("Busy".into()));
+        }
+        assert_eq!(app.conversation.reject_notes[&note].text, "keep it");
+        assert_eq!(app.conversation.drafts[&key].text, "mine");
+
+        for (token, id) in [("t3", &note), ("t4", &question)] {
+            app.conversation.pending_interactions.insert(token.into(), id.clone());
+            app.interaction_reply(token, true, None);
+        }
+        assert!(!app.conversation.reject_notes.contains_key(&note));
+        assert!(!app.conversation.drafts.contains_key(&key));
     }
 
     #[test]
