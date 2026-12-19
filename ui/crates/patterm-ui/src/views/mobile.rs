@@ -2456,6 +2456,30 @@ mod tests {
     }
 
     #[test]
+    fn a_row_in_a_bots_session_context_opens_its_page() {
+        for (row, tab) in [
+            ("ctx-pad-open-", Tab::ProjectPages),
+            ("ctx-wt-open-", Tab::Diff),
+        ] {
+            let mut rt = threads();
+            for key in ["mobile-nav-Bots", "bot-menu-trigger", "bot-menu-context"] {
+                tap(&mut rt, key);
+            }
+            let row = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.key)
+                .find(|key| key.starts_with(row))
+                .unwrap_or_else(|| panic!("{row}"));
+            rt.click(&row);
+            settle(&mut rt);
+            assert_eq!(rt.state.tab, tab);
+            assert!(!rt.state.context.mobile_sheet_open, "{row}");
+            assert!(find(&rt, "bots-mobile").is_none(), "{row}");
+        }
+    }
+
+    #[test]
     fn startup_lists_saved_threads_read_only_instead_of_project_counts() {
         let mut state = AppState::demo();
         state.conn = ConnState::Disconnected;

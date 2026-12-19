@@ -1757,13 +1757,15 @@ mod verification {
 
     #[test]
     fn form_select_uses_choice_sheet_on_phone_and_inline_menu_on_desktop() {
-        use patterm_protocol::conversation::{FormField, FormFieldType, FormOption};
+        use patterm_protocol::conversation::{
+            DeliveryStatus, FormField, FormFieldType, FormOption,
+        };
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
             state.tab = Tab::Conversation;
             state.mobile_screen = MobileScreen::Detail;
             state.conversation = ConversationUiState::demo_form();
-            state.conversation_status = "question".into();
+            state.conversation_status = DeliveryStatus::Question;
             if let Some(snapshot) = state.conversation.snapshot.as_mut() {
                 snapshot.permissions.clear();
                 snapshot.questions.clear();
