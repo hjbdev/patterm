@@ -21,8 +21,8 @@ use crate::components;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
 use crate::state::context::{
-    HISTORY_PROVIDERS, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
-    todo_status_label,
+    HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
+    today_days, todo_status_label,
 };
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
@@ -1813,8 +1813,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
 fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = theme::c();
-    let entry = s.context.history_open.as_deref().and_then(|id| s.context.history_entry(id));
-    let Some(entry) = entry else {
+    let Some(open) = s.context.history_open.as_deref() else {
         return col().key("history-reader").grow(1.0).min_w(0.0).h_full().center().child(
             text("Choose a conversation to read it.")
                 .font(ty::body())
@@ -1822,6 +1821,12 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .single_line(),
         );
     };
+    // Search can open a conversation the list doesn't hold. Until it loads, only its ID is known.
+    let unknown = HistoryEntry {
+        id: open.to_owned(),
+        ..HistoryEntry::default()
+    };
+    let entry = s.context.history_entry(open).unwrap_or(&unknown);
     let provider = if entry.provider.is_empty() {
         "agent"
     } else {
@@ -1892,7 +1897,11 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
     let mut first = !started.is_empty();
     for part in [
         started,
-        format!("{} messages", entry.message_count),
+        if entry.message_count > 0 {
+            format!("{} messages", entry.message_count)
+        } else {
+            String::new()
+        },
         entry.cwd.clone().unwrap_or_default(),
     ] {
         if part.is_empty() {
@@ -1957,7 +1966,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             copied_key: s.shell.copied_key(),
             media: None,
             cx: None,
-            key_prefix: "history-",
+            key_prefix: HISTORY_ROW_PREFIX,
             show_working_dot: false,
             bot_bubbles: false,
             tool_names: s.settings.appearance.conversation_tool_names,
@@ -2073,6 +2082,60 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, size, Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn an_unlisted_conversation_opens_at_its_matched_message() {
+        use crate::net::{NetClient, NetEvent};
+        for size in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = open(ProjectPageKind::History, size);
+            rt.state.conn = crate::state::ConnState::Live;
+            let net = NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {}));
+            rt.state.net = Some(net);
+            rt.state.open_history_at("conv_old", Some("msg_151"));
+            settle(&mut rt);
+            assert!(
+                live(&rt, "history-transcript-status").is_some(),
+                "it says it's loading"
+            );
+
+            // The match is a folded step, so the message before it is shown.
+            let messages: Vec<_> = (50..250)
+                .map(|i| {
+                    let (role, kind) = if i == 151 {
+                        ("assistant", "tool")
+                    } else {
+                        ("user", "text")
+                    };
+                    serde_json::json!({
+                        "id": format!("msg_{i}"), "role": role, "kind": kind,
+                        "text": format!("Message {i}"),
+                    })
+                })
+                .collect();
+            let page = serde_json::json!({
+                "conversation": { "id": "conv_old", "title": "Old work", "messageCount": 300 },
+                "offset": 50, "messages": messages,
+            });
+            let id = format!("ctxh:{}:conv_old", rt.state.context.history_read_seq);
+            rt.update(|st, tx| {
+                let reply = NetEvent::RpcReply {
+                    id,
+                    ok: true,
+                    result: Some(page),
+                    error: None,
+                };
+                st.on_net_event(reply, tx);
+            });
+            settle(&mut rt);
+            let view = live(&rt, "history-transcript").expect("the reader").rect;
+            let row = live(&rt, "history-row-msg_150").expect("the message").rect;
+            assert!(
+                row[1] >= view[1] && row[1] + row[3] <= view[1] + view[3],
+                "{row:?} in {view:?}"
+            );
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Old work")));
+        }
     }
 
     #[test]
