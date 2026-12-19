@@ -12,7 +12,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::protocol::{Elicitation, Frame, Message, permission_request};
-use super::receipt::{Receipt, inbox_text, parse_timestamp};
+use super::receipt::{Receipt, inbox_input, parse_timestamp};
 use super::subagents::{TaskStatus, Tracker, WorkflowAgent, WorkflowLog};
 use super::{
     AcpControls, AcpStatus, AcpTask, AcpUsage, McpPolicy, configured_mcp_server, option_values,
@@ -165,10 +165,16 @@ fn timestamps_parse_to_milliseconds() {
 }
 
 // A user-input step as agy files it: field 1 the step type (14), field 4
-// its source (3, explicit), field 19 the input with its text in field 2.
-fn inbox_step(text: &str) -> String {
+// its source (3, explicit), field 19 the input with its text in field 2 and
+// each image in a field 9, whose field 1 is its type.
+fn inbox_step(text: &str, images: &[&str]) -> String {
     let mut input = vec![0x12, u8::try_from(text.len()).unwrap()];
     input.extend_from_slice(text.as_bytes());
+    for image in images {
+        let length = u8::try_from(image.len()).unwrap();
+        input.extend([0x4a, length + 2, 0x0a, length]);
+        input.extend_from_slice(image.as_bytes());
+    }
     let mut step = vec![
         0x08,
         14,
@@ -185,18 +191,18 @@ fn inbox_step(text: &str) -> String {
 #[test]
 fn inbox_steps_decode_their_text() {
     assert_eq!(
-        inbox_text(&inbox_step("steer left")).as_deref(),
-        Some("steer left")
+        inbox_input(&inbox_step("steer left", &["image/png"])),
+        Some(("steer left".to_owned(), vec!["image/png".to_owned()]))
     );
     let mut model_step = base64::engine::general_purpose::STANDARD
-        .decode(inbox_step("x"))
+        .decode(inbox_step("x", &[]))
         .unwrap();
     model_step[1] = 15;
     assert_eq!(
-        inbox_text(&base64::engine::general_purpose::STANDARD.encode(model_step)),
+        inbox_input(&base64::engine::general_purpose::STANDARD.encode(model_step)),
         None
     );
-    assert_eq!(inbox_text("not base64!"), None);
+    assert_eq!(inbox_input("not base64!"), None);
 }
 
 struct Brain(PathBuf);
@@ -215,13 +221,14 @@ impl Brain {
 
     fn append(&self, row: &Value) {
         use std::io::Write as _;
-        let path = self.generated().join("logs/transcript.jsonl");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(file, "{row}").unwrap();
+        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.generated().join("logs").join(name))
+                .unwrap();
+            writeln!(file, "{row}").unwrap();
+        }
     }
 }
 
@@ -267,15 +274,22 @@ fn transcript_receipts_skip_history_and_allow_png_as_jpeg() {
 #[test]
 fn inbox_receipts_confirm_steers() {
     let brain = Brain::new();
-    let mut receipt = Receipt::new(path(&brain), "sess-0001", "steer left", Vec::new()).unwrap();
-    assert_eq!(receipt.poll(), None);
-    let record = json!({ "sender": "user", "recipient": "sess-0001", "timestamp": "2099-01-01T00:00:00.5Z", "stepPayload": inbox_step("steer left") });
-    std::fs::write(
-        brain.generated().join("messages/0001.json"),
-        record.to_string(),
-    )
-    .unwrap();
-    assert_eq!(receipt.poll(), Some(true));
+    let steer = |images: &[&str]| json!({ "sender": "user", "recipient": "sess-0001", "timestamp": "2099-01-01T00:00:00.5Z", "stepPayload": inbox_step("steer left", images) });
+    for (name, sent, recorded, confirmed) in [
+        ("text", &[][..], &[][..], true),
+        ("image", &["image/png"][..], &["image/jpeg"][..], true),
+        ("lost-image", &["image/png"][..], &[][..], false),
+    ] {
+        let sent = sent.iter().map(|&image| image.to_owned()).collect();
+        let mut receipt = Receipt::new(path(&brain), "sess-0001", "steer left", sent).unwrap();
+        assert_eq!(receipt.poll(), None);
+        std::fs::write(
+            brain.generated().join(format!("messages/{name}.json")),
+            steer(recorded).to_string(),
+        )
+        .unwrap();
+        assert_eq!(receipt.poll(), Some(confirmed), "{name}");
+    }
 }
 
 #[test]

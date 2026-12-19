@@ -2,10 +2,11 @@
 //!
 //! agy streams output without a live `user_message_chunk`, but records
 //! explicit input before the model answers. Between turns it writes a row to
-//! `logs/transcript.jsonl` at once; during a turn (a steer) it files the
-//! input in the session inbox, `messages/<uuid>.json`, within milliseconds
-//! and writes the transcript row only after the current step, which can take
-//! minutes. Neither is protocol, so an agy upgrade can break this; then the
+//! `logs/transcript_full.jsonl` at once (`transcript.jsonl` is the same but
+//! cuts long prompts); during a turn (a steer) it files the input in the
+//! session inbox, `messages/<uuid>.json`, within milliseconds and writes the
+//! transcript row only after the current step, which can take minutes.
+//! Neither is protocol, so an agy upgrade can break this; then the
 //! prompt's delivery stays uncertain rather than wrongly confirmed.
 
 use std::collections::HashSet;
@@ -29,8 +30,7 @@ pub(crate) struct Receipt {
     offset: u64,
     identity: Option<FileIdentity>,
     skip_partial: bool,
-    // Inbox records carry no media list, so they confirm text-only prompts.
-    seen: Option<HashSet<String>>,
+    seen: HashSet<String>,
     // agy stamps receipts to the second, and a newly created transcript can
     // hold replayed history, so byte offsets alone are not enough.
     sent_second: u64,
@@ -46,11 +46,11 @@ impl Receipt {
         text: &str,
         image_types: Vec<String>,
     ) -> Option<Self> {
-        if text.is_empty() || !is_conversation_id(session_id) {
+        if (text.is_empty() && image_types.is_empty()) || !is_conversation_id(session_id) {
             return None;
         }
         let generated = brain.join(session_id).join(".system_generated");
-        let transcript = generated.join("logs").join("transcript.jsonl");
+        let transcript = generated.join("logs").join("transcript_full.jsonl");
         let (mut offset, mut identity, mut skip_partial) = (0, None, false);
         match File::open(&transcript) {
             Ok(mut file) => {
@@ -72,7 +72,7 @@ impl Receipt {
             Err(_) => return None,
         }
         let inbox = generated.join("messages");
-        let seen = image_types.is_empty().then(|| names(&inbox));
+        let seen = names(&inbox);
         Some(Self {
             session_id: session_id.to_owned(),
             text: text.to_owned(),
@@ -161,7 +161,7 @@ impl Receipt {
 
     // The earliest new user record in the inbox is the receipt.
     fn inbox_receipt(&mut self) -> Option<bool> {
-        let seen = self.seen.as_mut()?;
+        let seen = &mut self.seen;
         let entries = std::fs::read_dir(&self.inbox).ok()?;
         let mut records = Vec::new();
         for entry in entries.flatten() {
@@ -207,7 +207,14 @@ impl Receipt {
             }
         }
         let (_, payload) = records.into_iter().min_by_key(|(at, _)| *at)?;
-        Some(payload.as_deref().and_then(inbox_text).as_deref() == Some(self.text.as_str()))
+        Some(
+            payload
+                .as_deref()
+                .and_then(inbox_input)
+                .is_some_and(|(text, images)| {
+                    text == self.text && same_images(&images, &self.image_types)
+                }),
+        )
     }
 }
 
@@ -272,19 +279,28 @@ fn same_media(media: Option<&Value>, image_types: &[String]) -> bool {
         Some(Value::Array(entries)) => entries.as_slice(),
         Some(_) => return false,
     };
-    entries.len() == image_types.len()
-        && entries.iter().zip(image_types).all(|(entry, sent)| {
-            let recorded = entry.get("mime_type").and_then(Value::as_str);
+    entries
+        .iter()
+        .map(|entry| entry.get("mime_type").and_then(Value::as_str))
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|recorded| same_images(&recorded, image_types))
+}
+
+fn same_images(recorded: &[impl AsRef<str>], sent: &[String]) -> bool {
+    recorded.len() == sent.len()
+        && recorded.iter().zip(sent).all(|(recorded, sent)| {
+            let recorded = recorded.as_ref();
             // agy may transcode an inline PNG to JPEG before recording it,
             // and sometimes keeps the PNG. No other conversion has been seen.
-            recorded == Some(sent) || (sent == "image/png" && recorded == Some("image/jpeg"))
+            recorded == sent || (sent == "image/png" && recorded == "image/jpeg")
         })
 }
 
-/// The text of an inbox step: a protobuf whose field 1 is the step type (14,
-/// user input), field 4 its source (3, explicit), and field 19 the user
-/// input, whose field 2 holds the text as typed.
-pub(crate) fn inbox_text(payload: &str) -> Option<String> {
+/// The text and image types of an inbox step: a protobuf whose field 1 is the
+/// step type (14, user input), field 4 its source (3, explicit), and field 19
+/// the user input. That holds the text as typed in field 2 and a field 9 for
+/// each image, with its type in field 1.
+pub(crate) fn inbox_input(payload: &str) -> Option<(String, Vec<String>)> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .ok()?;
@@ -293,7 +309,15 @@ pub(crate) fn inbox_text(payload: &str) -> Option<String> {
         return None;
     }
     let input = proto_fields(first_bytes(&step, 19)?)?;
-    String::from_utf8(first_bytes(&input, 2)?.to_vec()).ok()
+    let text = first_bytes(&input, 2).unwrap_or_default();
+    let mut images = Vec::new();
+    for (number, value) in &input {
+        if let (9, Field::Bytes(image)) = (number, value) {
+            let image = proto_fields(image)?;
+            images.push(String::from_utf8(first_bytes(&image, 1)?.to_vec()).ok()?);
+        }
+    }
+    Some((String::from_utf8(text.to_vec()).ok()?, images))
 }
 
 enum Field<'a> {
