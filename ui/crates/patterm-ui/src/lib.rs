@@ -338,6 +338,21 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.ensure_session_context_loaded();
         s.nav.popover = Some(crate::state::palette::ContextPopover::Todos);
     }),
+    ("context-popover-secrets", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        seed_secrets(s);
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Secrets);
+    }),
+    ("secret-form", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        seed_secrets(s);
+        s.open_secret_form(Some("secret_stripe"));
+        s.secrets.form.value = rune::TextEdit::new("sk_test_example");
+    }),
     ("sidebar-all-agents", |s| {
         s.tab = Tab::Conversation;
         s.nav.sidebar.all_agents = true;
@@ -417,6 +432,31 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.ensure_context_loaded();
     }),
 ];
+
+/// Two secrets for the open agent, one still wanted, as the server lists them.
+fn seed_secrets(s: &mut AppState) {
+    let secret = |id: &str, name: &str, purpose: &str, status: &str, until: Option<&str>| {
+        serde_json::json!({
+            "id": id, "project_id": "p", "session_id": "s", "name": name, "kind": "api_key",
+            "purpose": purpose, "status": status, "allowed_hosts": ["api.stripe.com"],
+            "uses": ["proxy"], "injection": null, "expires_at": until,
+            "created_at": "2026-12-01T00:00:00.000Z", "updated_at": "2026-12-01T00:00:00.000Z",
+        })
+    };
+    s.secrets_follow();
+    s.secrets_on_net_reply(
+        "secrets:list:1",
+        true,
+        Some(serde_json::json!({
+            "keyring_protected": false,
+            "secrets": [
+                secret("secret_stripe", "stripe_test", "Run the checkout tests against Stripe", "requested", None),
+                secret("secret_sentry", "sentry_token", "", "ready", Some("2026-12-31T09:00:00.000Z")),
+            ],
+        })),
+        None,
+    );
+}
 
 fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     AppSpec {

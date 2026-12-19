@@ -1847,10 +1847,15 @@ impl AppState {
         true
     }
 
-    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`).
-    pub fn open_bot_context(&mut self) {
+    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`), or over it on
+    /// a phone.
+    pub fn open_bot_context(&mut self, mobile: bool) {
         self.bots.menu_open = false;
-        self.context.sidebar_open = true;
+        if mobile {
+            self.context.mobile_sheet_open = true;
+        } else {
+            self.context.sidebar_open = true;
+        }
         self.ensure_context_loaded();
         self.ensure_session_context_loaded();
     }
