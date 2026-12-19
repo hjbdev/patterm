@@ -210,7 +210,13 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
             true,
             |st: &mut AppState| st.open_secret_form(None),
         );
-        out.push(section("Secrets", Some(add), rows));
+        let secrets = section("Secrets", Some(add), rows);
+        // First while the agent waits for one, so it isn't below the fold on a phone.
+        if s.secrets.requested() > 0 {
+            out.insert(0, secrets);
+        } else {
+            out.push(secrets);
+        }
     }
 
     if let Some(error) = s.context.session_error.as_ref().or(s.context.error.as_ref()) {

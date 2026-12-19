@@ -861,9 +861,9 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut 
     items.push(separator("bot-menu-sep"));
     items.push(work_log);
     items.push(item("bot-menu-context", "Session context".into(), true).on_press(
-        |st: &mut AppState, tx: &mut rune::Tx| {
+        move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
-            st.open_bot_context();
+            st.open_bot_context(mobile);
         },
     ));
     // A paired host's bot is set up and pinned on that host.
@@ -2894,6 +2894,29 @@ mod tests {
         });
         settle(&mut rt);
         assert!(!rt.state.bots.menu_open && !live_key(&rt, "bot-menu-sheet"));
+        // Session context opens over the bot, and its secrets can be filled in from there.
+        click(&mut rt, "bot-menu-trigger");
+        click(&mut rt, "bot-menu-context");
+        rt.set_wheel_glide(false);
+        rt.wheel(195.0, 700.0, -2000.0);
+        settle(&mut rt);
+        // Drawn where the sheet scrolled it to, which its layout box doesn't show.
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ctx-secret-add") && !e.exiting)
+            .expect("Add a secret")
+            .rect;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        assert!(live_key(&rt, "secret-dialog-dialog"));
+        let uses = rt.state.secrets.form.uses.clone();
+        click(&mut rt, "secret-use-In commands");
+        assert_ne!(rt.state.secrets.form.uses, uses);
+        rt.state.close_secret_form();
+        rt.state.context.mobile_sheet_open = false;
+        settle(&mut rt);
         click(&mut rt, "bot-menu-trigger");
         click(&mut rt, "bot-menu-work-log");
         assert!(rt.state.bots.work_log_open && !rt.state.bots.menu_open);

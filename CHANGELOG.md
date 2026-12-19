@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fixed several small problems in Rune:
+  - A bot’s Session context opens from its menu on a phone.
   - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
   - A worktree’s diff goes away with the worktree.
   - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.
