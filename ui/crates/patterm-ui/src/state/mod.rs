@@ -1616,6 +1616,7 @@ impl AppState {
                 self.request_notifications();
                 self.browser_on_connected();
                 self.read_secrets();
+                self.restart_project_folders();
             }
             NetEvent::Disconnected { reason } => {
                 if let Some(net) = &self.net {

@@ -82,6 +82,13 @@ fn split(path: &str) -> (&str, &str) {
 }
 
 impl AppState {
+    /// Starts the list afresh, without waiting for a read that may be slow or lost: for a new
+    /// host or connection.
+    pub(super) fn restart_project_folders(&mut self) {
+        self.shell.project_folders.reset();
+        self.refresh_project_folders();
+    }
+
     /// Reads the folders for the typed path, if they aren't the ones already wanted.
     pub fn refresh_project_folders(&mut self) {
         if self.conn != ConnState::Live || !self.shell.new_project_open {
@@ -249,15 +256,27 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_host_lists_its_folders_instead() {
+    fn a_new_host_or_connection_reads_at_once_whatever_is_running() {
         let mut app = dialog();
         app.settings.hosts = AppState::demo().settings.hosts.clone();
-        reply(&mut app, "/home/me", &["Dev"]);
+        let host = |app: &AppState| app.shell.project_folders.running.clone().unwrap().host;
         app.choose_project_host(Some("mac-studio".into()));
-        assert!(names(&app).is_empty());
-        let running = app.shell.project_folders.running.as_ref().unwrap();
-        assert_eq!(running.host.as_deref(), Some("mac-studio"));
-        reply(&mut app, "/Users/me", &["Sites"]);
-        assert_eq!(names(&app), ["Sites"]);
+        assert_eq!(host(&app).as_deref(), Some("mac-studio"));
+        app.choose_project_host(None);
+        assert_eq!(host(&app), None);
+        reply(&mut app, "/home/me", &["Dev"]);
+        assert_eq!(names(&app), ["Dev"]);
+
+        // A read lost with the connection never gets a reply.
+        app.open_project_folder("/home/me/Dev");
+        let lost = app.shell.project_folders.seq;
+        let tx = &mut rune::Tx::default();
+        let reason = "offline".into();
+        app.on_net_event(crate::net::NetEvent::Disconnected { reason }, tx);
+        app.on_net_event(crate::net::NetEvent::Connected, tx);
+        assert!(app.shell.project_folders.seq > lost);
+        assert_eq!(app.shell.project_path.text, "/home/me/Dev/", "what was typed stays");
+        reply(&mut app, "/home/me/Dev", &["patterm"]);
+        assert_eq!(names(&app), ["patterm"]);
     }
 }

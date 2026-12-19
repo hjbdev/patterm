@@ -1430,8 +1430,7 @@ impl AppState {
         self.shell.project_host_id = None;
         self.shell.project_path = TextEdit::new("");
         self.shell.project_name = TextEdit::new("");
-        self.shell.project_folders.reset();
-        self.refresh_project_folders();
+        self.restart_project_folders();
     }
 
     pub fn close_new_project(&mut self) {
@@ -1462,7 +1461,7 @@ impl AppState {
             host.as_deref().and_then(|name| self.project_peer_host_id(name));
         self.shell.project_path = TextEdit::new("");
         self.shell.project_error = None;
-        self.refresh_project_folders();
+        self.restart_project_folders();
     }
 
     fn project_create_target(&self) -> Result<PendingProjectCreate, String> {
