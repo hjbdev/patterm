@@ -2430,6 +2430,26 @@ mod tests {
     }
 
     #[test]
+    fn settings_links_leave_the_bots_section() {
+        let links: [&[&str]; 2] = [
+            &["mobile-nav-Bots", "bot-picker-manage"],
+            &["bot-menu-trigger", "bot-menu-settings"],
+        ];
+        for link in links {
+            let mut rt = threads();
+            rt.update(|s, _| s.settings.search = rune::TextEdit::new("font"));
+            tap(&mut rt, "mobile-nav-Bots");
+            assert!(find(&rt, "bots-mobile").is_some());
+            for key in link {
+                tap(&mut rt, key);
+            }
+            assert!(find(&rt, "settings-scroll").is_some(), "{link:?}");
+            assert!(find(&rt, "bots-mobile").is_none(), "{link:?}");
+            assert!(!rt.state.settings.searching(), "{link:?}");
+        }
+    }
+
+    #[test]
     fn startup_lists_saved_threads_read_only_instead_of_project_counts() {
         let mut state = AppState::demo();
         state.conn = ConnState::Disconnected;
