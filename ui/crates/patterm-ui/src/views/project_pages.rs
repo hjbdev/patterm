@@ -534,7 +534,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             .child(value.grow(1.0).min_w(0.0))
     };
 
-    let status = row().gap(2.0).flex_wrap().children(
+    let status = components::forms::radio_group(row(), "Status").gap(2.0).flex_wrap().children(
         [
             TodoStatus::Backlog,
             TodoStatus::Open,
@@ -558,21 +558,18 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let priority =
-        row()
-            .gap(2.0)
-            .children(
-                [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
-                    let target = id.clone();
-                    property_option(
-                        format!("todo-detail-priority-{}", value.as_str()),
-                        priority_label(value),
-                        todo.priority == value,
-                        priority_bars(value, c.text_muted),
-                        move |st: &mut AppState| st.set_todo_priority(&target, value),
-                    )
-                }),
-            );
+    let priority = components::forms::radio_group(row(), "Priority").gap(2.0).children(
+        [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
+            let target = id.clone();
+            property_option(
+                format!("todo-detail-priority-{}", value.as_str()),
+                priority_label(value),
+                todo.priority == value,
+                priority_bars(value, c.text_muted),
+                move |st: &mut AppState| st.set_todo_priority(&target, value),
+            )
+        }),
+    );
     let assignees = if todo.assignments.is_empty() {
         text("Unassigned").font(ty::ui_row()).color(c.text_muted).single_line()
     } else {

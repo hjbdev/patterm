@@ -1163,10 +1163,8 @@ fn choice_segmented(
     on_pick: impl Fn(&mut AppState, usize) + Clone + 'static,
 ) -> El {
     let c = ds::c();
-    row()
+    forms::radio_group(row(), accessible_label)
         .key(key.to_owned())
-        .role("radiogroup")
-        .label(accessible_label.to_owned())
         .h(32.0)
         .padding(2.0)
         .gap(2.0)
@@ -1999,10 +1997,8 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(ed) = s.settings.label_editor.as_ref() else {
         return;
     };
-    let swatches = row()
+    let swatches = forms::radio_group(row(), "Colour")
         .key("label-swatches")
-        .role("radiogroup")
-        .label("Colour")
         .w_full()
         .flex_wrap()
         .children(faces::STATUS_COLORS.into_iter().map(|col| swatch(col, ed.color == col)));
@@ -2413,8 +2409,21 @@ mod verification {
         assert_eq!(seg.fill, Color::WHITE.alpha(0.02));
         let on = find(&rt, "settings-diff-layout-0").unwrap();
         assert_eq!(on.fill, Color::WHITE.alpha(0.10));
-        rt.update(|st, _| st.settings_set_diff_viewer(DiffViewer::Deck));
-        settle(&mut rt);
+
+        // Arrow keys move between the options and Space picks one.
+        rt.click("settings-diff-layout-0");
+        let press = |rt: &mut Runtime<AppState>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            settle(rt);
+        };
+        press(&mut rt, Key::Right);
+        assert!(find(&rt, "settings-diff-layout-1").unwrap().focused);
+        assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Drawer);
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Deck);
         assert_eq!(
             find(&rt, "settings-diff-layout-1").unwrap().fill,
             Color::WHITE.alpha(0.10)

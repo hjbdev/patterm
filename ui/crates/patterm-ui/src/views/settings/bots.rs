@@ -702,7 +702,14 @@ fn face_row(label: &str, row_key: &str, options: Vec<El>) -> El {
                 .color(ds::c().text_muted)
                 .single_line(),
         )
-        .child(row().min_w(0.0).grow(1.0).gap(2.0).flex_wrap().children(options))
+        .child(
+            forms::radio_group(row(), label)
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(2.0)
+                .flex_wrap()
+                .children(options),
+        )
 }
 
 fn face_maker_rows(s: &AppState, ed: &BotEditor) -> Vec<El> {
