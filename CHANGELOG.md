@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
 - A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
 - A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
 - Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
