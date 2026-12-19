@@ -10,6 +10,7 @@
 //! - History: `HistoryTree.vue` day groups beside `HistoryTranscriptPane.vue`.
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::worktrees::Worktree;
 use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -20,8 +21,8 @@ use rune_kit::{
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
-    HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
-    today_days, todo_status_label,
+    HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    todo_status_label,
 };
 use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
@@ -1548,8 +1549,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         ));
     }
     let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
-    provider_options
-        .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
+    provider_options.extend(HarnessId::ALL.map(|id| SelectOption::new(id.as_str(), id.label())));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
     let provider_select = components::inline_select(
         "history-provider-filter",

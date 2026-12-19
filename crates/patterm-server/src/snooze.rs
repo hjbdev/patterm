@@ -30,6 +30,7 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
+use crate::notifications::activity::{awaiting_user, working};
 use crate::notifications::text::{BODY_LIMIT, clean};
 use crate::notifications::{Dedupe, NotificationsChanged, Raise};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -182,9 +183,8 @@ pub async fn activity(
     previous: &str,
     activity: &str,
 ) -> AppResult<bool> {
-    let working = |activity: &str| matches!(activity, "working" | "thinking");
     let turn_ended = working(previous) && !working(activity);
-    if matches!(activity, "permission" | "question" | "error") {
+    if awaiting_user(activity) || activity == "error" {
         wake(app, process_id, Reason::Message, false).await
     } else if turn_ended {
         wake(app, process_id, Reason::Message, true).await
