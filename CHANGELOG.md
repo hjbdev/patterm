@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
 - OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
 - Checking OpenCode’s history for changes no longer reads every message it has ever saved. On a large history this could keep the disk busy for seconds at a time.
+- In Rune, arrow keys move between options in Bots settings, the diff layout, label colours and a todo’s status and priority, and Space picks one. Tab now treats each set as one stop.
 - Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
