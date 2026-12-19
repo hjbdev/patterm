@@ -61,7 +61,7 @@ Follow these rules:
    - `AppState::demo()` is reserved strictly for `--snap`, `--demo`, and tests. Any new demo-seeded field must also be wiped in `AppState::clear_demo_state_for_live()`.
 
 ## 4. Known Rune & WebGL2 Pitfalls
-- **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `theme::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.
+- **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `ds::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.
 - **Avoid full-screen `Rgba16Float` offscreen passes on WebGL2:**
   - Do **not** put `.clip_rounded(...)` or `.scroll_edge_fade(...)` on full-screen/workspace cards or scrolling panes containing custom WebGPU slots (`TERM_SLOT`) — they allocate `Rgba16Float` offscreen targets that trigger WebGL2 validation issues and hurt phone performance. Use `.radius(...).continuous_corners().clip_soft(0.0)` instead.
   - On `rune_kit` overlay primitives (`Combobox`, `Select`, `PopupList`, `Popover`), always pass `.surface_fill(c.popover).backdrop_blur(0.0)` so Rune does not allocate blurred backdrop passes on WebGL2.
