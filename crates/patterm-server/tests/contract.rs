@@ -8457,6 +8457,59 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         &["rev-parse", "--verify", "-q", "patterm/feature-one"],
     );
 
+    // A project deleted while Git is still making its worktree leaves no
+    // folder or branch behind. The hook holds Git there until then.
+    let late = folders.path().join("late");
+    let held = folders.path().join("held");
+    let late = late.to_str().expect("UTF-8").to_owned();
+    std::fs::create_dir(&late).expect("late");
+    git(&late, &["init", "-q", "-b", "main"]);
+    git(&late, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let hooks = format!("{late}/.git/hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks");
+    let hook = format!("{hooks}/post-checkout");
+    let wait = held.display();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch {wait}\nwhile [ -e {wait} ]; do sleep 0.02; done\n"),
+    )
+    .expect("hook");
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("executable");
+    git(&late, &["config", "core.hooksPath", &hooks]);
+    let deleted: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": late }))
+        .await
+        .assert_ok()
+        .json();
+    let deleted = deleted["project"]["id"].as_str().expect("id");
+    let (made, ()) = tokio::join!(
+        async {
+            send(
+                "POST",
+                format!("/api/projects/{deleted}/worktrees"),
+                json!({ "name": "Too Late" }),
+            )
+            .await
+        },
+        async {
+            while !held.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            send("DELETE", format!("/api/projects/{deleted}"), json!({}))
+                .await
+                .assert_ok();
+            std::fs::remove_file(&held).expect("let Git finish");
+        }
+    );
+    made.assert_status(409).assert_exact_json(json!({ "message":
+        "Something this needs, such as its project, has been deleted. Refresh and try again." }));
+    assert!(!std::path::Path::new(&format!("{late}/.worktrees/too-late")).exists());
+    let branches = std::process::Command::new("git")
+        .args(["-C", &late, "branch", "--list", "patterm/*"])
+        .output()
+        .expect("git branch");
+    assert!(branches.stdout.is_empty(), "{branches:?}");
+
     // Timers: a reminder with the default message. The owner is a real
     // process row so the registration guard accepts it.
     sqlx::query(
@@ -8476,6 +8529,23 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     .await
     .assert_status(422)
     .assert_exact_json(json!({ "message": "seconds must be zero or more" }));
+    for (seconds, owner, message) in [
+        (1e19, "process_1", "A timer can wait at most a year"),
+        (
+            60.0,
+            "process_gone",
+            "The timer's owner process no longer exists",
+        ),
+    ] {
+        send(
+            "POST",
+            "/api/timers".into(),
+            json!({ "seconds": seconds, "owner_process_id": owner }),
+        )
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": message }));
+    }
     let timer: serde_json::Value = send(
         "POST",
         "/api/timers".into(),

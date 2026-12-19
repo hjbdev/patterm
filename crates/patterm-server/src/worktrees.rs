@@ -10,6 +10,7 @@ use patterm_protocol::worktrees::{
     AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, Worktree,
 };
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 use crate::app::App;
 use crate::database::Database;
@@ -99,8 +100,21 @@ pub async fn create(
         )));
     }
     let worktree_path = utf8(&worktree_path)?.to_owned();
-    git::run(
-        Path::new(&repo_path),
+    let repo = Path::new(&repo_path);
+    let row = Row {
+        id: format!("worktree_{}", uuid::Uuid::new_v4()),
+        project_id: project_id.to_owned(),
+        repo_path: repo_path.clone(),
+        worktree_path: worktree_path.clone(),
+        branch: Some(branch.clone()),
+    };
+    // Recorded first, so a server stopped partway never leaves a folder
+    // Patterm doesn't know about.
+    let mut tx = app.db.begin().await?;
+    insert_in(&mut tx, &row, actor).await?;
+    tx.commit().await?;
+    if let Err(error) = git::run(
+        repo,
         &[
             "worktree",
             "add",
@@ -112,21 +126,34 @@ pub async fn create(
         ],
     )
     .await
-    .map_err(GitError::into_http)?;
-    ignore_worktrees(Path::new(&repo_path)).await?;
-    insert(
-        app,
-        Row {
-            id: format!("worktree_{}", uuid::Uuid::new_v4()),
-            project_id: project_id.to_owned(),
-            repo_path,
-            worktree_path,
-            branch: Some(branch),
-        },
-        "worktree.created",
-        actor,
-    )
-    .await
+    {
+        forget(app, &row.id).await?;
+        return Err(error.into_http());
+    }
+    let finished = async {
+        ignore_worktrees(repo).await?;
+        let mut tx = app.db.begin().await?;
+        record_in(&mut tx, &row, "worktree.created", actor).await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    if let Err(error) = finished.await {
+        // Nobody has been given this folder or branch yet.
+        for undo in [
+            ["worktree", "remove", "--force", &worktree_path].as_slice(),
+            &["branch", "-D", &branch],
+        ] {
+            if let Err(error) = git::run(repo, undo).await {
+                tracing::warn!(?error, worktree_path, "undoing a worktree failed");
+            }
+        }
+        forget(app, &row.id).await?;
+        return Err(error);
+    }
+    changed(app).await;
+    Ok(CreatedWorktree {
+        worktree: row.into(),
+    })
 }
 
 /// Registers a worktree directory. One the project already registers,
@@ -171,19 +198,21 @@ pub async fn link(
         Some(branch) => branch,
         None => git::branch(&path).await.map_err(GitError::into_http)?,
     };
-    insert(
-        app,
-        Row {
-            id: format!("worktree_{}", uuid::Uuid::new_v4()),
-            project_id: project_id.to_owned(),
-            repo_path,
-            worktree_path: utf8(&path)?.to_owned(),
-            branch,
-        },
-        "worktree.linked",
-        actor,
-    )
-    .await
+    let row = Row {
+        id: format!("worktree_{}", uuid::Uuid::new_v4()),
+        project_id: project_id.to_owned(),
+        repo_path,
+        worktree_path: utf8(&path)?.to_owned(),
+        branch,
+    };
+    let mut tx = app.db.begin().await?;
+    insert_in(&mut tx, &row, actor).await?;
+    record_in(&mut tx, &row, "worktree.linked", actor).await?;
+    tx.commit().await?;
+    changed(app).await;
+    Ok(CreatedWorktree {
+        worktree: row.into(),
+    })
 }
 
 /// A project's worktrees whose folders aren't gone, oldest first.
@@ -402,17 +431,11 @@ pub async fn abandon(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<A
     })
 }
 
-async fn insert(
-    app: &App,
-    row: Row,
-    event_type: &str,
-    actor: &Actor,
-) -> AppResult<CreatedWorktree> {
+async fn insert_in(tx: &mut SqliteConnection, row: &Row, actor: &Actor) -> AppResult<()> {
     let created_by = actor
         .id
         .clone()
         .unwrap_or_else(|| actor.kind.as_str().to_owned());
-    let mut tx = app.db.begin().await?;
     sqlx::query(
         "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at)
          values (?, ?, ?, ?, ?, ?, ?)",
@@ -424,8 +447,26 @@ async fn insert(
     .bind(&row.branch)
     .bind(&created_by)
     .bind(now_iso())
-    .execute(&mut *tx)
+    .execute(tx)
     .await?;
+    Ok(())
+}
+
+async fn forget(app: &App, worktree_id: &str) -> AppResult<()> {
+    sqlx::query("delete from worktrees where id = ?")
+        .bind(worktree_id)
+        .execute(app.db.write())
+        .await?;
+    Ok(())
+}
+
+/// Adds the event to the timeline, refusing if the project is gone.
+async fn record_in(
+    tx: &mut SqliteConnection,
+    row: &Row,
+    event_type: &str,
+    actor: &Actor,
+) -> AppResult<()> {
     TimelineEvent {
         event_type,
         project_id: Some(&row.project_id),
@@ -439,13 +480,9 @@ async fn insert(
             "branch": row.branch,
         }),
     }
-    .append_in(&mut tx)
+    .append_in(tx)
     .await?;
-    tx.commit().await?;
-    changed(app).await;
-    Ok(CreatedWorktree {
-        worktree: row.into(),
-    })
+    Ok(())
 }
 
 /// Adds `/.worktrees/` to the repository's `info/exclude`, shared by every

@@ -220,6 +220,8 @@ struct Outbox {
     shutdown: Arc<watch::Sender<Option<Shutdown>>>,
     /// A paired host's client: it hears its terminals, not broadcasts.
     peer: bool,
+    /// What the client calls itself, the same on each of its connections.
+    name: Option<String>,
 }
 
 /// The receiving half, owned by the client's connection.
@@ -909,27 +911,65 @@ impl Sockets {
     /// Opens a browser socket only while the password generation the upgrade
     /// checked is still current. The client is inserted before the check, so
     /// `close_all` either sees it or the check refuses it; both happen under
-    /// the same registry lock.
-    fn connect_browser(&self, still_valid: impl FnOnce() -> bool) -> Admission {
+    /// the same registry lock. It replaces the client's earlier connections,
+    /// which can look alive for a while after its network changes.
+    fn connect_browser(
+        &self,
+        name: Option<String>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Admission {
         let mut clients = lock(&self.0.clients);
         if self.0.stopping.load(Ordering::Relaxed) || browsers(&clients) >= MAX_CLIENTS {
             return Admission::Busy;
         }
-        let (id, inbox) = self.insert(&mut clients, false);
+        let (id, inbox) = self.insert(&mut clients, false, name.clone());
         if !still_valid() {
             // Dropping the outbox closes its receiver.
             clients.remove(&id);
             return Admission::Refused;
         }
+        let earlier: Vec<_> = clients
+            .iter()
+            .filter(|(other, outbox)| **other != id && name.is_some() && outbox.name == name)
+            .map(|(other, outbox)| (*other, outbox.clone()))
+            .collect();
+        drop(clients);
+        for (client, outbox) in earlier {
+            outbox.end(Shutdown::Terminate);
+            self.release_control(client);
+        }
         Admission::Accepted(id, inbox)
+    }
+
+    /// Frees what a replaced connection controls without waiting for its last
+    /// requests to finish.
+    fn release_control(&self, client: ClientId) {
+        let changes = {
+            let mut control = lock(&self.0.control);
+            let held: Vec<String> = control
+                .owners
+                .extract_if(|_, owner| *owner == client)
+                .map(|(process_id, _)| process_id)
+                .collect();
+            held.iter()
+                .flat_map(|process_id| control.changes(process_id))
+                .collect::<Vec<_>>()
+        };
+        self.bump_control_rev();
+        self.deliver(changes);
     }
 
     fn open(&self, peer: bool) -> (ClientId, Inbox) {
         let mut clients = lock(&self.0.clients);
-        self.insert(&mut clients, peer)
+        self.insert(&mut clients, peer, None)
     }
 
-    fn insert(&self, clients: &mut HashMap<ClientId, Outbox>, peer: bool) -> (ClientId, Inbox) {
+    fn insert(
+        &self,
+        clients: &mut HashMap<ClientId, Outbox>,
+        peer: bool,
+        name: Option<String>,
+    ) -> (ClientId, Inbox) {
         let id = ClientId(self.0.next_id.fetch_add(1, Ordering::Relaxed));
         let (messages, receiver) = mpsc::channel(MAX_QUEUED_MESSAGES);
         let (shutdown, watching) = watch::channel(None);
@@ -941,6 +981,7 @@ impl Sockets {
                 backlog: Arc::clone(&backlog),
                 shutdown: Arc::new(shutdown),
                 peer,
+                name,
             },
         );
         (
@@ -1292,6 +1333,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnected_client_takes_over_from_its_dead_connection() {
+        let sockets = Sockets::new(Operations::default());
+        let connect = |name: &str| {
+            let Admission::Accepted(id, inbox) =
+                sockets.connect_browser(Some(name.to_owned()), || true)
+            else {
+                panic!("accepted");
+            };
+            (id, inbox)
+        };
+        let (dead, dead_inbox) = connect("laptop");
+        assert!(sockets.subscribe(dead, "process_1").unwrap());
+
+        let (phone, _phone_inbox) = connect("phone");
+        assert!(!sockets.subscribe(phone, "process_1").unwrap());
+        assert!(dead_inbox.shutdown.borrow().is_none());
+
+        let (back, _back_inbox) = connect("laptop");
+        assert_eq!(*dead_inbox.shutdown.borrow(), Some(Shutdown::Terminate));
+        assert!(sockets.subscribe(back, "process_1").unwrap());
+
+        // One that lost control while it was away doesn't get it back.
+        sockets.take_control(phone, "process_1").unwrap();
+        let (again, _again_inbox) = connect("laptop");
+        assert!(!sockets.subscribe(again, "process_1").unwrap());
+        assert!(sockets.controls(phone, "process_1"));
+    }
+
+    #[test]
     fn delayed_window_cannot_reverse_a_paired_control_transfer() {
         let owner = Sockets::new(Operations::default());
         let viewer = Sockets::new(Operations::default());
@@ -1339,12 +1409,12 @@ mod tests {
     fn a_refused_socket_is_removed_and_a_live_one_is_closed() {
         let sockets = Sockets::new(Operations::default());
         assert!(matches!(
-            sockets.connect_browser(|| false),
+            sockets.connect_browser(None, || false),
             Admission::Refused
         ));
         assert_eq!(browsers(&lock(&sockets.0.clients)), 0);
 
-        let Admission::Accepted(id, _inbox) = sockets.connect_browser(|| true) else {
+        let Admission::Accepted(id, _inbox) = sockets.connect_browser(None, || true) else {
             panic!("a valid socket is accepted");
         };
         assert_eq!(browsers(&lock(&sockets.0.clients)), 1);

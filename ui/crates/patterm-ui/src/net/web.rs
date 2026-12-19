@@ -25,6 +25,7 @@ pub struct WebNet {
 
 struct WebState {
     server_url: String,
+    client: String,
     sink: EventSink,
     ws: Option<WebSocket>,
     next_ws_id: u64,
@@ -44,6 +45,7 @@ impl WebNet {
     pub fn start(server_url: String, sink: EventSink) -> Self {
         let state = Rc::new(RefCell::new(WebState {
             server_url: server_url.trim_end_matches('/').to_owned(),
+            client: crate::state::uuid::new_v4(),
             sink,
             ws: None,
             next_ws_id: 1,
@@ -139,16 +141,16 @@ fn api_url(server_url: &str, path: &str) -> String {
     }
 }
 
-fn ws_url(server_url: &str) -> Option<String> {
+fn ws_url(server_url: &str, client: &str) -> Option<String> {
     if !server_url.is_empty() {
-        return Some(super::ws_url_of(server_url));
+        return Some(super::ws_url_of(server_url, client));
     }
     let window = web_sys::window()?;
     let loc = window.location();
     let proto = loc.protocol().ok()?;
     let host = loc.host().ok()?;
     let ws_proto = if proto == "https:" { "wss:" } else { "ws:" };
-    Some(format!("{ws_proto}//{host}/api/events"))
+    Some(format!("{ws_proto}//{host}{}", super::ws_path(client)))
 }
 
 const SESSION_TIMEOUT_MS: u64 = 20_000;
@@ -189,12 +191,12 @@ fn connect_flow(state: Rc<RefCell<WebState>>) {
 }
 
 fn open_ws(state: Rc<RefCell<WebState>>) {
-    let (server_url, socket_gen) = {
+    let (server_url, client, socket_gen) = {
         let mut st = state.borrow_mut();
         st.ws_gen = st.ws_gen.wrapping_add(1).max(1);
-        (st.server_url.clone(), st.ws_gen)
+        (st.server_url.clone(), st.client.clone(), st.ws_gen)
     };
-    let Some(url) = ws_url(&server_url) else {
+    let Some(url) = ws_url(&server_url, &client) else {
         let sink = state.borrow().sink.clone();
         (sink)(NetEvent::Disconnected {
             reason: "Unable to resolve WebSocket URL".to_owned(),

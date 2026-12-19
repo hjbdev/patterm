@@ -357,6 +357,16 @@ fn strip_host(uri: &mut axum::http::Uri) {
     }
 }
 
+/// Why a paired host's process can't be written to while its host is away.
+/// Control here ends with the link, so the gate alone would ask for a takeover
+/// that can't happen.
+pub async fn away(app: &App, process_id: &str) -> Option<String> {
+    let (name, _) = process_id.split_once(':')?;
+    let names = names(app).await.ok()?;
+    let (name, host_id) = names.host_named(name)?;
+    (!app.peers.connected(host_id)).then(|| PeerError::NotConnected.message(name))
+}
+
 /// A browser's socket operation that names a paired host's process, run
 /// there. `None` for one that doesn't, which runs here. Errors are the
 /// message the browser sees (socket relays are message-only).

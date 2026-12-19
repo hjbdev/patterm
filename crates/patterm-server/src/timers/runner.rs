@@ -486,11 +486,19 @@ pub(super) fn new_timer(
     }
 }
 
+/// The longest a timer waits.
+pub(super) const MAX_WAIT_SECONDS: f64 = 365.0 * 24.0 * 60.0 * 60.0;
+
+/// The Unix ms `seconds` from `now`, at most [`MAX_WAIT_SECONDS`] away.
+pub(super) fn after(now: i64, seconds: f64) -> i64 {
+    now + (seconds.clamp(0.0, MAX_WAIT_SECONDS) * 1000.0) as i64
+}
+
 /// A rescue deadline, when one was asked for.
 pub(super) fn deadline(now: i64, max_wait_seconds: Option<f64>) -> Option<i64> {
     max_wait_seconds
         .filter(|seconds| *seconds > 0.0)
-        .map(|seconds| now + (seconds * 1000.0) as i64)
+        .map(|seconds| after(now, seconds))
 }
 
 pub(super) fn satisfied(kind: TimerKind, states: &[Watched]) -> bool {
@@ -501,7 +509,7 @@ pub(super) fn satisfied(kind: TimerKind, states: &[Watched]) -> bool {
 }
 
 pub(super) fn owner_gone() -> AppError {
-    AppError::msg("The timer's owner process no longer exists")
+    AppError::refused("The timer's owner process no longer exists")
 }
 
 pub(super) async fn changed(app: &App) {

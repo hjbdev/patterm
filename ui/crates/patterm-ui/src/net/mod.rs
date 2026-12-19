@@ -246,15 +246,22 @@ pub(crate) fn origin_of(server_url: &str) -> String {
     }
 }
 
-pub(crate) fn ws_url_of(server_url: &str) -> String {
+pub(crate) fn ws_url_of(server_url: &str, client: &str) -> String {
     let origin = origin_of(server_url);
-    if let Some(rest) = origin.strip_prefix("https://") {
-        format!("wss://{rest}/api/events")
+    let base = if let Some(rest) = origin.strip_prefix("https://") {
+        format!("wss://{rest}")
     } else if let Some(rest) = origin.strip_prefix("http://") {
-        format!("ws://{rest}/api/events")
+        format!("ws://{rest}")
     } else {
-        format!("{origin}/api/events")
-    }
+        origin
+    };
+    format!("{base}{}", ws_path(client))
+}
+
+/// `client` names this running app, so the server lets a new connection replace one it
+/// hasn't noticed is dead, with what that one controlled.
+pub(crate) fn ws_path(client: &str) -> String {
+    format!("/api/events?client={client}")
 }
 
 pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, String)> {

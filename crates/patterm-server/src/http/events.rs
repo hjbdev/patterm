@@ -2,12 +2,13 @@
 //! domain events to it.
 
 use axum::body::Body;
-use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{Query, State};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
+use serde::Deserialize;
 
 use super::session::OwnerAuth;
 use crate::app::App;
@@ -18,8 +19,16 @@ use crate::socket;
 /// The largest request a client may send, as on the TypeScript server.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+#[derive(Deserialize)]
+pub struct Opening {
+    /// Names one running client, so its new connection replaces one the
+    /// server hasn't noticed is dead.
+    client: Option<String>,
+}
+
 pub async fn connect(
     State(app): State<App>,
+    Query(opening): Query<Opening>,
     upgrade: WebSocketUpgrade,
     request: Request<Body>,
 ) -> AppResult<Response> {
@@ -45,7 +54,7 @@ pub async fn connect(
             // validated, in the socket registry that `close_all` walks, before
             // any request is served.
             let still_valid = move || access_app.access.password_version() == wanted;
-            socket::serve(websocket, upgrade_app, still_valid)
+            socket::serve(websocket, upgrade_app, opening.client, still_valid)
         }))
 }
 
