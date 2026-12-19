@@ -106,7 +106,7 @@ pub fn message_text(body: &str, mobile: bool) -> El {
     }
 }
 
-fn open_link(st: &mut AppState, url: &str, tx: &mut Tx) {
+pub(super) fn open_link(st: &mut AppState, url: &str, tx: &mut Tx) {
     // Rune refuses anything but HTTP(S) and mail links, and opens them in a new tab without
     // an opener or referrer on the web, or in the default browser natively.
     let failed = |st: &mut AppState| {
