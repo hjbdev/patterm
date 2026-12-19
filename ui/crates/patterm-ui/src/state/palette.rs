@@ -4043,7 +4043,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id)
@@ -4071,7 +4071,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         self.context.session_worktrees.retain(|w| w.own || w.id != worktree_id);
@@ -4087,7 +4087,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         if !self.context.session_todos.iter().any(|t| t.id == todo_id)
@@ -4110,7 +4110,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         self.context.session_todos.retain(|t| t.id != todo_id);
@@ -4129,7 +4129,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id)
@@ -4150,7 +4150,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self.context_session_id() else {
             return;
         };
         self.context.session_scratchpads.retain(|p| p.id != scratchpad_id);
