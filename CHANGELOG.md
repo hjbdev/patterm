@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
+- OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
 - Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
 - Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
 - Codex starts even if Patterm’s local MCP proxy can’t, without your HTTP servers. It used to refuse to start.

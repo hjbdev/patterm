@@ -7,6 +7,8 @@ mod fake;
 mod support;
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fake::{CLI_VERSION, Fake, Reply, SOCKET, fake_cli, registration, registration_path};
@@ -130,7 +132,18 @@ fn not_found(id: &str) -> Reply {
 
 async fn launch_installs_the_bridge_then_creates_the_session() {
     let fake = Fake::start("opencode-launch").await;
-    let client = fake.client();
+    let mut config = fake.config();
+    let source = config.mcp;
+    let turned_off = Arc::new(AtomicBool::new(false));
+    let off = turned_off.clone();
+    config.mcp = Box::new(move || {
+        let mut install = source();
+        if off.load(Ordering::Relaxed) {
+            install.servers.clear();
+        }
+        install
+    });
+    let client = OpenCodeDaemon::new(config);
     fake.stub("POST /api/session", json!({ "data": { "id": "ses_new" } }));
     assert_eq!(client.launch(&fake.launch(None)).await.unwrap(), "ses_new");
 
@@ -194,6 +207,20 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
         fake.sent("POST /api/experimental/mcp/docs/connect").len(),
         1
     );
+
+    // One turned off since is disconnected, once.
+    turned_off.store(true, Ordering::Relaxed);
+    let disconnect = "POST /api/experimental/mcp/docs/disconnect";
+    client.launch(&fake.launch(None)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fake.sent(disconnect).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    client.launch(&fake.launch(None)).await.unwrap();
+    assert_eq!(fake.sent(disconnect).len(), 1);
 
     // A session that lives elsewhere is not resumed here, nor written to.
     let elsewhere = json!({ "data": { "location": { "directory": "/elsewhere" } } });

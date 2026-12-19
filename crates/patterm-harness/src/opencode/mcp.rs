@@ -167,9 +167,6 @@ impl Shared {
             let _ = warmup.done.changed().await;
         }
         let listed = self.install_bridge(at, &install).await?;
-        if install.servers.is_empty() {
-            return Ok(());
-        }
         if reconnect {
             self.install_servers(at, &install, true, &listed).await?;
             return Ok(());
@@ -243,6 +240,7 @@ impl Shared {
             return Err(OpenCodeError::refused("OpenCode client was closed"));
         };
         let query = location(&at.cwd);
+        self.disconnect_removed(at, install, before).await;
         let mut failed = Vec::new();
         // A missing bridge means OpenCode dropped the directory's services.
         let dropped = status(before, &bridge_name(&install.socket)).is_none();
@@ -335,6 +333,39 @@ impl Shared {
             }
         }
         Ok(failed)
+    }
+
+    /// Servers turned off or deleted in Patterm since it installed them here:
+    /// OpenCode keeps a directory's servers until told otherwise.
+    async fn disconnect_removed(&self, at: &Cli, install: &McpInstall, before: &Value) {
+        let removed: Vec<_> = lock(&self.state)
+            .installed_mcp
+            .keys()
+            .filter(|(directory, name)| {
+                *directory == at.cwd && !install.servers.iter().any(|(kept, _)| kept == name)
+            })
+            .cloned()
+            .collect();
+        for key in removed {
+            if matches!(status(before, &key.1), None | Some("disabled")) {
+                lock(&self.state).installed_mcp.remove(&key);
+                continue;
+            }
+            let route = format!(
+                "/api/experimental/mcp/{}/disconnect?{}",
+                component(&key.1),
+                location(&at.cwd)
+            );
+            match self.api(at, Method::POST, &route, None).await {
+                Ok(_) => {
+                    lock(&self.state).installed_mcp.remove(&key);
+                }
+                // Still listed as installed, so the next launch tries again.
+                Err(error) => {
+                    tracing::warn!(%error, server = key.1, "OpenCode kept a removed MCP server")
+                }
+            }
+        }
     }
 
     async fn connect_bridge(
