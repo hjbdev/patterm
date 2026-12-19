@@ -1441,7 +1441,6 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Link worktree"
         },
         Some(description),
-        true,
         if mobile { 356.0 } else { WORKTREE_DIALOG_W },
         body,
         Some(footer),
@@ -1587,34 +1586,19 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
     provider_options
         .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
-    let provider_select = if mobile {
-        components::inline_select_mobile(
-            "history-provider-filter",
-            &s.context.history_provider_select,
-            &provider_options,
-            history_provider_access,
-            Some(current_provider),
-            "Filter history",
-            Placement::BottomStart,
-            history_choose_provider,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::inline_select(
-            "history-provider-filter",
-            &s.context.history_provider_select,
-            &provider_options,
-            history_provider_access,
-            Some(current_provider),
-            "Filter history",
-            Placement::BottomStart,
-            history_choose_provider,
-            k,
-            layer,
-        )
-    };
+    let provider_select = components::inline_select(
+        "history-provider-filter",
+        &s.context.history_provider_select,
+        &provider_options,
+        history_provider_access,
+        Some(current_provider),
+        "Filter history",
+        Placement::BottomStart,
+        history_choose_provider,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
     let filters = row()
         .key("history-filters")
         .w_full()

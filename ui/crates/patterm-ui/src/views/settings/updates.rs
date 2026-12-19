@@ -196,7 +196,6 @@ pub(super) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
         "settings-update-confirm",
         format!("Update to Patterm {}?", confirm.version),
         description,
-        true,
         dialog_width(mobile),
         body,
         Some(footer),

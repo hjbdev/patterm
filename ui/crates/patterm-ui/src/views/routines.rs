@@ -39,30 +39,17 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
         tx.instant();
         st.select_routines_host(host);
     };
-    if mobile {
-        host_picker::host_picker_mobile(
-            "routines-host",
-            s,
-            ROUTINE_HOSTS,
-            &s.routines.host,
-            |st: &mut AppState| &mut st.routines.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        host_picker::host_picker(
-            "routines-host",
-            s,
-            ROUTINE_HOSTS,
-            &s.routines.host,
-            |st: &mut AppState| &mut st.routines.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "routines-host",
+        s,
+        ROUTINE_HOSTS,
+        &s.routines.host,
+        |st: &mut AppState| &mut st.routines.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `Button size="sm" class="h-7 gap-1 px-2.5 text-xs"` with a leading plus.
@@ -1031,42 +1018,23 @@ impl Form<'_, '_> {
     ) -> El {
         let trigger = slot(value, name, state.is_open());
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
-        if self.mobile {
-            components::searchable_select_mobile(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                placeholder,
-                300.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                self.k,
-                self.layer,
-                self.s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                placeholder,
-                340.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                self.k,
-                self.layer,
-            )
-        }
+        components::searchable_select(
+            key,
+            state,
+            options,
+            access,
+            Some(current),
+            name,
+            placeholder,
+            340.0,
+            Placement::BottomStart,
+            Some(trigger),
+            None,
+            choose,
+            self.k,
+            self.layer,
+            self.mobile.then(|| self.s.sheet_bottom_inset()),
+        )
     }
 
     /// A short choice in the sentence.
@@ -1082,34 +1050,19 @@ impl Form<'_, '_> {
     ) -> El {
         let c = ds::c();
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
-        let trigger = if self.mobile {
-            components::inline_select_mobile(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                Placement::BottomStart,
-                choose,
-                self.k,
-                self.layer,
-                self.s.sheet_bottom_inset(),
-            )
-        } else {
-            components::inline_select(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                Placement::BottomStart,
-                choose,
-                self.k,
-                self.layer,
-            )
-        };
+        let trigger = components::inline_select(
+            key,
+            state,
+            options,
+            access,
+            Some(current),
+            name,
+            Placement::BottomStart,
+            choose,
+            self.k,
+            self.layer,
+            self.mobile.then(|| self.s.sheet_bottom_inset()),
+        );
         trigger
             .h(WORD_H)
             .px(10.0)
@@ -1774,8 +1727,6 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         },
         None,
         "Delete",
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.cancel_delete_routine(),
         |st: &mut AppState| st.confirm_delete_routine(),

@@ -4,8 +4,7 @@
 
 use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, RadioGroup, RadioItem, RadioSurface,
-    SegmentedControl, State, Switch,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, State, Switch,
 };
 
 use crate::ds::{self, r, sz, ty};
@@ -59,38 +58,6 @@ pub fn compact_primary_icon_button<S: 'static>(
         .control_size(ControlSize::Regular)
         .icon(glyph)
         .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
-}
-
-/// Small secondary button with a leading Lucide icon (`variant="outline" size="sm"` + icon).
-pub fn compact_secondary_icon_button<S: 'static>(
-    label: impl Into<String>,
-    glyph: &'static Icon,
-    disabled: bool,
-    on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
-        .icon(glyph)
-        .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
-}
-
-/// Extra-compact ghost button with a leading Lucide icon (`h-7` 28px row actions).
-pub fn xs_ghost_icon_button<S: 'static>(
-    label: impl Into<String>,
-    glyph: &'static Icon,
-    on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .icon(glyph)
         .on_press(on_press)
         .build(k)
 }
@@ -281,17 +248,6 @@ pub fn switch_only<S: 'static>(
         .build(k)
 }
 
-/// List-row switch (`Switch.vue` inside a row): same flat monochrome track, with the
-/// label kept for assistive tech only so the row's own text names it.
-pub fn row_switch<S: 'static>(
-    checked: bool,
-    accessible_label: impl Into<String>,
-    on_toggle: impl Fn(&mut S) + 'static,
-    k: &Kit,
-) -> El {
-    switch_only(checked, accessible_label, on_toggle, k)
-}
-
 /// Small outline button (`variant="outline" size="sm"`, `h-8` 32px).
 pub fn compact_outline_button<S: 'static>(
     label: impl Into<String>,
@@ -328,25 +284,6 @@ pub fn xs_ghost_danger_button<S: 'static>(
         .press_scale(0.97)
         .on_press(on_press)
         .child(text(label).font(ty::compact()).color(c.danger).single_line())
-}
-/// Keyboard-navigable radio group backed by `rune_kit::RadioGroup` (roving arrow keys).
-pub fn radio_group<S: 'static>(
-    label: Option<String>,
-    items: Vec<(String, Option<String>, bool, Box<dyn Fn(&mut S)>)>,
-    k: &Kit,
-) -> El {
-    let mut group = RadioGroup::new().surface(RadioSurface::Layer1);
-    if let Some(l) = label {
-        group = group.label(l);
-    }
-    for (item_label, desc, checked, cb) in items {
-        let mut item = RadioItem::new(item_label, checked).on_select(move |s: &mut S| cb(s));
-        if let Some(d) = desc {
-            item = item.description(d);
-        }
-        group = group.item(item);
-    }
-    group.build(k)
 }
 
 /// Keyboard-navigable segmented control (`radiogroup`) with sliding raised indicator.

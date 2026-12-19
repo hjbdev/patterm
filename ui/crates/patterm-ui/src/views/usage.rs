@@ -37,30 +37,17 @@ pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> 
         tx.instant();
         st.select_usage_host(host);
     };
-    if mobile {
-        host_picker::host_picker_mobile(
-            "usage-host",
-            s,
-            HostList::Connected,
-            &s.usage.host,
-            |st: &mut AppState| &mut st.usage.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        host_picker::host_picker(
-            "usage-host",
-            s,
-            HostList::Connected,
-            &s.usage.host,
-            |st: &mut AppState| &mut st.usage.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "usage-host",
+        s,
+        HostList::Connected,
+        &s.usage.host,
+        |st: &mut AppState| &mut st.usage.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `text-xl font-semibold` figures in the token strip.

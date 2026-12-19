@@ -300,7 +300,6 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
         "secret-dialog",
         title,
         purpose.filter(|purpose| !purpose.is_empty()),
-        true,
         if mobile { 356.0 } else { DIALOG_W },
         body,
         Some(footer),

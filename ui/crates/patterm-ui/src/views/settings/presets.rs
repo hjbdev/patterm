@@ -203,46 +203,25 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
     let mut picker_layer = Vec::new();
     let choose_model =
         |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_model_chosen(value);
-    let model_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-        )
-    };
+    let model_select = components::searchable_select(
+        "preset-model-select",
+        &ed.model_combo,
+        &model_options,
+        |st: &mut AppState| {
+            &mut st.settings.preset_editor.as_mut().expect("preset editor").model_combo
+        },
+        Some(ed.model_choice.as_str()),
+        "Model",
+        "Search models…",
+        360.0,
+        Placement::BottomStart,
+        None,
+        None,
+        choose_model,
+        k,
+        &mut picker_layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
 
     let levels = s.settings.reasoning_levels(harness, catalog_model);
     let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
@@ -253,46 +232,25 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
     }
     let choose_reasoning =
         |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_reasoning_chosen(value);
-    let reasoning_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-        )
-    };
+    let reasoning_select = components::searchable_select(
+        "preset-reasoning-select",
+        &ed.reasoning_combo,
+        &reasoning_options,
+        |st: &mut AppState| {
+            &mut st.settings.preset_editor.as_mut().expect("preset editor").reasoning_combo
+        },
+        Some(ed.reasoning.as_str()),
+        "Reasoning",
+        "Search levels…",
+        360.0,
+        Placement::BottomStart,
+        None,
+        None,
+        choose_reasoning,
+        k,
+        &mut picker_layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
 
     let mut speed_options = vec![
         ComboboxOption::new("", "Harness default"),
@@ -312,46 +270,25 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
     }
     let choose_speed =
         |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_service_tier_chosen(value);
-    let speed_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st.settings.preset_editor.as_mut().expect("preset editor").service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-        )
-    };
+    let speed_select = components::searchable_select(
+        "preset-speed-select",
+        &ed.service_tier_combo,
+        &speed_options,
+        |st: &mut AppState| {
+            &mut st.settings.preset_editor.as_mut().expect("preset editor").service_tier_combo
+        },
+        Some(ed.service_tier.as_str()),
+        "Speed",
+        "Search speeds…",
+        360.0,
+        Placement::BottomStart,
+        None,
+        None,
+        choose_speed,
+        k,
+        &mut picker_layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
 
     let mut body = col().key("preset-editor").w_full().gap(14.0);
     if ed.id.is_none() {
@@ -427,7 +364,6 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
         "preset-dialog",
         title,
         Some("Agents started with this profile use these settings.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(dialog_footer(

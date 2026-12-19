@@ -1033,55 +1033,30 @@ fn selector_control(
     let access_id = selector.id.clone();
     let choose_id = selector.id.clone();
     let current = selector.value.clone();
-    if mobile {
-        components::searchable_select_mobile(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            format!("Search {}…", selector.label.to_lowercase()),
-            sz::CONTROL_PICKER_W,
-            Placement::TopStart,
-            Some(trigger),
-            None,
-            move |st: &mut AppState, val, _| {
-                if val == current {
-                    st.conversation.close_all_pickers();
-                } else {
-                    st.configure_selector(&choose_id, val);
-                }
-            },
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            format!("Search {}…", selector.label.to_lowercase()),
-            sz::CONTROL_PICKER_W,
-            Placement::TopStart,
-            Some(trigger),
-            None,
-            move |st: &mut AppState, val, _| {
-                // `choose`: picking the current value only closes the menu.
-                if val == current {
-                    st.conversation.close_all_pickers();
-                } else {
-                    st.configure_selector(&choose_id, val);
-                }
-            },
-            k,
-            layer,
-        )
-    }
+    components::searchable_select(
+        key,
+        state,
+        &options,
+        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+        Some(selector.value.as_str()),
+        selector.label.clone(),
+        format!("Search {}…", selector.label.to_lowercase()),
+        sz::CONTROL_PICKER_W,
+        Placement::TopStart,
+        Some(trigger),
+        None,
+        move |st: &mut AppState, val, _| {
+            // `choose`: picking the current value only closes the menu.
+            if val == current {
+                st.conversation.close_all_pickers();
+            } else {
+                st.configure_selector(&choose_id, val);
+            }
+        },
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `mentionRuns`: the name with its matched characters in `font-semibold text-primary`.
@@ -1440,7 +1415,6 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         "resume-dialog",
         "Resume a conversation",
         None,
-        true,
         if mobile { 366.0 } else { 672.0 },
         body,
         None,

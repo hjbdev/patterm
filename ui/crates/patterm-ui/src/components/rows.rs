@@ -4,17 +4,6 @@ use rune::{El, col, text};
 
 use crate::ds::{self, ty};
 
-/// Section header inside sidebars and lists (`12.5px / 500` muted).
-pub fn section_label(label: &str) -> El {
-    let c = ds::c();
-    text(label)
-        .px(8.0)
-        .pb(2.0)
-        .font(ty::compact_125())
-        .color(c.text_muted)
-        .single_line()
-}
-
 /// Centered empty or loading notice inside a pane (`EmptyState.vue`).
 pub fn empty_state(
     key: impl Into<String>,

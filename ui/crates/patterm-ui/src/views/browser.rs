@@ -196,34 +196,19 @@ pub fn peek(
             })
             .collect();
         let choose_tab = |st: &mut AppState, id: &str, _tx: &mut Tx| st.browser_select_tab(id);
-        header = header.child(if mobile {
-            components::select::inline_select_mobile(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::select::inline_select(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-            )
-        });
+        header = header.child(components::select::inline_select(
+            "browser-tabs",
+            &browser.tabs_select,
+            &options,
+            |st: &mut AppState| &mut st.browser.tabs_select,
+            state.and_then(|s| s.active_target_id.as_deref()),
+            format!("{} tabs", tabs.len()),
+            Placement::BottomEnd,
+            choose_tab,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
         let button = action("browser-open-external", &EXTERNAL_LINK, "Open in your browser");

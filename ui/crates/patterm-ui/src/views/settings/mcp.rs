@@ -686,7 +686,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         "mcp-dialog",
         title,
         Some("Agents see this server under the name you give it.".into()),
-        true,
         super::dialog_width(mobile),
         body,
         footer,
@@ -783,38 +782,21 @@ fn editor_body(
             "none"
         };
         let key = "mcp-server-auth";
-        let auth_select = if mobile {
-            components::inline_select_mobile(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::inline_select(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-            )
-        };
+        let auth_select = components::inline_select(
+            key,
+            &ed.auth_select,
+            &options,
+            |st: &mut AppState| {
+                &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
+            },
+            Some(current),
+            "Authentication",
+            Placement::BottomStart,
+            |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
+            k,
+            picker_layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        );
         body = body.child(super::field("Authentication", auth_select));
 
         body = body.child(key_value_editor(
@@ -1349,52 +1331,28 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             let choose = move |st: &mut AppState, value: &str, _: &mut Tx| {
                 st.mcp_set_tool_policy(&choose_name, value)
             };
-            let select = if mobile {
-                components::inline_select_mobile(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                    s.sheet_bottom_inset(),
-                )
-            } else {
-                components::inline_select(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                )
-            };
+            let select = components::inline_select(
+                select_key,
+                state_ref,
+                &options,
+                move |st: &mut AppState| {
+                    st.settings
+                        .mcp
+                        .permissions
+                        .as_mut()
+                        .expect("mcp permissions")
+                        .selects
+                        .entry(access_name.clone())
+                        .or_default()
+                },
+                Some(current),
+                format!("Permission for {}", tool.name),
+                Placement::BottomEnd,
+                choose,
+                k,
+                &mut picker_layer,
+                mobile.then(|| s.sheet_bottom_inset()),
+            );
             let left = col().grow(1.0).min_w(0.0).gap(4.0).child(
                 row()
                     .min_w(0.0)
@@ -1451,13 +1409,11 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             "Control how code-mode scripts may call each tool. Rules apply across all projects and harnesses."
                 .into(),
         ),
-        true,
         width,
         body,
         None,
         |st: &mut AppState| st.mcp_close_permissions(),
         k,
-        layer,
-    );
+        layer);
     layer.extend(picker_layer);
 }

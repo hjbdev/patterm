@@ -1228,34 +1228,19 @@ fn select_control(
     access: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune_kit::SelectState + 'static,
     on_choose: impl Fn(&mut AppState, &str, &mut Tx) + Clone + 'static,
 ) -> El {
-    let el = if fit.mobile {
-        components::inline_select_mobile(
-            key,
-            state,
-            options,
-            access,
-            current,
-            label,
-            Placement::BottomStart,
-            on_choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::inline_select(
-            key,
-            state,
-            options,
-            access,
-            current,
-            label,
-            Placement::BottomStart,
-            on_choose,
-            k,
-            layer,
-        )
-    };
+    let el = components::inline_select(
+        key,
+        state,
+        options,
+        access,
+        current,
+        label,
+        Placement::BottomStart,
+        on_choose,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     el.min_w(176.0).shrink_by(0.0)
 }
 
@@ -2065,7 +2050,6 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         "bot-add-dialog",
         "Add bot",
         Some("You can set up the rest on its settings page.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(
@@ -2107,8 +2091,6 @@ fn bot_confirm_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_bot_cancel_confirm(),
         |st: &mut AppState| st.settings_bot_run_confirm(),

@@ -459,42 +459,23 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
         let choose = |st: &mut AppState, value: &str, _: &mut rune::Tx| {
             st.access_pick_remote_bind(value);
         };
-        let select = if fit.mobile {
-            components::searchable_select_mobile(
-                "settings-remote-bind",
-                &a.bind_combo,
-                &options,
-                |st: &mut AppState| &mut st.settings.access.bind_combo,
-                current,
-                "Address to listen on",
-                "Search addresses…",
-                280.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "settings-remote-bind",
-                &a.bind_combo,
-                &options,
-                |st: &mut AppState| &mut st.settings.access.bind_combo,
-                current,
-                "Address to listen on",
-                "Search addresses…",
-                280.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                k,
-                layer,
-            )
-        };
+        let select = components::searchable_select(
+            "settings-remote-bind",
+            &a.bind_combo,
+            &options,
+            |st: &mut AppState| &mut st.settings.access.bind_combo,
+            current,
+            "Address to listen on",
+            "Search addresses…",
+            280.0,
+            Placement::BottomStart,
+            Some(trigger),
+            None,
+            choose,
+            k,
+            layer,
+            fit.mobile.then(|| s.sheet_bottom_inset()),
+        );
         reach = reach
             .child(
                 col()

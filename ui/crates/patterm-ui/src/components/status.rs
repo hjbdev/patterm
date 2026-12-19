@@ -30,32 +30,6 @@ pub fn status_label_pill(name: &str, color: StatusLabelColor, compact: bool) -> 
         .child(text(name.to_owned()).font(ty::compact()).color(pal.text).min_w(0.0).truncate())
 }
 
-/// Small unread count badge; `amber-400` (`#FBBF24`) with `#151515` ink when high urgency.
-pub fn unread_badge(count: u32, high: bool) -> El {
-    let c = ds::c();
-    let fill = if high { c.amber_badge } else { c.primary };
-    row().h(14.0).min_w(14.0).px(3.5).radius(r::FULL).center().fill(fill).child(
-        text(if count > 99 {
-            "99+".to_owned()
-        } else {
-            count.to_string()
-        })
-        .font(ty::badge_9())
-        .color(c.surface)
-        .single_line(),
-    )
-}
-
-/// Plain unread dot (`UnreadDot.vue`: `amber-400` high, `primary` normal).
-pub fn unread_dot(high: bool) -> El {
-    urgency_dot(Some(if high {
-        NotificationUrgency::High
-    } else {
-        NotificationUrgency::Normal
-    }))
-    .unwrap_or_else(el)
-}
-
 /// `UnreadDot.vue`: a 6px (`h-1.5 w-1.5`) dot, `amber-400` for high urgency, `primary` for a
 /// normal unread and `muted-foreground/70` for a low one; nothing without an unread.
 pub fn urgency_dot(urgency: Option<NotificationUrgency>) -> Option<El> {
@@ -130,20 +104,6 @@ pub fn snooze_indicator() -> El {
     icon(&icons::CLOCK, 12.0)
         .color(c.text_muted)
         .help("Snoozed until its next message")
-}
-
-/// Compact amber attention indicator for cards/lists.
-pub fn waiting_chip() -> El {
-    let c = ds::c();
-    row()
-        .h(20.0)
-        .px(7.0)
-        .gap(5.0)
-        .radius(r::FULL)
-        .center_y()
-        .fill(c.amber_badge.alpha(0.15))
-        .child(el().w(6.0).h(6.0).radius(3.0).fill(c.amber_badge))
-        .child(text("waiting").font(ty::compact()).color(c.amber_badge).single_line())
 }
 
 /// Up to two initials for a project or bot tile.
