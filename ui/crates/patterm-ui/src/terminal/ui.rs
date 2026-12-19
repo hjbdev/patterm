@@ -7,7 +7,9 @@
 
 use rune::TextEdit;
 
-use super::protocol::{FLAG_LEADING_WIDE_SPACER, FLAG_WIDE, FLAG_WIDE_SPACER, TerminalGrid};
+use super::protocol::{
+    FLAG_HIDDEN, FLAG_LEADING_WIDE_SPACER, FLAG_WIDE, FLAG_WIDE_SPACER, TerminalGrid,
+};
 
 /// A cell in the current grid viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,6 +144,16 @@ fn is_spacer(flags: u16) -> bool {
 }
 
 impl TerminalGrid {
+    /// The web address a program linked a cell to. Other kinds of link, such as files, aren't
+    /// opened, and hidden text doesn't count.
+    pub fn link_at(&self, at: CellPoint) -> Option<&str> {
+        let cell = self.cell(at.col, at.row).filter(|cell| cell.flags & FLAG_HIDDEN == 0)?;
+        let link = cell.hyperlink.as_deref()?;
+        let (scheme, _) = link.split_once("://")?;
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            .then_some(link)
+    }
+
     /// Starts a new selection at the pressed cell, replacing any earlier one.
     pub fn begin_selection(&mut self, row: u16, col: u16) {
         if row >= self.rows || col >= self.cols {
