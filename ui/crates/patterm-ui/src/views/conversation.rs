@@ -5,6 +5,7 @@ use rune::{
     Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, col, el,
     icon, row, spacer, text,
 };
+use rune_kit::zoom_pan::ZoomPanGeom;
 use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
@@ -1413,6 +1414,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         max_w
     };
     let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
+    let matched = format!("media-{}", item.sha256);
     let image = s.transcript_image(&item.sha256, item.name.as_deref());
     let body = match image {
         Some(image) if image.error().is_none() => {
@@ -1420,21 +1422,17 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 Some([item.width? as f32, item.height? as f32])
                     .filter(|[w, h]| *w > 0.0 && *h > 0.0)
             });
+            let image = el()
+                .key("conv-media-viewer-image")
+                .radius(6.0)
+                .clip_rounded(6.0)
+                .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                .matched(matched)
+                .matched_crop()
+                .matched_motion(crate::motion::ACCORDION);
             match natural {
-                Some([w, h]) => {
-                    let scale = (image_w / w).min(max_h / h).min(1.0);
-                    el().key("conv-media-viewer-image")
-                        .w((w * scale).round())
-                        .h((h * scale).round())
-                        .radius(6.0)
-                        .clip_rounded(6.0)
-                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                }
-                None => el()
-                    .key("conv-media-viewer-image")
-                    .w(image_w.min(640.0))
-                    .h(max_h.min(480.0))
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                Some(natural) => viewer_zoom(s, image, natural, [image_w, max_h]),
+                None => image.w(image_w.min(640.0)).h(max_h.min(480.0)).animated_changes(),
             }
         }
         _ => col()
@@ -1457,14 +1455,13 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .single_line(),
-            ),
+            )
+            .animated_changes()
+            .matched(matched)
+            .matched_crop()
+            .matched_motion(crate::motion::ACCORDION),
     };
 
-    let body = body
-        .animated_changes()
-        .matched(format!("media-{}", item.sha256))
-        .matched_crop()
-        .matched_motion(crate::motion::ACCORDION);
     let bar = row()
         .key("conv-media-viewer-bar")
         .w_full()
@@ -1559,6 +1556,47 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 },
             )),
     )
+}
+
+fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -> El {
+    let geom = ZoomPanGeom {
+        content,
+        viewport,
+        min_scale: 0.0,
+        ..Default::default()
+    };
+    let fit = geom.fit_scale();
+    s.with_media_zoom(|zoom| {
+        let (scale, [x, y]) = zoom.measure(ZoomPanGeom {
+            min_scale: fit,
+            ..geom
+        });
+        let image = if zoom.fitted() {
+            image.animated_changes()
+        } else {
+            image
+        };
+        let pane = el()
+            .key("conv-media-viewer-zoom")
+            .size(viewport[0], viewport[1])
+            .clip_soft(0.0)
+            .on_magnify(|st: &mut AppState, e, tx| {
+                st.with_media_zoom(|zoom| zoom.handle_magnify(e, tx))
+            });
+        let pane = if zoom.overflows() {
+            pane.on_drag(|st: &mut AppState, d, tx| {
+                st.with_media_zoom(|zoom| zoom.handle_drag(d, tx));
+            })
+        } else {
+            pane
+        };
+        pane.child(
+            image
+                .absolute(x, y)
+                .size(content[0] * scale, content[1] * scale)
+                .live_offset(zoom.pan_live_binding()),
+        )
+    })
 }
 
 fn viewer_close_button() -> El {
