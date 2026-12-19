@@ -11,12 +11,18 @@ use crate::terminal::{CellPoint, TerminalGrid, TerminalProvider};
 /// The open terminal's program and the mouse: what it asked to hear, and what it has heard.
 #[derive(Default)]
 pub struct TerminalMouse {
-    /// What the program asked for. `None` until the host says.
-    pub(super) reporting: Option<MouseReporting>,
+    /// What the program asked for.
+    reporting: MouseReporting,
+    /// The host is being asked what that is. A change it pushes meanwhile is newer.
+    asking: bool,
     /// The button the program heard go down and hasn't heard come up.
     held: Option<PointerButton>,
     /// The cell in the last event sent. A move within it says nothing new.
     at: Option<CellPoint>,
+    /// A move is waiting for the host's reply. The newest one after it waits here, so a slow
+    /// link gets where the pointer is rather than everywhere it has been.
+    moving: bool,
+    next_move: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +33,19 @@ pub enum MousePhase {
 }
 
 impl TerminalMouse {
+    pub(super) fn changed(&mut self, reporting: MouseReporting) {
+        self.reporting = reporting;
+        self.asking = false;
+    }
+
+    pub(super) fn answered(&mut self, reporting: Option<MouseReporting>) {
+        if self.asking
+            && let Some(reporting) = reporting
+        {
+            self.changed(reporting);
+        }
+    }
+
     /// The host's `mouse` arguments for an event, or `None` when it says nothing new. Buttons
     /// are numbered as a browser's `MouseEvent` numbers them.
     fn event(
@@ -132,6 +151,23 @@ impl AppState {
             // The pane may have changed size while waiting for ownership.
             self.resize_controlled_terminal();
         }
+        if controlling {
+            self.ask_terminal_mouse();
+        }
+    }
+
+    /// Reads whether the program wants the mouse. Changes are pushed, but not the mode it
+    /// already had, nor one that changed while a paired host was away. Both come with control.
+    fn ask_terminal_mouse(&mut self) {
+        let (Some(net), Some(pty_id)) = (&self.net, &self.subscribed_pty_process) else {
+            return;
+        };
+        self.terminal_mouse.asking = true;
+        net.send(NetCommand::Rpc {
+            id: format!("term_status:{}", self.terminal_subscribe_seq),
+            tool: "patterm:terminal:status".into(),
+            arguments: serde_json::json!({ "process_id": pty_id }),
+        });
     }
 
     pub fn ensure_terminal_subscribed(&mut self) {
@@ -157,16 +193,10 @@ impl AppState {
         self.terminal_mouse = TerminalMouse::default();
         let (cols, rows) = self.terminal_cols_rows;
         net.send(NetCommand::TerminalSubscribe {
-            process_id: pty_id.clone(),
+            process_id: pty_id,
             cols: cols.max(20),
             rows: rows.max(8),
             subscribe_seq: self.terminal_subscribe_seq,
-        });
-        // Later changes to the mouse mode are pushed. This reads the one it has now.
-        net.send(NetCommand::Rpc {
-            id: format!("term_status:{}", self.terminal_subscribe_seq),
-            tool: "patterm:terminal:status".into(),
-            arguments: serde_json::json!({ "process_id": pty_id }),
         });
     }
 
@@ -281,13 +311,13 @@ impl AppState {
 
     /// Whether mouse events go to the terminal's program rather than selecting text.
     pub fn terminal_takes_mouse(&self) -> bool {
-        self.terminal_controlling
-            && self.terminal_mouse.reporting.is_some_and(|m| m.click || m.drag || m.motion)
+        let wants = self.terminal_mouse.reporting;
+        self.terminal_controlling && (wants.click || wants.drag || wants.motion)
     }
 
     /// Whether the program also wants to hear the mouse move with no button down.
     pub fn terminal_takes_hover(&self) -> bool {
-        self.terminal_controlling && self.terminal_mouse.reporting.is_some_and(|m| m.motion)
+        self.terminal_controlling && self.terminal_mouse.reporting.motion
     }
 
     /// Whether the press under way went to the program.
@@ -304,21 +334,42 @@ impl AppState {
         at: CellPoint,
         mods: Mods,
     ) {
-        let Some(mut arguments) = self.terminal_mouse.event(phase, button, at, mods) else {
+        let Some(arguments) = self.terminal_mouse.event(phase, button, at, mods) else {
             return;
         };
+        if phase != MousePhase::Move {
+            // It carries its own place, so a move still waiting is out of date.
+            self.terminal_mouse.next_move = None;
+            self.send_mouse_event("term_mouse", arguments);
+        } else if self.terminal_mouse.moving {
+            self.terminal_mouse.next_move = Some(arguments);
+        } else {
+            self.terminal_mouse.moving = self.send_mouse_event("term_move", arguments);
+        }
+    }
+
+    /// The host has a move, or it was lost. Either way the next one can go.
+    pub(super) fn terminal_move_settled(&mut self) {
+        self.terminal_mouse.moving = false;
+        if let Some(arguments) = self.terminal_mouse.next_move.take() {
+            self.terminal_mouse.moving = self.send_mouse_event("term_move", arguments);
+        }
+    }
+
+    fn send_mouse_event(&self, id: &str, mut arguments: serde_json::Value) -> bool {
         if !self.terminal_controlling || self.conn != ConnState::Live {
-            return;
+            return false;
         }
         let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) else {
-            return;
+            return false;
         };
         arguments["process_id"] = pty_id.as_str().into();
         net.send(NetCommand::Rpc {
-            id: format!("term_mouse:{pty_id}"),
+            id: format!("{id}:{}", self.terminal_subscribe_seq),
             tool: "patterm:terminal:mouse".into(),
             arguments,
         });
+        true
     }
 
     /// Scrolls the host's viewport (PageUp/PageDown fallback when the host has no mouse mode).
@@ -497,5 +548,78 @@ mod tests {
         rt.pointer_down(x, y);
         rt.frame(0.6);
         assert!(!rt.state.terminal_mouse_held());
+    }
+
+    #[test]
+    fn a_slow_host_gets_one_move_at_a_time_and_control_rereads_the_mode() {
+        use std::sync::{Arc, Mutex};
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+        let net = crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            Arc::new(move |event| {
+                if let NetEvent::RpcReply { id, .. } = event {
+                    sink.lock().unwrap().push(id);
+                }
+            }),
+        );
+        // Every request comes straight back to the sink, which records it.
+        net.block_writes(true);
+        let count =
+            |prefix: &str| sent.lock().unwrap().iter().filter(|id| id.starts_with(prefix)).count();
+        let mut s = AppState::live();
+        s.net = Some(net);
+        s.conn = ConnState::Live;
+        s.select_pty("desk:pty");
+        let seq = s.terminal_subscribe_seq;
+        let tx = &mut rune::Tx::default();
+        let reply = |id: &str, result: Option<serde_json::Value>| NetEvent::RpcReply {
+            id: format!("{id}:{seq}"),
+            ok: result.is_some(),
+            result,
+            error: None,
+        };
+        let control = || NetEvent::ServerPush {
+            kind: "terminal-control".into(),
+            payload: json!({ "processId": "desk:pty", "controlling": true }),
+        };
+
+        // The host was away for the first read. Its return grants control again.
+        s.on_net_event(control(), tx);
+        s.on_net_event(reply("term_status", None), tx);
+        assert!(!s.terminal_takes_mouse());
+        s.on_net_event(control(), tx);
+        assert_eq!(count("term_status"), 2);
+        let motion = json!({ "click": false, "drag": false, "motion": true, "sgr": true });
+        s.on_net_event(reply("term_status", Some(json!({ "mouse": motion }))), tx);
+        assert!(s.terminal_takes_hover());
+
+        let hover = |s: &mut AppState, col| {
+            s.send_terminal_mouse(
+                MousePhase::Move,
+                PointerButton::Primary,
+                CellPoint::new(1, col),
+                Mods::default(),
+            );
+        };
+        for col in 0..50 {
+            hover(&mut s, col);
+        }
+        assert_eq!(count("term_move"), 1);
+        assert_eq!(s.terminal_mouse.next_move.as_ref().unwrap()["col"], 49);
+        s.on_net_event(reply("term_move", None), tx);
+        assert_eq!(count("term_move"), 2);
+        s.on_net_event(reply("term_move", Some(json!({ "ok": true }))), tx);
+        assert_eq!(count("term_move"), 2);
+        hover(&mut s, 50);
+        assert_eq!(count("term_move"), 3);
+
+        // A press says where the pointer is, so it replaces a waiting move.
+        hover(&mut s, 51);
+        let at = CellPoint::new(1, 52);
+        s.send_terminal_mouse(MousePhase::Down, PointerButton::Primary, at, Mods::default());
+        assert_eq!(count("term_mouse"), 1);
+        s.on_net_event(reply("term_move", Some(json!({ "ok": true }))), tx);
+        assert_eq!(count("term_move"), 3);
     }
 }

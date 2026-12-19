@@ -1720,6 +1720,12 @@ impl AppState {
                     self.complete_intent(&id, result.filter(|_| ok));
                     return;
                 }
+                if let Some(seq) = id.strip_prefix("term_move:") {
+                    if seq.parse().ok() == Some(self.terminal_subscribe_seq) {
+                        self.terminal_move_settled();
+                    }
+                    return;
+                }
                 if let Some(token) = id.strip_prefix("interaction:") {
                     self.interaction_reply(token, ok, error);
                     return;
@@ -2037,12 +2043,9 @@ impl AppState {
                         self.set_terminal_control(sub.ok && sub.controlling);
                     }
                 } else if let Some(seq) = id.strip_prefix("term_status:") {
-                    // A push that came first is newer.
-                    if seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                        && self.terminal_mouse.reporting.is_none()
-                    {
-                        self.terminal_mouse.reporting =
-                            serde_json::from_value(val["mouse"].clone()).ok();
+                    if seq.parse().ok() == Some(self.terminal_subscribe_seq) {
+                        self.terminal_mouse
+                            .answered(serde_json::from_value(val["mouse"].clone()).ok());
                     }
                 }
             }
@@ -2086,7 +2089,7 @@ impl AppState {
                 "terminal-lifecycle" => {
                     if let Ok(mode) = serde_json::from_value::<TerminalMouseMode>(payload.clone()) {
                         if self.subscribed_pty_process.as_ref() == Some(&mode.process_id) {
-                            self.terminal_mouse.reporting = Some(mode.mouse);
+                            self.terminal_mouse.changed(mode.mouse);
                         }
                     } else if let Ok(failed) =
                         serde_json::from_value::<TerminalStreamFailed>(payload)
