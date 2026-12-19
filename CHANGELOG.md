@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune names Patterm’s own tools in a conversation, so a group reads “Spawn Agent, 2 Message Agent, Bash” instead of “3 MCP, Bash”. Opening it shows who or what each call was about. Other MCP servers’ tools still show as MCP.
 - Rune no longer shows messages and reports from other agents in a conversation. Turn them back on in Settings › Conversations › Agent messages. Agents receive them either way.
+- Opening a conversation in Rune keeps what you last saw in place and loads newer messages in below it, instead of swapping one copy for another. Tool calls and timers show from the start.
 - Timer callbacks, notification digests and focus digests in Rune look like the muted tool summary, with the outcome on one line and the details a click away.
 - Rune’s option buttons, such as the harness choice and most settings, now share one compact look: the chosen option is filled and every name shows in full. A long list of presets scrolls instead of cutting names short.
 - Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.

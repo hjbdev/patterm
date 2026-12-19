@@ -3,16 +3,15 @@
 //!
 //! Only the plain `GET /api/agents/{process}/preview` read is used: it
 //! returns a hibernated agent's saved snapshot without waking it, and never
-//! subscribes, claims control or sends anything. Its result passes through
-//! `patterm_sync::cache` so only plain user and assistant text survives, and
-//! lands in `previews` alone: nothing is persisted, and a preview the user
-//! left behind is never replaced or evicted by a warmed one.
+//! subscribes, claims control or sends anything. Its result is bounded like a
+//! tail the user left behind and lands in `previews` alone: nothing is
+//! persisted, and such a tail is never replaced or evicted by a warmed one.
 use super::{
     AgentConversation, AppState, ConnState, NetCommand, SessionEntry, chat_row,
-    conversation::{TranscriptPreview, session_ended},
+    conversation::{TranscriptPreview, saved_tail, session_ended, window_rows},
     url_encode_component, uuid,
 };
-use patterm_sync::cache;
+use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
 
 /// Threads warmed per project and selection, one at a time.
 const MAX_WARM: usize = 2;
@@ -196,10 +195,18 @@ impl AppState {
         else {
             return;
         };
-        let Some(messages) = cache::encode(&conv).and_then(|json| cache::decode(&json, &process))
-        else {
+        self.fill_preview(session, process, &conv.snapshot);
+    }
+
+    /// Holds a window read ahead as a thread's saved tail, if there is room.
+    pub(super) fn fill_preview(&mut self, session: String, process: String, window: &Snapshot) {
+        let mut rows = window_rows(&window.messages, window.status == DeliveryStatus::Working);
+        let harness = self.sessions.iter().find(|s| s.id == session).map(|s| s.harness.as_str());
+        chat_row::hide_agy_timer_tails(&mut rows, harness, |_| true);
+        let rows = saved_tail(rows);
+        if rows.is_empty() {
             return;
-        };
+        }
         // Keep only fills that are still in the list, then make room by
         // evicting the oldest of them; never a remembered tail.
         let previews = &self.previews;
@@ -218,7 +225,7 @@ impl AppState {
         self.previews.push(TranscriptPreview {
             session: session.clone(),
             process: process.clone(),
-            rows: messages.into_iter().map(|m| chat_row::from_message(m, false)).collect(),
+            rows,
         });
         self.warm.filled.push((session, process));
     }

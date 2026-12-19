@@ -324,8 +324,11 @@ pub fn render_grouped(
     let flush = |group: &mut Vec<&Node<'_, '_>>, out: &mut Vec<El>| {
         match group.as_slice() {
             [] => {}
+            // Keyed as the group it becomes once a tool follows it.
             [only] if only.item.row.kind != MessageKind::Tool => {
-                out.push(rhythm(prose(render_thought(only.item.row, &ctx), &ctx), false));
+                let key = format!("{}grp-{}", ctx.hooks.key_prefix, only.item.row.id);
+                let thought = render_thought(only.item.row, &ctx).key(key);
+                out.push(rhythm(prose(thought, &ctx), false));
             }
             _ => out.push(rhythm(render_tool_group(group, &ctx), false)),
         }
@@ -387,17 +390,6 @@ const BUBBLE_PY: f32 = 9.1;
 const ROW_PB_FOOTED: f32 = 12.0;
 /// Bottom padding after any other row (`1.45em` of 14px).
 const ROW_PB_BARE: f32 = 20.0;
-
-/// Room a saved row leaves below its text, so the live row that replaces it ends level.
-pub fn preview_row_pb(row: &ChatRow, streaming: bool, md_style: &MarkdownStyle) -> f32 {
-    let _em = EmScope::set(md_style.body_text_style().size);
-    let footer = match row.role {
-        Role::User => em(BUBBLE_PY) + FOOTER_H + 4.0,
-        _ if streaming => 0.0,
-        _ => FOOTER_H + 4.0,
-    };
-    footer + em(ROW_PB_FOOTED)
-}
 
 /// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
 /// thoughts, notices and unsent prompts do not.
@@ -2603,7 +2595,7 @@ fn style_fg(chip: &crate::state::conversation::MentionChip) -> Color {
 /// Text in links and code stays as written. While the reply streams, a process ID at the very
 /// end of its text may still be gaining digits, so it waits (`holdTrailing`). Replies without
 /// a known token keep Rune's plain, fully cached Markdown.
-pub fn with_mentions(
+fn with_mentions(
     md: rune_kit::Markdown,
     body: &str,
     state: Option<&AppState>,
@@ -3945,8 +3937,8 @@ mod tests {
         };
         let rt = runtime(vec![tool("t1", "Read"), reply, thought]);
         assert!(top(&rt, "grp-t1").is_some());
-        assert!(top(&rt, "row-r1").is_some());
-        assert!(top(&rt, "grp-r1").is_none());
+        assert!(top(&rt, "reason-hdr-r1").is_some());
+        assert!(top(&rt, "hdr-grp-r1").is_none());
     }
 
     #[test]

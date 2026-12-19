@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
 use patterm_protocol::agents::{AgentConversation, AgentSubscribed, ConversationSync};
+use patterm_protocol::conversation::{Message, Snapshot};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::AppResult;
@@ -32,6 +34,9 @@ pub(super) struct Receipts(Mutex<VecDeque<Arc<Window>>>);
 
 pub(super) const PREFIX: &str = "patterm-window:";
 const TAIL: usize = 40;
+/// A whole speculative read, and any one piece of tool text in it.
+const PREVIEW_BYTES: usize = 256 * 1024;
+const PREVIEW_OUTPUT: usize = 4096;
 
 fn boundary(epoch: &str, id: &str) -> String {
     let digest = Sha256::new()
@@ -82,6 +87,51 @@ pub(super) fn older(
     })
 }
 
+/// The end of a window for a speculative read: the rows opening the thread
+/// shows first, with long tool output cut so it stays off the link.
+fn preview_rows(mut rows: Vec<Message>) -> Vec<Message> {
+    let mut budget = PREVIEW_BYTES;
+    let mut top = 0;
+    let mut start = rows.len();
+    for (i, row) in rows.iter_mut().enumerate().rev() {
+        if let Some(tool) = &mut row.tool {
+            shorten(&mut row.text);
+            for value in [&mut tool.input, &mut tool.state, &mut tool.result]
+                .into_iter()
+                .flatten()
+            {
+                shorten_value(value);
+            }
+        }
+        let bytes = serde_json::to_vec(row).map_or(usize::MAX, |json| json.len());
+        let Some(left) = budget.checked_sub(bytes) else {
+            break;
+        };
+        budget = left;
+        start = i;
+        top += usize::from(row.parent_id.is_none());
+        if top == TAIL {
+            break;
+        }
+    }
+    rows.split_off(start)
+}
+
+fn shorten(text: &mut String) {
+    if text.len() > PREVIEW_OUTPUT {
+        text.truncate(text.floor_char_boundary(PREVIEW_OUTPUT));
+    }
+}
+
+fn shorten_value(value: &mut Value) {
+    match value {
+        Value::String(text) => shorten(text),
+        Value::Array(items) => items.iter_mut().for_each(shorten_value),
+        Value::Object(fields) => fields.values_mut().for_each(shorten_value),
+        _ => {}
+    }
+}
+
 /// The tailed window within the receipt bounds, or `None` when the client
 /// should read it over HTTP instead.
 fn bounded(mut conversation: AgentConversation) -> AppResult<Option<AgentConversation>> {
@@ -123,28 +173,10 @@ impl super::Agents {
                 .await
                 .map_err(super::host_error)?,
         };
-        use patterm_protocol::conversation::{Message, MessageKind, Role, Snapshot};
-        // This read is never a subscription base. Avoid fetching approvals,
-        // queue data or archives, and keep large tool output off the link.
+        // This read is never a subscription base, so it leaves out approvals,
+        // queue data and archives.
         let source = subscribed.snapshot;
-        let mut messages: Vec<_> = source
-            .messages
-            .into_iter()
-            .rev()
-            .filter(|m| {
-                m.kind == MessageKind::Text
-                    && matches!(m.role, Role::User | Role::Assistant)
-                    && m.tool.is_none()
-                    && m.parent_id.is_none()
-                    && m.attachments.is_empty()
-                    && m.id.len() <= 512
-                    && !m.text.is_empty()
-                    && m.text.len() <= 16384
-            })
-            .take(12)
-            .map(|m| Message::new(m.id, m.role, MessageKind::Text, m.text))
-            .collect();
-        messages.reverse();
+        let messages = preview_rows(source.messages);
         bounded(AgentConversation {
             process_id: process_id.to_owned(),
             epoch: subscribed.epoch,
@@ -500,9 +532,37 @@ impl Receipts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use patterm_protocol::conversation::{Message, MessageKind, Role};
+    use patterm_protocol::conversation::{MessageKind, Role, Tool};
     use serde_json::json;
     use std::io::Read;
+
+    #[test]
+    fn a_preview_holds_the_rows_the_thread_opens_with() {
+        let tool = |id: &str, output: usize| Message {
+            tool: Some(Tool {
+                result: Some(json!({ "content": [{ "text": "é".repeat(output) }] })),
+                ..Tool::new("commandExecution")
+            }),
+            ..Message::new(id, Role::Assistant, MessageKind::Tool, "é".repeat(output))
+        };
+        let ids = |rows: &[Message]| rows.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let prompt = Message::new("ask", Role::User, MessageKind::Text, "Go");
+        let reply = Message::new("reply", Role::Assistant, MessageKind::Text, "Done");
+        let rows = preview_rows(vec![prompt, tool("run", 100_000), reply]);
+        assert_eq!(ids(&rows), ["ask", "run", "reply"]);
+        assert!(serde_json::to_vec(&rows).expect("json").len() < 3 * PREVIEW_OUTPUT);
+
+        // The same window the subscription opens with, or fewer rows when they are large.
+        let many = |output| {
+            (0..90)
+                .map(|i| tool(&i.to_string(), output))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&preview_rows(many(1))), ids(&many(1)[90 - TAIL..]));
+        let large = preview_rows(many(2000));
+        assert!(serde_json::to_vec(&large).expect("json").len() <= PREVIEW_BYTES + 100);
+        assert_eq!(large.last().expect("a row").id, "89");
+    }
 
     fn thread(ids: &[usize]) -> AgentConversation {
         let messages: Vec<_> = ids

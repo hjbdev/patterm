@@ -39,6 +39,71 @@ pub(super) struct TranscriptPreview {
     pub(super) rows: Vec<ChatRow>,
 }
 
+/// Rows as a thread first draws them, the last one streaming while its agent works.
+pub(super) fn window_rows(messages: &[Message], working: bool) -> Vec<ChatRow> {
+    messages
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, m)| chat_row_from_message(m, working && i + 1 == messages.len()))
+        .collect()
+}
+
+/// Top-level rows a saved tail keeps: enough to fill a screen of collapsed tool calls.
+const TAIL_ROWS: usize = 60;
+
+/// The end of a thread, bounded so leaving one never holds on to its large tool output.
+pub(super) fn saved_tail(mut rows: Vec<ChatRow>) -> Vec<ChatRow> {
+    let mut budget = 256 * 1024usize;
+    let mut kept = 0;
+    let mut start = rows.len();
+    for (i, row) in rows.iter().enumerate().rev() {
+        let bytes = row.text.len()
+            + row.notify_message.len()
+            + [
+                &row.tool_command,
+                &row.tool_patch,
+                &row.tool_args_json,
+                &row.tool_plan,
+                &row.tool_error,
+                &row.title,
+            ]
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(String::len)
+            .sum::<usize>();
+        let Some(left) = budget.checked_sub(bytes) else {
+            break;
+        };
+        budget = left;
+        start = i;
+        kept += usize::from(row.parent_id.is_none());
+        if kept == TAIL_ROWS {
+            break;
+        }
+    }
+    // Half a tool group would be counted and keyed differently from the live one, so a cut
+    // tail starts at a message where it can.
+    if start > 0
+        && let Some(message) = rows[start..]
+            .iter()
+            .position(|r| r.parent_id.is_none() && r.kind == MessageKind::Text)
+    {
+        start += message;
+    }
+    rows.drain(..start);
+    // Subagent rows draw inside the call that started them, so they stay only with it.
+    let mut ids = HashSet::new();
+    rows.retain(|r| {
+        let keep = r.parent_id.as_ref().is_none_or(|parent| ids.contains(parent));
+        if keep {
+            ids.insert(r.id.clone());
+        }
+        keep
+    });
+    rows
+}
+
 impl AppState {
     // Reuse only the displayed tail, never permissions, controls, draft input or
     // pending sends. A preview has no revision and cannot affect reconciliation.
@@ -61,41 +126,16 @@ impl AppState {
         // A tail is display-only but still reads as transcript: never carry a
         // prompt the agent accepted or held before the server echoed it.
         let server = self.conversation.server_rows();
-        // The preview renders plain prose without its tool anchors.
-        self.messages
-            .retain(|r| r.parent_id.is_none() && server.contains(r.id.as_str()));
-        // Move at most four short tails. Skip large tool dumps instead of
-        // retaining their payloads in the browser after leaving a thread.
-        let mut budget = 256 * 1024usize;
-        let mut count = 0;
-        for row in self.messages.iter().rev().take(16) {
-            let bytes = row.text.len()
-                + row.notify_message.len()
-                + [
-                    &row.tool_command,
-                    &row.tool_patch,
-                    &row.tool_args_json,
-                    &row.tool_plan,
-                    &row.tool_error,
-                    &row.title,
-                ]
-                .iter()
-                .filter_map(|s| s.as_ref())
-                .map(String::len)
-                .sum::<usize>();
-            let Some(left) = budget.checked_sub(bytes) else {
-                break;
-            };
-            budget = left;
-            count += 1;
-        }
-        if count == 0 {
+        self.messages.retain(|r| server.contains(r.id.as_str()));
+        let mut rows = std::mem::take(&mut self.conversation.older.rows);
+        rows.append(&mut self.messages);
+        let rows = saved_tail(rows);
+        if rows.is_empty() {
             return;
         }
         if self.previews.len() >= 4 {
             self.previews.remove(0);
         }
-        let rows = self.messages.split_off(self.messages.len() - count);
         self.previews.push(TranscriptPreview {
             session: session.clone(),
             process,
@@ -276,8 +316,7 @@ impl AppState {
             }
             return;
         };
-        let seen: HashSet<_> =
-            self.messages.iter().chain(&older.rows).map(|row| row.id.as_str()).collect();
+        let seen: HashSet<_> = self.messages.iter().map(|row| row.id.as_str()).collect();
         let mut rows: Vec<_> = page
             .archived_messages
             .into_iter()
@@ -287,10 +326,14 @@ impl AppState {
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
-        let added = rows.len();
+        let start = older.rows.first().or(self.messages.first()).map(|row| row.id.clone());
+        // The page is the server's own: it replaces rows kept from a saved copy, which may
+        // have gaps and shortened tool output.
+        older.rows.retain(|row| !unique.contains(&row.id));
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
+        let added = all.iter().position(|row| Some(&row.id) == start.as_ref()).unwrap_or(0);
         if let Some((old, new)) = crate::views::transcript::renamed_group(
             &all,
             added,
@@ -2682,17 +2725,38 @@ impl AppState {
             }
         } else {
             self.conversation.restart_wake = RestartWake::None;
-            self.land_first_window(tx);
+            self.land_first_window(&conv.snapshot.messages, tx);
             self.apply_conversation(conv);
         }
         self.finish_conversation_read();
     }
 
-    /// A thread's first live window replaces its saved tail in one step, rather than growing in.
-    pub(super) fn land_first_window(&self, tx: &mut rune::Tx) {
-        if self.messages.is_empty() {
+    /// A thread's first live window draws at once. One that continues the saved tail on screen
+    /// keeps those rows in place and lets only the newer ones grow in below.
+    pub(super) fn land_first_window(&self, window: &[Message], tx: &mut rune::Tx) {
+        let continues = self
+            .transcript_rows()
+            .last()
+            .is_some_and(|saved| window.iter().any(|m| m.id == saved.id));
+        if self.messages.is_empty() && !continues {
             tx.instant();
         }
+    }
+
+    /// Rows on screen from before the start of `window`, which holds only the end of a long
+    /// thread. They join the earlier pages, so a thread that moved on loses nothing in view.
+    fn rows_before(&self, window: &Snapshot) -> Vec<ChatRow> {
+        let shown = self.transcript_rows();
+        let Some(first) = window.messages.first().filter(|_| window.history_cursor.is_some())
+        else {
+            return Vec::new();
+        };
+        let start = shown.iter().position(|row| row.id == first.id).unwrap_or(0);
+        shown[..start]
+            .iter()
+            .filter(|row| !self.conversation.optimistic.contains_key(&row.id))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn apply_conversation(&mut self, conv: AgentConversation) {
@@ -2712,6 +2776,8 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        let slid = self.rows_before(&conv.snapshot);
+        let from_saved = self.messages.is_empty() && !slid.is_empty();
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
@@ -2723,6 +2789,7 @@ impl AppState {
             }
             older.cursor = conv.snapshot.history_cursor.clone();
         }
+        older.rows.extend(slid);
         if !older.rows.is_empty() {
             let ids: HashSet<_> =
                 conv.snapshot.messages.iter().map(|row| row.id.as_str()).collect();
@@ -2737,7 +2804,6 @@ impl AppState {
         self.conversation.responding.clear();
         self.conversation.restarting = false;
         self.conversation_status = conv.snapshot.status;
-        let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
 
         // A native row that carries one of our client ids replaces its optimistic row.
         let native_client_ids: HashSet<String> = conv
@@ -2765,21 +2831,20 @@ impl AppState {
         self.conversation.notifies =
             conv.snapshot.messages.iter().filter_map(notify_request).collect();
 
-        let len = conv.snapshot.messages.len();
-        self.messages = conv
-            .snapshot
-            .messages
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
-            .collect();
+        self.messages = window_rows(
+            &conv.snapshot.messages,
+            conv.snapshot.status == DeliveryStatus::Working,
+        );
         // Prompts the harness hasn't echoed yet stay visible, still pending or failed.
         self.messages.extend(pending_rows);
         self.hide_agy_timer_tails();
 
         self.conversation.snapshot = Some(conv.snapshot);
         self.conversation.streamed.clear();
+        if from_saved {
+            // Swap the saved copy's rows for the server's.
+            self.load_older_rows();
+        }
         #[cfg(target_os = "android")]
         self.mark_checkpoint();
     }
