@@ -1104,7 +1104,7 @@ mod tests {
         use rune::TouchPhase::{Ended, Moved, Started};
 
         let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(600, 400)
+        image::RgbaImage::new(300, 200)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
@@ -1114,7 +1114,8 @@ mod tests {
         app.on_media_reply(IMAGE_SHA, true, Some(&json!({"mime":"image/png","data":data})), None);
         app.transcript_image(IMAGE_SHA, None).unwrap().wait().unwrap();
         let item = MediaItem::new(IMAGE_SHA, None, None, None, None).unwrap();
-        app.open_media_viewer(vec![item.clone(), item], 0);
+        let items = vec![item.clone(), item];
+        app.open_media_viewer(items.clone(), 0);
         let mut rt =
             rune::Runtime::new(app, crate::views::view, (390., 844.), rune::Env::new(true, 1.));
         rt.frame(0.);
@@ -1129,11 +1130,27 @@ mod tests {
         let anchor = x + w * 0.6;
         let mid_y = y + h / 2.;
 
+        rt.touch(1, Started, anchor, mid_y, 0.05);
+        rt.touch(1, Ended, anchor, mid_y, 0.06);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h], "tapping the photo keeps it open");
+
         rt.touch(1, Started, anchor, mid_y, 0.1);
         rt.touch(1, Moved, anchor + 35., mid_y, 0.11);
         rt.touch(1, Ended, anchor + 35., mid_y, 0.12);
         rt.frame(1. / 60.);
         assert_eq!(rect(&rt, image), [x, y, w, h]);
+
+        for (swipe_y, time) in [(y - 25., 0.14), (45., 0.17)] {
+            rt.touch(1, Started, anchor, swipe_y, time);
+            rt.touch(1, Moved, anchor + 35., swipe_y, time + 0.01);
+            rt.touch(1, Ended, anchor + 35., swipe_y, time + 0.02);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_some(),
+                "a backdrop swipe keeps it open"
+            );
+        }
 
         rt.touch(1, Started, anchor - 25., mid_y, 0.2);
         rt.touch(2, Started, anchor + 25., mid_y, 0.21);
@@ -1145,6 +1162,16 @@ mod tests {
         rt.frame(1. / 60.);
         let [zoom_x, _, zoom_w, _] = rect(&rt, image);
         assert!(zoom_w > w * 1.5, "pinch grows the image");
+        let [visible_x, _, visible_w, _] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(image))
+            .unwrap()
+            .visible;
+        assert!(
+            visible_x <= 1. && visible_w >= 389.,
+            "zoom fills the width under the arrows"
+        );
         assert!(
             (zoom_x + zoom_w * 0.6 - anchor).abs() < 8.,
             "pinch stays near the fingers"
@@ -1171,6 +1198,27 @@ mod tests {
         });
         rt.frame(1. / 60.);
         assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+
+        for (i, (tap_x, tap_y)) in [
+            (anchor, y - 25.),
+            (anchor, y + h + 25.),
+            (x - 8., mid_y - 40.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.update(|st, _| st.open_media_viewer(items.clone(), 0));
+            rt.frame(1. / 60.);
+            rt.settle_all();
+            let time = 0.5 + i as f64 * 0.1;
+            rt.touch(1, Started, tap_x, tap_y, time);
+            rt.touch(1, Ended, tap_x, tap_y, time + 0.01);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_none(),
+                "tapping the backdrop at {tap_x}, {tap_y} closes the fitted viewer"
+            );
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

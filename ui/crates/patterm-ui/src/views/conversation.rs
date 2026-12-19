@@ -1406,9 +1406,10 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
     let max_w = (window_w - if mobile { 40.0 } else { 160.0 }).max(160.0);
-    // Leave room for both 36pt arrows and the two 12pt gaps before
-    // scaling, otherwise a wide photo gets squeezed only horizontally.
-    let image_w = if total > 1 {
+    let image_w = if mobile {
+        window_w
+    } else if total > 1 {
+        // Desktop keeps the arrows and their gaps beside the image.
         (max_w - 96.0).max(1.0)
     } else {
         max_w
@@ -1431,7 +1432,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 .matched_crop()
                 .matched_motion(crate::motion::ACCORDION);
             match natural {
-                Some(natural) => viewer_zoom(s, image, natural, [image_w, max_h]),
+                Some(natural) => viewer_zoom(s, image, natural, [image_w, max_h], mobile),
                 None => image.w(image_w.min(640.0)).h(max_h.min(480.0)).animated_changes(),
             }
         }
@@ -1467,6 +1468,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         .w_full()
         .min_w(0.0)
         .max_w(max_w)
+        .self_center()
         .gap(10.0)
         .center_y()
         .child(
@@ -1483,19 +1485,28 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         )
         .child(viewer_close_button());
 
-    let stage = row()
-        .key("conv-media-viewer-stage")
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .center_y()
-        .children((total > 1).then(|| {
-            viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1)
-        }))
-        .child(row().grow(1.0).min_w(0.0).center().child(body))
-        .children((total > 1).then(|| {
-            viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1)
-        }));
+    let stage = row().key("conv-media-viewer-stage").w_full().min_w(0.0).gap(12.0).center_y();
+    let body = row().grow(1.0).min_w(0.0).center().child(body);
+    let stage = if total > 1 {
+        let prev =
+            viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1);
+        let next = viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1);
+        if mobile {
+            stage.child(body).child(
+                row()
+                    .pin(Some(20.0), Some(0.0), Some(20.0), Some(0.0))
+                    .center_y()
+                    .justify_between()
+                    .wheel_passes_below()
+                    .child(prev.wheel_passes_below())
+                    .child(next.wheel_passes_below()),
+            )
+        } else {
+            stage.child(prev).child(body).child(next)
+        }
+    } else {
+        stage.child(body)
+    };
 
     Some(
         crate::motion::apply_backdrop(col())
@@ -1507,7 +1518,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             .h_full()
             .fill(Color::BLACK.alpha(0.90))
             .center()
-            .px(if mobile { 12.0 } else { 28.0 })
+            .px(if mobile { 0.0 } else { 28.0 })
             .py(if mobile { 16.0 } else { 24.0 })
             .gap(12.0)
             .focusable(true)
@@ -1533,32 +1544,28 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 }
                 _ => false,
             })
-            .child(el().key("conv-media-viewer-top").grow(1.0).w_full().on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.animated();
-                    st.close_media_viewer();
-                },
+            .child(viewer_backdrop(
+                el().key("conv-media-viewer-top").grow(1.0).w_full(),
+                mobile,
             ))
             .child(
                 col()
                     .key("conv-media-viewer-content")
                     .w_full()
-                    .max_w(max_w)
+                    .max_w(if mobile { window_w } else { max_w })
                     .self_center()
                     .gap(12.0)
                     .child(bar)
                     .child(stage),
             )
-            .child(el().key("conv-media-viewer-bottom").grow(1.0).w_full().on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.animated();
-                    st.close_media_viewer();
-                },
+            .child(viewer_backdrop(
+                el().key("conv-media-viewer-bottom").grow(1.0).w_full(),
+                mobile,
             )),
     )
 }
 
-fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -> El {
+fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2], mobile: bool) -> El {
     let geom = ZoomPanGeom {
         content,
         viewport,
@@ -1590,6 +1597,14 @@ fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -
         } else {
             pane
         };
+        let (pane, image) = if mobile && scale == fit {
+            (
+                viewer_backdrop(pane, mobile),
+                image.on_background_press(rune::TxHandler::any(|tx| tx.live_only())),
+            )
+        } else {
+            (pane, image)
+        };
         pane.child(
             image
                 .absolute(x, y)
@@ -1597,6 +1612,19 @@ fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -
                 .live_offset(zoom.pan_live_binding()),
         )
     })
+}
+
+fn viewer_backdrop(el: El, mobile: bool) -> El {
+    let el = el.on_background_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.animated();
+        st.close_media_viewer();
+    });
+    if mobile {
+        // Rune suppresses a press past touch slop when the surface handles drags.
+        el.on_drag_any(|_, tx| tx.live_only())
+    } else {
+        el
+    }
 }
 
 fn viewer_close_button() -> El {
