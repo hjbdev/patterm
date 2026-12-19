@@ -24,6 +24,7 @@ use crate::state::context::{
     HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
     today_days, todo_status_label,
 };
+use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
 
 /// `max-w-[960px]` Todos column.
@@ -1453,16 +1454,6 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 // History
 // ---------------------------------------------------------------------------
 
-fn harness_name(provider: &str) -> &'static str {
-    match provider {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" | "antigravity" => "Antigravity",
-        _ => "Agent",
-    }
-}
-
 fn history_provider_access(st: &mut AppState) -> &mut rune_kit::SelectState {
     &mut st.context.history_provider_select
 }
@@ -1774,7 +1765,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
             .key(format!("history-resume-{}", entry.id))
             .role("button")
             .label(format!("Resume {}", entry.display_title()))
-            .help(format!("Resume in a new {} agent", harness_name(provider)))
+            .help(format!("Resume in a new {} agent", harness_label(provider)))
             .pin(None, Some(0.0), Some(0.0), Some(0.0))
             .w(24.0)
             .radius(r::BASE)
@@ -1876,7 +1867,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .center_y()
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
         .child(
-            text(harness_name(provider))
+            text(harness_label(provider))
                 .font(ty::tool_row())
                 .color(c.text_muted)
                 .single_line(),

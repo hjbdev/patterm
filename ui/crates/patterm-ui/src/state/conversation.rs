@@ -861,16 +861,6 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
-fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static str {
-    use patterm_protocol::harnesses::HarnessId;
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
-    }
-}
-
 /// Session statuses that mean the agent's process is gone.
 pub fn session_ended(status: &str) -> bool {
     matches!(
@@ -1355,7 +1345,7 @@ impl AppState {
                     id: format!("preset:{}", preset.id),
                     label: preset.name.clone(),
                     name: preset.name.clone(),
-                    detail: Some(format!("{} preset", harness_label(preset.harness))),
+                    detail: Some(format!("{} preset", preset.harness.short_label())),
                     kind: MentionKind::Preset(harness.into()),
                     token: launch_token("preset", &value),
                 }
@@ -1363,8 +1353,8 @@ impl AppState {
             .collect();
         rows.extend(installed.into_iter().map(|harness| MentionCandidate {
             id: format!("launch:{}", harness.as_str()),
-            label: harness_label(harness).into(),
-            name: harness_label(harness).into(),
+            label: harness.short_label().into(),
+            name: harness.short_label().into(),
             detail: Some("New agent".into()),
             kind: MentionKind::Launcher(harness.as_str().into()),
             token: launch_token("harness", harness.as_str()),
@@ -1476,7 +1466,7 @@ impl AppState {
         let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
         let (name, harness) = if kind == "harness" {
             let harness = parse(value);
-            (harness.map(harness_label).unwrap_or(value), harness)
+            (harness.map(HarnessId::short_label).unwrap_or(value), harness)
         } else if let Some((harness, name)) = value.split_once('/')
             && let Some(harness) = parse(harness)
         {

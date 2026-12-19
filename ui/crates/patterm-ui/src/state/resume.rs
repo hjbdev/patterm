@@ -12,12 +12,13 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::context::ProjectPageKind;
+use super::harness_names::harness_label;
 use super::history_source::{
     HISTORY_SEARCH_DEBOUNCE_SECS, HistoryEntry, HistoryList, HistoryRead, HistoryResumed,
     HistorySource, SourcedHistoryEntry, history_activity_when, history_clean_preview,
     history_host_of, history_local_matches, merge_history_recents, merge_history_search,
 };
-use super::palette::{PaletteAction, PaletteGlyph, PaletteRow, PaletteSection, harness_label};
+use super::palette::{PaletteAction, PaletteGlyph, PaletteRow, PaletteSection};
 use super::{AppState, ConnState, Tab};
 use crate::net::NetCommand;
 

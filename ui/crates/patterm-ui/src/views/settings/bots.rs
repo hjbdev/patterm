@@ -20,7 +20,7 @@ use crate::state::settings::bots::{
     self, BotEditor, BotPurviewDraft, CUSTOM_MODEL, DEFAULT_MODEL, EMOJI, FacePart, MEMORY_BUDGETS,
     RestartNeed,
 };
-use crate::state::settings::{SettingsSection, harness_label, purview_label};
+use crate::state::settings::{SettingsSection, purview_label};
 
 use super::{
     Fit, choice_segmented, dialog_width, divider, error_line, field, settings_panel, settings_row,
@@ -107,7 +107,7 @@ fn list_panel(s: &AppState, k: &Kit, fit: Fit) -> El {
             }));
         let meta = format!(
             "{} · {} · {} · {}",
-            harness_label(bot.harness),
+            bot.harness.label(),
             bots::bot_model_summary(s, bot),
             purview_label(&bot.purview),
             status_label(s, bot),
@@ -198,7 +198,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let is_assistant = bot.id == ASSISTANT_BOT_ID;
     let summary = format!(
         "{} · {} · {}",
-        harness_label(bot.harness),
+        bot.harness.label(),
         purview_label(&bot.purview),
         status_label(s, bot),
     );
@@ -302,7 +302,7 @@ fn restart_banner(s: &AppState, k: &Kit, fit: Fit, bot: &Bot, offer: &bots::Rest
         format!(
             "{} moves to {} when it restarts, on a new conversation or the last one it had there.",
             bot.name,
-            harness_label(bot.harness)
+            bot.harness.label()
         )
     } else {
         format!("Its new settings apply when {} restarts.", bot.name)
@@ -1285,7 +1285,7 @@ fn disabled_choice(key: &str, label: &str, value: &str) -> El {
 
 fn profile_label(preset_harness: HarnessId, name: &str) -> String {
     if name.eq_ignore_ascii_case("default") {
-        harness_label(preset_harness).to_owned()
+        preset_harness.label().to_owned()
     } else {
         name.to_owned()
     }
@@ -1301,7 +1301,7 @@ fn model_section(
 ) -> El {
     let c = ds::c();
     let _ = bot;
-    let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
+    let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let harness_idx = HarnessId::ALL.iter().position(|h| *h == ed.model.harness).unwrap_or(0);
     let harness = choice_segmented(
         "bot-model-harness",
@@ -1336,7 +1336,7 @@ fn model_section(
                     format!(
                         "{} · {}",
                         profile_label(preset.harness, &preset.name),
-                        harness_label(preset.harness)
+                        preset.harness.label()
                     ),
                 )
             })
@@ -2035,7 +2035,7 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(add) = s.settings.bots_ui.add.as_ref() else {
         return;
     };
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
+    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == add.harness).unwrap_or(0);
     let name = TextInput::new(&add.name)
         .placeholder("Fable")
