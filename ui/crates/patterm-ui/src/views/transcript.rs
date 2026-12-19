@@ -324,8 +324,11 @@ pub fn render_grouped(
     let flush = |group: &mut Vec<&Node<'_, '_>>, out: &mut Vec<El>| {
         match group.as_slice() {
             [] => {}
+            // Keyed as the group it becomes once a tool follows it.
             [only] if only.item.row.kind != MessageKind::Tool => {
-                out.push(rhythm(prose(render_thought(only.item.row, &ctx), &ctx), false));
+                let key = format!("{}grp-{}", ctx.hooks.key_prefix, only.item.row.id);
+                let thought = render_thought(only.item.row, &ctx).key(key);
+                out.push(rhythm(prose(thought, &ctx), false));
             }
             _ => out.push(rhythm(render_tool_group(group, &ctx), false)),
         }
@@ -3934,8 +3937,8 @@ mod tests {
         };
         let rt = runtime(vec![tool("t1", "Read"), reply, thought]);
         assert!(top(&rt, "grp-t1").is_some());
-        assert!(top(&rt, "row-r1").is_some());
-        assert!(top(&rt, "grp-r1").is_none());
+        assert!(top(&rt, "reason-hdr-r1").is_some());
+        assert!(top(&rt, "hdr-grp-r1").is_none());
     }
 
     #[test]

@@ -127,7 +127,9 @@ impl AppState {
         // prompt the agent accepted or held before the server echoed it.
         let server = self.conversation.server_rows();
         self.messages.retain(|r| server.contains(r.id.as_str()));
-        let rows = saved_tail(std::mem::take(&mut self.messages));
+        let mut rows = std::mem::take(&mut self.conversation.older.rows);
+        rows.append(&mut self.messages);
+        let rows = saved_tail(rows);
         if rows.is_empty() {
             return;
         }
@@ -2738,6 +2740,22 @@ impl AppState {
         }
     }
 
+    /// Rows on screen from before the start of `window`, which holds only the end of a long
+    /// thread. They join the earlier pages, so a thread that moved on loses nothing in view.
+    fn rows_before(&self, window: &Snapshot) -> Vec<ChatRow> {
+        let shown = self.transcript_rows();
+        let Some(first) = window.messages.first().filter(|_| window.history_cursor.is_some())
+        else {
+            return Vec::new();
+        };
+        let start = shown.iter().position(|row| row.id == first.id).unwrap_or(0);
+        shown[..start]
+            .iter()
+            .filter(|row| !self.conversation.optimistic.contains_key(&row.id))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn apply_conversation(&mut self, conv: AgentConversation) {
         if self.active_agent_process_id() != Some(&conv.process_id) {
             return;
@@ -2755,6 +2773,7 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        let slid = self.rows_before(&conv.snapshot);
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
@@ -2766,6 +2785,7 @@ impl AppState {
             }
             older.cursor = conv.snapshot.history_cursor.clone();
         }
+        older.rows.extend(slid);
         if !older.rows.is_empty() {
             let ids: HashSet<_> =
                 conv.snapshot.messages.iter().map(|row| row.id.as_str()).collect();
