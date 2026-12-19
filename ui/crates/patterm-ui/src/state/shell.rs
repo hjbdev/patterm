@@ -4153,6 +4153,9 @@ impl AppState {
             return false;
         }
         let back = self.shell.last_workbench_tab;
+        if back == Tab::Bots {
+            self.shell.mobile_section = MobileSection::Bots;
+        }
         self.open_tab(if back.is_standalone() {
             Tab::Conversation
         } else {
