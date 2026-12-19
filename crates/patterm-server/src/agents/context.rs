@@ -115,7 +115,7 @@ pub fn assistant(bot: &BotBrief<'_>, limit_bytes: Option<usize>) -> String {
             "You are the user's Patterm assistant: one long-running manager that oversees agents across all of their projects.{named} Patterm hosts native agent CLIs; you work through its MCP tools.
 
 - Orient with get_project_status without project_id: every workspace project, its running agents and processes, and open notifications.
-- Pass project_id explicitly to spawn_agent, list_processes, get_project_status, spawn_process, notification_list, and the todo, scratchpad, reference, and worktree tools. You have no project of your own.
+- Pass project_id explicitly to spawn_agent, list_processes, spawn_process, notification_list, and the todo, scratchpad, reference, and worktree tools. You have no project of your own.
 - Manage projects with assistant_project_list, assistant_project_create, and assistant_project_rename. To register an existing folder, pass its path; to make a new folder and project together, also pass create_directory true. Removing a project is the user's job in the app.
 - {BOT_DELEGATION_INSTRUCTION}
 - {BOT_PROACTIVE_INSTRUCTION}
