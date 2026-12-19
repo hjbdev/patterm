@@ -18,6 +18,7 @@ pub mod new_conversation;
 pub mod palette;
 pub mod project_pages;
 pub mod routines;
+pub mod secrets;
 pub mod settings;
 pub mod sidebar;
 pub mod sign_in;
@@ -155,6 +156,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     launch::mount_confirm(s, kit, mobile, &mut layer);
     settings::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
+    secrets::mount_dialog(s, kit, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {

@@ -591,6 +591,7 @@ pub enum ContextPopover {
     Agents,
     Todos,
     Scratchpads,
+    Secrets,
     /// The `+` chip's `w-56` "Add to this agent" list.
     Add,
 }
@@ -604,6 +605,7 @@ impl ContextPopover {
             Self::Agents => "Agents",
             Self::Todos => "Todos",
             Self::Scratchpads => "Scratchpads",
+            Self::Secrets => "Secrets",
             Self::Add => "Add to this agent",
         }
     }
@@ -617,6 +619,7 @@ impl ContextPopover {
             Self::Agents => "ctx-pop-agents",
             Self::Todos => "ctx-pop-todos",
             Self::Scratchpads => "ctx-pop-scratchpads",
+            Self::Secrets => "ctx-pop-secrets",
             Self::Add => "ctx-pop-add",
         }
     }
@@ -627,7 +630,7 @@ impl ContextPopover {
             Self::Worktrees => Some(ProjectPageKind::Worktrees),
             Self::Todos => Some(ProjectPageKind::Todos),
             Self::Scratchpads => Some(ProjectPageKind::Scratchpads),
-            Self::Links | Self::Servers | Self::Agents | Self::Add => None,
+            Self::Links | Self::Servers | Self::Agents | Self::Secrets | Self::Add => None,
         }
     }
 }

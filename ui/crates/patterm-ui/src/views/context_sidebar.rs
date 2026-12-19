@@ -169,7 +169,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|wt| worktree_row(s, wt, "ctx-wt", false, mobile))
         .collect();
-    out.push(section("Worktrees", worktrees));
+    out.push(section("Worktrees", None, worktrees));
 
     let todos: Vec<El> = s
         .context
@@ -177,7 +177,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|todo| todo_row(todo, "ctx-todo", false, mobile))
         .collect();
-    out.push(section("Todos", todos));
+    out.push(section("Todos", None, todos));
 
     let pads: Vec<El> = s
         .context
@@ -185,7 +185,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|pad| scratchpad_row(pad, "ctx-pad", false, mobile))
         .collect();
-    out.push(section("Scratchpads", pads));
+    out.push(section("Scratchpads", None, pads));
 
     let links: Vec<El> = s
         .context
@@ -193,7 +193,25 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|reference| link_row(reference, "ctx-link", false, mobile))
         .collect();
-    out.push(section("Links", links));
+    out.push(section("Links", None, links));
+
+    if s.secrets_owner().is_some() {
+        let rows: Vec<El> = s
+            .secrets
+            .secrets()
+            .iter()
+            .map(|secret| super::secrets::secret_row(secret, "ctx-secret", false, mobile))
+            .collect();
+        let add = row_action(
+            "ctx-secret-add".to_owned(),
+            &kit_icons::PLUS,
+            "Add a secret".to_owned(),
+            "Add a secret",
+            true,
+            |st: &mut AppState| st.open_secret_form(None),
+        );
+        out.push(section("Secrets", Some(add), rows));
+    }
 
     if let Some(error) = s.context.session_error.as_ref().or(s.context.error.as_ref()) {
         out.push(text(error.clone()).font(ty::caption()).color(c.danger).w_full().wrap());
@@ -202,8 +220,8 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
 }
 
 /// A flat section: `h-7` heading (`text-xs font-medium`, muted, or `muted/60` when empty) with
-/// its plain `11px muted/50` count, then rows pulled out to the panel's edge (`-mx-2`).
-fn section(title: &str, rows: Vec<El>) -> El {
+/// its plain `11px muted/50` count and any action, then rows pulled out to the panel's edge (`-mx-2`).
+fn section(title: &str, action: Option<El>, rows: Vec<El>) -> El {
     let c = theme::c();
     let count = rows.len();
     let header = row()
@@ -226,7 +244,8 @@ fn section(title: &str, rows: Vec<El>) -> El {
                 .font(TextStyle::new(11.0, 400.0).lh(16.0))
                 .color(c.text_muted.alpha(0.50))
                 .single_line()
-        }));
+        }))
+        .children(action);
 
     col()
         .key(format!("context-section-{title}"))

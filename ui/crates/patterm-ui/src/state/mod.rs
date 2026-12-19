@@ -23,6 +23,7 @@ mod preview;
 pub mod record_edit;
 pub mod resume;
 pub mod routines;
+pub mod secrets;
 pub mod settings;
 pub mod shell;
 pub mod sidebar_width;
@@ -226,6 +227,7 @@ pub struct AppState {
     pub bots: BotsState,
     pub gallery: gallery::Gallery,
     pub browser: browser::BrowserPeek,
+    pub secrets: secrets::SecretsState,
     pub context: context::ContextState,
     pub resume: resume::ResumeState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
@@ -435,6 +437,7 @@ impl AppState {
             bots: BotsState::live(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            secrets: secrets::SecretsState::default(),
             resume: Default::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
@@ -743,6 +746,7 @@ impl AppState {
             bots: BotsState::demo(),
             gallery: gallery::Gallery::default(),
             browser: browser::BrowserPeek::default(),
+            secrets: secrets::SecretsState::default(),
             resume: Default::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
@@ -939,6 +943,7 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
+        changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
@@ -1545,6 +1550,7 @@ impl AppState {
                 self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.secrets_on_disconnect();
                 self.routines_on_disconnect();
                 self.media = self.media.emptied();
                 self.conversation.older = Default::default();
@@ -1608,6 +1614,7 @@ impl AppState {
                 }
                 self.request_notifications();
                 self.browser_on_connected();
+                self.read_secrets();
             }
             NetEvent::Disconnected { reason } => {
                 if let Some(net) = &self.net {
@@ -1641,6 +1648,7 @@ impl AppState {
                 self.resume_on_disconnect();
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.secrets_on_disconnect();
                 self.routines_on_disconnect();
                 self.media.disconnect();
                 // The next snapshot invalidates previous pages if its epoch changed.
@@ -1805,6 +1813,10 @@ impl AppState {
                         self.conn = ConnState::AuthRequired;
                         self.auth_error = Some(error.unwrap_or_else(|| "Sign-in failed".into()));
                     }
+                    return;
+                }
+                if id.starts_with("secrets:") {
+                    self.secrets_on_net_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("browser:") {
@@ -2080,6 +2092,7 @@ impl AppState {
                 }
                 "notifications-changed" => {
                     self.apply_shell_push(kind.as_str(), payload);
+                    self.secrets_on_notifications_changed();
                 }
                 "data-changed" => {
                     if payload
@@ -2100,6 +2113,7 @@ impl AppState {
                     self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
+                    self.secrets_on_data_changed(&payload);
                 }
                 _ => {}
             },
@@ -2122,6 +2136,7 @@ impl AppState {
             || self.shell.wake_error.is_some()
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
+            || self.secrets.form_open
             || self.settings.has_modal_open()
             || self.routines.confirm_delete.is_some()
     }
@@ -2157,6 +2172,7 @@ impl AppState {
         self.supplemental_files.clear();
         self.bots.reset_for_live();
         self.browser = browser::BrowserPeek::default();
+        self.secrets = secrets::SecretsState::default();
         self.context.reset_for_live();
         self.settings.reset_for_live();
         self.routines.reset_for_live();

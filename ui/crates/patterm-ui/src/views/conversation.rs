@@ -662,6 +662,25 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         )
     };
 
+    // First, so a phone's scrolling strip shows it while the agent waits for one.
+    let secrets = s.secrets.secrets();
+    if !secrets.is_empty() && s.secrets_owner() == Some(sess.process_id.as_str()) {
+        let mut rows: Vec<El> = secrets
+            .iter()
+            .map(|secret| super::secrets::secret_row(secret, "ctx-pop-secret", true, mobile))
+            .collect();
+        rows.push(separator("ctx-pop-secret-sep"));
+        rows.push(add_row("ctx-pop-secret-add", "Add a secret", mobile, |st| {
+            st.open_secret_form(None);
+        }));
+        let label = match s.secrets.requested() {
+            0 => counted(secrets.len(), "secret", "secrets"),
+            1 => "Secret needed".to_owned(),
+            needed => format!("{needed} secrets needed"),
+        };
+        strip = strip.child(chip(ContextPopover::Secrets, &icons::KEY_ROUND, label, pinned, rows));
+    }
+
     if !ctx_state.session_worktrees.is_empty() {
         let rows = worktree_rows(s, mobile);
         strip = strip.child(chip(
@@ -832,9 +851,9 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
 fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
     let c = theme::c();
     let label = if browser {
-        "Add a worktree, todo, scratchpad or link, or open the browser"
+        "Add a worktree, todo, scratchpad, link or secret, or open the browser"
     } else {
-        "Add a worktree, todo, scratchpad or link"
+        "Add a worktree, todo, scratchpad, link or secret"
     };
     row()
         .key("conv-chip-add")
@@ -1088,6 +1107,17 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
             item(AddStep::Scratchpad, &icons::NOTEBOOK_PEN, "Scratchpad"),
             item(AddStep::Link, &icons::LINK_2, "Link"),
         ];
+        if s.secrets_owner().is_some() {
+            rows.push(
+                list_row("ctx-add-secret".into(), "Secret".into(), mobile)
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                        tx.instant();
+                        st.open_secret_form(None);
+                    })
+                    .child(icon(&icons::KEY_ROUND, 14.0).color(c.text_muted))
+                    .child(row_label("Secret".to_owned(), c.primary)),
+            );
+        }
         // The agent's browser, before it has one too: the peek opens on its address bar,
         // and Chrome starts only for a page the user opens there.
         if s.browser_openable() {
@@ -1297,7 +1327,9 @@ fn context_popover(
     }
     let pinned_list = which != ContextPopover::Add;
     let width = match which {
-        ContextPopover::Worktrees | ContextPopover::Todos => sz::CONTEXT_POPOVER_W,
+        ContextPopover::Worktrees | ContextPopover::Todos | ContextPopover::Secrets => {
+            sz::CONTEXT_POPOVER_W
+        }
         ContextPopover::Add => 224.0,
         // `ResponsivePopover.vue:20`: `w-80`.
         _ => 320.0,
