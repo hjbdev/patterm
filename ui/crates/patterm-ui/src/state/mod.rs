@@ -20,6 +20,7 @@ pub mod launch_targets;
 pub mod palette;
 #[cfg(target_arch = "wasm32")]
 mod preview;
+pub mod project_folders;
 pub mod record_edit;
 pub mod resume;
 pub mod routines;
@@ -1941,6 +1942,10 @@ impl AppState {
                 }
                 if id.starts_with("usage:") {
                     self.on_usage_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with(project_folders::PROJECT_FOLDERS_ID) {
+                    self.project_folders_on_reply(&id, ok, result, error);
                     return;
                 }
                 if matches!(
