@@ -14,7 +14,7 @@ use patterm_protocol::bots::{BotAvatarKind, BotMessageRole, default_assistant_lo
 use patterm_protocol::conversation::{FormRequest, Permission, Question, QuestionRequest};
 use patterm_protocol::harnesses::ProfileLook;
 use rune::{
-    Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
+    Color, Cx, El, GrowthSpec, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
     Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
@@ -29,55 +29,6 @@ use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
 use crate::views::message_text::{self, with_code_copy};
 use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-
-/// Lucide `phone`, for a voice call marker that has ended.
-static PHONE: Icon = Icon {
-    name: "phone",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>"#,
-};
-
-/// Lucide `audio-lines`, for the header's Voice call button.
-static AUDIO_LINES: Icon = Icon {
-    name: "audio-lines",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/>"#,
-};
-
-/// Lucide `message-square`, for returning to the chat from a call.
-static MESSAGE_SQUARE: Icon = Icon {
-    name: "message-square",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#,
-};
-
-/// Lucide `mic`.
-static MIC: Icon = Icon {
-    name: "mic",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `mic-off`.
-static MIC_OFF: Icon = Icon {
-    name: "mic-off",
-    view: 24.0,
-    body: r#"<line x1="2" x2="22" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 10v2a7 7 0 0 0 12 5"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `phone-off`, for ending a call.
-static PHONE_OFF: Icon = Icon {
-    name: "phone-off",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" x2="2" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `shield-alert`, for an automation's approval.
-static SHIELD_ALERT: Icon = Icon {
-    name: "shield-alert",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></g>"#,
-};
 
 /// `RUN_GAP` in `botChat.ts`: same sender within five minutes joins the run above.
 const RUN_GAP_SECS: i64 = 5 * 60;
@@ -576,7 +527,17 @@ fn voice_button(s: &AppState, bot: &BotItem) -> Option<El> {
         .center()
         .fill(if open { c.muted } else { Color::TRANSPARENT })
         .opacity(if enabled { 1.0 } else { 0.5 })
-        .child(icon(if open { &MESSAGE_SQUARE } else { &AUDIO_LINES }, 16.0).color(c.text_soft));
+        .child(
+            icon(
+                if open {
+                    &icons::MESSAGE_SQUARE
+                } else {
+                    &icons::AUDIO_LINES
+                },
+                16.0,
+            )
+            .color(c.text_soft),
+        );
     if enabled {
         button = button.hover_fill(c.muted).press_scale(0.95).on_press(
             |st: &mut AppState, tx: &mut rune::Tx| {
@@ -685,7 +646,17 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .center_y()
         .opacity(if connected { 1.0 } else { 0.5 })
         .fill(Color::TRANSPARENT)
-        .child(icon(if call.muted { &MIC_OFF } else { &MIC }, 16.0).color(c.text_soft))
+        .child(
+            icon(
+                if call.muted {
+                    &icons::MIC_OFF
+                } else {
+                    &icons::MIC
+                },
+                16.0,
+            )
+            .color(c.text_soft),
+        )
         .child(
             text(if call.muted { "Unmute" } else { "Mute" })
                 .font(ty::compact())
@@ -719,7 +690,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
             tx.instant();
             st.end_bot_voice();
         })
-        .child(icon(&PHONE_OFF, 16.0).color(c.primary))
+        .child(icon(&icons::PHONE_OFF, 16.0).color(c.primary))
         .child(text("End voice").font(ty::compact()).color(c.primary).single_line());
 
     col()
@@ -1249,7 +1220,7 @@ fn voice_pill(m: &BotMessage) -> El {
             .looping(LoopSpec::opacity(1.6, 0.0, 0.45, 1.0))
             .a11y_hidden()
     } else {
-        icon(&PHONE, 14.0).color(c.text_muted).a11y_hidden()
+        icon(&icons::PHONE, 14.0).color(c.text_muted).a11y_hidden()
     };
     row().key(format!("bot-voice-{}", m.key())).w_full().my(4.0).center().child(
         row()
@@ -2034,7 +2005,7 @@ fn permission_card(
     }
     let mut title = row().w_full().min_w(0.0).gap(8.0).center_y();
     if automation {
-        title = title.child(icon(&SHIELD_ALERT, 16.0).color(c.warning).a11y_hidden());
+        title = title.child(icon(&icons::SHIELD_ALERT, 16.0).color(c.warning).a11y_hidden());
     }
     card = card.child(
         title.child(

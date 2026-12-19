@@ -14,18 +14,6 @@ use crate::state::AppState;
 use crate::state::browser::{placeholder, short_url};
 use crate::views::message_text;
 
-pub static GLOBE: Icon = Icon {
-    name: "globe",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>"#,
-};
-
-pub static EXTERNAL_LINK: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
-};
-
 /// The Browser chip in the context strip (`ContextHeader.vue`): shown once the selected
 /// agent's browser runs, with a dot while it needs the user.
 pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
@@ -35,7 +23,7 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     }
     let open = s.browser.is_open();
     let mut trigger = components::chips::context_chip_state(
-        &GLOBE,
+        &icons::GLOBE,
         "Browser",
         open,
         false,
@@ -101,7 +89,7 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
                 tx.instant();
                 st.open_server_card_page();
             })
-            .child(icon(&GLOBE, 16.0).color(c.text_muted))
+            .child(icon(&icons::GLOBE, 16.0).color(c.text_muted))
             .child(
                 text(address)
                     .font(ty::mono_sm())
@@ -211,7 +199,7 @@ pub fn peek(
         ));
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
-        let button = action("browser-open-external", &EXTERNAL_LINK, "Open in your browser");
+        let button = action("browser-open-external", &icons::EXTERNAL_LINK, "Open in your browser");
         header = header.child(message_text::link_hold(button, &url, mobile).on_press(
             move |_: &mut AppState, tx: &mut Tx| {
                 let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});

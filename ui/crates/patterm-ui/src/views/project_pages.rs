@@ -1884,8 +1884,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         }
         meta = meta.child(text("·").font(ty::tool_row()).color(c.text_muted).single_line());
         if first {
-            meta =
-                meta.child(icon(&super::context_sidebar::icons::CLOCK, 12.0).color(c.text_muted));
+            meta = meta.child(icon(&icons::CONTEXT_CLOCK, 12.0).color(c.text_muted));
             first = false;
         }
         meta = meta.child(
