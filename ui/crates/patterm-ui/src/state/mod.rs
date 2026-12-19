@@ -1134,7 +1134,7 @@ impl AppState {
         }
     }
 
-    fn enter_mobile_detail(&mut self) {
+    pub(crate) fn enter_mobile_detail(&mut self) {
         if self.mobile_screen == MobileScreen::Home {
             self.mobile_screen = MobileScreen::Detail;
             crate::history::push_detail();

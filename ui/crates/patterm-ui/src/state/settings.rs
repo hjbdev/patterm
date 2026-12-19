@@ -1706,31 +1706,24 @@ impl AppState {
         true
     }
 
-    /// Open Settings on a page.
+    /// Open Settings on a page, whatever was searched for there before.
     pub fn open_settings(&mut self, section: SettingsSection) {
-        let previous = self.settings.section;
-        if self.tab == Tab::Settings && previous != section {
-            self.settings_bots_on_select_section(section);
-            self.access_on_section_leave(previous);
-        }
         if !section.follows_host() {
             self.settings_choose_host(None);
         }
-        let previous = self.settings.section;
-        if previous == SettingsSection::History && section != SettingsSection::History {
-            self.history_settings_reset();
-        }
-        self.settings.section = section;
-        self.settings.mobile_list_open = false;
-        self.open_tab(Tab::Settings);
-        if section == SettingsSection::Hosts {
-            self.host_edit_sync_overview();
-        }
-        if section == SettingsSection::Notifications {
-            self.ensure_notifications_page_loaded();
+        if self.tab == Tab::Settings {
+            self.settings_select(section);
+        } else {
+            self.settings.section = section;
+            self.settings.mobile_list_open = false;
+            self.settings.search = TextEdit::new("");
+            self.open_tab(Tab::Settings);
+            if section == SettingsSection::Notifications {
+                self.ensure_notifications_page_loaded();
+            }
+            self.access_on_open_section(section);
         }
         self.access_load_all();
-        self.access_on_open_section(section);
     }
 
     /// Phone: open Settings on its section list.
@@ -6892,6 +6885,19 @@ mod tests {
         assert!(s.settings.access.new_password.text.is_empty());
         assert!(s.settings.access.draft == s.settings.access.baseline);
         assert!(s.settings.access.pending.is_empty());
+    }
+
+    #[test]
+    fn opening_a_settings_page_clears_an_old_search() {
+        let mut s = AppState::demo();
+        for from in [Tab::Bots, Tab::Settings] {
+            s.open_settings(SettingsSection::Conversations);
+            s.settings.search = TextEdit::new("font");
+            s.open_tab(from);
+            s.open_settings(SettingsSection::Bots);
+            assert_eq!(s.settings.section, SettingsSection::Bots);
+            assert!(!s.settings.searching(), "from {from:?}");
+        }
     }
 
     #[test]

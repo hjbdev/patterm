@@ -2340,9 +2340,8 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
             .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.shell.bot_picker_open = false;
-                st.settings.section = SettingsSection::Bots;
-                st.settings.mobile_list_open = false;
-                st.open_mobile_tab(Tab::Settings);
+                st.enter_mobile_detail();
+                st.open_settings(SettingsSection::Bots);
             })
             .child(icon(&icons::SETTINGS, 18.0).color(c.text_muted))
             .child(
