@@ -401,8 +401,6 @@ impl Live for Agy {
                 }
                 Command::Compact => self.slash("compact", "").await,
                 Command::Command { name, text } => self.slash(&name, text.trim()).await,
-                // agy has no memory hook; its agents read memory with tools.
-                Command::Memory { .. } => Ok(json!({})),
                 Command::Goal { .. } => Err("Antigravity has no native goals".into()),
                 Command::RealtimeStart(_)
                 | Command::RealtimeStop

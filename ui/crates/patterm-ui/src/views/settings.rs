@@ -3647,8 +3647,6 @@ mod verification {
                 "bot-reasoning-trigger",
                 "bot-projects-kind",
                 "bot-project-proj_patterm",
-                "bot-memory",
-                "bot-memory-budget-trigger",
                 "bot-digests",
                 "bot-focus",
                 "bot-requests",

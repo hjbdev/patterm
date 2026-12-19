@@ -1706,8 +1706,7 @@ fn format_tool_content(result: Value) -> Vec<Value> {
     if let Value::Object(mut obj) = result {
         if let Some(Value::Array(images)) = obj.get("mcp_images").cloned() {
             obj.remove("mcp_images");
-            let text = serde_json::to_string_pretty(&Value::Object(obj))
-                .unwrap_or_else(|_| "{}".to_string());
+            let text = Value::Object(obj).to_string();
             let mut content = vec![json!({ "type": "text", "text": text })];
             for image in images {
                 if let Some(img) = image.as_object()
@@ -1725,11 +1724,10 @@ fn format_tool_content(result: Value) -> Vec<Value> {
             }
             return content;
         }
-        let text =
-            serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
+        let text = Value::Object(obj).to_string();
         return vec![json!({ "type": "text", "text": text })];
     }
-    let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "null".to_string());
+    let text = result.to_string();
     vec![json!({ "type": "text", "text": text })]
 }
 

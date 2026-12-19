@@ -13,10 +13,9 @@ use std::time::{Duration, SystemTime};
 
 use fake::{CLI_VERSION, Fake, Reply, SOCKET, fake_cli, registration, registration_path};
 use patterm_harness::opencode::{
-    Admission, BridgeToken, GoalAction, InstalledMcp, MemoryUpdate, OpenCodeDaemon, OpenCodeError,
-    OpenCodeEvent, OpenCodeSession, OpenCodeSetting, OpenCodeStatus, Prompt, PromptFile,
-    PromptOutcome, QueueAction, QueueDelivery, SessionSpec, TaskStatus, TrackedPrompt,
-    TrackedState, bridge_name,
+    Admission, BridgeToken, GoalAction, InstalledMcp, OpenCodeDaemon, OpenCodeError, OpenCodeEvent,
+    OpenCodeSession, OpenCodeSetting, OpenCodeStatus, Prompt, PromptFile, PromptOutcome,
+    QueueAction, QueueDelivery, SessionSpec, TaskStatus, TrackedPrompt, TrackedState, bridge_name,
 };
 use patterm_harness::{Delivery, Event, PermissionReply};
 use serde_json::{Value, json};
@@ -79,9 +78,6 @@ fn main() -> ExitCode {
             ),
             ("controls_follow_the_native_session", || {
                 Box::pin(controls_follow_the_native_session())
-            }),
-            ("memory_changes_rebase_past_their_limit", || {
-                Box::pin(memory_changes_rebase_past_their_limit())
             }),
             ("bridge_token_is_persistent_and_owner_only", || {
                 Box::pin(bridge_token_is_persistent_and_owner_only())
@@ -1058,12 +1054,7 @@ async fn cli_stands_in_without_a_daemon() {
 
     // A body would be readable in the process list, so one is never handed
     // to the CLI: the request fails without having run.
-    let memory = MemoryUpdate {
-        changes: "private".into(),
-        full: true,
-        snapshot: Box::new(String::new),
-    };
-    let error = session.update_memory(memory).await.unwrap_err();
+    let error = session.compact().await.unwrap_err();
     assert!(
         matches!(
             error,
@@ -1659,48 +1650,6 @@ async fn controls_follow_the_native_session() {
             ..
         }
     ));
-}
-
-async fn memory_changes_rebase_past_their_limit() {
-    let fake = Fake::start("opencode-memory").await;
-    let client = fake.client();
-    let (session, _events) = client.session(fake.spec(SESSION));
-    let update = |changes: &str| MemoryUpdate {
-        changes: changes.into(),
-        full: false,
-        snapshot: Box::new(|| "everything".into()),
-    };
-    let entries = "/api/experimental/session/ses_root/instructions/entries";
-    let changes = format!("PUT {entries}/patterm-memory-changes");
-
-    session.update_memory(update("first")).await.unwrap();
-    session.update_memory(update("second")).await.unwrap();
-    session.update_memory(update("")).await.unwrap();
-    assert_eq!(
-        fake.sent(&changes),
-        [
-            json!({ "value": "first" }),
-            json!({ "value": "first\n\nsecond" })
-        ]
-    );
-
-    // Past the limit the whole memory replaces the baseline and the changes
-    // start over.
-    session
-        .update_memory(update(&"x".repeat(2048)))
-        .await
-        .unwrap();
-    assert_eq!(
-        fake.sent(&format!("PUT {entries}/patterm-memory")),
-        [json!({ "value": "everything" })]
-    );
-    assert_eq!(
-        fake.sent(&format!("DELETE {entries}/patterm-memory-changes"))
-            .len(),
-        1
-    );
-    session.update_memory(update("third")).await.unwrap();
-    assert_eq!(fake.sent(&changes)[2], json!({ "value": "third" }));
 }
 
 async fn bridge_token_is_persistent_and_owner_only() {

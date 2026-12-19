@@ -36,14 +36,11 @@ pub fn register(registry: &mut Registry) {
             "Send a terminal message to another visible process, to the global assistant, or to a bot that works in your project.",
         )
         .usage(&[
-            "Messages are delivered to the target terminal. Only messages to or from the assistant, and messages to other hosts, are recorded.",
-            "Agents on a paired host are addressed as host:process, such as workstation:process_7, as list_processes shows them. A message to another host waits while that host is offline, and is delivered when it reconnects. status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
-            "Child agents may pass target_process_id \"parent\" to message their parent agent.",
-            "Any agent may pass target_process_id \"assistant\" to message the user's global assistant, for example to answer a question it sent you. Messages to the assistant are limited to 8 KB and a few per minute.",
-            "A bot whose projects include yours, such as one the user mentions, is messaged by its process ID under the same limits.",
-            "Do not message a running child to check its status, hurry it, or ask it to wrap up. Wait for its report instead.",
-            "Message a running child only with genuinely new task information or to cancel at the user's request.",
-            "After a child reports, it stays available. Send follow-ups, fixes to re-check, or re-review requests to that same child rather than spawning a new agent, then wait with timer_fire_when_reported_any. Only reports made after the timer was created count.",
+            "target_process_id is a process ID, \"parent\" for your parent agent, \"assistant\" for the user's global assistant, or host:process for an agent on a paired host, as list_processes shows it.",
+            "Messages to the assistant or a bot are limited to 8 KB and a few per minute. One to another host waits while that host is offline.",
+            "status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
+            "Message a running child only with new task information or to cancel at the user's request, never to check on it or hurry it.",
+            "A child that reported stays available: send it follow-ups and re-reviews instead of spawning a replacement, then wait with timer_fire_when_reported_any. Only reports made after your message count.",
         ])
         .changes(&[])
         .handle(send_message);

@@ -6188,14 +6188,13 @@ async fn mcp_focus_and_opencode_bridge_auth() {
         "send_message",
         "get_conversation_output",
         "whoami",
-        "assistant_memory_read",
     ] {
         assert!(
             names.contains(&local),
             "bridge catalogue lacks {local}: {names:?}"
         );
     }
-    for gated in ["agent_request_reply", "execute"] {
+    for gated in ["agent_request_reply", "assistant_overview", "execute"] {
         assert!(!names.contains(&gated), "bridge catalogue lists {gated}");
     }
     let forged = mcp_request(
@@ -6367,12 +6366,33 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             &json!({ "tool": "help", "identity": identity, "args": { "query": "html_render" } }),
         )
         .await;
+        // A search gives signatures; the bare list doesn't.
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().all(|tool| tool["signature"].is_string())),
+            "{identity}: {listed}"
+        );
         let listed = listed["result"].to_string();
         assert_eq!(
             listed.contains("template_get"),
             allowed,
             "{identity} help list: {listed}"
         );
+        let all = mcp_request(
+            &socket,
+            &json!({ "tool": "help", "identity": identity, "args": {} }),
+        )
+        .await;
+        let all = all["result"]["tools"].as_array().expect("tools").clone();
+        assert!(all.len() > 50, "{identity}: {} tools", all.len());
+        for tool in &all {
+            let fields = tool.as_object().expect("tool");
+            assert!(
+                fields.len() == 2 && tool["name"].is_string() && tool["description"].is_string(),
+                "{identity}: {tool}"
+            );
+        }
 
         let described = mcp_request(
             &socket,
@@ -6405,6 +6425,21 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             assert!(
                 ran["result"].to_string().contains("templates"),
                 "{identity}: {ran}"
+            );
+            // A successful program reports each tool it used once.
+            let twice = mcp_request(
+                &socket,
+                &json!({
+                    "tool": "execute",
+                    "identity": identity,
+                    "args": { "code": "await patterm.template_list({}); await patterm.template_list({}); return 1" }
+                }),
+            )
+            .await;
+            assert_eq!(
+                twice["result"]["calls"],
+                json!([{ "server": "patterm", "tool": "template_list", "ok": true }]),
+                "{identity}: {twice}"
             );
             assert!(
                 !called.to_string().contains("not available to bots"),

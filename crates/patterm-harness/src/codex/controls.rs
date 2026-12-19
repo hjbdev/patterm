@@ -20,27 +20,17 @@ impl CodexDriver {
         }
     }
 
-    /// A hidden developer message Codex keeps in the thread, for memory and
-    /// changed instructions. `full_memory` marks text carrying the whole
-    /// memory, which settles a compaction.
-    pub async fn inject(&self, text: &str, full_memory: bool) -> Result<(), CodexError> {
-        let was_stale = {
-            let mut state = lock(&self.state);
-            let stale = state.memory_stale;
-            if full_memory {
-                state.memory_stale = false;
-            }
-            stale
-        };
+    /// A hidden developer message Codex keeps in the thread, for changed
+    /// instructions.
+    pub async fn inject(&self, text: &str) -> Result<(), CodexError> {
         let params = json!({
             "threadId": self.thread_id(),
             "items": [{ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": text }] }],
         });
-        let result = self.call("thread/inject_items", params).await;
-        if result.is_err() && full_memory && was_stale {
-            lock(&self.state).memory_stale = true;
-        }
-        result.map(drop).map_err(RpcFailure::into_error)
+        self.call("thread/inject_items", params)
+            .await
+            .map(drop)
+            .map_err(RpcFailure::into_error)
     }
 
     pub async fn set_goal(&self, objective: &str) -> Result<Value, CodexError> {

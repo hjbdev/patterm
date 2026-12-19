@@ -73,7 +73,6 @@ fn launch(scratch: &Scratch) -> ClaudeLaunch {
         context: CONTEXT.into(),
         context_file: scratch.0.join("context.md"),
         settings: None,
-        memory_hook: None,
         model: None,
         effort: None,
         capture: None,

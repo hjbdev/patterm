@@ -46,8 +46,8 @@ pub use launch::OpenCodeLaunch;
 pub use mcp::{McpInstall, McpSource, bridge_name};
 pub use projection::OpenCodeProjection;
 pub use prompt::{
-    Admission, AdmitGuard, MemoryUpdate, Prompt, PromptFile, PromptOutcome, QueueAction,
-    TrackedPrompt, TrackedState,
+    Admission, AdmitGuard, Prompt, PromptFile, PromptOutcome, QueueAction, TrackedPrompt,
+    TrackedState,
 };
 pub use requests::PendingRequest;
 pub use snapshot::{
@@ -353,8 +353,6 @@ struct Session {
     agent: Option<String>,
     model: Option<String>,
     variant: Option<String>,
-    // Memory changes since the baseline instruction entry.
-    memory_changes: String,
     // Inbox prompts Patterm is cancelling.
     cancelling: HashSet<String>,
     // Tool call id -> name: later tool events carry only the id.
@@ -456,7 +454,6 @@ impl OpenCodeDaemon {
                 agent: None,
                 model: None,
                 variant: None,
-                memory_changes: String::new(),
                 cancelling: HashSet::new(),
                 tools: Bounded::default(),
                 unhandled: BTreeMap::new(),

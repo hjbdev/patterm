@@ -30,11 +30,11 @@ use super::schedule::{
 };
 use crate::agent_messages::{self, Typed};
 use crate::app::App;
+use crate::bots::ASSISTANT_PROJECT_ID;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events;
 use crate::mcp::Caller;
-use crate::memory::ASSISTANT_PROJECT_ID;
 use crate::notifications::{self, Dedupe, Raise};
 use crate::routines::Reported;
 use crate::routines::launch::{self, Launch};

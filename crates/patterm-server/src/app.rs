@@ -37,8 +37,6 @@ use crate::lifecycle::Lifecycle;
 use crate::mcp::Tools;
 use crate::mcp::external::service::External;
 use crate::mcp::permissions::Approvals;
-use crate::memory::push::MemoryPush;
-use crate::memory::review::MemoryReview;
 use crate::outbound_http::OutboundHttp;
 use crate::pairing::Peers;
 use crate::projects::LaunchFence;
@@ -112,8 +110,6 @@ pub struct AppState {
     pub diffs: Diffs,
     pub timers: Timers,
     pub peers: Peers,
-    pub memory_review: MemoryReview,
-    pub memory_push: MemoryPush,
     pub history: HistoryService,
     pub auto_summaries: AutoSummaries,
     pub usage: Usage,
@@ -195,8 +191,6 @@ impl AppState {
             diffs: Diffs::default(),
             timers: Timers::default(),
             peers: Peers::default(),
-            memory_review: MemoryReview::default(),
-            memory_push: MemoryPush::default(),
             history: HistoryService::default(),
             auto_summaries: AutoSummaries::default(),
             usage: Usage::default(),

@@ -119,7 +119,7 @@ pub(super) async fn start(
         error => StartRefusal::message(error.to_string()),
     })?;
     if let Some(update) = update
-        && let Err(error) = driver.inject(&update, false).await
+        && let Err(error) = driver.inject(&update).await
     {
         driver.stop().await;
         return Err(StartRefusal::message(format!(
@@ -608,28 +608,6 @@ impl Live for Codex {
                         .await
                         .map_err(|error| error.to_string())?;
                     Ok(json!({ "title": title }))
-                }
-                // Memory rides in hidden developer messages. Compaction may
-                // drop them, so the first update after one is the whole
-                // memory.
-                Command::Memory {
-                    changes,
-                    snapshot,
-                    full,
-                } => {
-                    let driver = self.driver.get()?;
-                    // After a compaction the whole memory goes; `full` marks
-                    // changes that are the whole. Nothing new sends nothing.
-                    let stale = driver.snapshot().memory_stale;
-                    let (text, whole) = if stale && !snapshot.is_empty() {
-                        (snapshot, true)
-                    } else {
-                        (changes, full)
-                    };
-                    if text.is_empty() {
-                        return Ok(json!({}));
-                    }
-                    done(driver.inject(&text, whole).await)
                 }
                 Command::Goal { action, objective } => self.goal(action, objective).await,
                 Command::Compact => self.slash("compact", "").await,

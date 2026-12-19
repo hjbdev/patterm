@@ -174,7 +174,7 @@ the saved settings.
 `BotService.context` builds the context and `HarnessLauncher` passes it through
 the same Integrated launch/resume path for all supported bot harnesses: Codex
 developer instructions, Claude's appended system prompt, and OpenCode's Patterm
-session instruction entry. No harness configuration or memory setting is changed.
+session instruction entry. No harness configuration is changed.
 
 After updating Patterm, restart each running bot, including the assistant, to
 pick up changed runtime guidance. Resume its existing conversation when restarting;
@@ -239,7 +239,7 @@ operational notifications.
 `BotService.context` builds this application guidance on launch and resume for
 existing and new bots. Codex receives developer instructions on thread start or
 resume, Claude receives an appended system prompt, and OpenCode receives the
-`patterm` session instruction entry. No saved bot settings or shared memory need
+`patterm` session instruction entry. No saved bot settings need
 changing. After updating the application, restart already-running bots (including
 the assistant) with **resume** to load it; a fresh conversation is unnecessary.
 This change does not restart bots or the live service automatically.

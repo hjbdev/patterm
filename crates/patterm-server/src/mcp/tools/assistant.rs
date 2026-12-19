@@ -14,6 +14,8 @@ use crate::error::{AppError, AppResult};
 use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::timeline::{Actor, ActorKind};
 
+const NOT_WORKSPACE: &str =
+    "assistant_overview: only the assistant and workspace routines can call this";
 const NOT_ASSISTANT: &str = "Only the assistant session can manage projects.";
 
 pub fn register(registry: &mut Registry) {
@@ -21,10 +23,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "assistant_overview",
             "assistant",
-            "Assistant only: every workspace project with its running agents and processes, plus open notifications.",
+            "Every workspace project with its running agents and processes, plus open notifications.",
         )
         .reads()
-        .usage(&["Only the global assistant session can call this. Other agents use get_project_status."])
+        .unavailable(|caller, _| {
+            (!caller.is_some_and(Caller::has_workspace_scope)).then(|| NOT_WORKSPACE.to_owned())
+        })
         .handle(overview);
     registry
         .tool(
@@ -119,11 +123,6 @@ struct Listed {
 }
 
 async fn overview(call: Call, _: Anything) -> AppResult<Value> {
-    if !call.caller.has_workspace_scope() {
-        return Err(AppError::refused(
-            "assistant_overview: only the assistant and workspace routines can call this",
-        ));
-    }
     workspace_overview(&call.app, &call.caller).await
 }
 

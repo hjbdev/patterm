@@ -339,9 +339,6 @@ impl State {
                         derived.push(CodexEvent::Subagents);
                     }
                 }
-                if params["item"]["type"] == "contextCompaction" && own {
-                    self.compacted(&mut derived);
-                }
             }
             ("thread/goal/updated", Some(_)) if own => {
                 self.goal = Some(goal(&params["goal"]));
@@ -379,7 +376,6 @@ impl State {
                     self.close_pending(&id, &mut derived);
                 }
             }
-            ("thread/compacted", Some(_)) if own => self.compacted(&mut derived),
             _ => {}
         }
         let turn_event = matches!(
@@ -508,14 +504,6 @@ impl State {
                 server: server.to_owned(),
                 error,
             });
-        }
-    }
-
-    // Compaction may drop the memory Patterm injected.
-    fn compacted(&mut self, derived: &mut Vec<CodexEvent>) {
-        if !self.memory_stale {
-            self.memory_stale = true;
-            derived.push(CodexEvent::MemoryStale);
         }
     }
 

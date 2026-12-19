@@ -1240,7 +1240,7 @@ async fn check_bot_scopes_in<S: AsRef<str>>(
 }
 
 /// Sends a bot-bound prompt with its immutable scope, so a held one is
-/// rechecked after wake, memory or a compaction before native handoff.
+/// rechecked after wake or a compaction before native handoff.
 async fn send_scoped_prompt(
     app: &App,
     process_id: &str,

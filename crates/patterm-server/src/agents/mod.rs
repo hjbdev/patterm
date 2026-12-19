@@ -320,8 +320,6 @@ impl Agents {
         if let Err(error) = self.adopt_held(app, session_id, &row.process_id).await {
             tracing::warn!(%error, session = session_id, "held prompts could not be moved");
         }
-        // A new conversation in the process holds none of its memory yet.
-        app.memory_push.forget(&row.process_id);
         let stale_native = lock(&self.sessions)
             .get(session_id)
             .is_some_and(|followed| !followed.native_agents.is_empty());
@@ -786,7 +784,6 @@ impl Agents {
     ) -> AppResult<()> {
         self.forget(session_id);
         app.bots.forget_process(app, process_id);
-        app.memory_push.forget(process_id);
         // An ended CLI can't work its todos; reconciliation would drop
         // these leases at the next start anyway.
         if let Err(error) = crate::context::todos::release_process_leases(&app.db, process_id).await

@@ -382,7 +382,7 @@ async fn list(call: Call, args: List) -> AppResult<Value> {
     };
     let Some(project_id) = project_id else {
         return Err(AppError::refused(
-            "list_processes: pass a project_id; assistant_overview lists every project",
+            "list_processes: pass a project_id; get_project_status without one lists every project",
         ));
     };
     let (local, total) = listing::page(

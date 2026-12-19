@@ -257,9 +257,6 @@ pub struct CodexSnapshot {
     /// MCP servers that failed to start in the agent's thread, with the
     /// error. Codex retries them on later turns.
     pub mcp_failures: Vec<(String, String)>,
-    /// The thread compacted since memory last reached it in full, so the
-    /// next memory update must be the whole memory.
-    pub memory_stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,7 +287,6 @@ pub enum CodexEvent {
         server: String,
         error: String,
     },
-    MemoryStale,
     Exited {
         message: String,
     },
@@ -479,7 +475,6 @@ struct State {
     // is still in flight. Replayed once the thread is known.
     early_mcp: Vec<Value>,
     reported_mcp: BoundedSet,
-    memory_stale: bool,
     models: Option<Value>,
     realtime_wait: Option<RealtimeWait>,
     realtime_stop_wait: Option<oneshot::Sender<()>>,
@@ -709,7 +704,6 @@ impl State {
             usage: self.usage.clone(),
             goal: self.goal.clone(),
             mcp_failures: self.mcp_failures.clone(),
-            memory_stale: self.memory_stale,
         }
     }
 

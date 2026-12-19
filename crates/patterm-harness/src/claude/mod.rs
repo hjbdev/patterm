@@ -1,6 +1,5 @@
 //! Drives `claude -p` in stream-json mode, as `ClaudeIntegratedHost.ts` does.
 
-mod memory;
 mod process;
 pub mod projection;
 mod protocol;
@@ -17,7 +16,6 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-pub use memory::{memory_hook_settings, write_memory_settings};
 pub use protocol::*;
 
 use reports::native_mode;
@@ -25,7 +23,6 @@ use reports::native_mode;
 use crate::ndjson::{Child, Output};
 use crate::{
     BoundedSet, Capture, Delivery, Event, FormAction, LimitReading, PermissionReply, lock,
-    write_private,
 };
 
 const INITIALIZE_REQUEST_ID: &str = "patterm_initialize";
@@ -40,7 +37,7 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 
 /// Everything the caller decides about a Claude launch. The caller writes the
 /// MCP config and any settings file; the driver writes only the context file
-/// and the memory hook file, and removes both when stopped.
+/// and removes it when stopped.
 #[derive(Debug, Clone)]
 pub struct ClaudeLaunch {
     pub executable: PathBuf,
@@ -56,10 +53,8 @@ pub struct ClaudeLaunch {
     /// The owner-only file the context goes through, never argv. The
     /// driver writes it at each launch and removes it when stopped.
     pub context_file: PathBuf,
-    /// `--settings`, such as the memory prompt hook for the assistant and bots.
+    /// `--settings`.
     pub settings: Option<PathBuf>,
-    /// The file that hook takes; see [`ClaudeDriver::leave_memory`].
-    pub memory_hook: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub capture: Option<Capture>,
@@ -260,8 +255,6 @@ pub enum ClaudeError {
     AnswerCount,
     #[error("Claude background task is no longer known")]
     UnknownTask,
-    #[error("Could not leave memory for Claude's prompt hook")]
-    Memory(#[source] std::io::Error),
 }
 
 /// Where a prompt Patterm wrote stands, until Claude reports its fate.
@@ -356,10 +349,6 @@ struct State {
     spawn_tool_agent: ToolOwners,
     usage: ClaudeUsage,
     unhandled: BTreeMap<String, u64>,
-    // The whole memory as of the last update, left for the hook again after
-    // compaction, which may summarise earlier updates away.
-    memory_snapshot: String,
-    memory_refresh: bool,
 }
 
 impl ClaudeDriver {
@@ -411,8 +400,6 @@ impl ClaudeDriver {
                 spawn_tool_agent: ToolOwners::default(),
                 usage: ClaudeUsage::default(),
                 unhandled: BTreeMap::new(),
-                memory_snapshot: String::new(),
-                memory_refresh: false,
             })
         });
         // Until the driver exists to clean up on drop, a failed start must
@@ -683,23 +670,6 @@ impl ClaudeDriver {
             state.emit(ClaudeEvent::Controls);
         }
         lock(&self.state).controls.title.clone()
-    }
-
-    /// Leaves memory for the next prompt's hook. `snapshot` is the whole
-    /// memory, kept to leave again after compaction; `changes` are what to
-    /// add now. A refresh that is due goes out whole instead.
-    pub fn leave_memory(&self, snapshot: Option<String>, changes: &str) -> Result<(), ClaudeError> {
-        let mut state = lock(&self.state);
-        if let Some(snapshot) = snapshot {
-            state.memory_snapshot = snapshot;
-        }
-        if state.memory_refresh {
-            state.refresh_memory().map_err(ClaudeError::Memory)
-        } else {
-            state
-                .leave_memory(changes, false)
-                .map_err(ClaudeError::Memory)
-        }
     }
 
     /// Ends the CLI and removes the files the driver wrote.

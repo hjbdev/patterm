@@ -13,7 +13,7 @@ use crate::mcp::{Call, Caller, Registry};
 
 const DIRECT_HELP: &str =
     "Return one tool's schema and usage notes, or list the Patterm tools you can call.";
-const CODE_MODE_HELP: &str = "Inspect or search tools across Patterm and configured external MCP servers. Returns signatures, descriptions, schemas, and permission policies.";
+const CODE_MODE_HELP: &str = "Inspect or search tools across Patterm and configured external MCP servers. Without arguments it lists names with one-line descriptions; query adds signatures; tool gives one tool's full description, schema, usage notes and permission policy.";
 
 pub fn register(registry: &mut Registry) {
     registry

@@ -152,7 +152,7 @@ impl Shared {
             }
         }
         // `opencode api` takes a body only as an argument, where `ps` shows
-        // it, and bodies carry prompts, context, memory and the bridge
+        // it, and bodies carry prompts, context and the bridge
         // credential. So the CLI stands in for bodiless requests alone; one
         // with a body was never sent.
         match body()? {

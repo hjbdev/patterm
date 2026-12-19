@@ -28,20 +28,9 @@ use crate::events;
 use crate::mcp::{Call, Registry};
 use crate::session_worktrees;
 
-/// Usage notes every context tool shares.
-pub const NOTES: &[&str] = &[
-    "Agents infer project_id from authenticated identity; owner/UI calls require project_id. All linked records must belong to that project.",
-    "List reads return {items,total}, omit note bodies, and accept limit (1–100, default 50) and offset (default 0).",
-    "Edits and deletions require the current revision. On conflict, preserve your draft and fetch the latest record before retrying.",
-    "Assignments persist independently of leases. Omit assignee_id to assign yourself (the owner is user). Dependencies indicate blockers without controlling processes.",
-    "Lease acquisition returns a secret token; retain it to renew/release. TTL is 1–86400 seconds, default 300. Expired/replaced tokens fail. Only the owner can revoke another holder.",
-    "Scratchpad reads return body, total_lines, offset, and truncated; paginate using the same revision to obtain a consistent full body. Default 200 lines, maximum 1000. Atomic append may omit revision; it appends exactly the supplied text.",
-    "Titles allow 500 characters and note bodies 262144. Only requested content is loaded; terminal output is never collected automatically.",
-    "Resolve PR and issue identifiers with your provider MCP or CLI first, then attach the verified URL. Patterm stores references and does not fetch or synchronise external resources.",
-    "Session scratchpad and worktree attachments, session references, and session context infer the caller's session for agents; owner requests require it.",
-    "After opening or finding a PR or issue for your work, attach it to your session, for example reference_attach {target_type:\"session\", url, provider:\"github\", resource_type:\"pull_request\", identifier:\"#42\"}. Providers are github, linear, and generic; resource types are pull_request, issue, preview, and generic.",
-    "When you start or find a dev server, preview deploy, or other page the user will want to open, attach it with resource_type preview, for example reference_attach {target_type:\"session\", url:\"http://localhost:5173\", resource_type:\"preview\", title:\"Vite dev server\"}. Local URLs need no provider check.",
-];
+const LISTING: &str = "Returns {items,total} without note bodies.";
+const REVISION: &str = "Pass the current revision. On conflict, keep your draft and fetch the latest record before retrying.";
+const OWN_SESSION: &str = "Omit session_id to use your own session.";
 
 /// Assignments change the workbench too: it keeps ended sessions a todo is
 /// assigned to.
@@ -59,7 +48,6 @@ macro_rules! operations {
             $({
                 let $tool = registry
                     .tool($name, $namespace, $description)
-                    .usage(NOTES)
                     .changes(changes($name).unwrap_or(&[]));
                 $builder.handle(async |call: Call, args: $args| {
                     // Agents usually leave the project to their identity.
@@ -121,59 +109,75 @@ operations! {
     "todo_create", "todo",
     "Create a todo. Pass assignee_id to assign it in the same call; the todo is not created if the assignment fails.",
     TodoCreate, todo_create, |tool| tool;
-    "todo_list", "todo", "todo list within the caller's project.",
-    TodoList, todo_list, |tool| tool.reads();
-    "todo_get", "todo", "todo get within the caller's project.",
+    "todo_list", "todo", "List todos, optionally by status, priority, assignee, blocked state or text.",
+    TodoList, todo_list, |tool| tool
+        .usage(&[LISTING]).reads();
+    "todo_get", "todo", "Read one todo with its notes, dependencies and lease.",
     TodoGet, todo_get, |tool| tool.reads();
     "todo_update", "todo",
     "Edit a todo with a revision guard; set status to completed to complete, or open to reopen. Completion releases its lease.",
-    TodoUpdate, todo_update, |tool| tool;
-    "todo_delete", "todo", "todo delete within the caller's project.",
-    TodoDelete, todo_delete, |tool| tool.destructive();
-    "todo_assign", "todo", "todo assign within the caller's project.",
-    TodoAssign, todo_assign, |tool| tool;
-    "todo_unassign", "todo", "todo unassign within the caller's project.",
+    TodoUpdate, todo_update, |tool| tool
+        .usage(&[REVISION]);
+    "todo_delete", "todo", "Delete a todo.",
+    TodoDelete, todo_delete, |tool| tool
+        .usage(&[REVISION]).destructive();
+    "todo_assign", "todo", "Assign a todo to an agent or the user.",
+    TodoAssign, todo_assign, |tool| tool
+        .usage(&["Omit assignee_id to assign yourself; the owner is user."]);
+    "todo_unassign", "todo", "Remove an assignee from a todo.",
     TodoAssign, todo_unassign, |tool| tool;
-    "todo_dependency_add", "todo", "todo dependency add within the caller's project.",
-    TodoDependency, todo_dependency_add, |tool| tool;
-    "todo_dependency_remove", "todo", "todo dependency remove within the caller's project.",
+    "todo_dependency_add", "todo", "Mark a todo as blocked by another.",
+    TodoDependency, todo_dependency_add, |tool| tool
+        .usage(&["Dependencies show blockers; they never start or stop work."]);
+    "todo_dependency_remove", "todo", "Remove a todo's blocker.",
     TodoDependency, todo_dependency_remove, |tool| tool;
     "todo_lease_acquire", "todo",
     "Acquire exclusive, expiring work ownership of a todo. Returns the token required for renewal and release.",
-    LeaseAcquire, todo_lease_acquire, |tool| tool;
-    "todo_lease_renew", "todo", "todo lease renew within the caller's project.",
+    LeaseAcquire, todo_lease_acquire, |tool| tool
+        .usage(&["Keep the token secret. An expired or replaced token fails."]);
+    "todo_lease_renew", "todo", "Extend a lease you hold, with its token.",
     LeaseRenew, todo_lease_renew, |tool| tool;
-    "todo_lease_release", "todo", "todo lease release within the caller's project.",
+    "todo_lease_release", "todo", "Give up a lease you hold, with its token.",
     LeaseRelease, todo_lease_release, |tool| tool;
-    "todo_lease_revoke", "todo", "todo lease revoke within the caller's project.",
+    "todo_lease_revoke", "todo", "End another holder's lease.",
     TodoGet, todo_lease_revoke, |tool| tool.hidden();
     "scratchpad_create", "scratchpad",
     "Create a scratchpad. Pass session_id to attach it to that session in the same call; the scratchpad is not created if the attachment fails.",
     ScratchpadCreate, scratchpad_create, |tool| tool;
-    "scratchpad_list", "scratchpad", "scratchpad list within the caller's project.",
-    ScratchpadList, scratchpad_list, |tool| tool.reads();
-    "scratchpad_get", "scratchpad", "scratchpad get within the caller's project.",
-    ScratchpadGet, scratchpad_get, |tool| tool.reads();
+    "scratchpad_list", "scratchpad", "List scratchpads, optionally by status or text.",
+    ScratchpadList, scratchpad_list, |tool| tool
+        .usage(&[LISTING]).reads();
+    "scratchpad_get", "scratchpad", "Read a scratchpad's lines.",
+    ScratchpadGet, scratchpad_get, |tool| tool
+        .usage(&["When truncated, read on from the next offset; the revision must stay the same for a consistent body."]).reads();
     "scratchpad_update", "scratchpad",
     "Replace scratchpad content or metadata with a revision guard; set status to archived or active to archive or restore.",
-    ScratchpadUpdate, scratchpad_update, |tool| tool;
-    "scratchpad_append", "scratchpad", "scratchpad append within the caller's project.",
-    ScratchpadAppend, scratchpad_append, |tool| tool;
-    "scratchpad_delete", "scratchpad", "scratchpad delete within the caller's project.",
-    ScratchpadDelete, scratchpad_delete, |tool| tool.destructive();
-    "scratchpad_attach", "scratchpad", "scratchpad attach within the caller's project.",
-    ScratchpadAttach, scratchpad_attach, |tool| tool;
-    "scratchpad_detach", "scratchpad", "scratchpad detach within the caller's project.",
-    ScratchpadAttach, scratchpad_detach, |tool| tool;
+    ScratchpadUpdate, scratchpad_update, |tool| tool
+        .usage(&[REVISION]);
+    "scratchpad_append", "scratchpad", "Append text to a scratchpad atomically.",
+    ScratchpadAppend, scratchpad_append, |tool| tool
+        .usage(&["Appends exactly the supplied text. The revision is optional."]);
+    "scratchpad_delete", "scratchpad", "Delete a scratchpad.",
+    ScratchpadDelete, scratchpad_delete, |tool| tool
+        .usage(&[REVISION]).destructive();
+    "scratchpad_attach", "scratchpad", "Link a scratchpad to a session.",
+    ScratchpadAttach, scratchpad_attach, |tool| tool
+        .usage(&[OWN_SESSION]);
+    "scratchpad_detach", "scratchpad", "Unlink a scratchpad from a session without deleting it.",
+    ScratchpadAttach, scratchpad_detach, |tool| tool
+        .usage(&[OWN_SESSION]);
     "reference_attach", "reference",
     "Attach an HTTP(S) link, such as a PR, issue, or dev server preview, to a todo, scratchpad, or session. Agents may omit target_id for their own session. Repeated attachment is idempotent.",
-    ReferenceAttach, reference_attach, |tool| tool;
+    ReferenceAttach, reference_attach, |tool| tool
+        .usage(&["Check a PR or issue with its provider (MCP or CLI) first, then attach it, for example {target_type:\"session\", url, provider:\"github\", resource_type:\"pull_request\", identifier:\"#42\"}. Patterm stores the link; it never fetches it.", "Attach a dev server or preview deploy the user will want to open with resource_type preview and a title. Local URLs need no check."]);
     // TypeScript left this out of its reads, so it isn't marked read-only.
-    "reference_list", "reference", "reference list within the caller's project.",
-    ReferenceList, reference_list, |tool| tool;
-    "reference_update", "reference", "reference update within the caller's project.",
-    ReferenceUpdate, reference_update, |tool| tool;
-    "reference_detach", "reference", "reference detach within the caller's project.",
+    "reference_list", "reference", "List the links on a todo, scratchpad or session.",
+    ReferenceList, reference_list, |tool| tool
+        .usage(&[LISTING]);
+    "reference_update", "reference", "Edit a link's URL, type, title or identifiers.",
+    ReferenceUpdate, reference_update, |tool| tool
+        .usage(&[REVISION]);
+    "reference_detach", "reference", "Remove a link from a todo, scratchpad or session.",
     ReferenceDetach, reference_detach, |tool| tool.destructive();
     "worktree_attach", "worktree",
     "Link a project worktree to a session so it is listed with that session and its diff can be reviewed. Agents may omit session_id for their own session. Repeated attachment is idempotent; a session links at most 10 worktrees. worktree_create and worktree_link already link the worktree to the calling agent.",
