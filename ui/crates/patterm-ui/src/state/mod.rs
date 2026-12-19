@@ -1936,6 +1936,10 @@ impl AppState {
                     self.gallery_reply(key, result.filter(|_| ok), error);
                     return;
                 }
+                if let Some(rest) = id.strip_prefix("ctxh:") {
+                    self.on_history_page_reply(rest, ok, result, error, tx);
+                    return;
+                }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
                     return;

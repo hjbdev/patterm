@@ -62,6 +62,7 @@ impl AppState {
                 return true;
             }
             search.text = text;
+            search.results.clear();
             search.due_at = Some(now + PAUSE_SECS);
         }
         let Some(at) = search.due_at else {
@@ -132,9 +133,12 @@ impl AppState {
     /// The results that can be opened and aren't already among the `listed` rows.
     pub(super) fn palette_search_rows(&self, listed: &[PaletteRow]) -> Vec<PaletteRow> {
         let search = &self.nav.palette.search;
+        // Enter must never open a result for text that has since changed.
+        let current = search.text == self.nav.palette.query.text.trim();
         search
             .results
             .iter()
+            .filter(|_| current)
             .filter_map(|result| self.palette_search_row(result))
             .filter(|row| !listed.iter().any(|other| other.action == row.action))
             .take(SHOWN)
@@ -301,8 +305,13 @@ mod tests {
         let hint = app.palette_visible()[0].hint.clone();
         assert_eq!(hint.as_deref(), Some("Message · about the zebra crossing"));
 
+        app.nav.palette.query = TextEdit::new("quagga");
+        assert!(labels(&app).is_empty(), "before the next poll");
+        type_at(&mut app, "quagga", 2.0);
+        assert!(labels(&app).is_empty(), "while the new search waits");
+
         app.open_palette();
-        type_at(&mut app, "", 2.0);
+        type_at(&mut app, "", 3.0);
         assert!(!labels(&app).iter().any(|id| id.starts_with("search:")));
     }
 
