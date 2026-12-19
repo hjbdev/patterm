@@ -29,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed several small problems in Rune:
+  - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
+  - A worktree’s diff goes away with the worktree.
+  - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.
+  - A form tells you when a number isn’t valid. It used to send nothing in its place.
+  - `@` no longer offers this computer’s bots to an agent on a paired host, which can’t reach them.
+  - The status choices in a todo wrap on a phone.
+  - An automation that ended before reporting gives the reason once.
+  - The sign-in screen no longer has a “Preview Demo” button.
 - Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
 - Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
 - Codex starts even if Patterm’s local MCP proxy can’t, without your HTTP servers. It used to refuse to start.

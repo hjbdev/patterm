@@ -196,6 +196,13 @@ impl AppState {
             }
             ui.responding.clear();
             ui.pending_interactions.clear();
+            if let Some(command) = ui.command.take() {
+                ui.uncertain = Some(command.uncertain("Connection lost.".into()));
+            }
+            if std::mem::take(&mut ui.restarting) | std::mem::take(&mut ui.starting_new) {
+                ui.recovery_error =
+                    Some("Connection lost. Check your agents before trying again.".into());
+            }
         }
         self.bots.interrupted();
     }
@@ -484,6 +491,18 @@ pub struct CommandSend {
     pub text: String,
     /// The draft as sent, so acceptance clears it only if it is unchanged.
     pub raw: String,
+}
+
+impl CommandSend {
+    /// The command as one that may or may not have arrived: never resent unasked.
+    fn uncertain(self, message: String) -> UncertainSend {
+        UncertainSend {
+            message_id: format!("command:{}", self.token),
+            text: self.raw,
+            message,
+            command: Some((self.name, self.text)),
+        }
+    }
 }
 
 /// `/resume`'s picker: this harness's resumable conversations in the agent's project,
@@ -1151,11 +1170,11 @@ impl ConversationUiState {
                         .cloned()
                         .unwrap_or_else(|| self.custom_text(&key).to_owned()),
                 ),
-                FormFieldType::Number => {
-                    self.custom_text(&key).parse::<f64>().map(Value::from).unwrap_or(Value::Null)
-                }
-                FormFieldType::Integer => {
-                    self.custom_text(&key).parse::<i64>().map(Value::from).unwrap_or(Value::Null)
+                FormFieldType::Number | FormFieldType::Integer => {
+                    match parse_number(field, self.custom_text(&key)) {
+                        Some(number) => number,
+                        None => continue,
+                    }
                 }
                 FormFieldType::Boolean => Value::Bool(self.chosen(&key, "true")),
                 FormFieldType::Multiselect => Value::Array(
@@ -1190,6 +1209,14 @@ impl ConversationUiState {
 /// The answers-map key for one question: `request:question`.
 pub fn answer_key(request: &str, question: &str) -> String {
     format!("{request}:{question}")
+}
+
+/// A number field's typed text as its value, or None when it isn't one.
+fn parse_number(field: &FormField, typed: &str) -> Option<Value> {
+    match field.kind {
+        FormFieldType::Integer => typed.parse::<i64>().ok().map(Value::from),
+        _ => typed.parse::<f64>().ok().filter(|number| number.is_finite()).map(Value::from),
+    }
 }
 
 /// The answers-map key for one form field: `form:field`.
@@ -1399,12 +1426,14 @@ impl AppState {
                 token: session.process_id.clone(),
             })
             .collect();
-        // Bots that are running, which the agent messages with send_message.
+        // Bots that are running, which the agent messages with send_message. A
+        // paired host's agent can't reach this host's bots.
+        let local = self.mention_target_host().is_none();
         let bots: Vec<MentionCandidate> = self
             .bots
             .bots
             .iter()
-            .filter(|bot| bot.enabled && !bot.remote)
+            .filter(|bot| local && bot.enabled && !bot.remote)
             .filter_map(|bot| {
                 let process_id = bot.process_id.as_deref().filter(|id| Some(*id) != own)?;
                 Some(MentionCandidate {
@@ -2006,6 +2035,25 @@ impl AppState {
             self.conversation
                 .form_errors
                 .insert(form.id.clone(), format!("{name} is required."));
+            return;
+        }
+        let invalid = form.fields.iter().find(|field| {
+            let typed = self.conversation.custom_text(&field_key(&form.id, &field.key));
+            matches!(field.kind, FormFieldType::Number | FormFieldType::Integer)
+                && self.conversation.field_visible(form, field)
+                && !typed.is_empty()
+                && parse_number(field, typed).is_none()
+        });
+        if let Some(field) = invalid {
+            let name = field.title.clone().unwrap_or_else(|| field.key.clone());
+            let wanted = if field.kind == FormFieldType::Integer {
+                "a whole number"
+            } else {
+                "a number"
+            };
+            self.conversation
+                .form_errors
+                .insert(form.id.clone(), format!("{name} must be {wanted}."));
             return;
         }
         self.conversation.form_errors.remove(&form.id);
@@ -4189,7 +4237,11 @@ impl AppState {
             }
             return;
         }
-        if id == "opencode_restart" {
+        if let Some(origin) = id.strip_prefix("opencode_restart:") {
+            // Only the agent it was asked for restarts, not whichever is open now.
+            if self.selected_session_id.as_deref() != Some(origin) {
+                return;
+            }
             self.conversation.restarting = false;
             if ok {
                 self.restart_agent();
@@ -4227,12 +4279,7 @@ impl AppState {
         }
         // A lost reply may follow acceptance: never resend it, let the owner decide.
         if uncertain {
-            ui.uncertain = Some(UncertainSend {
-                message_id: format!("command:{}", command.token),
-                text: command.raw,
-                message: error,
-                command: Some((command.name, command.text)),
-            });
+            ui.uncertain = Some(command.uncertain(error));
         } else if here {
             ui.restart_needs_server = is_opencode_version_mismatch(&error);
             ui.recovery_error = Some(error);
@@ -4259,9 +4306,11 @@ impl AppState {
         {
             return;
         }
-        let Some(net) = &self.net else { return };
+        let (Some(net), Some(session)) = (&self.net, &self.selected_session_id) else {
+            return;
+        };
         net.send(NetCommand::HttpPost {
-            id: "opencode_restart".into(),
+            id: format!("opencode_restart:{session}"),
             path: "/api/harnesses/opencode/restart".into(),
             body: None,
         });
@@ -5523,6 +5572,19 @@ mod upload_tests {
         assert!(app.conversation.command.is_none());
         assert_eq!(app.composer.text, "");
         assert_eq!(app.messages.len(), rows);
+
+        // Losing the connection meanwhile frees Send and asks, never resending by itself.
+        app.composer = TextEdit::new("/compact");
+        app.conversation.command = Some(CommandSend {
+            token: "t0".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.bots.busy = true;
+        app.mark_delivery_interrupted();
+        assert!(app.conversation.command.is_none() && !app.bots.busy);
+        assert!(app.conversation.uncertain.take().is_some_and(|sent| sent.command.is_some()));
 
         // A rejection keeps the draft and shows why; a lost reply is uncertain, never resent.
         app.composer = TextEdit::new("/compact");

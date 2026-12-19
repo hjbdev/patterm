@@ -804,6 +804,8 @@ fn run_body(
         (Some(output), None) if !script && a.is_some() => (None, Some(output)),
         pair => pair,
     };
+    // A run that ended early keeps its reason in both, ahead of its output.
+    let report = report.filter(|report| !output.is_some_and(|output| output.starts_with(report)));
     let mut out = Vec::new();
     if let Some(output) = output.map(script_output).filter(|o| !o.is_empty()) {
         out.push(output_block(format!("run-output-{}", run.id), output));
