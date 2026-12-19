@@ -920,6 +920,7 @@ impl AppState {
         self.import_notices_poll(now, tx);
         changed |= self.history_search_poll(now, tx);
         changed |= self.resume_poll(now, tx);
+        changed |= self.palette_search_poll(now, tx);
         changed |= self.resume_picker_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
@@ -1906,6 +1907,10 @@ impl AppState {
                     self.sidebar_action_on_reply(&id, ok, result, error);
                     return;
                 }
+                if id.starts_with(palette::PALETTE_SEARCH_ID) {
+                    self.palette_search_on_reply(&id, ok, result);
+                    return;
+                }
                 if id.starts_with(palette::PALETTE_LIST_ID)
                     || id == palette::PALETTE_RUN_ID
                     || id.starts_with(palette::PALETTE_RENAME_ID)
@@ -1929,6 +1934,10 @@ impl AppState {
                 }
                 if let Some(key) = id.strip_prefix("gallery:") {
                     self.gallery_reply(key, result.filter(|_| ok), error);
+                    return;
+                }
+                if let Some(rest) = id.strip_prefix("ctxh:") {
+                    self.on_history_page_reply(rest, ok, result, error, tx);
                     return;
                 }
                 if id.starts_with("ctx") {

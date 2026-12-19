@@ -421,12 +421,13 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .label("Commands")
         .scroll(ScrollSpec::default());
     if total == 0 {
-        let msg = if p.loading {
-            "Loading commands…"
-        } else {
-            "No matching commands."
-        };
-        list = list.child(text(msg).font(ty::ui_row()).color(c.text_muted).padding(16.0).wrap());
+        list = list.child(
+            text(s.palette_empty_message())
+                .font(ty::ui_row())
+                .color(c.text_muted)
+                .padding(16.0)
+                .wrap(),
+        );
     } else {
         list = list.children(
             groups
