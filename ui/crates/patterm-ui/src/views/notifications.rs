@@ -8,7 +8,7 @@ use rune::{
     text,
 };
 
-use crate::components::{host_badge, popover_card};
+use crate::components::{error_line, host_badge, popover_card};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::parse_iso;
 use crate::state::usage::ago_label;
@@ -273,15 +273,11 @@ pub fn tray_items_prefixed(s: &AppState, _compact: bool, prefix: &str) -> Vec<El
     let unread_only = s.nav.notifications_unread_only;
     if let Some(error) = s.shell.notifications_error() {
         return vec![
-            text(error.to_owned())
+            error_line(error.to_owned())
                 .key(format!("{prefix}-error"))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
                 .w_full()
                 .px(16.0)
-                .py(24.0)
-                .wrap(),
+                .py(24.0),
         ];
     }
     let items: Vec<&NotificationItem> =

@@ -139,15 +139,7 @@ fn error_line(s: &AppState) -> Option<El> {
 }
 
 fn alert_line(key: &'static str, message: String) -> El {
-    let c = ds::c();
-    text(message)
-        .key(key)
-        .role("alert")
-        .mt(8.0)
-        .px(8.0)
-        .font(ty::caption())
-        .color(c.danger)
-        .wrap()
+    components::error_line(message).key(key).mt(8.0).px(8.0)
 }
 
 /// `SearchField.vue`: a search icon, `h-8`/`h-9`, filling `width` (or the parent).
@@ -1467,14 +1459,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         && let Some(error) = s.history_resume_error()
     {
         rows = rows.child(
-            text(error.to_owned())
+            components::error_line(error.to_owned())
                 .key("history-resume-error")
-                .role("alert")
                 .px(10.0)
-                .py(6.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .py(6.0),
         );
     }
     if groups.is_empty() && !s.context.pending_lists.contains("search") {
@@ -1870,14 +1858,9 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .pb(12.0)
         .child(title_row)
         .child(meta)
-        .children(resume_error.map(|error| {
-            text(error)
-                .key("history-resume-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }))
+        .children(
+            resume_error.map(|error| components::error_line(error).key("history-resume-error")),
+        )
         .children(
             s.context
                 .notice
@@ -1935,15 +1918,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .single_line(),
         )
     } else if let Some(error) = &s.context.history_older_error {
-        Some(
-            text(error.clone())
-                .key("history-older-error")
-                .role("alert")
-                .py(16.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        )
+        Some(components::error_line(error.clone()).key("history-older-error").py(16.0))
     } else if s.context.history_window_offset > 0 {
         Some(
             components::forms::xs_ghost_button(

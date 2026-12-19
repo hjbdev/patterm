@@ -3099,7 +3099,6 @@ fn demo_todos(project_id: &str) -> Vec<Todo> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn demo_todo(
     project_id: &str,
     id: &str,

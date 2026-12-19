@@ -13,7 +13,6 @@ use crate::state::host_edit::{LinkForm, PeerUi, link_local_options, link_remote_
 
 /// `SettingsItem` list row with a multi-line linked-projects area. `self_name` is this
 /// host's name, shown in the "On …" column heading and project choice labels.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn peer_item(
     s: &AppState,
     overview: &HostOverview,
@@ -148,12 +147,8 @@ pub(crate) fn peer_item(
     }
     if let Some(error) = ui.and_then(|ui| ui.error.as_deref()) {
         errors.push(
-            text(error.to_owned())
-                .key(format!("settings-peer-{}-error", peer.host_id))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+            components::error_line(error.to_owned())
+                .key(format!("settings-peer-{}-error", peer.host_id)),
         );
     }
 
@@ -168,7 +163,6 @@ pub(crate) fn peer_item(
     item
 }
 
-#[allow(clippy::too_many_arguments)]
 fn links_area(
     s: &AppState,
     overview: &HostOverview,
@@ -265,7 +259,6 @@ fn links_area(
         .children(body)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn links_body(
     overview: &HostOverview,
     peer: &PeerHost,
@@ -401,7 +394,6 @@ fn links_body(
     body
 }
 
-#[allow(clippy::too_many_arguments)]
 fn link_form(
     overview: &HostOverview,
     peer: &PeerHost,
@@ -586,12 +578,8 @@ fn link_form(
     }
     if let Some(error) = ui.and_then(|ui| ui.link_error.as_deref()) {
         form_col = form_col.child(
-            text(error.to_owned())
-                .key(format!("settings-peer-{}-link-error", peer.host_id))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+            components::error_line(error.to_owned())
+                .key(format!("settings-peer-{}-link-error", peer.host_id)),
         );
     }
     let submit_id = peer.host_id.clone();

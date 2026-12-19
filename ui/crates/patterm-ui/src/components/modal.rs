@@ -14,7 +14,6 @@ use crate::ds::{self, sz, ty};
 ///
 /// Renders any footer inside the padded body column (with `pt(16.0)`) so there is no
 /// horizontal divider rule — matching `DialogContent.vue`.
-#[allow(clippy::too_many_arguments)]
 pub fn modal_dialog<S: UsageTelemetryHost>(
     key: impl Into<String>,
     title: impl Into<String>,
@@ -54,7 +53,6 @@ pub fn modal_dialog<S: UsageTelemetryHost>(
 }
 
 /// Standard confirmation dialog matching `CloseConfirmDialog.vue` (`384px`, no dividers).
-#[allow(clippy::too_many_arguments)]
 pub fn confirm_dialog<S: UsageTelemetryHost>(
     key: impl Into<String>,
     heading: impl Into<String>,
