@@ -6,7 +6,7 @@ use rune::{Color, El, col, icon, row, text};
 use rune_kit::Kit;
 
 use super::{Fit, settings_row, settings_section};
-use crate::components::forms;
+use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::settings::SettingsConfirm;
@@ -39,13 +39,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) ->
 }
 
 fn alert(key: &str, message: &str) -> El {
-    text(message.to_owned())
-        .key(key)
-        .role("alert")
-        .w_full()
-        .font(ty::caption())
-        .color(ds::c().danger)
-        .wrap()
+    components::error_line(message.to_owned()).key(key).w_full()
 }
 
 fn import_content(s: &AppState, k: &Kit, fit: Fit) -> El {

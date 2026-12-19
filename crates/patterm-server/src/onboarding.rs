@@ -142,7 +142,7 @@ async fn harnesses(
             };
             OnboardingHarness {
                 harness: id,
-                name: provider.display_name.to_owned(),
+                name: id.label().to_owned(),
                 installed: found.is_some(),
                 version: found.and_then(|row| row.version.clone()),
                 sign_in,

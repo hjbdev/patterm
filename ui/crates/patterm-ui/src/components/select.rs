@@ -72,7 +72,6 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
 ///
 /// On a phone, `sheet` is the bottom inset of the sheet that holds the list; `menu_width` and
 /// `placement` then don't apply.
-#[allow(clippy::too_many_arguments)]
 pub fn searchable_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
@@ -159,7 +158,6 @@ pub fn searchable_select<S: UsageTelemetryHost>(
 
 /// Compact keyboard-navigable form select (`SelectTrigger.vue` + `SelectContent.vue` — no search).
 /// On a phone, `sheet` is the bottom inset of the sheet that holds the options.
-#[allow(clippy::too_many_arguments)]
 pub fn inline_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
@@ -196,7 +194,6 @@ pub fn inline_select<S: UsageTelemetryHost>(
 /// `absolute inset-x-2 bottom-full mb-2 max-h-80 rounded-xl border bg-popover p-1`, as wide
 /// as the composer card less its `inset-x-2`. Focus stays in the text field while open; rows
 /// are `rounded-md`.
-#[allow(clippy::too_many_arguments)]
 pub fn mention_popup<S: UsageTelemetryHost>(
     key: impl Into<String>,
     anchor: impl Into<String>,
@@ -411,7 +408,6 @@ pub fn choice_sheet<S: UsageTelemetryHost>(
 /// `searchable_select` on a phone: the trigger stays in place and the searchable list opens as a
 /// bottom sheet with a pinned search field, the same filtered rows, keyboard contract and focus
 /// return as the desktop combobox.
-#[allow(clippy::too_many_arguments)]
 fn searchable_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
@@ -479,7 +475,6 @@ fn searchable_select_sheet<S: UsageTelemetryHost>(
     trigger
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mobile_combobox_sheet<S: UsageTelemetryHost>(
     key: &str,
     state: &ComboboxState,
@@ -662,7 +657,6 @@ fn mobile_combobox_sheet<S: UsageTelemetryHost>(
 
 /// `inline_select` on a phone: same inline trigger and listbox semantics, with the options in a
 /// bottom sheet instead of an anchored popover.
-#[allow(clippy::too_many_arguments)]
 fn inline_select_sheet<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
@@ -710,7 +704,6 @@ fn inline_select_sheet<S: UsageTelemetryHost>(
 
 /// Mobile composer `@` / `/` menu: a non-modal bottom drawer that keeps focus and typing in the
 /// composer, keeps the same rows and keyboard contract, and dismisses on outside press/Escape.
-#[allow(clippy::too_many_arguments)]
 pub fn mention_popup_mobile<S: UsageTelemetryHost>(
     key: impl Into<String>,
     open: bool,

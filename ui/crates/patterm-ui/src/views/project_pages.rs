@@ -10,6 +10,7 @@
 //! - History: `HistoryTree.vue` day groups beside `HistoryTranscriptPane.vue`.
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::worktrees::Worktree;
 use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -20,8 +21,8 @@ use rune_kit::{
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
-    HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
-    today_days, todo_status_label,
+    HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    todo_status_label,
 };
 use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
@@ -138,15 +139,7 @@ fn error_line(s: &AppState) -> Option<El> {
 }
 
 fn alert_line(key: &'static str, message: String) -> El {
-    let c = ds::c();
-    text(message)
-        .key(key)
-        .role("alert")
-        .mt(8.0)
-        .px(8.0)
-        .font(ty::caption())
-        .color(c.danger)
-        .wrap()
+    components::error_line(message).key(key).mt(8.0).px(8.0)
 }
 
 /// `SearchField.vue`: a search icon, `h-8`/`h-9`, filling `width` (or the parent).
@@ -1466,14 +1459,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         && let Some(error) = s.history_resume_error()
     {
         rows = rows.child(
-            text(error.to_owned())
+            components::error_line(error.to_owned())
                 .key("history-resume-error")
-                .role("alert")
                 .px(10.0)
-                .py(6.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .py(6.0),
         );
     }
     if groups.is_empty() && !s.context.pending_lists.contains("search") {
@@ -1548,8 +1537,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         ));
     }
     let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
-    provider_options
-        .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
+    provider_options.extend(HarnessId::ALL.map(|id| SelectOption::new(id.as_str(), id.label())));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
     let provider_select = components::inline_select(
         "history-provider-filter",
@@ -1870,14 +1858,9 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .pb(12.0)
         .child(title_row)
         .child(meta)
-        .children(resume_error.map(|error| {
-            text(error)
-                .key("history-resume-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }))
+        .children(
+            resume_error.map(|error| components::error_line(error).key("history-resume-error")),
+        )
         .children(
             s.context
                 .notice
@@ -1935,15 +1918,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .single_line(),
         )
     } else if let Some(error) = &s.context.history_older_error {
-        Some(
-            text(error.clone())
-                .key("history-older-error")
-                .role("alert")
-                .py(16.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        )
+        Some(components::error_line(error.clone()).key("history-older-error").py(16.0))
     } else if s.context.history_window_offset > 0 {
         Some(
             components::forms::xs_ghost_button(

@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
   - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.

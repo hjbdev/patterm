@@ -5,7 +5,7 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
 
 use super::{
-    Fit, HEADING_W, dialog_footer, dialog_width, error_line, field, harness_picker, settings_item,
+    Fit, HEADING_W, dialog_footer, dialog_width, field, harness_picker, settings_item,
     settings_list, settings_section, subtle_badge,
 };
 use crate::components::{self, forms};
@@ -350,7 +350,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
             )
             .key("preset-make-default"),
         )
-        .children(error_line(&ed.error));
+        .children(ed.error.clone().map(components::error_line));
     let title = if ed.id.is_some() {
         format!("Edit {}", ed.name.text.trim())
     } else {
