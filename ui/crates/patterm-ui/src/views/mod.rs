@@ -4298,6 +4298,164 @@ mod verification {
         }
     }
 
+    /// A saved copy holds tool calls and timers as the live thread does. When the live window
+    /// lands with more on both ends, what was on screen stays put and the rest grows in below.
+    #[test]
+    fn a_live_window_loads_in_below_its_saved_copy() {
+        use patterm_protocol::conversation::{DeliveryStatus, Message, MessageKind, Role, Tool};
+        let text = |id: &str, role, text: &str| Message::new(id, role, MessageKind::Text, text);
+        let tool = |id: &str| Message {
+            tool: Some(Tool::new("commandExecution")),
+            ..Message::new(id, Role::Assistant, MessageKind::Tool, "ok")
+        };
+        for (size, turns, newer, gone) in [
+            ((1280.0, 800.0), 8, 0, false),
+            ((1280.0, 800.0), 8, 1, false),
+            ((1280.0, 800.0), 8, 30, false),
+            ((1280.0, 800.0), 1, 1, false),
+            ((390.0, 844.0), 8, 1, false),
+            ((1280.0, 800.0), 8, 30, true),
+        ] {
+            let turn = |i: usize| {
+                [
+                    text(&format!("ask-{i}"), Role::User, "Please look at the next part."),
+                    tool(&format!("run-{i}-a")),
+                    tool(&format!("run-{i}-b")),
+                    text(&format!("reply-{i}"), Role::Assistant, &"Some words. ".repeat(20)),
+                ]
+            };
+            let mut rt = demo_rt(size.0, size.1);
+            let target = rt.state.active_session().expect("a session").clone();
+            let other = rt
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.id != target.id && s.process_id != target.process_id)
+                .expect("another session")
+                .id
+                .clone();
+            let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive()
+                .snapshot
+                .unwrap();
+            (
+                snapshot.permissions,
+                snapshot.questions,
+                snapshot.forms,
+                snapshot.queue,
+            ) = Default::default();
+            (snapshot.tasks, snapshot.goal, snapshot.status_detail) = Default::default();
+            snapshot.status = DeliveryStatus::Idle;
+            snapshot.history_cursor = None;
+            let window =
+                |turns: std::ops::Range<usize>| patterm_protocol::agents::AgentConversation {
+                    process_id: target.process_id.clone(),
+                    epoch: "live".into(),
+                    harness: "codex".into(),
+                    capabilities: None,
+                    snapshot: patterm_protocol::conversation::Snapshot {
+                        messages: turns.flat_map(turn).collect(),
+                        ..snapshot.clone()
+                    },
+                };
+            rt.update(|s, _| {
+                s.attach_net(crate::net::NetClient::connect(
+                    "http://127.0.0.1:9".into(),
+                    std::sync::Arc::new(|_| {}),
+                ));
+                s.conn = crate::state::ConnState::Live;
+            });
+            let (first, last) = (20, 20 + turns);
+            let saved = window(first..last);
+            rt.update(move |s, _| s.apply_conversation(saved));
+            rt.update(move |s, _| s.select_session(&other));
+            settle(&mut rt);
+            let id = target.id.clone();
+            rt.update(move |s, _| s.select_session(&id));
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.messages.is_empty(), "the saved copy is on screen");
+
+            let view = find_live(&rt, "conv-transcript-scroll").unwrap().rect;
+            let drawn = |rt: &Runtime<AppState>| -> std::collections::BTreeMap<String, f32> {
+                rt.elements()
+                    .into_iter()
+                    .filter(|e| !e.exiting && e.rect[1] + e.rect[3] > view[1])
+                    .filter_map(|e| Some((e.key.clone()?, e)))
+                    .filter(|(k, _)| k.starts_with("row-") || k.starts_with("grp-"))
+                    .map(|(k, e)| {
+                        assert_eq!(e.layer_opacity, 1.0, "{k} never fades");
+                        (k, e.rect[1])
+                    })
+                    .collect()
+            };
+            let before = drawn(&rt);
+            let end = format!("row-reply-{}", last - 1);
+            for key in [&end, &format!("grp-run-{}-a", last - 1)] {
+                assert!(before.contains_key(key), "{key} is in the saved copy: {before:?}");
+            }
+            // Away for longer than a window holds: nothing to continue, so it draws at once.
+            let from = if gone { last + 1 } else { 0 };
+            let reply = serde_json::to_value(window(from..last + newer)).unwrap();
+            let key = format!("conv:{}:{}", rt.state.conversation_read, target.process_id);
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::RpcReply {
+                        id: key,
+                        ok: true,
+                        result: Some(reply),
+                        error: None,
+                    },
+                    tx,
+                )
+            });
+            if gone {
+                rt.frame(1.0 / 60.0);
+                let newest = format!("row-reply-{}", last + newer - 1);
+                let y = drawn(&rt)[&newest];
+                for _ in 0..30 {
+                    rt.frame(1.0 / 60.0);
+                    assert!((drawn(&rt)[&newest] - y).abs() <= 0.6, "it draws in place");
+                }
+                continue;
+            }
+            let mut ys = vec![before[&end]];
+            for f in 0..90 {
+                rt.frame(1.0 / 60.0);
+                let now = drawn(&rt);
+                let Some(y) = now.get(&end) else { break };
+                let moved = y - before[&end];
+                for (key, y) in &now {
+                    if let Some(was) = before.get(key) {
+                        assert!(
+                            (y - was - moved).abs() <= 0.6,
+                            "{key} keeps its place by the last reply, frame {f}"
+                        );
+                    }
+                }
+                ys.push(*y);
+            }
+            assert!(
+                ys.windows(2).all(|y| y[1] <= y[0] + 0.6),
+                "{newer} newer turns only push it up: {ys:?}"
+            );
+            let moved = ys[0] - ys.last().unwrap();
+            match newer {
+                0 => assert!(moved.abs() <= 0.6, "nothing new, so it holds: {ys:?}"),
+                1 => assert!(
+                    moved > 100.0 && ys.windows(2).all(|y| y[0] - y[1] < moved / 4.0),
+                    "one new turn glides in: {ys:?}"
+                ),
+                _ => {}
+            }
+            let newest = find_live(&rt, &format!("row-reply-{}", last + newer - 1));
+            let bottom = newest.map(|e| e.rect[1] + e.rect[3]).expect("the newest reply shows");
+            assert!(
+                (view[1] + view[3] - bottom).abs() < 60.0,
+                "and sits at the end: {bottom}"
+            );
+            assert!(!rt.state.nav.transcript_far);
+        }
+    }
+
     #[test]
     fn message_copy_stays_shown_under_the_pointer_and_copies_once() {
         use patterm_protocol::conversation::Role;

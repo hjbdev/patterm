@@ -1,8 +1,8 @@
 //! Per-tab plain text for the loading frame only. Neither storage nor read-ahead
 //! supplies subscription receipts, delivery state, controls or live revisions.
 use super::{
-    AgentConversation, AppState, ConnState, MessageKind, Role, SessionEntry, chat_row,
-    conversation::{TranscriptPreview, session_ended},
+    AgentConversation, AppState, ConnState, MessageKind, Role, SessionEntry,
+    conversation::{TranscriptPreview, session_ended, window_rows},
     url_encode_component, uuid,
 };
 use crate::net::NetCommand;
@@ -174,18 +174,16 @@ impl AppState {
         let Ok(text) = serde_json::from_str::<Vec<(String, Role, String)>>(&raw) else {
             return;
         };
-        let rows = text
+        let messages: Vec<_> = text
             .into_iter()
             .take(12)
             .filter(|(id, role, _)| id.len() <= 512 && matches!(role, Role::User | Role::Assistant))
-            .map(|(id, role, text)| {
-                chat_row::from_message(Message::new(id, role, MessageKind::Text, text), false)
-            })
+            .map(|(id, role, text)| Message::new(id, role, MessageKind::Text, text))
             .collect();
         let preview = TranscriptPreview {
             session: s.id.clone(),
             process: process.into(),
-            rows,
+            rows: window_rows(&messages, s.activity.is_working()),
         };
         if self.previews.len() >= 4 {
             self.previews.remove(0);
@@ -258,6 +256,7 @@ impl AppState {
             && conv.process_id == process
         {
             store(s, &conv);
+            self.fill_preview(session, process, &conv.snapshot);
         }
     }
 }

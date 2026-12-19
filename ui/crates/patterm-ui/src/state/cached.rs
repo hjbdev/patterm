@@ -4,7 +4,10 @@
 //! A paired host's threads are stored under its permanent id, never under the
 //! name this host shows it by, so a renamed peer keeps its previews and another
 //! host that takes the name never reads them.
-use super::{AppState, ConnState, NetCommand, chat_row, conversation::TranscriptPreview};
+use super::{
+    AppState, ConnState, NetCommand,
+    conversation::{TranscriptPreview, window_rows},
+};
 use patterm_sync::cache;
 
 /// Seconds between checkpoints of a streaming thread.
@@ -206,7 +209,7 @@ impl AppState {
         let preview = TranscriptPreview {
             session: s.id.clone(),
             process: s.process_id.clone(),
-            rows: messages.into_iter().map(|m| chat_row::from_message(m, false)).collect(),
+            rows: window_rows(&messages, s.activity.is_working()),
         };
         if self.previews.len() >= 4 {
             // This read is for an explicit visit. Prefer a speculative slot,

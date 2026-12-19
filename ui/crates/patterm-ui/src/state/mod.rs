@@ -2987,14 +2987,14 @@ mod tests {
         app.conn = ConnState::Disconnected;
         app.switch_session(None);
         app.switch_session(Some(session.id.clone()));
-        assert_eq!(app.transcript_rows().len(), 16);
+        assert_eq!(app.transcript_rows().len(), 40);
         assert!(!app.conversation_controlling());
         app.conn = ConnState::Live;
         app.conversation_loading = true;
         assert!(app.messages.is_empty());
         assert!(app.conversation.snapshot.is_none());
         assert!(!app.conversation_controlling());
-        assert_eq!(app.transcript_rows().len(), 16);
+        assert_eq!(app.transcript_rows().len(), 40);
         assert_eq!(app.transcript_rows().last().unwrap().text, "old 39");
         let index = app.sessions.iter().position(|s| s.id == session.id).unwrap();
         app.sessions[index].process_id = "replacement".into();

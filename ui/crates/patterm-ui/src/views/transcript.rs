@@ -388,17 +388,6 @@ const ROW_PB_FOOTED: f32 = 12.0;
 /// Bottom padding after any other row (`1.45em` of 14px).
 const ROW_PB_BARE: f32 = 20.0;
 
-/// Room a saved row leaves below its text, so the live row that replaces it ends level.
-pub fn preview_row_pb(row: &ChatRow, streaming: bool, md_style: &MarkdownStyle) -> f32 {
-    let _em = EmScope::set(md_style.body_text_style().size);
-    let footer = match row.role {
-        Role::User => em(BUBBLE_PY) + FOOTER_H + 4.0,
-        _ if streaming => 0.0,
-        _ => FOOTER_H + 4.0,
-    };
-    footer + em(ROW_PB_FOOTED)
-}
-
 /// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
 /// thoughts, notices and unsent prompts do not.
 fn has_footer(item: &TranscriptItem<'_>, agent_messages: bool) -> bool {
@@ -2603,7 +2592,7 @@ fn style_fg(chip: &crate::state::conversation::MentionChip) -> Color {
 /// Text in links and code stays as written. While the reply streams, a process ID at the very
 /// end of its text may still be gaining digits, so it waits (`holdTrailing`). Replies without
 /// a known token keep Rune's plain, fully cached Markdown.
-pub fn with_mentions(
+fn with_mentions(
     md: rune_kit::Markdown,
     body: &str,
     state: Option<&AppState>,

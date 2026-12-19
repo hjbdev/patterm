@@ -57,78 +57,31 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .map(|snapshot| conversation_media(&snapshot.messages))
         .unwrap_or_default();
     let preview = s.messages.is_empty() && !s.transcript_rows().is_empty();
-    // Plain labels stay readable by assistive technology while the subscription
-    // is pending. Never mount Markdown links, media or action handlers here.
-    let grouped_rows = if preview {
-        use patterm_protocol::conversation::{MessageKind, Role};
-        let working = s.active_session().is_some_and(|s| s.activity.is_working());
-        let agent_messages = s.settings.appearance.conversation_agent_messages;
-        items
-            .iter()
-            .filter(|item| {
-                item.row.kind == MessageKind::Text
-                    && matches!(item.row.role, Role::User | Role::Assistant)
-                    && !item.row.text.is_empty()
-                    && (agent_messages
-                        || !matches!(item.row.sender, crate::state::types::RowSender::Agent { .. }))
-            })
-            .map(|item| {
-                // Replies render as the Markdown they will be once live, from the same parse
-                // cache, so the first frame never shows raw source. The tail keeps its streaming
-                // parse even if the process reports idle meanwhile, or a cut-off span would show
-                // its markers. A preview holds at most 16 short rows. Prompts stay plain text,
-                // with their mentions as pills.
-                let streaming = items.last().is_some_and(|last| last.row.id == item.row.id)
-                    && (working || item.row.streaming);
-                let body = if item.row.role == Role::Assistant {
-                    transcript::with_mentions(
-                        rune_kit::Markdown::new(&item.row.text).hard_breaks(true),
-                        &item.row.text,
-                        Some(s),
-                    )
-                    .streaming(streaming)
-                    .scroll_wide(true)
-                    .wrap_anywhere(true)
-                    .render(&md_style)
-                } else {
-                    let shown = s.mention_display(&item.row.text);
-                    text(shown.text).font(ty::body()).color(k.c.text_base).wrap().pills(
-                        shown.chips.iter().map(|(range, chip)| {
-                            (range.clone(), transcript::mention_pill_style(chip))
-                        }),
-                    )
-                };
-                col()
-                    .w_full()
-                    .pb(transcript::preview_row_pb(item.row, streaming, &md_style))
-                    .child(body)
-            })
-            .collect()
-    } else {
-        transcript::render_grouped(
-            &items,
-            &s.expanded_rows,
-            &md_style,
-            mobile,
-            TranscriptHooks {
-                native_owner: None,
-                copied_key: s.shell.copied_key(),
-                media: Some((s, &gallery)),
-                cx: Some(&*cx),
-                key_prefix: "",
-                show_working_dot: true,
-                bot_bubbles: false,
-                tool_names: s.settings.appearance.conversation_tool_names,
-                agent_messages: s.settings.appearance.conversation_agent_messages,
-                breakout: s.settings.appearance.conversation_breakout,
-                prose_width: s
-                    .conversation_breakout_width()
-                    .map(|_| s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER),
-                on_toggle_expand: AppState::toggle_row_expanded,
-                on_retry_send: AppState::retry_send,
-            },
-        )
-    };
+    // A saved tail draws through the same rows as the live thread, so the ones both hold stay
+    // where they are when it lands.
+    let grouped_rows = transcript::render_grouped(
+        &items,
+        &s.expanded_rows,
+        &md_style,
+        mobile,
+        TranscriptHooks {
+            native_owner: None,
+            copied_key: s.shell.copied_key(),
+            media: Some((s, &gallery)),
+            cx: Some(&*cx),
+            key_prefix: "",
+            show_working_dot: true,
+            bot_bubbles: false,
+            tool_names: s.settings.appearance.conversation_tool_names,
+            agent_messages: s.settings.appearance.conversation_agent_messages,
+            breakout: s.settings.appearance.conversation_breakout,
+            prose_width: s
+                .conversation_breakout_width()
+                .map(|_| s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER),
+            on_toggle_expand: AppState::toggle_row_expanded,
+            on_retry_send: AppState::retry_send,
+        },
+    );
 
     // `ConversationTranscript.vue` shows no placeholder while loading or empty, only a failed
     // read. In a thread with messages it follows the last one, where the reader is.
@@ -145,15 +98,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     // column.
     let prose_width = s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER;
     let prose = |el: El| el.w_full().max_w(prose_width).self_center();
-    // A cached tail is a replacement, not a stream of arriving rows.
-    let column = col().key("conv-transcript-col");
-    let column = if preview {
-        column.instant_changes()
-    } else {
-        // Virtual rows hold the row being read while an earlier page lands above it, at the
-        // very top and under a moving wheel or finger too, where `El::scroll_anchor` lets go.
-        column.animated_changes().growth(GrowthSpec::default()).virtualize(ROW_ESTIMATE)
-    };
+    // Virtual rows hold the row being read while an earlier page lands above it, at the very
+    // top and under a moving wheel or finger too, where `El::scroll_anchor` lets go.
+    let column = col()
+        .key("conv-transcript-col")
+        .animated_changes()
+        .growth(GrowthSpec::default())
+        .virtualize(ROW_ESTIMATE);
     let scroll = col()
         .key(TRANSCRIPT_SCROLL)
         // Resize the viewport with the composer even inside an instant thread swap.
@@ -186,9 +137,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 // `pb-3`/`pb-5` rhythm instead of a uniform gap.
                 .pt(24.0)
                 .pb(24.0)
-                .children(preview.then(|| {
-                    prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
-                }))
                 .children(
                     ((s.reconnecting() || s.conversation.read_failures > 0)
                         && !preview
@@ -244,11 +192,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                         })
                         .map(prose),
                 )
-                .children(if preview {
-                    grouped_rows.into_iter().map(prose).collect()
-                } else {
-                    grouped_rows
-                })
+                .children(grouped_rows)
                 .children(figure_notice(s).map(prose))
                 .children(error_notice.map(prose)),
         );
