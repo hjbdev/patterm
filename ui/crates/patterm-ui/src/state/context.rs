@@ -251,6 +251,7 @@ impl HistoryMessage {
                 typed.unwrap_or_else(|| self.text.clone())
             },
             attachments,
+            title: self.tool_name.as_deref().and_then(super::chat_row::own_tool_title),
             tool_name: self.tool_name.clone(),
             tool_target: self.tool_input_summary.clone(),
             tool_failed: matches!(self.tool_status.as_deref(), Some("error" | "failed")),

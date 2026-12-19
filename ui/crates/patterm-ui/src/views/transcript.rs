@@ -355,7 +355,7 @@ pub fn render_grouped(
                 } else {
                     prose(row, &ctx)
                 };
-                out.push(rhythm(row, has_footer(node.item)));
+                out.push(rhythm(row, has_footer(node.item, ctx.hooks.agent_messages)));
             }
             TopEntry::Fallback { key, label, nodes } => {
                 if nodes.iter().all(|n| hidden(n.item.row, ctx.hooks.agent_messages)) {
@@ -401,14 +401,19 @@ pub fn preview_row_pb(row: &ChatRow, streaming: bool, md_style: &MarkdownStyle) 
 
 /// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
 /// thoughts, notices and unsent prompts do not.
-fn has_footer(item: &TranscriptItem<'_>) -> bool {
+fn has_footer(item: &TranscriptItem<'_>, agent_messages: bool) -> bool {
     let m = item.row;
     if m.kind != MessageKind::Text || m.text.trim().is_empty() {
         return false;
     }
     match m.role {
         Role::User => {
-            !matches!(m.sender, RowSender::Patterm { .. }) && item.send == SendDelivery::Sent
+            let shows_message = match m.sender {
+                RowSender::User => true,
+                RowSender::Patterm { .. } => false,
+                RowSender::Agent { .. } => agent_messages,
+            };
+            shows_message && item.send == SendDelivery::Sent
         }
         _ => true,
     }
@@ -430,11 +435,13 @@ fn groupable(m: &ChatRow, has_children: bool, linked: bool) -> bool {
 }
 
 /// Empty or redacted assistant blocks and quiet memory checks are not shown, nor what other
-/// agents sent unless `agent_messages` is on.
-pub fn hidden(m: &ChatRow, agent_messages: bool) -> bool {
+/// agents sent unless `agent_messages` is on. A timer that came with it still shows.
+fn hidden(m: &ChatRow, agent_messages: bool) -> bool {
     match m.kind {
         MessageKind::Tool => m.is_quiet_memory,
-        _ if m.role == Role::User => !agent_messages && matches!(m.sender, RowSender::Agent { .. }),
+        _ if m.role == Role::User => {
+            !agent_messages && matches!(m.sender, RowSender::Agent { timer: None, .. })
+        }
         _ => m.role == Role::Assistant && m.text.trim().is_empty(),
     }
 }
@@ -668,6 +675,12 @@ fn render_top_row(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
                 summary,
                 body,
             } => render_patterm_message(m, label, summary, body, ctx),
+            RowSender::Agent {
+                timer: Some((summary, body)),
+                ..
+            } if !ctx.hooks.agent_messages => {
+                render_patterm_message(m, "Timer", summary, body, ctx)
+            }
             RowSender::Agent {
                 name,
                 harness,
@@ -4530,14 +4543,26 @@ mod tests {
                 status: Some("completed".into()),
                 close_requested: false,
                 body: "Done".into(),
+                timer: None,
             },
             ..ChatRow::default()
         };
-        let mut rt = runtime(vec![patterm, agent]);
+        let report = "[report from process_1: completed]\nDone\n\n[Patterm timer timer_0123456789ab (CI): condition met]\n- process_1";
+        let with_timer = ChatRow {
+            id: "t".into(),
+            role: Role::User,
+            text: report.into(),
+            sender: crate::state::chat_row::sender_of(report),
+            ..ChatRow::default()
+        };
+        let mut rt = runtime(vec![patterm, agent, with_timer]);
         assert!(top(&rt, "patterm-hdr-p").is_some());
         assert!(top(&rt, "agent-body-g").is_none(), "hidden unless the setting is on");
+        assert!(top(&rt, "agent-body-t").is_none());
+        assert!(top(&rt, "patterm-hdr-t").is_some(), "its timer still shows");
         rt.update(|s, _| s.settings.appearance.conversation_agent_messages = true);
         settle(&mut rt);
+        assert!(top(&rt, "agent-body-t").is_some());
         assert!(top(&rt, "agent-body-g").is_some());
     }
 
@@ -4615,9 +4640,9 @@ mod tests {
             row,
             send: SendDelivery::Sent,
         });
-        assert!(has_footer(&items[0]));
-        assert!(has_footer(&items[1]));
-        assert!(!has_footer(&items[2]));
+        assert!(has_footer(&items[0], true));
+        assert!(has_footer(&items[1], true));
+        assert!(!has_footer(&items[2], true));
     }
 
     // ── Highlighted code & inline diffs ──────────────────────────────────────

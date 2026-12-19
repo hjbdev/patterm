@@ -71,6 +71,7 @@ pub fn sender_of(text: &str) -> RowSender {
                 harness: None,
                 status,
                 close_requested: close,
+                timer: appended_timer(&body),
                 body,
             }
         };
@@ -157,6 +158,15 @@ pub fn sender_of(text: &str) -> RowSender {
         }
     }
     RowSender::User
+}
+
+/// The callback of a timer that a report set off, which arrives after it in the same message.
+fn appended_timer(body: &str) -> Option<(String, String)> {
+    let (at, _) = timer_headers(body).find(|(at, _)| is_timer_paragraph(body, *at))?;
+    match sender_of(&body[at..]) {
+        RowSender::Patterm { summary, body, .. } => Some((summary, body)),
+        _ => None,
+    }
 }
 
 /// `timer_<id> (<label>): <outcome>` without the ID, which means nothing to the reader.
@@ -622,8 +632,7 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         }
         // Patterm's own tools read as actions, not as "MCP". A request to the user keeps the
         // title it was given.
-        if let Some(name) = call.tool.as_deref()
-            && call.server.as_deref().is_some_and(is_patterm_server)
+        if let Some(name) = own_tool(call.server.as_deref(), call.tool.as_deref())
             && !row.is_notify_user
             && !row.is_quiet_memory
         {
@@ -1021,6 +1030,18 @@ fn json_args(value: Option<&Value>) -> Map<String, Value> {
     };
     map.remove("toolSummary");
     map
+}
+
+/// The tool, when Patterm's own server has it. Codex can know another server as
+/// `patterm_<name>`, so only the exact name counts.
+fn own_tool<'a>(server: Option<&str>, tool: Option<&'a str>) -> Option<&'a str> {
+    tool.filter(|_| server.is_some_and(|server| server.eq_ignore_ascii_case("patterm")))
+}
+
+/// The title of a saved call to one of Patterm's own tools, from its raw name.
+pub(super) fn own_tool_title(name: &str) -> Option<String> {
+    let (server, tool) = mcp_name_parts(name);
+    own_tool(server.as_deref(), tool.as_deref()).map(patterm_tools::title)
 }
 
 fn is_patterm_server(server: &str) -> bool {
@@ -1724,6 +1745,21 @@ mod tests {
             false,
         );
         assert_eq!(external.title.as_deref(), Some("MCP"));
+        let aliased = from_message(
+            tool_msg(
+                "mcp__patterm_docs__list_issues",
+                json!({}),
+                json!({"status": "completed"}),
+                "{}",
+            ),
+            false,
+        );
+        assert_eq!(aliased.title.as_deref(), Some("MCP"));
+        assert_eq!(
+            own_tool_title("mcp__patterm__todo_list").as_deref(),
+            Some("List Todos")
+        );
+        assert_eq!(own_tool_title("Read"), None);
         assert_eq!(external.tool_target.as_deref(), Some("railway: list_projects"));
         assert_eq!(quiet.tool_target.as_deref(), Some("patterm: assistant_memory_read"));
     }

@@ -69,7 +69,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 item.row.kind == MessageKind::Text
                     && matches!(item.row.role, Role::User | Role::Assistant)
                     && !item.row.text.is_empty()
-                    && !transcript::hidden(item.row, agent_messages)
+                    && (agent_messages
+                        || !matches!(item.row.sender, crate::state::types::RowSender::Agent { .. }))
             })
             .map(|item| {
                 // Replies render as the Markdown they will be once live, from the same parse

@@ -374,6 +374,8 @@ pub enum RowSender {
         close_requested: bool,
         /// The text without the header or reply hint.
         body: String,
+        /// The timer callback delivered with a report, as a Patterm turn's summary and body.
+        timer: Option<(String, String)>,
     },
 }
 

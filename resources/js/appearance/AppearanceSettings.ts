@@ -21,6 +21,8 @@ export interface AppearanceSettings {
   conversationWidth: ConversationWidth;
   conversationBreakout: ConversationBreakout;
   conversationToolNames: boolean;
+  // Set in Rune; kept here so saving another setting does not turn it off.
+  conversationAgentMessages: boolean;
   historyImportToasts: boolean;
   diffViewer: DiffViewerLayout;
   personalProject: boolean;
@@ -37,6 +39,7 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   conversationWidth: 'default',
   conversationBreakout: 'off',
   conversationToolNames: false,
+  conversationAgentMessages: false,
   historyImportToasts: true,
   diffViewer: 'drawer',
   personalProject: false
@@ -99,6 +102,7 @@ export function normalizeAppearanceSettings(value: Partial<AppearanceSettings> |
     conversationWidth: isConversationWidth(value?.conversationWidth) ? value.conversationWidth : DEFAULT_APPEARANCE_SETTINGS.conversationWidth,
     conversationBreakout: isConversationBreakout(value?.conversationBreakout) ? value.conversationBreakout : DEFAULT_APPEARANCE_SETTINGS.conversationBreakout,
     conversationToolNames: typeof value?.conversationToolNames === 'boolean' ? value.conversationToolNames : DEFAULT_APPEARANCE_SETTINGS.conversationToolNames,
+    conversationAgentMessages: value?.conversationAgentMessages === true,
     historyImportToasts: typeof value?.historyImportToasts === 'boolean' ? value.historyImportToasts : DEFAULT_APPEARANCE_SETTINGS.historyImportToasts,
     diffViewer: value?.diffViewer === 'deck' ? 'deck' : DEFAULT_APPEARANCE_SETTINGS.diffViewer,
     personalProject: typeof value?.personalProject === 'boolean' ? value.personalProject : DEFAULT_APPEARANCE_SETTINGS.personalProject
