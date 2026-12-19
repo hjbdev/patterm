@@ -331,7 +331,8 @@ pub fn segmented<S: 'static, L: AsRef<str>>(
     ctrl.build(ds::kit::segmented_kit())
 }
 
-/// [`segmented`] for names the user chose, which scroll sideways when they don't all fit.
+/// [`segmented`] for options too wide for a phone, or named by the user, which scroll sideways
+/// when they don't all fit.
 pub fn segmented_scrolling<S: 'static, L: AsRef<str>>(
     labels: &[L],
     selected: Option<usize>,

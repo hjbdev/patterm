@@ -2018,7 +2018,8 @@ fn harness_picker(
 ) -> El {
     let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
-    forms::segmented(&labels, idx, "Harness", false, move |st: &mut AppState, i, _| {
+    // Four names don't fit across a phone's dialog.
+    forms::segmented_scrolling(&labels, idx, "Harness", move |st: &mut AppState, i, _| {
         if let Some(h) = HarnessId::ALL.get(i) {
             on_pick(st, *h);
         }
@@ -4217,5 +4218,92 @@ module.exports = {
             assert!(text.contains("Connect to load this template's example."));
             assert_eq!(rt.state.settings.figures.example.as_ref().unwrap().host, None);
         }
+    }
+
+    #[test]
+    fn harness_pickers_stay_inside_their_dialogs_on_a_phone() {
+        let dialogs: [fn(&mut AppState); 2] = [
+            |s| s.settings_add_bot(),
+            |s| s.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude),
+        ];
+        for open in dialogs {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.mobile_list_open = false;
+            open(&mut s);
+            let mut rt = Runtime::new(s, crate::views::view, (360.0, 844.0), Env::new(true, 1.0));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
+            let hidden = rt.scroll_max_f64("segments").expect("the names scroll").0;
+            assert!(hidden > 0.0);
+            let names = patterm_protocol::harnesses::HarnessId::ALL.map(|h| h.label());
+            rt.focus_by_role_in("segments", "radio", names[0]);
+            for _ in 1..names.len() {
+                rt.key(KeyEvent {
+                    key: Key::Right,
+                    mods: Mods::default(),
+                });
+                settle(&mut rt);
+            }
+            let name = names[names.len() - 1];
+            let last = rt.find_all_by_role_in("segments", "radio", name).remove(0);
+            let view = find(&rt, "segments").unwrap().rect;
+            assert!(
+                last.rect[0] + last.rect[2] <= view[0] + view[2] + 0.5,
+                "{name} at {:?} is cut off by {view:?}",
+                last.rect
+            );
+        }
+    }
+
+    #[test]
+    fn choosing_a_harness_shows_its_selected_preset() {
+        let mut s = AppState::demo();
+        s.mobile_screen = crate::state::MobileScreen::Detail;
+        s.open_new_agent();
+        let from = s.shell.launch_harness;
+        let to = s.launch_harnesses().into_iter().find(|h| *h != from).unwrap();
+        s.settings.presets.presets.clear();
+        for harness in [from, to] {
+            s.settings.presets.default_preset_id_by_harness.set(harness, None);
+            for i in 0..8 {
+                s.settings.presets.presets.push(patterm_protocol::harnesses::HarnessPreset {
+                    id: format!("{}-{i}", harness.as_str()),
+                    harness,
+                    name: format!("Preset number {i}"),
+                    model: None,
+                    reasoning: None,
+                    service_tier: None,
+                    look: None,
+                });
+            }
+        }
+        let mut rt = Runtime::new(s, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        settle(&mut rt);
+        rt.focus_by_role_in("launch-preset-row", "radio", "Preset number 0");
+        for _ in 0..7 {
+            rt.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.shell.launch_preset, 7);
+        rt.click_by_role_in("launch-harness-row", "radio", to.label());
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_preset, 0);
+        let first = rt
+            .find_all_by_role_in("launch-preset-row", "radio", "Preset number 0")
+            .remove(0);
+        let row = find(&rt, "launch-preset-row").expect("presets").rect;
+        assert!(first.rect[0] >= row[0], "{:?} starts before {row:?}", first.rect);
     }
 }

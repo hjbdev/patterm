@@ -139,6 +139,8 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         )
         .child(
             col()
+                // Each harness's presets keep their own scroll position.
+                .key(format!("launch-presets-{}", harness.as_str()))
                 .w_full()
                 .gap(6.0)
                 .child(forms::field_label("Model"))

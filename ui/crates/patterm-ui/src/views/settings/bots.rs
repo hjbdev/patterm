@@ -24,7 +24,10 @@ use crate::state::settings::bots::{
 use crate::state::settings::{SettingsSection, purview_label};
 use crate::views::bots::{avatar_el, face_avatar};
 
-use super::{Fit, dialog_width, divider, field, settings_panel, settings_row, settings_section};
+use super::{
+    Fit, dialog_width, divider, field, harness_picker, settings_panel, settings_row,
+    settings_section,
+};
 
 /// Whether a bot has a running process and a live session, as Vue's list status says.
 pub fn status_label(s: &AppState, bot: &Bot) -> &'static str {
@@ -1937,8 +1940,6 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(add) = s.settings.bots_ui.add.as_ref() else {
         return;
     };
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
-    let idx = HarnessId::ALL.iter().position(|h| *h == add.harness).unwrap_or(0);
     let name = TextInput::new(&add.name)
         .placeholder("Fable")
         .label("Name")
@@ -1950,12 +1951,7 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .on_submit(|st: &mut AppState, _| st.settings_bot_create())
         .build(k)
         .key("bot-add-name");
-    let harness =
-        forms::segmented(&labels, Some(idx), "Harness", false, |st: &mut AppState, i, _| {
-            if let Some(h) = HarnessId::ALL.get(i) {
-                st.settings_add_bot_choose_harness(*h);
-            }
-        })
+    let harness = harness_picker(add.harness, |st, h| st.settings_add_bot_choose_harness(h))
         .key("bot-add-harness");
     let body = col()
         .key("bot-add-dialog")
