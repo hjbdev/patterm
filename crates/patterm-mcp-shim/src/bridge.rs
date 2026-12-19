@@ -59,7 +59,8 @@ struct Bridge {
     agent: Agent,
     /// Fixed at start: a session belongs to one URL.
     url: String,
-    headers: Mutex<Vec<(String, String)>>,
+    /// None once Patterm refuses the server, until a lookup succeeds again.
+    headers: Mutex<Option<Vec<(String, String)>>>,
     session: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
     /// `initialize` requests awaiting their result, by JSON text of `id`.
@@ -84,7 +85,7 @@ pub(crate) fn run(cfg: &EnvConfig, args: &[String]) -> Result<()> {
         socket,
         agent: agent(),
         url: endpoint.url,
-        headers: Mutex::new(endpoint.headers),
+        headers: Mutex::new(Some(endpoint.headers)),
         session: Mutex::new(None),
         protocol_version: Mutex::new(None),
         initializing: Mutex::new(HashSet::new()),
@@ -598,33 +599,33 @@ impl Bridge {
 
     /// Patterm's current headers for the server, or the last ones when
     /// Patterm can't answer, such as while it restarts. A refusal, as for a
-    /// server turned off in Patterm, ends its use. Headers for a
-    /// server that has moved are never sent to its old address.
+    /// server turned off in Patterm, or a new address ends their use.
     fn current(&self, rejected: Option<&str>) -> Result<Endpoint, String> {
-        match lookup(&self.socket, &self.cfg, &self.server, rejected) {
-            Ok(endpoint) if endpoint.url != self.url => Err(
-                "This MCP server's address changed in Patterm. Restart the agent to use it."
-                    .to_owned(),
-            ),
-            Ok(endpoint) => {
-                *lock(&self.headers) = endpoint.headers.clone();
-                Ok(Endpoint {
-                    url: self.url.clone(),
-                    headers: endpoint.headers,
-                })
+        let found = lookup(&self.socket, &self.cfg, &self.server, rejected);
+        let mut last = lock(&self.headers);
+        let headers = match found {
+            Ok(endpoint) if endpoint.url != self.url => {
+                *last = None;
+                return Err(
+                    "This MCP server's address changed in Patterm. Restart the agent to use it."
+                        .to_owned(),
+                );
             }
-            Err(error)
+            Ok(endpoint) => last.insert(endpoint.headers).clone(),
+            Err(error) => {
                 if error
                     .downcast_ref::<SocketError>()
-                    .is_some_and(|error| error.refused) =>
-            {
-                Err(error.to_string())
+                    .is_some_and(|error| error.refused)
+                {
+                    *last = None;
+                }
+                last.clone().ok_or_else(|| error.to_string())?
             }
-            Err(_) => Ok(Endpoint {
-                url: self.url.clone(),
-                headers: lock(&self.headers).clone(),
-            }),
-        }
+        };
+        Ok(Endpoint {
+            url: self.url.clone(),
+            headers,
+        })
     }
 }
 

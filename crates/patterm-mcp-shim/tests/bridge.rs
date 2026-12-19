@@ -552,7 +552,11 @@ fn stops_when_patterm_refuses_but_not_when_it_fails() {
         ping(3, Some(refused))["error"]["message"],
         "Mock is not enabled for this agent"
     );
+    // A later fault can't bring back a server already refused.
+    let failed = json!({ "error": "Server Error", "refused": false });
+    assert_eq!(ping(4, Some(failed))["error"]["message"], "Server Error");
     assert_eq!(server.requests().len(), 2);
+    assert_eq!(ping(5, None)["result"], json!({}));
 }
 
 #[test]
