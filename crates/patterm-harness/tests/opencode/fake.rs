@@ -108,6 +108,9 @@ impl Daemon {
                     let refusal = json!({ "_tag": "McpError", "message": "Could not connect" });
                     return Reply::Json(500, refusal);
                 }
+            } else if let Some(name) = name.strip_suffix("/disconnect") {
+                self.mcp.retain(|(held, _)| held != name);
+                self.mcp.push((name.to_owned(), "disabled".to_owned()));
             } else if !self.mcp.iter().any(|(held, _)| held == name) {
                 self.mcp.push((name.to_owned(), "disabled".to_owned()));
             }

@@ -1,13 +1,15 @@
 //! Live GPU-composited terminal view backed by `TERM_SLOT` and v3 binary PTY frames.
 
-use rune::{El, Key, KeyEvent, Phase, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, El, Key, KeyEvent, Phase, PointerButton, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 
 use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
+use crate::state::terminal::MousePhase;
 use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::views::message_text;
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = ds::c();
@@ -185,13 +187,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         })
         .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             handle_terminal_key(st, ev, tx, mobile)
-        })
-        .on_drag(move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-            selection_drag(st, drag, tx, mobile);
-        })
-        .on_wheel(move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-            wheel_scroll(st, &ev, mobile)
         });
+    let canvas = pointer(s, canvas, mobile);
 
     let canvas_frame = col()
         .key("term-frame")
@@ -399,9 +396,83 @@ fn is_key(ev: &KeyEvent, ch: char) -> bool {
     }
 }
 
+/// The canvas's pointer and wheel. Shared with the drawer. A program that asked for the mouse
+/// gets it, unless Shift is down when the press starts, which keeps it for selecting text, or
+/// Ctrl or Cmd is down on a link, which opens it. Touch always selects or opens a link.
+pub(super) fn pointer(s: &AppState, canvas: El, mobile: bool) -> El {
+    let mut canvas = canvas
+        .on_drag(move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+            let primary = tx.button() == PointerButton::Primary;
+            let on_link = drag.phase == Phase::Down && primary && {
+                let at = st.terminal_cell_at(drag.start_x, drag.start_y, mobile);
+                st.press_terminal_link(at, drag.press_mods(), drag.touch())
+            };
+            if (on_link || !program_drag(st, drag, tx, mobile)) && primary {
+                selection_drag(st, drag, tx, mobile);
+            }
+        })
+        .on_wheel(move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+            wheel_scroll(st, &ev, mobile)
+        })
+        .on_pointer_move_local(move |st: &mut AppState, ev: rune::PointerEvent, tx: &mut Tx| {
+            let free = !ev.pressing && !ev.touch();
+            let at = st.terminal_cell_at(ev.x, ev.y, mobile);
+            if !free || !st.hover_terminal_link(at, tx.mods()) {
+                tx.live_only();
+            }
+            if free && st.terminal_takes_hover() && !tx.mods().shift {
+                let at = st.nearest_terminal_cell(ev.x, ev.y, mobile);
+                st.send_terminal_mouse(MousePhase::Move, PointerButton::Primary, at, tx.mods());
+            }
+        });
+    if let Some(link) = s.hovered_terminal_link() {
+        canvas = canvas.cursor(Cursor::Pointer).help(link);
+    }
+    // Otherwise the other buttons keep doing what they do elsewhere.
+    if s.terminal_takes_mouse() {
+        canvas = canvas.pointer_buttons([PointerButton::Middle, PointerButton::Secondary]);
+    }
+    canvas
+}
+
+/// Sends a press and its drag to the terminal's program. False when the program doesn't get
+/// this one.
+fn program_drag(st: &mut AppState, drag: &rune::Drag, tx: &mut Tx, mobile: bool) -> bool {
+    let phase = match drag.phase {
+        Phase::Down => {
+            if !st.terminal_takes_mouse() || drag.touch() || drag.press_mods().shift {
+                return false;
+            }
+            st.terminal_grid.clear_selection();
+            MousePhase::Down
+        }
+        _ if !st.terminal_mouse_held() => return false,
+        Phase::Move => MousePhase::Move,
+        // Sent for a cancelled drag too, so the program isn't left with a button down.
+        Phase::Up => MousePhase::Up,
+    };
+    let at = st.nearest_terminal_cell(drag.x, drag.y, mobile);
+    st.send_terminal_mouse(phase, tx.button(), at, tx.mods());
+    tx.instant();
+    true
+}
+
 /// Primary-button drag selects whole cells; release copies the selection, like Vue's
-/// `handleMouseUp` → `terminalSelect` → `selectionText` → clipboard path.
-pub(crate) fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile: bool) {
+/// `handleMouseUp` → `terminalSelect` → `selectionText` → clipboard path. A press on a link
+/// that never becomes a drag opens it.
+fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile: bool) {
+    let dragged = drag.dx.hypot(drag.dy) >= 4.0;
+    if dragged || drag.phase == Phase::Up {
+        let at = st.nearest_terminal_cell(drag.x, drag.y, mobile);
+        if let Some(link) = st.take_pressed_terminal_link(at, tx.mods(), drag.touch())
+            && !dragged
+            && !drag.cancelled()
+        {
+            st.terminal_grid.clear_selection();
+            message_text::open_link(st, &link, tx);
+            return;
+        }
+    }
     let Some(point) = st.terminal_cell_at(drag.x, drag.y, mobile) else {
         if drag.phase == Phase::Up {
             st.terminal_grid.collapse_empty_selection();
@@ -412,13 +483,13 @@ pub(crate) fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut 
         Phase::Down => {
             let anchor = st.terminal_cell_at(drag.start_x, drag.start_y, mobile).unwrap_or(point);
             st.terminal_grid.begin_selection(anchor.row, anchor.col);
-            if drag.dx.hypot(drag.dy) >= 4.0 && anchor != point {
+            if dragged && anchor != point {
                 st.terminal_grid.extend_selection(point.row, point.col);
                 tx.instant();
             }
         }
         Phase::Move => {
-            if drag.dx.hypot(drag.dy) >= 4.0 {
+            if dragged {
                 st.terminal_grid.extend_selection(point.row, point.col);
                 tx.instant();
             }
@@ -437,7 +508,7 @@ pub(crate) fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut 
 
 /// Wheel → line delta and cell, then the host's `wheel` op, which chooses scrollback or the
 /// program's mouse / alternate-screen scroll mode. Matches `handleWheel` in `TerminalPane.vue`.
-pub(crate) fn wheel_scroll(st: &mut AppState, ev: &rune::WheelEvent, mobile: bool) -> bool {
+fn wheel_scroll(st: &mut AppState, ev: &rune::WheelEvent, mobile: bool) -> bool {
     let (_, cell_h) = cell_metrics_pt(st.terminal_size(mobile));
     if cell_h <= 0.0 {
         return false;

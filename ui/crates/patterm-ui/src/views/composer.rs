@@ -12,7 +12,7 @@
 //!   shelf docked flush on its top edge, and on phones the Gauge button that opens the
 //!   `IntegratedControlDrawer` sheet (`views::control_drawer`).
 
-use patterm_protocol::conversation::{ControlSelector, GoalStatus};
+use patterm_protocol::conversation::{ControlSelector, DeliveryStatus, GoalStatus};
 use rune::{
     Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, SurfaceFit, TextStyle,
     col, el, icon, row, spacer, text,
@@ -130,52 +130,16 @@ fn composer_card(
     layer: &mut Vec<El>,
 ) -> El {
     let c = ds::c();
-    let state = conversation_cards::effective_status(s);
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
     let offline =
         s.reconnecting() || s.workbench_missing() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
-    // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
-    let busy = !ended
-        && (matches!(s.conversation_status.as_str(), "working" | "thinking")
-            || matches!(state, "working" | "permission" | "question"));
-    let working = state == "working" && !ended;
-    let goal_mode = s.goal_mode() && !ended;
-    let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
-    // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
-    let held = s.conversation.restarting
-        || s.conversation.starting_new
-        || s.conversation.uncertain.is_some();
-    let stoppable = !goal_mode && busy && controlling && (sending || held || !has_draft);
-    // `recoveryCommand`: a stopped agent that can resume takes `/restart` or `/resume`.
+    let busy = s.turn_running();
+    let working = s.turn_status() == DeliveryStatus::Working && !ended;
+    let goal_mode = s.composing_goal();
     let restartable = s.can_restart_agent();
-    let recovery_command = ended
-        && restartable
-        && {
-            let draft = s.composer.text.trim();
-            draft == "/restart"
-                || draft
-                    .strip_prefix("/resume")
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        }
-        && s.conversation.attachments.is_empty();
-    // Vue `pending`: `/new`, a restart or a send of unknown delivery holds the next send;
-    // a send in flight already counts as sending.
-    let pending = s.conversation.restarting
-        || s.conversation.starting_new
-        || s.conversation.uncertain.is_some();
-    // `canSend`: a goal needs only text.
-    let can_send = if goal_mode {
-        controlling && !s.composer.text.trim().is_empty()
-    } else {
-        controlling
-            && (!ended || recovery_command)
-            && !sending
-            && !pending
-            && has_draft
-            && s.attachments_block_send().is_none()
-    };
+    let can_send = s.can_send_message();
     let selectors_disabled = !controlling || sending || ended;
 
     let mention_bg = c.mention_bg;
@@ -317,7 +281,7 @@ fn composer_card(
         };
         // `IntegratedConversation.vue` `#status` slot: a muted `Working…`, then the meter.
         if busy {
-            let detail = s.conversation.state_detail(state).filter(|_| working && !compact_bar);
+            let detail = s.conversation.working_detail().filter(|_| working && !compact_bar);
             toolbar = toolbar.child(
                 text(detail.unwrap_or_else(|| "Working…".into()))
                     .key("conv-working-label")
@@ -414,7 +378,7 @@ fn composer_card(
                         .single_line(),
                 ),
         );
-    } else if stoppable {
+    } else if s.can_stop_turn() {
         toolbar = toolbar.child(
             row()
                 .key("conv-stop-btn")
@@ -435,10 +399,10 @@ fn composer_card(
     } else {
         let title = if goal_mode {
             "Set goal".to_owned()
-        } else if pending {
-            "Resolve the pending delivery before sending again".to_owned()
         } else if sending {
             "Sending".to_owned()
+        } else if s.prompt_pending() {
+            "Resolve the pending delivery before sending again".to_owned()
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
         } else if busy {
@@ -1521,6 +1485,8 @@ fn usage_ring(percent: u32, tone: Color, track: Color) -> El {
 mod tests {
     use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
+    use patterm_protocol::conversation::DeliveryStatus;
+
     use crate::state::conversation::ConversationUiState;
     use crate::state::{AppState, MobileScreen, Tab};
 
@@ -1560,7 +1526,7 @@ mod tests {
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
         state.conversation = ConversationUiState::demo_shell();
-        state.conversation_status = "idle".into();
+        state.conversation_status = DeliveryStatus::Idle;
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         // The TextArea's key is generated: focus it with a real press on its centre.
@@ -2205,7 +2171,7 @@ mod tests {
     }
 
     /// A phone at 390×844 with a long model name, idle and then working.
-    fn phone(status: &str) -> Runtime<AppState> {
+    fn phone(status: DeliveryStatus) -> Runtime<AppState> {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
@@ -2217,7 +2183,7 @@ mod tests {
                 option.label = format!("{} with an exceptionally long model name", option.label);
             }
         }
-        state.conversation_status = status.into();
+        state.conversation_status = status;
         state.composer = rune::TextEdit::new("");
         let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -2226,7 +2192,7 @@ mod tests {
 
     #[test]
     fn phone_slash_and_mention_menus_are_passive_bottom_drawers() {
-        let mut rt = phone("idle");
+        let mut rt = phone(DeliveryStatus::Idle);
         // Focus the composer as a phone tap does.
         let field = rt
             .elements()
@@ -2322,7 +2288,7 @@ mod tests {
 
     #[test]
     fn phone_goal_chip_opens_a_bottom_sheet() {
-        let mut rt = phone("idle");
+        let mut rt = phone(DeliveryStatus::Idle);
         assert!(live(&rt, "conv-goal-chip"), "demo agent has an open goal");
         rt.click("conv-goal-chip");
         settle(&mut rt);
@@ -2343,27 +2309,30 @@ mod tests {
 
     #[test]
     fn phone_toolbar_keeps_every_control_inside_the_composer() {
-        for (status, action) in [("idle", "conv-send-btn"), ("working", "conv-stop-btn")] {
+        for (status, action) in [
+            (DeliveryStatus::Idle, "conv-send-btn"),
+            (DeliveryStatus::Working, "conv-stop-btn"),
+        ] {
             let rt = phone(status);
             let [cx, _, cw, _] = rect(&rt, "conv-composer-card");
             let right = cx + cw;
-            assert!(right <= 390.0 - 6.0, "{status}: composer reaches {right}");
+            assert!(right <= 390.0 - 6.0, "{status:?}: composer reaches {right}");
             assert!(
                 live(&rt, "conv-usage"),
-                "{status}: phones lead the bar with the usage meter"
+                "{status:?}: phones lead the bar with the usage meter"
             );
             assert!(
                 !live(&rt, "conv-harness"),
-                "{status}: the harness slot is desktop-only"
+                "{status:?}: the harness slot is desktop-only"
             );
-            assert!(!live(&rt, "conv-status-pill"), "{status}: no invented status pill");
+            assert!(!live(&rt, "conv-status-pill"), "{status:?}: no invented status pill");
 
             for key in [action, "conv-attach-btn", "conv-drawer-btn"] {
                 let [x, _, w, _] = rect(&rt, key);
-                assert!(w >= 31.5, "{status}: {key} keeps its 32px ({w})");
+                assert!(w >= 31.5, "{status:?}: {key} keeps its 32px ({w})");
                 assert!(
                     x >= cx && x + w <= right,
-                    "{status}: {key} [{x}, {w}] escapes {right}"
+                    "{status:?}: {key} [{x}, {w}] escapes {right}"
                 );
             }
             // Every control in the bar, the shrinking model picker included.
@@ -2372,12 +2341,12 @@ mod tests {
                 .into_iter()
                 .filter(|e| !e.exiting && e.path.contains("conv-composer-bar") && e.target[2] > 0.0)
                 .collect();
-            assert!(bar.len() >= 4, "{status}: toolbar children found");
+            assert!(bar.len() >= 4, "{status:?}: toolbar children found");
             for e in bar {
                 let [x, _, w, _] = e.target;
                 assert!(
                     x >= cx - 0.5 && x + w <= right + 0.5,
-                    "{status}: {:?} [{x}, {w}] escapes {right}",
+                    "{status:?}: {:?} [{x}, {w}] escapes {right}",
                     e.key.as_deref().or(e.label.as_deref())
                 );
             }
@@ -2491,6 +2460,65 @@ mod tests {
         assert!(rt.state.goal_mode());
         rt.update(|s, _| s.selected_session_id = Some("another".into()));
         assert!(!rt.state.goal_mode());
+    }
+
+    #[test]
+    fn a_stopped_agent_takes_only_restart_and_resume() {
+        for goal in [false, true] {
+            for (text, sends) in [
+                ("/restart", true),
+                ("/restart now", false),
+                ("/resume", true),
+                ("/new", false),
+                ("hello", false),
+            ] {
+                let mut rt = desk();
+                rt.update(|s, _| {
+                    s.goal_action("clear");
+                    if goal {
+                        s.enter_goal_mode();
+                    }
+                    let id = s.selected_session_id.clone();
+                    let session = s.sessions.iter_mut().find(|x| Some(&x.id) == id.as_ref());
+                    session.unwrap().status = "exited".into();
+                });
+                rt.update(|s, _| {
+                    s.composer = rune::TextEdit::new(text);
+                    s.send_chat_message();
+                });
+                let left = rt.state.composer.text.as_str();
+                assert_eq!(left.is_empty(), sends, "{text:?} with goal mode {goal}: {left:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_prompt_holds_commands_picked_from_the_menu() {
+        for pending in [false, true] {
+            let mut rt = desk();
+            rt.update(|s, _| {
+                s.composer = rune::TextEdit::new("/rest");
+                s.conversation.starting_new = pending;
+                s.complete_slash("restart");
+            });
+            let left = rt.state.composer.text.as_str();
+            assert_eq!(left, if pending { "/rest" } else { "" });
+        }
+    }
+
+    #[test]
+    fn a_stopped_agents_menu_says_why_restart_is_refused_offline() {
+        let mut rt = desk();
+        rt.update(|s, _| {
+            let id = s.selected_session_id.clone();
+            let session = s.sessions.iter_mut().find(|x| Some(&x.id) == id.as_ref());
+            session.unwrap().status = "exited".into();
+            s.conn = crate::state::ConnState::Disconnected;
+            s.composer = rune::TextEdit::new("/rest");
+            s.complete_slash("restart");
+        });
+        assert_eq!(rt.state.composer.text, "/rest");
+        assert!(rt.state.shell.feedback.is_some());
     }
 
     #[test]
@@ -2675,7 +2703,7 @@ mod tests {
         state.tab = Tab::Conversation;
         state.mobile_screen = MobileScreen::Detail;
         state.conversation = ConversationUiState::demo_interactive();
-        state.conversation_status = "working".into();
+        state.conversation_status = DeliveryStatus::Working;
         state.composer = rune::TextEdit::new("");
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
         settle(&mut rt);
@@ -2686,7 +2714,7 @@ mod tests {
         assert!(!live(&rt, "conv-status-pill"));
 
         // A pending approval still reads as Working…, without the old pill.
-        rt.update(|s, _| s.conversation_status = "idle".into());
+        rt.update(|s, _| s.conversation_status = DeliveryStatus::Idle);
         settle(&mut rt);
         assert!(live(&rt, "conv-working-label") && live(&rt, "conv-stop-btn"));
 
@@ -2736,7 +2764,7 @@ mod tests {
 
     #[test]
     fn working_comet_follows_the_composer_and_stills_under_reduced_motion() {
-        let mut rt = phone("working");
+        let mut rt = phone(DeliveryStatus::Working);
         let card = rect(&rt, "conv-composer-card");
         assert_eq!(
             rect(&rt, "conv-working-comet"),

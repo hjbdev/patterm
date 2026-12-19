@@ -13,8 +13,7 @@ use rune_kit::Kit;
 
 use crate::components;
 use crate::ds::{self, icons, r, ty};
-use crate::state::context::ProjectPageKind;
-use crate::state::{AppState, Tab};
+use crate::state::AppState;
 use crate::views::message_text;
 
 /// `ROW` text: `text-[13px] leading-5`.
@@ -125,7 +124,8 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
     let mut out = Vec::new();
 
     // The recap: its whole text, as the header's goal line opens to.
-    if let Some(goal) = s.active_session().and_then(|x| x.goal.clone()) {
+    let agent = s.active_session().filter(|_| !s.context_is_bots());
+    if let Some(goal) = agent.and_then(|x| x.goal.clone()) {
         out.push(
             col().key("context-summary").w_full().pt(2.0).pb(8.0).child(
                 text(goal)
@@ -446,8 +446,6 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                     tx.instant();
                     st.close_context_popover();
                     st.open_session_todo(&id);
-                    st.context.page = ProjectPageKind::Todos;
-                    st.open_tab(Tab::ProjectPages);
                 })
                 .child({
                     // `ContextTodoRow.vue:5`: completed titles are muted and struck through
@@ -539,8 +537,6 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
                     tx.instant();
                     st.close_context_popover();
                     st.select_scratchpad(&id);
-                    st.context.page = ProjectPageKind::Scratchpads;
-                    st.open_tab(Tab::ProjectPages);
                 })
                 .child(icon(&icons::CONTEXT_NOTE, 14.0).color(c.text_muted))
                 .child(

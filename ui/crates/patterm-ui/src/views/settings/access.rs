@@ -332,7 +332,6 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
                 tx.instant();
             }
         },
-        k,
     )
     .key("settings-remote-mode");
 

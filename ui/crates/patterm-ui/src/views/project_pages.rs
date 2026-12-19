@@ -10,6 +10,7 @@
 //! - History: `HistoryTree.vue` day groups beside `HistoryTranscriptPane.vue`.
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::worktrees::Worktree;
 use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
@@ -20,8 +21,8 @@ use rune_kit::{
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
-    HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
-    today_days, todo_status_label,
+    HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    todo_status_label,
 };
 use crate::state::harness_names::harness_label;
 use crate::state::{AppState, ConnState};
@@ -69,7 +70,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
         ProjectPageKind::Worktrees => worktrees_page(s, k, mobile, layer),
         ProjectPageKind::History => history_page(s, k, mobile, layer),
-        ProjectPageKind::Media => super::gallery::view(s, k, mobile),
+        ProjectPageKind::Media => super::gallery::view(s, mobile),
     };
     col()
         .key("project-pages")
@@ -533,7 +534,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             .child(value.grow(1.0).min_w(0.0))
     };
 
-    let status = row().gap(2.0).flex_wrap().children(
+    let status = components::forms::radio_group(row(), "Status").gap(2.0).flex_wrap().children(
         [
             TodoStatus::Backlog,
             TodoStatus::Open,
@@ -557,21 +558,18 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let priority =
-        row()
-            .gap(2.0)
-            .children(
-                [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
-                    let target = id.clone();
-                    property_option(
-                        format!("todo-detail-priority-{}", value.as_str()),
-                        priority_label(value),
-                        todo.priority == value,
-                        priority_bars(value, c.text_muted),
-                        move |st: &mut AppState| st.set_todo_priority(&target, value),
-                    )
-                }),
-            );
+    let priority = components::forms::radio_group(row(), "Priority").gap(2.0).children(
+        [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
+            let target = id.clone();
+            property_option(
+                format!("todo-detail-priority-{}", value.as_str()),
+                priority_label(value),
+                todo.priority == value,
+                priority_bars(value, c.text_muted),
+                move |st: &mut AppState| st.set_todo_priority(&target, value),
+            )
+        }),
+    );
     let assignees = if todo.assignments.is_empty() {
         text("Unassigned").font(ty::ui_row()).color(c.text_muted).single_line()
     } else {
@@ -736,6 +734,7 @@ fn property_option(
         .focusable(true)
         .label(label.to_owned())
         .checked(active)
+        .focus_selected(active)
         .h(sz::BTN_XS)
         .px(8.0)
         .gap(6.0)
@@ -1536,8 +1535,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
         ));
     }
     let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
-    provider_options
-        .extend(HISTORY_PROVIDERS.iter().map(|(value, label)| SelectOption::new(*value, *label)));
+    provider_options.extend(HarnessId::ALL.map(|id| SelectOption::new(id.as_str(), id.label())));
     let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
     let provider_select = components::inline_select(
         "history-provider-filter",

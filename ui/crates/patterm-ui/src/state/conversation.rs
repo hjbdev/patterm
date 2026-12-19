@@ -178,7 +178,7 @@ impl AppState {
         self.conversation.observing = self.conn != ConnState::Demo;
         self.conversation_error = None;
         self.conversation_loading = false;
-        self.conversation_status = "idle".into();
+        self.conversation_status = DeliveryStatus::Idle;
         self.expanded_rows.clear();
         self.clear_session_context();
         self.ensure_mention_host_data();
@@ -1049,28 +1049,13 @@ impl ConversationUiState {
             .unwrap_or_default()
     }
 
-    /// The one-line detail for `state`, when the snapshot's status still matches it.
-    pub fn state_detail(&self, state: &str) -> Option<String> {
-        let fallback = match state {
-            "permission" => Some("Waiting for approval".to_owned()),
-            "question" => Some("Waiting for an answer".to_owned()),
-            _ => None,
-        };
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return fallback;
-        };
-        let matches = match state {
-            "working" => snapshot.status == DeliveryStatus::Working,
-            "permission" => snapshot.status == DeliveryStatus::Permission,
-            "question" => snapshot.status == DeliveryStatus::Question,
-            "error" => snapshot.status == DeliveryStatus::Error,
-            _ => false,
-        };
-        if matches {
-            snapshot.status_detail.clone().or(fallback)
-        } else {
-            fallback
-        }
+    /// What a working agent says it's doing, in one line.
+    pub fn working_detail(&self) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        snapshot
+            .status_detail
+            .clone()
+            .filter(|_| snapshot.status == DeliveryStatus::Working)
     }
 
     /// `None` while the send is in flight; `Some(error)` once it failed.
@@ -1657,38 +1642,90 @@ impl AppState {
                 || (self.net.is_some() && self.active_agent_process_id().is_some()))
     }
 
-    pub(super) fn prompt_pending(&self) -> bool {
+    pub fn prompt_pending(&self) -> bool {
         self.conversation.sending()
             || self.conversation.uncertain.is_some()
             || self.conversation.restarting
             || self.conversation.starting_new
     }
 
+    /// What the open agent is doing, its pending prompts included.
+    pub fn turn_status(&self) -> DeliveryStatus {
+        if matches!(
+            self.conversation_status,
+            DeliveryStatus::Working | DeliveryStatus::Error
+        ) {
+            self.conversation_status
+        } else if !self.conversation.permissions().is_empty() {
+            DeliveryStatus::Permission
+        } else if !self.conversation.questions().is_empty() || !self.conversation.forms().is_empty()
+        {
+            DeliveryStatus::Question
+        } else {
+            DeliveryStatus::Idle
+        }
+    }
+
+    /// The agent is mid-turn. A pending approval or question still is: Vue keeps `Working…`
+    /// and Stop.
+    pub fn turn_running(&self) -> bool {
+        !self.conversation_ended()
+            && !matches!(self.turn_status(), DeliveryStatus::Idle | DeliveryStatus::Error)
+    }
+
+    /// The composer holds a goal to set, not a message.
+    pub fn composing_goal(&self) -> bool {
+        self.goal_mode() && !self.conversation_ended()
+    }
+
+    fn has_draft(&self) -> bool {
+        !outgoing_text(&self.composer).is_empty() || !self.conversation.attachments.is_empty()
+    }
+
+    /// Vue `stoppable`: Stop replaces Send while the draft is empty or can't go yet.
+    pub fn can_stop_turn(&self) -> bool {
+        self.turn_running()
+            && !self.composing_goal()
+            && self.conversation_controlling()
+            && (self.prompt_pending() || !self.has_draft())
+    }
+
+    /// Vue `canSend`, for the Send button and Enter alike. A goal needs only text.
+    pub fn can_send_message(&self) -> bool {
+        if !self.conversation_controlling() {
+            return false;
+        }
+        if self.composing_goal() {
+            return !self.composer.text.trim().is_empty();
+        }
+        // `pending`: a send in flight or of unknown delivery, a restart or `/new` holds the next
+        // send, so a repeated Enter cannot run anything twice. The uncertain card offers the
+        // explicit way on.
+        !self.prompt_pending()
+            && self.has_draft()
+            // Uploads must finish, and failed or remote files come off first.
+            && self.attachments_block_send().is_none()
+            && (!self.conversation_ended() || self.drafts_recovery_command())
+    }
+
+    /// `recoveryCommand`: a stopped agent takes only `/resume`, or `/restart` alone.
+    fn drafts_recovery_command(&self) -> bool {
+        self.slash_command(&outgoing_text(&self.composer))
+            .is_some_and(|(name, text)| name == "resume" || text.is_empty())
+    }
+
     pub fn send_chat_message(&mut self) {
-        if !self.can_change() || !self.prompt_target_ready() {
+        if !self.can_change() || !self.prompt_target_ready() || !self.can_send_message() {
             return;
         }
-        if self.goal_mode() {
+        if self.composing_goal() {
             self.submit_goal();
             return;
         }
         // Pills go out as their tokens, process IDs or launch tokens (`outgoingText`).
         let raw = outgoing_text(&self.composer);
-        if raw.is_empty() && self.conversation.attachments.is_empty() {
-            return;
-        }
-        // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
-        // the next send, so a repeated Enter cannot run anything twice. The uncertain card
-        // offers the explicit way on.
-        if self.prompt_pending() {
-            return;
-        }
         // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
         if let Some((name, text)) = self.slash_command(&raw) {
-            // `recoveryCommand`: a stopped agent takes `/restart` alone.
-            if self.conversation_ended() && name == "restart" && !text.is_empty() {
-                return;
-            }
             if is_patterm_command(&name) {
                 self.composer = TextEdit::new("");
                 self.ensure_mention_host_data();
@@ -1696,14 +1733,6 @@ impl AppState {
             } else {
                 self.send_native_command(name, text, raw);
             }
-            return;
-        }
-        // A stopped agent takes only `/restart` and `/resume`.
-        if self.conversation_ended() {
-            return;
-        }
-        // Like Vue's `canSend`: uploads must finish, and failed or remote files come off first.
-        if self.attachments_block_send().is_some() {
             return;
         }
         let attachments = Value::Array(
@@ -1884,7 +1913,7 @@ impl AppState {
             "patterm:agent:interrupt",
             serde_json::json!({}),
         ) {
-            self.conversation_status = "idle".into();
+            self.conversation_status = DeliveryStatus::Idle;
             for row in &mut self.messages {
                 row.streaming = false;
             }
@@ -2620,7 +2649,13 @@ impl AppState {
     /// The server restores a hibernated process after restart with an empty
     /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
     /// reads passive, including paired deltas, and wake only a visible thread.
-    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+    /// `wake_error` is why a requested wake failed, when the server says.
+    pub(super) fn receive_window(
+        &mut self,
+        conv: AgentConversation,
+        wake_error: Option<String>,
+        tx: &mut Tx,
+    ) {
         if conv.epoch.is_empty()
             && conv.snapshot.revision == 0
             && conv.snapshot.messages.is_empty()
@@ -2629,9 +2664,9 @@ impl AppState {
         {
             if self.conversation.restart_wake == RestartWake::Requested {
                 self.conversation_loading = false;
-                self.conversation_error = Some(
-                    "Could not wake this thread. Switch threads and come back to try again.".into(),
-                );
+                self.conversation_error = Some(wake_error.unwrap_or_else(|| {
+                    "Could not wake this thread. Switch threads and come back to try again.".into()
+                }));
             } else if self.tab == super::Tab::Conversation
                 && !self.passive_library()
                 && let Some(net) = self.net.clone()
@@ -2698,7 +2733,7 @@ impl AppState {
         self.conversation.read_retry_at = None;
         self.conversation.responding.clear();
         self.conversation.restarting = false;
-        self.conversation_status = status_key(conv.snapshot.status);
+        self.conversation_status = conv.snapshot.status;
         let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
 
         // A native row that carries one of our client ids replaces its optimistic row.
@@ -2827,7 +2862,7 @@ impl AppState {
                     }
                 }
                 Change::Status { status, detail } => {
-                    self.conversation_status = status_key(status);
+                    self.conversation_status = status;
                     if let Some(snapshot) = &mut self.conversation.snapshot {
                         snapshot.status = status;
                         snapshot.status_detail = detail;
@@ -2862,10 +2897,6 @@ impl AppState {
             !optimistic.contains_key(&row.id)
         });
     }
-}
-
-fn status_key(status: DeliveryStatus) -> String {
-    format!("{status:?}").to_lowercase()
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
@@ -3558,13 +3589,15 @@ impl AppState {
     /// run at once and clear the draft. A stopped agent takes only `/restart` and `/resume`.
     pub fn complete_slash(&mut self, name: &str) {
         if self.conversation_ended()
-            && (!self.can_restart_agent()
-                || !self.conversation_controlling()
-                || !matches!(name, "restart" | "resume"))
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
         {
             return;
         }
         if is_patterm_command(name) {
+            // These send at once, so whatever holds Send holds them too.
+            if !self.can_change() || self.prompt_pending() || !self.conversation_controlling() {
+                return;
+            }
             self.composer = TextEdit::new("");
             self.conversation.slash_active = 0;
             self.conversation.slash_dismissed_query = None;

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pinch to zoom images in Rune’s conversation lightbox on a phone, then drag to see more of the image.
+- Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
+- Click a link in a Rune terminal to open it, or tap it on a phone. Pointing at one shows its address. When a program is using the mouse, hold Ctrl or Cmd as you click.
 - Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
 - Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
 - Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
@@ -18,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Rune’s option buttons, such as the harness choice and most settings, now share one compact look: the chosen option is filled and every name shows in full. A long list of presets scrolls instead of cutting names short.
 - Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.
 - Conversation history lists load faster, most of all the first time, because counting each conversation’s messages no longer reads them.
 - Agents that abandon a worktree now delete its folder too, so finished worktrees no longer pile up on disk. Patterm refuses if the folder has uncommitted work or something is still running in it, and the branch always stays. “Unlink worktree” still keeps the files.
@@ -34,12 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
+- A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.
+- In Rune, “Manage bots” and links to a settings page open that page even if you left an old search in Settings. On a phone, “Manage bots” and “Bot settings” now work from the Bots tab, where they used to do nothing you could see.
+- An idle agent whose folder has been deleted now says which folder is missing when it can’t wake. It used to say its CLI “could not start: No such file or directory”.
+- `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
+- OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
+- Checking OpenCode’s history for changes no longer reads every message it has ever saved. On a large history this could keep the disk busy for seconds at a time.
+- In Rune, arrow keys pick between options in Bots settings and the diff layout. For a bot’s harness, label colours and a todo’s status and priority, arrow keys move and Space picks. Tab now treats each set as one stop.
 - Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
   - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.
   - Opening a search result in History goes to the matching message. It used to open above it.
-  - A bot’s Session context opens from its menu on a phone.
+  - A bot’s Session context opens from its menu on a phone, and choosing a todo, scratchpad or worktree there opens it.
+  - Choosing `/restart` or `/resume` from the menu for a stopped agent says so when Patterm isn’t connected.
   - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
   - A worktree’s diff goes away with the worktree.
   - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.

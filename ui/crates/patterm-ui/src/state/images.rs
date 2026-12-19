@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use patterm_protocol::conversation::{Message, Tool};
 use rune::Image;
+use rune_kit::zoom_pan::ZoomPan;
 use serde_json::Value;
 
 use super::{AppState, ConnState};
@@ -168,6 +169,10 @@ impl AppState {
     /// opened it). A viewer left over from another agent is treated as closed.
     pub fn media_viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
         self.media.viewer(owner)
+    }
+
+    pub(crate) fn with_media_zoom<T>(&self, f: impl FnOnce(&mut ZoomPan) -> T) -> T {
+        f(&mut self.media.lock().viewer_zoom)
     }
 
     pub fn viewing_image(&self, sha: &str) -> bool {
@@ -375,6 +380,7 @@ struct MediaInner {
     entries: HashMap<String, MediaEntry>,
     viewer: Option<MediaViewer>,
     viewer_owner: Option<String>,
+    viewer_zoom: ZoomPan,
     /// Transcript tiles near the viewport and the image each shows, for the session
     /// `near_owner`, whose transcript they are mounted in.
     near: HashMap<String, HashSet<String>>,
@@ -629,6 +635,7 @@ impl MediaStore {
 
     fn open(&self, owner: Option<String>, items: Vec<MediaItem>, index: usize) {
         let mut inner = self.lock();
+        inner.viewer_zoom = ZoomPan::default();
         if items.is_empty() {
             inner.viewer = None;
             inner.viewer_owner = None;
@@ -643,6 +650,7 @@ impl MediaStore {
         let mut inner = self.lock();
         inner.viewer = None;
         inner.viewer_owner = None;
+        inner.viewer_zoom = ZoomPan::default();
     }
 
     fn step(&self, delta: isize) {
@@ -655,7 +663,11 @@ impl MediaStore {
             return;
         }
         let next = viewer.index as isize + delta;
-        viewer.index = next.rem_euclid(count as isize) as usize;
+        let next = next.rem_euclid(count as isize) as usize;
+        if viewer.index != next {
+            viewer.index = next;
+            inner.viewer_zoom = ZoomPan::default();
+        }
     }
 }
 
@@ -1071,7 +1083,7 @@ mod tests {
             rt.frame(0.);
             rt.settle_all();
             rt.frame(1. / 60.);
-            let [x, _, w, h] = rt
+            let [x, y, w, h] = rt
                 .elements()
                 .into_iter()
                 .find(|e| e.key.as_deref() == Some("conv-media-viewer-image"))
@@ -1081,6 +1093,152 @@ mod tests {
             assert!(
                 (x + w / 2. - width / 2.).abs() <= 1.,
                 "width {width}, count {count}, x={x}, w={w}"
+            );
+            if source == 240 {
+                rt.pointer_down(x + w / 2., y + h + 20.);
+                rt.pointer_up(x + w / 2., y + h + 20.);
+                rt.frame(1. / 60.);
+                assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn transcript_lightbox_pinches_pans_and_resets_on_phone() {
+        use base64::Engine;
+        use rune::TouchPhase::{Ended, Moved, Started};
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(300, 200)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut app = AppState::demo();
+        app.tab = crate::state::Tab::Conversation;
+        app.mobile_screen = crate::state::MobileScreen::Detail;
+        app.on_media_reply(IMAGE_SHA, true, Some(&json!({"mime":"image/png","data":data})), None);
+        app.transcript_image(IMAGE_SHA, None).unwrap().wait().unwrap();
+        let item = MediaItem::new(IMAGE_SHA, None, None, None, None).unwrap();
+        let items = vec![item.clone(), item];
+        app.open_media_viewer(items.clone(), 0);
+        let mut rt =
+            rune::Runtime::new(app, crate::views::view, (390., 844.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(1. / 60.);
+
+        let rect = |rt: &rune::Runtime<AppState>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+        };
+        let image = "conv-media-viewer-image";
+        let [x, y, w, h] = rect(&rt, image);
+        let anchor = x + w * 0.6;
+        let mid_y = y + h / 2.;
+
+        rt.touch(1, Started, anchor, mid_y, 0.05);
+        rt.touch(1, Ended, anchor, mid_y, 0.06);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h], "tapping the photo keeps it open");
+
+        rt.touch(1, Started, anchor, mid_y, 0.1);
+        rt.touch(1, Moved, anchor + 35., mid_y, 0.11);
+        rt.touch(1, Ended, anchor + 35., mid_y, 0.12);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+
+        for (swipe_y, time) in [(y - 25., 0.14), (45., 0.17)] {
+            rt.touch(1, Started, anchor, swipe_y, time);
+            rt.touch(1, Moved, anchor + 35., swipe_y, time + 0.01);
+            rt.touch(1, Ended, anchor + 35., swipe_y, time + 0.02);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_some(),
+                "a backdrop swipe keeps it open"
+            );
+        }
+
+        rt.touch(1, Started, anchor - 25., mid_y, 0.2);
+        rt.touch(2, Started, anchor + 25., mid_y, 0.21);
+        rt.touch(1, Moved, anchor - 44., mid_y, 0.22);
+        rt.touch(2, Moved, anchor + 63., mid_y, 0.23);
+        rt.touch(1, Moved, anchor - 63., mid_y, 0.24);
+        rt.touch(2, Ended, anchor + 63., mid_y, 0.25);
+        rt.touch(1, Ended, anchor - 63., mid_y, 0.26);
+        rt.frame(1. / 60.);
+        let [zoom_x, _, zoom_w, _] = rect(&rt, image);
+        assert!(zoom_w > w * 1.5, "pinch grows the image");
+        let [visible_x, _, visible_w, _] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(image))
+            .unwrap()
+            .visible;
+        assert!(visible_x <= 1. && visible_w >= 389., "zoom fills the width");
+        assert!(
+            rt.elements().iter().all(|e| !matches!(
+                e.key.as_deref(),
+                Some("conv-media-prev" | "conv-media-next")
+            ) || e.exiting),
+            "zoom leaves no arrows to intercept a drag"
+        );
+        assert!(
+            (zoom_x + zoom_w * 0.6 - anchor).abs() < 8.,
+            "pinch stays near the fingers"
+        );
+
+        rt.touch(1, Started, anchor, mid_y, 0.3);
+        rt.touch(1, Moved, anchor + 35., mid_y, 0.31);
+        rt.touch(1, Ended, anchor + 35., mid_y, 0.32);
+        rt.frame(1. / 60.);
+        assert!(rect(&rt, image)[0] > zoom_x + 15., "a drag pans the zoomed image");
+
+        rt.touch(1, Started, anchor - 70., mid_y, 0.33);
+        rt.touch(2, Started, anchor + 70., mid_y, 0.34);
+        rt.touch(1, Moved, anchor - 10., mid_y, 0.35);
+        rt.touch(2, Moved, anchor + 10., mid_y, 0.36);
+        rt.touch(2, Ended, anchor + 10., mid_y, 0.37);
+        rt.touch(1, Ended, anchor - 10., mid_y, 0.38);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+        assert!(
+            rect(&rt, "conv-media-prev")[2] > 0.,
+            "the previous arrow returns at fit"
+        );
+        let [nx, ny, nw, nh] = rect(&rt, "conv-media-next");
+        rt.touch(1, Started, nx + nw / 2., ny + nh / 2., 0.4);
+        rt.touch(1, Ended, nx + nw / 2., ny + nh / 2., 0.41);
+        rt.frame(1. / 60.);
+        rt.settle_all();
+        let owner = rt.state.active_agent_process_id();
+        assert_eq!(rt.state.media_viewer(owner).unwrap().index, 1);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1. / 60.);
+        assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+
+        for (i, (tap_x, tap_y)) in [
+            (anchor, y - 25.),
+            (anchor, y + h + 25.),
+            (x - 8., mid_y - 40.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.update(|st, _| st.open_media_viewer(items.clone(), 0));
+            rt.frame(1. / 60.);
+            rt.settle_all();
+            let time = 0.5 + i as f64 * 0.1;
+            rt.touch(1, Started, tap_x, tap_y, time);
+            rt.touch(1, Ended, tap_x, tap_y, time + 0.01);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_none(),
+                "tapping the backdrop at {tap_x}, {tap_y} closes the fitted viewer"
             );
         }
     }

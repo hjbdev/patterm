@@ -15,6 +15,7 @@ use patterm_protocol::harness_host::{
     AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
     OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
 };
+use patterm_protocol::harnesses::HarnessId;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -86,13 +87,7 @@ pub struct Launched {
 }
 
 pub fn display_name(harness: &str) -> &'static str {
-    match harness {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" => "Antigravity",
-        _ => "Agent",
-    }
+    HarnessId::parse(harness).map_or("Agent", HarnessId::label)
 }
 
 /// The context to send and, for a bot, the digest of its base instructions.
@@ -336,7 +331,7 @@ async fn settle_uncertain_launch(
     generation: String,
     message: String,
 ) {
-    let Some(harness) = patterm_protocol::harnesses::HarnessId::parse(&plan.harness) else {
+    let Some(harness) = HarnessId::parse(&plan.harness) else {
         retire_logged(
             &app,
             &launched,
@@ -511,7 +506,20 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     else {
         return Err(unwakeable("it has no conversation to resume".to_owned()));
     };
-    let harness = patterm_protocol::harnesses::HarnessId::parse(&row.harness)
+    let cwd = row
+        .cwd
+        .or(row.process_cwd)
+        .unwrap_or_else(|| "/".to_owned());
+    if matches!(Path::new(&cwd).try_exists(), Ok(false)) {
+        // The CLI would only report "No such file or directory", as if it were the one missing.
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "The agent can't wake because its folder is missing: {cwd}. Its conversation is saved. Put the folder back, then try again."
+            ),
+        ));
+    }
+    let harness = HarnessId::parse(&row.harness)
         .ok_or_else(|| unwakeable(format!("unknown harness: {}", row.harness)))?;
     let executable = crate::harnesses::executable(&app.db, harness)
         .await?
@@ -527,10 +535,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         service_tier: row.service_tier,
         project_id: row.project_id,
         worktree_id: row.worktree_id,
-        cwd: row
-            .cwd
-            .or(row.process_cwd)
-            .unwrap_or_else(|| "/".to_owned()),
+        cwd,
         actor_id: None,
         parent_process_id: row.parent_process_id,
         session_role: row.session_role,

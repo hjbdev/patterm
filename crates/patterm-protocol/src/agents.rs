@@ -86,6 +86,10 @@ pub struct AgentSubscribed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub snapshot_error: Option<String>,
+    /// Why the sleeping agent couldn't wake; `conversation` is what it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub wake_error: Option<String>,
 }
 
 /// Events for a conversation a client subscribes to. `resync`: the epoch

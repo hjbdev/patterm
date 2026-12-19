@@ -5,6 +5,7 @@ use rune::{
     Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, col, el,
     icon, row, spacer, text,
 };
+use rune_kit::zoom_pan::ZoomPanGeom;
 use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
@@ -1405,38 +1406,40 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
     let max_w = (window_w - if mobile { 40.0 } else { 160.0 }).max(160.0);
-    // Leave room for both 36pt arrows and the two 12pt gaps before
-    // scaling, otherwise a wide photo gets squeezed only horizontally.
-    let image_w = if total > 1 {
+    let image_w = if mobile {
+        window_w
+    } else if total > 1 {
+        // Desktop keeps the arrows and their gaps beside the image.
         (max_w - 96.0).max(1.0)
     } else {
         max_w
     };
     let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
-    let image = s.transcript_image(&item.sha256, item.name.as_deref());
+    let image = s
+        .transcript_image(&item.sha256, item.name.as_deref())
+        .filter(|image| image.error().is_none());
+    let natural = image.as_ref().and_then(|image| {
+        image.intrinsic_size().or_else(|| {
+            Some([item.width? as f32, item.height? as f32]).filter(|[w, h]| *w > 0.0 && *h > 0.0)
+        })
+    });
     let body = match image {
-        Some(image) if image.error().is_none() => {
-            let natural = image.intrinsic_size().or_else(|| {
-                Some([item.width? as f32, item.height? as f32])
-                    .filter(|[w, h]| *w > 0.0 && *h > 0.0)
-            });
-            match natural {
-                Some([w, h]) => {
-                    let scale = (image_w / w).min(max_h / h).min(1.0);
-                    el().key("conv-media-viewer-image")
-                        .w((w * scale).round())
-                        .h((h * scale).round())
-                        .radius(6.0)
-                        .clip_rounded(6.0)
-                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                }
-                None => el()
-                    .key("conv-media-viewer-image")
-                    .w(image_w.min(640.0))
-                    .h(max_h.min(480.0))
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        Some(image) => match natural {
+            Some([w, h]) => {
+                let scale = (image_w / w).min(max_h / h).min(1.0);
+                el().key("conv-media-viewer-image")
+                    .w((w * scale).round())
+                    .h((h * scale).round())
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
             }
-        }
+            None => el()
+                .key("conv-media-viewer-image")
+                .w(image_w.min(640.0))
+                .h(max_h.min(480.0))
+                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        },
         _ => col()
             .key("conv-media-viewer-missing")
             .w(image_w.min(360.0))
@@ -1461,15 +1464,19 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     };
 
     let body = body
-        .animated_changes()
         .matched(format!("media-{}", item.sha256))
         .matched_crop()
         .matched_motion(crate::motion::ACCORDION);
+    let (body, zoomed) = match natural {
+        Some(size) if mobile => viewer_zoom(s, body, size, [image_w, max_h]),
+        _ => (body.animated_changes(), false),
+    };
     let bar = row()
         .key("conv-media-viewer-bar")
         .w_full()
         .min_w(0.0)
         .max_w(max_w)
+        .self_center()
         .gap(10.0)
         .center_y()
         .child(
@@ -1486,19 +1493,23 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         )
         .child(viewer_close_button());
 
-    let stage = row()
-        .key("conv-media-viewer-stage")
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .center_y()
-        .children((total > 1).then(|| {
-            viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1)
-        }))
-        .child(row().grow(1.0).min_w(0.0).center().child(body))
-        .children((total > 1).then(|| {
-            viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1)
-        }));
+    let stage = row().key("conv-media-viewer-stage").w_full().min_w(0.0).gap(12.0).center_y();
+    let body = row().grow(1.0).min_w(0.0).center().child(body);
+    let stage = if total > 1 && !zoomed {
+        let prev =
+            viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1);
+        let next = viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1);
+        if mobile {
+            stage
+                .child(body)
+                .child(prev.pin(Some(20.0), None, None, None).wheel_passes_below())
+                .child(next.pin(None, None, Some(20.0), None).wheel_passes_below())
+        } else {
+            stage.child(prev).child(body).child(next)
+        }
+    } else {
+        stage.child(body)
+    };
 
     Some(
         crate::motion::apply_backdrop(col())
@@ -1510,7 +1521,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             .h_full()
             .fill(Color::BLACK.alpha(0.90))
             .center()
-            .px(if mobile { 12.0 } else { 28.0 })
+            .px(if mobile { 0.0 } else { 28.0 })
             .py(if mobile { 16.0 } else { 24.0 })
             .gap(12.0)
             .focusable(true)
@@ -1536,29 +1547,75 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 }
                 _ => false,
             })
-            .child(el().key("conv-media-viewer-top").grow(1.0).w_full().on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.animated();
-                    st.close_media_viewer();
-                },
+            .child(viewer_backdrop(
+                el().key("conv-media-viewer-top").grow(1.0).w_full(),
+                mobile,
             ))
             .child(
                 col()
                     .key("conv-media-viewer-content")
                     .w_full()
-                    .max_w(max_w)
+                    .max_w(if mobile { window_w } else { max_w })
                     .self_center()
                     .gap(12.0)
                     .child(bar)
                     .child(stage),
             )
-            .child(el().key("conv-media-viewer-bottom").grow(1.0).w_full().on_press(
-                |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.animated();
-                    st.close_media_viewer();
-                },
+            .child(viewer_backdrop(
+                el().key("conv-media-viewer-bottom").grow(1.0).w_full(),
+                mobile,
             )),
     )
+}
+
+fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -> (El, bool) {
+    let mut geom = ZoomPanGeom {
+        content,
+        viewport,
+        min_scale: 0.0,
+        ..Default::default()
+    };
+    geom.min_scale = geom.fit_scale();
+    s.with_media_zoom(|zoom| {
+        let (scale, [x, y]) = zoom.measure(geom);
+        let zoomed = scale > geom.min_scale;
+        let mut image = image
+            .absolute(x, y)
+            .size(content[0] * scale, content[1] * scale)
+            .live_offset(zoom.pan_live_binding());
+        if zoom.fitted() {
+            image = image.animated_changes();
+        }
+        let mut pane = el()
+            .key("conv-media-viewer-zoom")
+            .size(viewport[0], viewport[1])
+            .clip_soft(0.0)
+            .on_magnify(|st: &mut AppState, e, tx| {
+                st.with_media_zoom(|zoom| zoom.handle_magnify(e, tx))
+            });
+        if zoom.overflows() {
+            pane = pane.on_drag(|st: &mut AppState, d, tx| {
+                st.with_media_zoom(|zoom| zoom.handle_drag(d, tx));
+            });
+        } else if !zoomed {
+            pane = viewer_backdrop(pane, true);
+            image = image.on_background_press(rune::TxHandler::any(|tx| tx.live_only()));
+        }
+        (pane.child(image), zoomed)
+    })
+}
+
+fn viewer_backdrop(el: El, mobile: bool) -> El {
+    let close = |st: &mut AppState, tx: &mut rune::Tx| {
+        tx.animated();
+        st.close_media_viewer();
+    };
+    if mobile {
+        // Rune suppresses a press past touch slop when the surface handles drags.
+        el.on_background_press(close).on_drag_any(|_, tx| tx.live_only())
+    } else {
+        el.on_press(close)
+    }
 }
 
 fn viewer_close_button() -> El {

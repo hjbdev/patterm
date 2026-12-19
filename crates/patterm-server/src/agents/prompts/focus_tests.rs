@@ -464,8 +464,9 @@ async fn seed_wake(app: &App) -> AppResult<()> {
     .await?;
     sqlx::query(
         "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
-           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', ?, 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
     )
+    .bind(app.config.data_dir.to_str())
     .execute(app.db.write())
     .await?;
     sqlx::query(
@@ -809,6 +810,9 @@ async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
         app.bots_relay
             .handle_notification(&app, notification(Some("project_b"), "B notice"))
             .await?;
+        // A held prompt is also retried in the background, which could send this one before its
+        // project goes. Claim that pass, so only the delivery below can send it.
+        lock(&app.agents.ledger.flushing).insert("process_assistant".to_owned(), false);
         app.bots_relay.flush_pending_digest(&app, "assistant").await;
         assert_eq!(count_op(&script, "prompt"), 1);
         let payload: String = sqlx::query_scalar(
@@ -1747,8 +1751,11 @@ async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
         dir: data.path().to_owned(),
     };
     app.harnesses.retire_stopped(&generation).await;
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
     wait_for_launch_rows(|| {
         let db = app.db.clone();
+        // The files go just after the rows change.
+        let files_gone = !files.dir.exists();
         let session_id = session_id.clone();
         let process_id = process_id.clone();
         async move {
@@ -1763,12 +1770,10 @@ async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
                 .fetch_one(db.read())
                 .await
                 .expect("process row");
-            session.0.is_some() && session.1.is_none() && status == "failed"
+            files_gone && session.0.is_some() && session.1.is_none() && status == "failed"
         }
     })
     .await;
-    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
-    assert!(!files.dir.exists());
     assert_eq!(count_op(&script, "start"), started);
 }
 
@@ -1882,7 +1887,8 @@ async fn pending_bot_keeps_its_output_watch_until_it_can_receive_the_callback() 
     *script.hide_started.lock().unwrap() = false;
     wait_for_launch_rows(|| async {
         app.timers.fire_due_now(&app).await.unwrap();
-        app.timers.list().iter().all(|t| t.id != watch.id)
+        // A timer goes from the list just before its callback is sent.
+        app.timers.list().iter().all(|t| t.id != watch.id) && count_op(&script, "prompt") > 0
     })
     .await;
     assert_eq!(count_op(&script, "prompt"), 1);

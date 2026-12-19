@@ -129,7 +129,6 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
                     SecretKind::ApiKey
                 });
             },
-            k,
         )
         .key("secret-kind"),
     );
@@ -232,7 +231,6 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
                         "Days it lasts",
                         false,
                         |st: &mut AppState, at, _| st.secrets.form.lifetime_days = LIFETIMES[at],
-                        k,
                     )
                     .key("secret-lasts"),
                 ),
@@ -316,7 +314,6 @@ fn injection(s: &AppState, k: &Kit, mobile: bool) -> El {
                 InjectionPlace::Header
             };
         },
-        k,
     );
     let name = input(
         &form.header,

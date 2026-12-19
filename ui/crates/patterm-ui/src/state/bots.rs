@@ -1129,6 +1129,7 @@ impl BotsState {
                 if item.session_id.is_none() {
                     item.session_id = old.session_id.clone();
                 }
+                item.project_id = old.project_id.clone();
             }
             items.push(item);
         };
@@ -1171,6 +1172,7 @@ impl BotsState {
                 self.bots.push(stub_bot_from_session(&session));
                 self.bots.last_mut().expect("just pushed")
             };
+            item.project_id = Some(session.project_id.clone());
             if live {
                 item.process_id = Some(session.process_id.clone());
                 item.session_id = Some(session.id.clone());
@@ -1181,7 +1183,9 @@ impl BotsState {
                 if item.model.is_none() {
                     item.model = session.model.clone();
                 }
-            } else if item.process_id.as_deref() == Some(session.process_id.as_str()) {
+            } else if item.process_id.as_ref().is_none_or(|process| *process == session.process_id)
+            {
+                // Ended sessions come oldest first, so a stopped bot keeps its latest.
                 item.process_id = None;
                 item.session_id = Some(session.id.clone());
                 item.activity = AgentActivity::Dead;
@@ -1376,6 +1380,9 @@ impl AppState {
             // Leaving a bot's page unmounts its voice call, releasing the
             // microphone rather than keeping it in the background.
             self.end_bot_voice();
+        }
+        if self.context.sidebar_open {
+            self.ensure_session_context_loaded();
         }
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
@@ -1853,7 +1860,6 @@ impl AppState {
         } else {
             self.context.sidebar_open = true;
         }
-        self.ensure_context_loaded();
         self.ensure_session_context_loaded();
     }
 
@@ -2858,6 +2864,7 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
         initial,
         process_id: state.and_then(|s| s.process_id.clone()),
         session_id: state.and_then(|s| s.session_id.clone()),
+        project_id: None,
         activity: if state.and_then(|s| s.process_id.as_ref()).is_some() {
             AgentActivity::Idle
         } else {
@@ -2898,6 +2905,7 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
         process_id: (!session.exited && !session.process_id.is_empty())
             .then(|| session.process_id.clone()),
         session_id: Some(session.id.clone()),
+        project_id: Some(session.project_id.clone()),
         activity: if session.exited {
             AgentActivity::Dead
         } else {
@@ -3313,6 +3321,7 @@ fn demo_bot(
             .unwrap_or_else(|| "B".into()),
         process_id: process_id.map(str::to_owned),
         session_id: session_id.map(str::to_owned),
+        project_id: session_id.map(|_| format!("project_bot_{id}")),
         activity: activity.into(),
     }
 }

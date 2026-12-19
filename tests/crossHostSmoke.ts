@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { inspect } from 'node:util';
 import { createApplication, type PattermApplication } from '../app/App';
 import { WebServer } from '../app/Http/WebServer';
 import { WebSocket } from 'ws';
@@ -521,4 +522,4 @@ async function main(): Promise<void> {
 }
 
 const deadline = setTimeout(() => { console.error('cross-host smoke timed out'); process.exit(1); }, 120_000);
-void main().then(() => clearTimeout(deadline)).catch((error) => { console.error(error); process.exit(1); });
+void main().then(() => clearTimeout(deadline)).catch((error) => { console.error(inspect(error, { depth: null })); process.exit(1); });
