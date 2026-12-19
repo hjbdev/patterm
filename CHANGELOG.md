@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Rune names Patterm’s own tools in a conversation, so a group reads “Spawn Agent, 2 Message Agent, Bash” instead of “3 MCP, Bash”. Opening it shows who or what each call was about. Other MCP servers’ tools still show as MCP.
+- Rune no longer shows messages and reports from other agents in a conversation. Turn them back on in Settings › Conversations › Agent messages. Agents receive them either way.
+- Timer callbacks, notification digests and focus digests in Rune look like the muted tool summary, with the outcome on one line and the details a click away.
 - Rune’s option buttons, such as the harness choice and most settings, now share one compact look: the chosen option is filled and every name shows in full. A long list of presets scrolls instead of cutting names short.
 - Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.
 - Conversation history lists load faster, most of all the first time, because counting each conversation’s messages no longer reads them.
@@ -38,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A long tool summary in Rune no longer runs off the side of a phone.
+- A callback from waiting on a terminal’s output no longer looks like a message you sent.
 - The Rune app reconnects much sooner after your network changes. It could look connected for most of a minute, then spend up to another minute trying connections that no longer worked.
 - Your own terminal or agent no longer asks you to take control after a dropped connection. Control moves straight to the new connection unless another window has taken it.
 - Paired hosts notice a dead link within 20 seconds, down from 30. Typing to a host that is away now says it isn’t connected instead of asking you to take control.

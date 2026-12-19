@@ -1528,6 +1528,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
             show_working_dot: false,
             bot_bubbles: false,
             tool_names: s.settings.appearance.conversation_tool_names,
+            agent_messages: true,
             breakout: patterm_protocol::settings::ConversationBreakout::Off,
             prose_width: None,
             on_toggle_expand: AppState::toggle_bot_work_log_row,

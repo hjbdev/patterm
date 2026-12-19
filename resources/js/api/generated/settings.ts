@@ -3,9 +3,14 @@
 export type AppearanceSettings = { uiFont: UiFont, terminalFont: TerminalFont, terminalFontSizePx: number, mobileTerminalFontSizePx: number, terminalContainer: boolean, conversationFontSizePx: number, mobileConversationFontSizePx: number, conversationWidth: ConversationWidth, conversationBreakout: ConversationBreakout,
 /**
  * Whether a collapsed tool group names its skills and MCP tools, as in
- * "MCP (notify_user)".
+ * "MCP (list_issues)".
  */
-conversationToolNames: boolean, historyImportToasts: boolean, diffViewer: DiffViewer,
+conversationToolNames: boolean,
+/**
+ * Whether a conversation shows the messages and reports other agents
+ * sent it. Delivery is the same either way.
+ */
+conversationAgentMessages: boolean, historyImportToasts: boolean, diffViewer: DiffViewer,
 /**
  * Whether the Personal project is listed. Hidden, it still lists while
  * an agent or process runs there.

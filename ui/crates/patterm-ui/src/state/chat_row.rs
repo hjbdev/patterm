@@ -8,7 +8,8 @@ use patterm_protocol::conversation::{Message, MessageKind, Role, Tool};
 use patterm_protocol::tool_family::{ToolFamily, opencode_bridge_tool};
 use serde_json::{Map, Value};
 
-use super::types::{AttachmentKind, ChatAttachment, ChatRow, PattermIcon, RowSender};
+use super::patterm_tools;
+use super::types::{AttachmentKind, ChatAttachment, ChatRow, RowSender};
 
 pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     let sender = if m.role == Role::User && m.kind == MessageKind::Text {
@@ -70,6 +71,7 @@ pub fn sender_of(text: &str) -> RowSender {
                 harness: None,
                 status,
                 close_requested: close,
+                timer: appended_timer(&body),
                 body,
             }
         };
@@ -128,10 +130,11 @@ pub fn sender_of(text: &str) -> RowSender {
     }
 
     if let Some(tail) = inner.strip_prefix("Patterm ") {
-        for (kind, label, icon) in [
-            ("timer", "Timer", PattermIcon::Timer),
-            ("notifications", "Notifications", PattermIcon::Bell),
-            ("focus digest", "Focus digest", PattermIcon::Focus),
+        for (kind, label) in [
+            ("timer", "Timer"),
+            ("wait_for_pattern", "Timer"),
+            ("notifications", "Notifications"),
+            ("focus digest", "Focus digest"),
         ] {
             let Some(detail) = tail.strip_prefix(kind) else {
                 continue;
@@ -142,11 +145,12 @@ pub fn sender_of(text: &str) -> RowSender {
             let detail = detail.trim();
             let summary = if detail.is_empty() {
                 rest.trim().lines().next().unwrap_or("").to_owned()
+            } else if label == "Timer" {
+                timer_outcome(detail)
             } else {
                 detail.to_owned()
             };
             return RowSender::Patterm {
-                icon_kind: icon,
                 label: label.to_owned(),
                 summary,
                 body: rest.to_owned(),
@@ -154,6 +158,26 @@ pub fn sender_of(text: &str) -> RowSender {
         }
     }
     RowSender::User
+}
+
+/// The callback of a timer that a report set off, which arrives after it in the same message.
+fn appended_timer(body: &str) -> Option<(String, String)> {
+    let (at, _) = timer_headers(body).find(|(at, _)| is_timer_paragraph(body, *at))?;
+    match sender_of(&body[at..]) {
+        RowSender::Patterm { summary, body, .. } => Some((summary, body)),
+        _ => None,
+    }
+}
+
+/// `timer_<id> (<label>): <outcome>` without the ID, which means nothing to the reader.
+fn timer_outcome(detail: &str) -> String {
+    let Some((name, outcome)) = detail.rsplit_once(": ") else {
+        return detail.to_owned();
+    };
+    match name.split_once(" (").and_then(|(_, label)| label.strip_suffix(')')) {
+        Some(label) => format!("{label}: {outcome}"),
+        None => outcome.to_owned(),
+    }
 }
 
 fn sender_id(id: &str, no_comma: bool) -> bool {
@@ -606,6 +630,19 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         if status != Status::Failed && patterm_tool(target, &["execute"]) {
             row.execute_figures = executed_figures(&result, &state, &output);
         }
+        // Patterm's own tools read as actions, not as "MCP". A request to the user keeps the
+        // title it was given.
+        if let Some(name) = own_tool(call.server.as_deref(), call.tool.as_deref())
+            && !row.is_notify_user
+            && !row.is_quiet_memory
+        {
+            row.title = Some(patterm_tools::title(name));
+            row.tool_target = if name == "execute" {
+                parsed_output(&output, &state).and_then(|reply| patterm_tools::executed(&reply))
+            } else {
+                patterm_tools::target(&call.args)
+            };
+        }
     }
 }
 
@@ -993,6 +1030,18 @@ fn json_args(value: Option<&Value>) -> Map<String, Value> {
     };
     map.remove("toolSummary");
     map
+}
+
+/// The tool, when Patterm's own server has it. Codex can know another server as
+/// `patterm_<name>`, so only the exact name counts.
+fn own_tool<'a>(server: Option<&str>, tool: Option<&'a str>) -> Option<&'a str> {
+    tool.filter(|_| server.is_some_and(|server| server.eq_ignore_ascii_case("patterm")))
+}
+
+/// The title of a saved call to one of Patterm's own tools, from its raw name.
+pub(super) fn own_tool_title(name: &str) -> Option<String> {
+    let (server, tool) = mcp_name_parts(name);
+    own_tool(server.as_deref(), tool.as_deref()).map(patterm_tools::title)
 }
 
 fn is_patterm_server(server: &str) -> bool {
@@ -1522,29 +1571,37 @@ mod tests {
     }
 
     #[test]
-    fn patterm_headers_parse_with_icon_and_summary() {
+    fn patterm_headers_parse_with_label_and_summary() {
         match sender_of("[Patterm timer timer_abc: condition met]\nReviewer reported") {
             RowSender::Patterm {
-                icon_kind,
                 label,
                 summary,
                 body,
             } => {
-                assert_eq!(icon_kind, PattermIcon::Timer);
                 assert_eq!(label, "Timer");
-                assert_eq!(summary, "timer_abc: condition met");
+                assert_eq!(summary, "condition met");
                 assert_eq!(body, "Reviewer reported");
             }
             other => panic!("expected patterm, got {other:?}"),
         }
         match sender_of("[Patterm focus digest]\nThree things happened\nmore") {
-            RowSender::Patterm {
-                icon_kind, summary, ..
-            } => {
-                assert_eq!(icon_kind, PattermIcon::Focus);
+            RowSender::Patterm { label, summary, .. } => {
+                assert_eq!(label, "Focus digest");
                 assert_eq!(summary, "Three things happened");
             }
             other => panic!("expected patterm, got {other:?}"),
+        }
+        for (header, expected) in [
+            ("timer timer_abc (CI: main): time elapsed", "CI: main: time elapsed"),
+            (
+                "wait_for_pattern timer_abc (server up): matched",
+                "server up: matched",
+            ),
+        ] {
+            assert!(matches!(
+                sender_of(&format!("[Patterm {header}]")),
+                RowSender::Patterm { label, summary, .. } if label == "Timer" && summary == expected
+            ));
         }
         assert_eq!(sender_of("[Patterm timers]\nx"), RowSender::User);
     }
@@ -1658,6 +1715,52 @@ mod tests {
             false,
         );
         assert!(quiet.is_quiet_memory);
+
+        for (name, input, title, target) in [
+            (
+                "mcp__patterm__spawn_agent",
+                json!({"name": "Reviewer", "prompt": "Review it"}),
+                "Spawn Agent",
+                "Reviewer",
+            ),
+            (
+                "patterm_0123456789ab_send_message",
+                json!({"target_process_id": "process_1", "message": "\nRebase first\nthen test"}),
+                "Message Agent",
+                "Rebase first",
+            ),
+        ] {
+            let row =
+                from_message(tool_msg(name, input, json!({"status": "completed"}), "{}"), false);
+            assert_eq!(row.title.as_deref(), Some(title));
+            assert_eq!(row.tool_target.as_deref(), Some(target));
+        }
+        let external = from_message(
+            tool_msg(
+                "mcp__railway__list_projects",
+                json!({}),
+                json!({"status": "completed"}),
+                "{}",
+            ),
+            false,
+        );
+        assert_eq!(external.title.as_deref(), Some("MCP"));
+        let aliased = from_message(
+            tool_msg(
+                "mcp__patterm_docs__list_issues",
+                json!({}),
+                json!({"status": "completed"}),
+                "{}",
+            ),
+            false,
+        );
+        assert_eq!(aliased.title.as_deref(), Some("MCP"));
+        assert_eq!(
+            own_tool_title("mcp__patterm__todo_list").as_deref(),
+            Some("List Todos")
+        );
+        assert_eq!(own_tool_title("Read"), None);
+        assert_eq!(external.tool_target.as_deref(), Some("railway: list_projects"));
         assert_eq!(quiet.tool_target.as_deref(), Some("patterm: assistant_memory_read"));
     }
 

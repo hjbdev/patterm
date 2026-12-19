@@ -43,6 +43,7 @@ function assignDraft(settings: AppearanceSettings): void {
   draft.conversationWidth = settings.conversationWidth;
   draft.conversationBreakout = settings.conversationBreakout;
   draft.conversationToolNames = settings.conversationToolNames;
+  draft.conversationAgentMessages = settings.conversationAgentMessages;
   draft.historyImportToasts = settings.historyImportToasts;
   draft.diffViewer = settings.diffViewer;
   draft.personalProject = settings.personalProject;
