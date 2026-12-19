@@ -25,7 +25,7 @@ use super::history_source::{
     history_local_matches, history_provider_matches, merge_history_recents, merge_history_search,
 };
 use super::record_edit::{RecordEdit, Version};
-use super::types::{ChatRow, ConnState};
+use super::types::{ChatRow, ConnState, RowSender};
 use super::{AppState, url_encode_component};
 use crate::net::NetCommand;
 
@@ -235,10 +235,16 @@ impl HistoryMessage {
         let typed = (role == Role::User && kind == MessageKind::Text)
             .then(|| super::video_notes::take(&self.text, &mut attachments))
             .flatten();
+        let sender = if role == Role::User && kind == MessageKind::Text {
+            super::chat_row::sender_of(&self.text)
+        } else {
+            RowSender::User
+        };
         Some(ChatRow {
             id: self.id.clone(),
             role,
             kind,
+            sender,
             text: if kind == MessageKind::Tool {
                 self.tool_output_summary.clone().unwrap_or_else(|| self.text.clone())
             } else {

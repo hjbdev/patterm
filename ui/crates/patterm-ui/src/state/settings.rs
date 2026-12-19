@@ -2295,6 +2295,10 @@ impl AppState {
         self.update_appearance(|a| a.conversation_tool_names = on);
     }
 
+    pub fn settings_set_agent_messages(&mut self, on: bool) {
+        self.update_appearance(|a| a.conversation_agent_messages = on);
+    }
+
     pub fn settings_set_import_toasts(&mut self, on: bool) {
         self.update_appearance(|a| a.history_import_toasts = on);
     }

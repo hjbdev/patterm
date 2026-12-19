@@ -1453,7 +1453,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             ))
             .child(settings_row(
                 "Tool names",
-                Some("Name the skills and MCP tools in a collapsed group of tool calls, such as MCP (notify_user).".into()),
+                Some("Name the skills and MCP tools in a collapsed group of tool calls, such as MCP (list_issues).".into()),
                 forms::switch_only(
                     a.conversation_tool_names,
                     "Tool names",
@@ -1461,6 +1461,22 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.conversation_tool_names;
                         st.settings_set_tool_names(on);
+                    },
+                    k,
+                ),
+                false,
+                fit,
+            ))
+            .child(settings_row(
+                "Agent messages",
+                Some("Show messages and reports from other agents in a conversation. Agents get them either way.".into()),
+                forms::switch_only(
+                    a.conversation_agent_messages,
+                    "Agent messages",
+                    false,
+                    |st: &mut AppState| {
+                        let on = !st.settings.appearance.conversation_agent_messages;
+                        st.settings_set_agent_messages(on);
                     },
                     k,
                 ),

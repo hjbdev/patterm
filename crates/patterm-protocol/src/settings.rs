@@ -28,8 +28,11 @@ pub struct AppearanceSettings {
     pub conversation_width: ConversationWidth,
     pub conversation_breakout: ConversationBreakout,
     /// Whether a collapsed tool group names its skills and MCP tools, as in
-    /// "MCP (notify_user)".
+    /// "MCP (list_issues)".
     pub conversation_tool_names: bool,
+    /// Whether a conversation shows the messages and reports other agents
+    /// sent it. Delivery is the same either way.
+    pub conversation_agent_messages: bool,
     pub history_import_toasts: bool,
     pub diff_viewer: DiffViewer,
     /// Whether the Personal project is listed. Hidden, it still lists while
@@ -50,6 +53,7 @@ impl Default for AppearanceSettings {
             conversation_width: ConversationWidth::default(),
             conversation_breakout: ConversationBreakout::default(),
             conversation_tool_names: false,
+            conversation_agent_messages: false,
             history_import_toasts: true,
             diff_viewer: DiffViewer::default(),
             personal_project: false,

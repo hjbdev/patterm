@@ -23,7 +23,7 @@ use crate::ds::{self, icons, r};
 use crate::motion;
 use crate::state::conversation::send_unconfirmed;
 use crate::state::images::{MediaItem, MediaStatus};
-use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
+use crate::state::types::{AttachmentKind, ChatAttachment, RowSender};
 use crate::state::{AppState, ChatRow};
 use crate::views::message_text::{self, with_code_copy};
 
@@ -61,6 +61,8 @@ pub struct TranscriptHooks<'a> {
     pub bot_bubbles: bool,
     /// Name the skills and MCP tools in a collapsed group (Appearance › Tool names).
     pub tool_names: bool,
+    /// Show what other agents sent (Settings › Conversations › Agent messages).
+    pub agent_messages: bool,
     /// Wide tables and media (Appearance › Wide tables and media).
     pub breakout: ConversationBreakout,
     /// The prose column when the caller lays rows out in a wider breakout column. Rows keep
@@ -115,12 +117,9 @@ fn tool_text_440() -> TextStyle {
 fn tool_meta() -> TextStyle {
     TextStyle::new(em(11.2), 400.0).lh(em(16.0))
 }
-/// `text-xs` rows (Patterm messages, notices, footers).
+/// `text-xs` rows (notices, footers).
 fn xs() -> TextStyle {
     TextStyle::new(12.0, 400.0).lh(16.0)
-}
-fn xs_440() -> TextStyle {
-    TextStyle::new(12.0, 440.0).lh(16.0)
 }
 /// User bubble text: the conversation size at `leading-relaxed`.
 fn bubble_text() -> TextStyle {
@@ -337,7 +336,7 @@ pub fn render_grouped(
         match entry {
             TopEntry::Node(node) => {
                 let m = node.item.row;
-                if hidden(m) {
+                if hidden(m, ctx.hooks.agent_messages) {
                     continue;
                 }
                 let linked = ctx.native.readable_for_tool(&m.id).is_some();
@@ -359,7 +358,7 @@ pub fn render_grouped(
                 out.push(rhythm(row, has_footer(node.item)));
             }
             TopEntry::Fallback { key, label, nodes } => {
-                if nodes.iter().all(|n| hidden(n.item.row)) {
+                if nodes.iter().all(|n| hidden(n.item.row, ctx.hooks.agent_messages)) {
                     continue;
                 }
                 flush(&mut group, &mut out);
@@ -430,18 +429,24 @@ fn groupable(m: &ChatRow, has_children: bool, linked: bool) -> bool {
     }
 }
 
-/// Empty or redacted assistant blocks and quiet memory checks are not shown.
-fn hidden(m: &ChatRow) -> bool {
+/// Empty or redacted assistant blocks and quiet memory checks are not shown, nor what other
+/// agents sent unless `agent_messages` is on.
+pub fn hidden(m: &ChatRow, agent_messages: bool) -> bool {
     match m.kind {
         MessageKind::Tool => m.is_quiet_memory,
+        _ if m.role == Role::User => !agent_messages && matches!(m.sender, RowSender::Agent { .. }),
         _ => m.role == Role::Assistant && m.text.trim().is_empty(),
     }
 }
 
 /// A group is keyed by its first row, so an earlier page that ends in tool calls renames the
 /// group the thread started with. The old and new keys, when `added` rows before it do that.
-pub fn renamed_group(rows: &[&ChatRow], added: usize) -> Option<(String, String)> {
-    let shown = |m: &&&ChatRow| !hidden(m);
+pub fn renamed_group(
+    rows: &[&ChatRow],
+    added: usize,
+    agent_messages: bool,
+) -> Option<(String, String)> {
+    let shown = |m: &&&ChatRow| !hidden(m, agent_messages);
     let joins = |m: &&&ChatRow| groupable(m, false, false);
     let old = rows[added..].iter().find(shown).filter(joins)?;
     let new = rows[..added].iter().rev().filter(shown).take_while(joins).last()?;
@@ -659,11 +664,10 @@ fn render_top_row(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
         _ if m.role == Role::User => match &m.sender {
             RowSender::User => render_user(node.item, ctx),
             RowSender::Patterm {
-                icon_kind,
                 label,
                 summary,
                 body,
-            } => render_patterm_message(m, *icon_kind, label, summary, body, ctx),
+            } => render_patterm_message(m, label, summary, body, ctx),
             RowSender::Agent {
                 name,
                 harness,
@@ -711,6 +715,42 @@ fn spinner(size: f32) -> El {
 
 // ── Group (`ConversationTranscript.vue:101-126`) ───────────────────────────
 
+/// The muted one-line header of a collapsed tool group or Patterm message.
+fn summary_header(key: String) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .w_fit()
+        .max_w_full()
+        .min_w(0.0)
+        .py(4.0)
+        .pr(8.0)
+        .gap(4.0)
+        .radius(r::MD)
+        .center_y()
+        .hover_group()
+}
+
+fn summary_text(summary: String) -> El {
+    text(summary)
+        .font(tool_text_440())
+        .color(ds::c().primary)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
+}
+
+fn summary_chevron(key: String, open: bool) -> El {
+    quiet(
+        icon(&icons::CHEVRON_DOWN, 14.0)
+            .key(key)
+            .color(ds::c().text_muted)
+            .rotate(if open { std::f32::consts::PI } else { 0.0 })
+            .rotate_motion(motion::ACCORDION),
+        !open,
+    )
+}
+
 fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let c = ds::c();
     let p = ctx.hooks.key_prefix;
@@ -726,18 +766,7 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let running = rows.iter().any(|n| n.item.row.tool_running || is_thinking(n.item.row, ctx));
 
     let hdr_key = format!("{p}hdr-{group_key}");
-    let mut header = row()
-        .key(hdr_key.clone())
-        .role("button")
-        .focusable(true)
-        .w_fit()
-        .min_w(0.0)
-        .py(4.0)
-        .pr(8.0)
-        .gap(4.0)
-        .radius(r::MD)
-        .center_y()
-        .hover_group();
+    let mut header = summary_header(hdr_key.clone()).focusable(true);
 
     let label;
     if tools.is_empty() {
@@ -765,16 +794,7 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
                     .single_line(),
                 !open,
             ))
-            .child(quiet(
-                text(summary.clone())
-                    .font(tool_text_440())
-                    .color(c.primary)
-                    .help(full)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-                !open,
-            ));
+            .child(quiet(summary_text(summary).help(full), !open));
         if failed > 0 {
             header = header.child(quiet(
                 text(format!("· {failed} failed"))
@@ -785,14 +805,7 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
             ));
         }
     }
-    header = header.label(label).child(quiet(
-        icon(&icons::CHEVRON_DOWN, 14.0)
-            .key(format!("{p}chev-{group_key}"))
-            .color(c.text_muted)
-            .rotate(if open { std::f32::consts::PI } else { 0.0 })
-            .rotate_motion(motion::ACCORDION),
-        !open,
-    ));
+    header = header.label(label).child(summary_chevron(format!("{p}chev-{group_key}"), open));
     let header = toggle_press(header, ctx, group_key.clone(), hdr_key);
 
     let steps_key = format!("{p}steps-{group_key}");
@@ -893,15 +906,15 @@ fn group_summary(tools: &[&ChatRow], names: bool) -> (String, String, usize) {
     (label(names), label(true), failed)
 }
 
-/// `groupName`: a skill's target, or an MCP tool's target without its `server:` prefix.
+/// `groupName`: a skill's target, or an external MCP tool's without its `server:` prefix.
+/// Patterm's own tools are already named by their titles.
 fn group_name(m: &ChatRow) -> Option<String> {
     let target = m.tool_target.as_deref()?.trim();
     let name = match m.tool_family? {
         ToolFamily::Skill => target,
-        ToolFamily::Mcp => match target.split_once(':') {
-            Some((_, rest)) => rest.trim_start(),
-            None => target,
-        },
+        ToolFamily::Mcp if m.title.as_deref() == Some(ToolFamily::Mcp.title()) => {
+            target.split_once(':').map_or(target, |(_, rest)| rest.trim_start())
+        }
         _ => return None,
     };
     (!name.is_empty()).then(|| name.to_owned())
@@ -1321,7 +1334,10 @@ fn render_native_link(entry: &NativeAgentEntry, key: String, ctx: &Ctx<'_>) -> O
 fn render_fallback(key: &str, label: &str, nodes: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let c = ds::c();
     let p = ctx.hooks.key_prefix;
-    let visible: Vec<&Node<'_, '_>> = nodes.iter().filter(|node| !hidden(node.item.row)).collect();
+    let visible: Vec<&Node<'_, '_>> = nodes
+        .iter()
+        .filter(|node| !hidden(node.item.row, ctx.hooks.agent_messages))
+        .collect();
     col()
         .key(format!("{p}{key}"))
         .w_full()
@@ -1386,8 +1402,11 @@ fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
             .wrap_anywhere()
             .selectable(true),
     };
-    let visible: Vec<&Node<'_, '_>> =
-        node.children.iter().filter(|nested| !hidden(nested.item.row)).collect();
+    let visible: Vec<&Node<'_, '_>> = node
+        .children
+        .iter()
+        .filter(|nested| !hidden(nested.item.row, ctx.hooks.agent_messages))
+        .collect();
     if visible.is_empty() {
         return base;
     }
@@ -1450,7 +1469,7 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
                 .children(
                     children
                         .iter()
-                        .filter(|node| !hidden(node.item.row))
+                        .filter(|node| !hidden(node.item.row, ctx.hooks.agent_messages))
                         .map(|node| render_nested_node(node, ctx)),
                 ),
         );
@@ -3152,9 +3171,9 @@ fn footer(
 
 // ── Patterm & agent messages (`ConversationAgentMessage.vue`) ─────────────
 
+/// A timer, notification digest or focus digest, dressed as a tool group's summary.
 fn render_patterm_message(
     m: &ChatRow,
-    icon_kind: PattermIcon,
     label: &str,
     summary: &str,
     body: &str,
@@ -3164,43 +3183,19 @@ fn render_patterm_message(
     let p = ctx.hooks.key_prefix;
     let has_body = !body.trim().is_empty();
     let open = has_body && ctx.expanded.contains(&m.id);
-    let glyph = match icon_kind {
-        PattermIcon::Bell => &icons::BELL,
-        PattermIcon::Timer => &icons::TIMER,
-        PattermIcon::Focus => &icons::TARGET,
-    };
     let hdr_key = format!("{p}patterm-hdr-{}", m.id);
-    let mut header = row()
-        .key(hdr_key.clone())
-        .role("button")
-        .label(label.to_owned())
+    let mut header = summary_header(hdr_key.clone())
+        .label(format!("{label} {summary}").trim_end().to_owned())
         .focusable(has_body)
-        .w_fit()
-        .min_w(0.0)
-        .py(4.0)
-        .gap(6.0)
-        .radius(r::MD)
-        .center_y()
-        .child(icon(glyph, 14.0).color(c.text_muted))
-        .child(text(label.to_owned()).font(xs_440()).color(c.primary).single_line());
+        .child(quiet(
+            text(label.to_owned()).font(tool_text()).color(c.text_muted).single_line(),
+            !open,
+        ));
     if !summary.is_empty() {
-        header = header.child(
-            text(summary.to_owned())
-                .font(xs())
-                .color(c.text_muted)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
+        header = header.child(quiet(summary_text(tool_summary(summary)), !open));
     }
     if has_body {
-        header = header.child(
-            icon(&icons::CHEVRON_DOWN, 14.0)
-                .key(format!("{p}chev-{}", m.id))
-                .color(c.text_muted)
-                .rotate(if open { std::f32::consts::PI } else { 0.0 })
-                .rotate_motion(motion::ACCORDION),
-        );
+        header = header.child(summary_chevron(format!("{p}chev-{}", m.id), open));
         header = toggle_press(header, ctx, m.id.clone(), hdr_key);
     }
     let mut block = motion::apply_accordion(
@@ -3216,8 +3211,9 @@ fn render_patterm_message(
             text(body.trim_end().to_owned())
                 .key(format!("{p}patterm-body-{}", m.id))
                 .mt(2.0)
-                .pl(20.0)
-                .font(xs())
+                .px(22.0)
+                .pb(4.0)
+                .font(tool_text())
                 .color(c.text_muted)
                 .wrap_anywhere()
                 .selectable(true),
@@ -3891,6 +3887,7 @@ mod tests {
                 show_working_dot: true,
                 bot_bubbles: false,
                 tool_names: false,
+                agent_messages: s.settings.appearance.conversation_agent_messages,
                 breakout: ConversationBreakout::Off,
                 prose_width: None,
                 on_toggle_expand: AppState::toggle_row_expanded,
@@ -4401,16 +4398,22 @@ mod tests {
         // the tooltip always names them (`transcriptToolGroupSummary`, `groupName`).
         let mut mcp = tool("m", "MCP");
         mcp.tool_family = Some(ToolFamily::Mcp);
-        mcp.tool_target = Some("patterm: notify_user".into());
+        mcp.tool_target = Some("railway: list_projects".into());
         let mut mcp2 = mcp.clone();
-        mcp2.tool_target = Some("patterm: todo_list".into());
+        mcp2.tool_target = Some("erode: list_issues".into());
         let mut skill = tool("s", "Skill");
         skill.tool_family = Some(ToolFamily::Skill);
         skill.tool_target = Some("pr-writing".into());
-        let rows = [&mcp, &mcp2, &skill, &a];
+        let mut spawn = tool("sa", "Spawn Agent");
+        spawn.tool_family = Some(ToolFamily::Mcp);
+        spawn.tool_target = Some("Reviewer: PR 1".into());
+        let rows = [&mcp, &spawn, &mcp2, &skill, &a];
         let (off, full, _) = group_summary(&rows, false);
-        assert_eq!(off, "2 MCP, Skill, Read");
-        assert_eq!(full, "2 MCP (notify_user, todo_list), Skill (pr-writing), Read");
+        assert_eq!(off, "2 MCP, Spawn Agent, Skill, Read");
+        assert_eq!(
+            full,
+            "2 MCP (list_projects, list_issues), Spawn Agent, Skill (pr-writing), Read"
+        );
         assert_eq!(group_summary(&rows, true).0, full);
     }
 
@@ -4510,7 +4513,6 @@ mod tests {
             role: Role::User,
             text: "[Patterm timer]\nbody".into(),
             sender: RowSender::Patterm {
-                icon_kind: PattermIcon::Timer,
                 label: "Timer".into(),
                 summary: "body".into(),
                 body: "body".into(),
@@ -4531,8 +4533,11 @@ mod tests {
             },
             ..ChatRow::default()
         };
-        let rt = runtime(vec![patterm, agent]);
+        let mut rt = runtime(vec![patterm, agent]);
         assert!(top(&rt, "patterm-hdr-p").is_some());
+        assert!(top(&rt, "agent-body-g").is_none(), "hidden unless the setting is on");
+        rt.update(|s, _| s.settings.appearance.conversation_agent_messages = true);
+        settle(&mut rt);
         assert!(top(&rt, "agent-body-g").is_some());
     }
 

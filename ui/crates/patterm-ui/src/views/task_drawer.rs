@@ -81,14 +81,6 @@ fn badge(label: impl Into<String>, outline: bool, h: f32) -> El {
     }
 }
 
-fn capitalised(word: &str) -> String {
-    let mut chars = word.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
 /// A `rounded-lg border border-border/60 bg-background/60` section.
 fn section(key: String) -> El {
     let c = ds::c();
@@ -254,7 +246,11 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
                     .color(c.primary)
                     .single_line(),
                 )
-                .child(badge(capitalised(&workflow.status), true, 20.0))
+                .child(badge(
+                    crate::state::conversation::capitalised(&workflow.status),
+                    true,
+                    20.0,
+                ))
                 .child(spacer())
                 .child(stats),
         );
@@ -433,8 +429,12 @@ fn board_member(member: &BoardMember) -> El {
     {
         chip = chip.child(text(format!("({mode})")).font(ty::meta_11()).color(c.text_muted));
     }
-    chip =
-        chip.child(text(capitalised(&member.status)).font(ty::meta_11()).color(tone).single_line());
+    chip = chip.child(
+        text(crate::state::conversation::capitalised(&member.status))
+            .font(ty::meta_11())
+            .color(tone)
+            .single_line(),
+    );
     if let Some(target) = member.drill() {
         chip = chip
             .role("button")
@@ -776,6 +776,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     show_working_dot: active,
                     bot_bubbles: false,
                     tool_names: s.settings.appearance.conversation_tool_names,
+                    agent_messages: true,
                     breakout: s.settings.appearance.conversation_breakout,
                     prose_width: None,
                     on_toggle_expand: AppState::toggle_row_expanded,

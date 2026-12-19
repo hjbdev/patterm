@@ -291,8 +291,11 @@ impl AppState {
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
-        if let Some((old, new)) = crate::views::transcript::renamed_group(&all, added)
-            && self.expanded_rows.remove(&old)
+        if let Some((old, new)) = crate::views::transcript::renamed_group(
+            &all,
+            added,
+            self.settings.appearance.conversation_agent_messages,
+        ) && self.expanded_rows.remove(&old)
         {
             self.expanded_rows.insert(new);
         }
@@ -3497,7 +3500,7 @@ pub fn demo_selectors() -> Vec<ControlSelector> {
                 .into_iter()
                 .map(|value| ControlOption {
                     value: value.into(),
-                    label: format!("{} effort", title_case(value)),
+                    label: format!("{} effort", capitalised(value)),
                     description: None,
                 })
                 .collect(),
@@ -3505,7 +3508,7 @@ pub fn demo_selectors() -> Vec<ControlSelector> {
     ]
 }
 
-fn title_case(value: &str) -> String {
+pub(crate) fn capitalised(value: &str) -> String {
     let mut chars = value.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),

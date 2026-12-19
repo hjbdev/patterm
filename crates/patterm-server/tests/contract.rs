@@ -939,6 +939,7 @@ async fn settings_round_trip() {
         "conversationWidth": "default",
         "conversationBreakout": "off",
         "conversationToolNames": false,
+        "conversationAgentMessages": false,
         "historyImportToasts": true,
         "diffViewer": "drawer",
         "personalProject": false

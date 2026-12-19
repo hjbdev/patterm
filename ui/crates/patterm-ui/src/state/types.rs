@@ -347,17 +347,6 @@ pub struct BotSessionEntry {
     pub exited: bool,
 }
 
-/// Which glyph a Patterm-typed turn shows (`ConversationAgentMessage.vue` `PATTERM_ICONS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PattermIcon {
-    /// Notifications and anything unrecognised.
-    #[default]
-    Bell,
-    Timer,
-    /// Focus digests.
-    Focus,
-}
-
 /// Who wrote a user turn (`TranscriptProjection.ts` `TranscriptOrigin`): the user, Patterm
 /// itself (timers, notifications, focus digests), or another agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -365,10 +354,10 @@ pub enum RowSender {
     #[default]
     User,
     Patterm {
-        icon_kind: PattermIcon,
         /// `Timer`, `Notifications` or `Focus digest`.
         label: String,
-        /// The header detail, or else the body's first line.
+        /// The header detail, or else the body's first line. A timer's is its own label and
+        /// how it ended.
         summary: String,
         /// The text without Patterm's header.
         body: String,

@@ -62,12 +62,14 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
         let working = s.active_session().is_some_and(|s| s.activity.is_working());
+        let agent_messages = s.settings.appearance.conversation_agent_messages;
         items
             .iter()
             .filter(|item| {
                 item.row.kind == MessageKind::Text
                     && matches!(item.row.role, Role::User | Role::Assistant)
                     && !item.row.text.is_empty()
+                    && !transcript::hidden(item.row, agent_messages)
             })
             .map(|item| {
                 // Replies render as the Markdown they will be once live, from the same parse
@@ -116,6 +118,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 show_working_dot: true,
                 bot_bubbles: false,
                 tool_names: s.settings.appearance.conversation_tool_names,
+                agent_messages: s.settings.appearance.conversation_agent_messages,
                 breakout: s.settings.appearance.conversation_breakout,
                 prose_width: s
                     .conversation_breakout_width()

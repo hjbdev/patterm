@@ -19,6 +19,7 @@ pub mod images;
 pub mod import_notices;
 pub mod launch_targets;
 pub mod palette;
+mod patterm_tools;
 #[cfg(target_arch = "wasm32")]
 mod preview;
 pub mod project_folders;
