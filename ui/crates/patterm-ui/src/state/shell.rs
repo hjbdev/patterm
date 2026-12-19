@@ -3918,6 +3918,17 @@ impl AppState {
         true
     }
 
+    /// Before another page opens: a phone shows only the chat in its Bots section, and leaving
+    /// that ends a voice call.
+    pub(super) fn leave_phone_bots(&mut self) {
+        if self.startup.phone.get() == Some(true)
+            && self.shell.mobile_section == MobileSection::Bots
+        {
+            self.end_bot_voice();
+            self.shell.mobile_section = MobileSection::Threads;
+        }
+    }
+
     /// The mobile bottom navigation. Re-tapping Bots opens the picker;
     /// tapping it from elsewhere opens the last bot directly.
     pub fn open_mobile_section(&mut self, section: MobileSection) {

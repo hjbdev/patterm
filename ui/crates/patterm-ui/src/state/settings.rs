@@ -43,7 +43,6 @@ mod presets;
 mod summaries;
 
 use super::hosts::{HostList, HostPin, HostScope};
-use super::shell::MobileSection;
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
 
 pub mod bots;
@@ -1712,13 +1711,7 @@ impl AppState {
         if !section.follows_host() {
             self.settings_choose_host(None);
         }
-        // A phone shows only the chat in its Bots section, and leaving that ends a voice call.
-        if self.startup.phone.get() == Some(true)
-            && self.shell.mobile_section == MobileSection::Bots
-        {
-            self.end_bot_voice();
-            self.shell.mobile_section = MobileSection::Threads;
-        }
+        self.leave_phone_bots();
         if self.tab == Tab::Settings {
             self.settings_select(section);
         } else {
