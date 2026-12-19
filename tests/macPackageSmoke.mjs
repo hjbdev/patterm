@@ -86,7 +86,9 @@ test('Mac zip preserves a runnable app, bundled dependencies, and renderer', {
     await once(socket, 'open', { signal: AbortSignal.any([t.signal, AbortSignal.timeout(10_000)]) });
     let id = 0;
     while (true) {
-      const response = once(socket, 'message', { signal: AbortSignal.any([t.signal, AbortSignal.timeout(5_000)]) });
+      // The first reply can be slow while the app is still starting.
+      const wait = Math.max(0, deadline - Date.now());
+      const response = once(socket, 'message', { signal: AbortSignal.any([t.signal, AbortSignal.timeout(wait)]) });
       socket.send(JSON.stringify({ id: ++id, method: 'Runtime.evaluate', params: {
         expression: "Boolean(document.querySelector('#app')?.children.length && window.patterm)", returnByValue: true
       } }));

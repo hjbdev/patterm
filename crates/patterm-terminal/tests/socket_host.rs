@@ -145,25 +145,19 @@ fn open_pipe(path: &PathBuf) -> std::io::Result<Stream> {
     fs::OpenOptions::new().read(true).write(true).open(path)
 }
 
-// A command that prints `before`, pauses, prints `after`, and exits 7, with how
-// long it takes to finish.
-fn surviving_command() -> (Value, Duration) {
+// A command that prints `before`, pauses, prints `after`, creates a `finished`
+// file in its working directory, and exits 7.
+fn surviving_command() -> Value {
     #[cfg(unix)]
-    return (
-        json!({
-            "command": "/bin/sh",
-            "args": ["-c", "printf 'before\\n'; sleep 0.2; printf 'after\\n'; exit 7"],
-        }),
-        Duration::from_millis(350),
-    );
+    return json!({
+        "command": "/bin/sh",
+        "args": ["-c", "printf 'before\\n'; sleep 0.2; printf 'after\\n'; : > finished; exit 7"],
+    });
     #[cfg(windows)]
-    return (
-        json!({
-            "command": "cmd.exe",
-            "args": ["/d", "/c", "echo before& ping -n 2 127.0.0.1 >nul& echo after& exit 7"],
-        }),
-        Duration::from_millis(2500),
-    );
+    return json!({
+        "command": "cmd.exe",
+        "args": ["/d", "/c", "echo before& ping -n 2 127.0.0.1 >nul& echo after& type nul >finished& exit 7"],
+    });
 }
 
 // A command that reads a line, prints it back, and keeps running, with the
@@ -216,15 +210,22 @@ fn reconnect_preserves_sleep_output_and_exit_status() {
     let handshake = request(&mut controller, "terminal.host.handshake", json!({}));
     assert_eq!(handshake["protocol_version"], 1);
     assert_eq!(handshake["host_id"], "test");
-    let (mut params, duration) = surviving_command();
+    let mut params = surviving_command();
     params["name"] = json!("surviving command");
+    params["cwd"] = json!(host.directory);
     let id = request(&mut controller, "terminal.process.spawn", params)["process_id"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(id.contains(handshake["incarnation"].as_str().unwrap()));
     drop(controller);
-    thread::sleep(duration);
+    // The command has to end while nothing is connected, however slow the machine.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !host.directory.join("finished").exists() {
+        assert!(Instant::now() < deadline, "command finished");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(150));
 
     let mut controller = host.connect();
     assert_eq!(
