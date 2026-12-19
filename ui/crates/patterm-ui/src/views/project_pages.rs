@@ -46,41 +46,6 @@ const FIELD_PAD_X: f32 = 12.0;
 /// `sm:max-w-lg` worktree dialog.
 const WORKTREE_DIALOG_W: f32 = 512.0;
 
-mod glyphs {
-    use rune::Icon;
-
-    macro_rules! lucide {
-        ($name:ident, $id:literal, $body:literal) => {
-            pub static $name: Icon = Icon {
-                name: $id,
-                view: 24.0,
-                body: concat!(
-                    r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
-                    $body,
-                    "</g>"
-                ),
-            };
-        };
-    }
-
-    lucide!(
-        ARCHIVE,
-        "archive",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
-    );
-    lucide!(
-        ARCHIVE_RESTORE,
-        "archive-restore",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>"#
-    );
-    lucide!(
-        NOTEBOOK_TEXT,
-        "notebook-text",
-        r#"<path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/>"#
-    );
-    lucide!(PLAY, "play", r#"<polygon points="6 3 20 12 6 21 6 3"/>"#);
-}
-
 /// The page, with its dialogs mounted inside it. Prefer [`view_layered`], which mounts them
 /// at the window root like every other dialog.
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -981,7 +946,7 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .on_press(move |st: &mut AppState| st.select_scratchpad(&id))
-        .child(icon(&glyphs::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
+        .child(icon(&icons::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
         .child(
             text(pad.title.clone())
                 .font(ty::ui_row())
@@ -1017,9 +982,9 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
                 .child(
                     icon(
                         if archived {
-                            &glyphs::ARCHIVE_RESTORE
+                            &icons::ARCHIVE_RESTORE
                         } else {
-                            &glyphs::ARCHIVE
+                            &icons::ARCHIVE
                         },
                         14.0,
                     )
@@ -1109,9 +1074,9 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(components::icon_button(
             "scratch-doc-archive",
             if archived {
-                &glyphs::ARCHIVE_RESTORE
+                &icons::ARCHIVE_RESTORE
             } else {
-                &glyphs::ARCHIVE
+                &icons::ARCHIVE
             },
             if archived { "Restore" } else { "Archive" },
             sz::BTN_XS,
@@ -1171,7 +1136,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .mt(24.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&glyphs::ARCHIVE, 14.0).color(c.text_muted))
+                .child(icon(&icons::ARCHIVE, 14.0).color(c.text_muted))
                 .child(text("Archived ·").font(ty::caption()).color(c.text_muted).single_line())
                 .child(
                     row()
@@ -1758,7 +1723,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
             .group_opacity(0.0, 1.0)
-            .child(icon(&glyphs::PLAY, 12.0).color(c.text_muted));
+            .child(icon(&icons::PLAY, 12.0).color(c.text_muted));
         if resume_busy {
             resume = resume.opacity(0.5);
         } else {
@@ -1835,7 +1800,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             Button::new(if resume_busy { "Resuming…" } else { "Resume" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .icon(&glyphs::PLAY)
+                .icon(&icons::PLAY)
                 .disabled(resume_busy)
                 .on_press(move |st: &mut AppState| st.resume_from_history(&resume_id))
                 .build(k)
@@ -1884,8 +1849,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         }
         meta = meta.child(text("·").font(ty::tool_row()).color(c.text_muted).single_line());
         if first {
-            meta =
-                meta.child(icon(&super::context_sidebar::icons::CLOCK, 12.0).color(c.text_muted));
+            meta = meta.child(icon(&icons::CONTEXT_CLOCK, 12.0).color(c.text_muted));
             first = false;
         }
         meta = meta.child(
