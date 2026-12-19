@@ -47,7 +47,7 @@ use patterm_protocol::agents::AgentConversation;
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::diffs::{DiffFileContents, DiffScope, DiffSummary};
 use patterm_protocol::projects::ProjectKind;
-use patterm_protocol::socket::{ControlChange, TerminalStreamFailed};
+use patterm_protocol::socket::{ControlChange, TerminalMouseMode, TerminalStreamFailed};
 use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::terminals::TerminalSubscribed;
 use patterm_protocol::workbench::{WorkbenchPatch, WorkbenchRead};
@@ -274,6 +274,7 @@ pub struct AppState {
     /// false while that isn't known, such as during a reconnect.
     pub terminal_shared: bool,
     terminal_control_seen: bool,
+    terminal_mouse: terminal::TerminalMouse,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -471,6 +472,7 @@ impl AppState {
             terminal_controlling: false,
             terminal_shared: false,
             terminal_control_seen: false,
+            terminal_mouse: terminal::TerminalMouse::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -780,6 +782,7 @@ impl AppState {
             terminal_controlling: true,
             terminal_shared: false,
             terminal_control_seen: false,
+            terminal_mouse: terminal::TerminalMouse::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -940,6 +943,7 @@ impl AppState {
             changed = true;
         }
         changed |= self.settings_left_behind();
+        changed |= self.follow_session_context();
         self.settings_updates_poll(now, tx);
         changed |= self.settings_usage_poll(now, tx);
         changed |= self.access_poll(tx);
@@ -1157,6 +1161,7 @@ impl AppState {
             self.settings_on_leave();
         }
         self.tab = tab;
+        self.context.bot_records = false;
         self.sync_gallery();
         self.shell.notification_tray_open = false;
         match tab {
@@ -1729,6 +1734,12 @@ impl AppState {
                     self.complete_intent(&id, result.filter(|_| ok));
                     return;
                 }
+                if let Some(seq) = id.strip_prefix("term_move:") {
+                    if seq.parse().ok() == Some(self.terminal_subscribe_seq) {
+                        self.terminal_move_settled();
+                    }
+                    return;
+                }
                 if let Some(token) = id.strip_prefix("interaction:") {
                     self.interaction_reply(token, ok, error);
                     return;
@@ -2053,6 +2064,10 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
+                } else if let Some(seq) = id.strip_prefix("term_status:")
+                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
+                {
+                    self.terminal_mouse.answered(serde_json::from_value(val["mouse"].clone()).ok());
                 } else if let Some(seq) = id.strip_prefix("__term_sub:")
                     && seq.parse().ok() == Some(self.terminal_subscribe_seq)
                     && !self.terminal_control_seen
@@ -2100,7 +2115,13 @@ impl AppState {
                     }
                 }
                 "terminal-lifecycle" => {
-                    if let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) {
+                    if let Ok(mode) = serde_json::from_value::<TerminalMouseMode>(payload.clone()) {
+                        if self.subscribed_pty_process.as_ref() == Some(&mode.process_id) {
+                            self.terminal_mouse.changed(mode.mouse);
+                        }
+                    } else if let Ok(failed) =
+                        serde_json::from_value::<TerminalStreamFailed>(payload)
+                    {
                         let message = format!("Terminal stream stopped: {}", failed.message);
                         self.shell.feedback = Some((shell::Feedback::ActionFailed(message), None));
                     }
@@ -2441,6 +2462,9 @@ impl AppState {
             if self.tab == Tab::Bots {
                 self.ensure_bots_loaded();
                 self.bots_ensure_conversation();
+                if self.context.sidebar_open || self.context.mobile_sheet_open {
+                    self.ensure_session_context_loaded();
+                }
             }
         }
         self.sync_gallery();

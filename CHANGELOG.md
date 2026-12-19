@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
 - Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
 - Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
 - Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
@@ -35,7 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
+- A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.
 - In Rune, “Manage bots” and links to a settings page open that page even if you left an old search in Settings. On a phone, “Manage bots” and “Bot settings” now work from the Bots tab, where they used to do nothing you could see.
+- `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
+- OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
 - Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
