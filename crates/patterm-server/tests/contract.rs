@@ -8248,6 +8248,25 @@ async fn notifications_round_trip() {
         error.as_deref(),
         Some("unknown Integrated agent: process_12")
     );
+
+    // An agent whose folder was deleted while it slept says which folder.
+    run_sql(
+        &app.db,
+        "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_gone', 'project_alpha', 'agent', 'Gone', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, mcp_identity, cwd, started_at) values
+           ('session_gone', 'project_alpha', 'process_gone', 'codex', 'agent', 'thread_gone', 'mcp_gone', '/nowhere/gone', '2026-12-01T00:00:00.000Z')",
+    )
+    .await
+    .expect("sleeping agent");
+    let error = patterm_server::agents::launch::wake(app, "session_gone")
+        .await
+        .expect_err("a missing folder")
+        .to_string();
+    assert!(
+        error.contains("its folder is missing: /nowhere/gone."),
+        "{error}"
+    );
     mcp.stop();
 }
 

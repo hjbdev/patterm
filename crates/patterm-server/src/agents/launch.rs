@@ -506,6 +506,19 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     else {
         return Err(unwakeable("it has no conversation to resume".to_owned()));
     };
+    let cwd = row
+        .cwd
+        .or(row.process_cwd)
+        .unwrap_or_else(|| "/".to_owned());
+    if !Path::new(&cwd).is_dir() {
+        // The CLI would only report "No such file or directory", as if it were the one missing.
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "The agent can't wake because its folder is missing: {cwd}. Its conversation is saved. Put the folder back, then try again."
+            ),
+        ));
+    }
     let harness = HarnessId::parse(&row.harness)
         .ok_or_else(|| unwakeable(format!("unknown harness: {}", row.harness)))?;
     let executable = crate::harnesses::executable(&app.db, harness)
@@ -522,10 +535,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         service_tier: row.service_tier,
         project_id: row.project_id,
         worktree_id: row.worktree_id,
-        cwd: row
-            .cwd
-            .or(row.process_cwd)
-            .unwrap_or_else(|| "/".to_owned()),
+        cwd,
         actor_id: None,
         parent_process_id: row.parent_process_id,
         session_role: row.session_role,

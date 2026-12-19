@@ -464,8 +464,9 @@ async fn seed_wake(app: &App) -> AppResult<()> {
     .await?;
     sqlx::query(
         "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
-           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', ?, 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
     )
+    .bind(app.config.data_dir.to_str())
     .execute(app.db.write())
     .await?;
     sqlx::query(
