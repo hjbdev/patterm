@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use ureq::http::{self, Response};
 use ureq::{Agent, Body};
 
-use super::{EnvConfig, PersistentSocket, attach_auth};
+use super::{EnvConfig, PersistentSocket, SocketError, attach_auth};
 
 /// The largest JSON response or SSE event the bridge reads, as the hub's.
 const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
@@ -597,7 +597,8 @@ impl Bridge {
     }
 
     /// Patterm's current headers for the server, or the last ones when
-    /// Patterm can't answer, such as while it restarts. Headers for a
+    /// Patterm can't answer, such as while it restarts. A refusal, as for a
+    /// server turned off in Patterm, ends its use. Headers for a
     /// server that has moved are never sent to its old address.
     fn current(&self, rejected: Option<&str>) -> Result<Endpoint, String> {
         match lookup(&self.socket, &self.cfg, &self.server, rejected) {
@@ -611,6 +612,13 @@ impl Bridge {
                     url: self.url.clone(),
                     headers: endpoint.headers,
                 })
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<SocketError>()
+                    .is_some_and(|error| error.refused) =>
+            {
+                Err(error.to_string())
             }
             Err(_) => Ok(Endpoint {
                 url: self.url.clone(),

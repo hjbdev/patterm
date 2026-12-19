@@ -524,6 +524,31 @@ mod ipc {
     }
 }
 
+/// Why a request got no result.
+#[derive(Debug)]
+struct SocketError {
+    message: String,
+    /// Patterm answered, and the answer is no.
+    refused: bool,
+}
+
+impl SocketError {
+    fn disconnected() -> Self {
+        Self {
+            message: DISCONNECTED_MESSAGE.to_owned(),
+            refused: false,
+        }
+    }
+}
+
+impl std::fmt::Display for SocketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SocketError {}
+
 struct SocketResponse {
     result: Value,
     push: bool,
@@ -533,7 +558,7 @@ struct SocketState {
     next_id: u64,
     generation: u64,
     writer: Option<Box<dyn Write + Send>>,
-    pending: HashMap<u64, mpsc::Sender<Result<SocketResponse, String>>>,
+    pending: HashMap<u64, mpsc::Sender<Result<SocketResponse, SocketError>>>,
     fifo_order: VecDeque<u64>,
     subscribed: bool,
 }
@@ -647,7 +672,10 @@ impl PersistentSocket {
                                         if let Some(err) =
                                             value.get("error").and_then(Value::as_str)
                                         {
-                                            let _ = tx.send(Err(err.to_string()));
+                                            let _ = tx.send(Err(SocketError {
+                                                message: err.to_owned(),
+                                                refused: value["refused"] == true,
+                                            }));
                                         } else {
                                             let push = value
                                                 .get("push")
@@ -668,7 +696,7 @@ impl PersistentSocket {
                         s.subscribed = false;
                         s.fifo_order.clear();
                         for (_, tx) in s.pending.drain() {
-                            let _ = tx.send(Err(DISCONNECTED_MESSAGE.to_string()));
+                            let _ = tx.send(Err(SocketError::disconnected()));
                         }
                     }
                 });
@@ -699,7 +727,7 @@ impl PersistentSocket {
                 guard.pending.remove(&id);
                 guard.fifo_order.clear();
                 for (_, tx) in guard.pending.drain() {
-                    let _ = tx.send(Err(DISCONNECTED_MESSAGE.to_string()));
+                    let _ = tx.send(Err(SocketError::disconnected()));
                 }
                 return Err(anyhow!(DISCONNECTED_MESSAGE));
             }
@@ -709,7 +737,7 @@ impl PersistentSocket {
 
         match rx.recv() {
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(msg)) => Err(anyhow!(msg)),
+            Ok(Err(error)) => Err(error.into()),
             Err(_) => {
                 let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.pending.remove(&id);

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
 - Rune keeps what you typed in a question, form or denial note until the agent has taken it. If the answer is refused, you can send it again without retyping it.
 - If Codex can’t take your answer to a plan, such as while it compacts the conversation, Patterm says so and asks again. It used to close the plan as if your answer had arrived.
 - Watching a busy terminal on a paired host no longer drops the connection between the two hosts when the network is slow.

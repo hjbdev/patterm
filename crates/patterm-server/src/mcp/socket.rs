@@ -306,7 +306,13 @@ async fn serve(
                 tokio::spawn(async move {
                     let reply = match helper_op(&app, &op, &request).await {
                         Ok(result) => json!({ "id": id, "result": result }).to_string(),
-                        Err(error) => failed(&id, &shown(error)),
+                        // Tells the bridge a server that was turned off from
+                        // Patterm being unable to answer.
+                        Err(error) => {
+                            let refused = error.status_code().is_client_error();
+                            json!({ "id": id, "error": shown(error), "refused": refused })
+                                .to_string()
+                        }
                     };
                     let _ = replies.send(reply).await;
                 });
