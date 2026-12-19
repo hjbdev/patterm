@@ -13,9 +13,10 @@ use std::time::{Duration, SystemTime};
 
 use fake::{CLI_VERSION, Fake, Reply, SOCKET, fake_cli, registration, registration_path};
 use patterm_harness::opencode::{
-    Admission, BridgeToken, GoalAction, MemoryUpdate, OpenCodeDaemon, OpenCodeError, OpenCodeEvent,
-    OpenCodeSession, OpenCodeSetting, OpenCodeStatus, Prompt, PromptFile, PromptOutcome,
-    QueueAction, QueueDelivery, SessionSpec, TaskStatus, TrackedPrompt, TrackedState, bridge_name,
+    Admission, BridgeToken, GoalAction, InstalledMcp, MemoryUpdate, OpenCodeDaemon, OpenCodeError,
+    OpenCodeEvent, OpenCodeSession, OpenCodeSetting, OpenCodeStatus, Prompt, PromptFile,
+    PromptOutcome, QueueAction, QueueDelivery, SessionSpec, TaskStatus, TrackedPrompt,
+    TrackedState, bridge_name,
 };
 use patterm_harness::{Delivery, Event, PermissionReply};
 use serde_json::{Value, json};
@@ -132,18 +133,22 @@ fn not_found(id: &str) -> Reply {
 
 async fn launch_installs_the_bridge_then_creates_the_session() {
     let fake = Fake::start("opencode-launch").await;
-    let mut config = fake.config();
-    let source = config.mcp;
     let turned_off = Arc::new(AtomicBool::new(false));
-    let off = turned_off.clone();
-    config.mcp = Box::new(move || {
-        let mut install = source();
-        if off.load(Ordering::Relaxed) {
-            install.servers.clear();
-        }
-        install
-    });
-    let client = OpenCodeDaemon::new(config);
+    let installed = InstalledMcp::default();
+    let configured = || {
+        let mut config = fake.config();
+        let (source, off) = (config.mcp, turned_off.clone());
+        config.mcp = Box::new(move || {
+            let mut install = source();
+            if off.load(Ordering::Relaxed) {
+                install.servers.clear();
+            }
+            install
+        });
+        config.installed_mcp = installed.clone();
+        config
+    };
+    let client = OpenCodeDaemon::new(configured());
     fake.stub("POST /api/session", json!({ "data": { "id": "ses_new" } }));
     assert_eq!(client.launch(&fake.launch(None)).await.unwrap(), "ses_new");
 
@@ -208,9 +213,30 @@ async fn launch_installs_the_bridge_then_creates_the_session() {
         1
     );
 
-    // One turned off since is disconnected, once.
-    turned_off.store(true, Ordering::Relaxed);
+    // One turned off since is disconnected, once, even by a later client and
+    // after an update that OpenCode refused.
     let disconnect = "POST /api/experimental/mcp/docs/disconnect";
+    installed
+        .lock()
+        .unwrap()
+        .values_mut()
+        .for_each(String::clear);
+    fake.reply(
+        "PUT /api/experimental/mcp/docs",
+        Reply::Json(500, json!({})),
+    );
+    let refused = fake.sent("PUT /api/experimental/mcp/docs").len() + 1;
+    client.launch(&fake.launch(None)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fake.sent("PUT /api/experimental/mcp/docs").len() < refused {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    turned_off.store(true, Ordering::Relaxed);
+    let client = OpenCodeDaemon::new(configured());
     client.launch(&fake.launch(None)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while fake.sent(disconnect).is_empty() {
