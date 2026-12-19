@@ -3583,9 +3583,7 @@ impl AppState {
     /// run at once and clear the draft. A stopped agent takes only `/restart` and `/resume`.
     pub fn complete_slash(&mut self, name: &str) {
         if self.conversation_ended()
-            && (!self.can_restart_agent()
-                || !self.conversation_controlling()
-                || !matches!(name, "restart" | "resume"))
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
         {
             return;
         }

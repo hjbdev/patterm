@@ -2507,6 +2507,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_agents_menu_says_why_restart_is_refused_offline() {
+        let mut rt = desk();
+        rt.update(|s, _| {
+            let id = s.selected_session_id.clone();
+            let session = s.sessions.iter_mut().find(|x| Some(&x.id) == id.as_ref());
+            session.unwrap().status = "exited".into();
+            s.conn = crate::state::ConnState::Disconnected;
+            s.composer = rune::TextEdit::new("/rest");
+            s.complete_slash("restart");
+        });
+        assert_eq!(rt.state.composer.text, "/rest");
+        assert!(rt.state.shell.feedback.is_some());
+    }
+
+    #[test]
     fn goal_chip_pauses_and_clears_the_goal() {
         let mut rt = desk();
         assert!(live(&rt, "conv-goal-chip"));

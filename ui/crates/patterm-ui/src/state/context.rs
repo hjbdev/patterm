@@ -839,9 +839,16 @@ impl AppState {
         }
     }
 
+    /// The phone's session context, and the bot chat under it, would cover the page a row opens.
+    fn leave_context_sheet(&mut self) {
+        self.context.mobile_sheet_open = false;
+        self.leave_phone_bots();
+    }
+
     /// Opens a record from session context on its project page.
     fn open_context_record(&mut self, page: ProjectPageKind) {
         let bots = self.context_is_bots();
+        self.leave_context_sheet();
         self.context.page = page;
         self.open_tab(super::Tab::ProjectPages);
         if bots {
@@ -2186,6 +2193,7 @@ impl AppState {
     }
 
     pub fn open_session_worktree(&mut self, id: &str) {
+        self.leave_context_sheet();
         self.select_worktree(id);
     }
 
