@@ -4,7 +4,7 @@
 
 use patterm_protocol::hosts::{HostOverview, LinkableProject, PeerHost, PeerLinkState};
 use rune::{Color, El, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement, Switch};
+use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
@@ -77,14 +77,14 @@ pub(crate) fn peer_item(
         );
 
     let show_id = peer.host_id.clone();
-    let switch = Switch::new(peer.show_agents)
-        .flat()
-        .label(format!("Show agents here for {}", peer.name))
-        .hide_label()
-        .disabled(busy)
-        .on_toggle(move |st: &mut AppState| st.host_edit_toggle_show_agents(&show_id))
-        .build(k)
-        .key(format!("settings-peer-{}-show", peer.host_id));
+    let switch = forms::switch_only(
+        peer.show_agents,
+        format!("Show agents here for {}", peer.name),
+        busy,
+        move |st: &mut AppState| st.host_edit_toggle_show_agents(&show_id),
+        k,
+    )
+    .key(format!("settings-peer-{}-show", peer.host_id));
     let show_group = row()
         .gap(8.0)
         .center_y()

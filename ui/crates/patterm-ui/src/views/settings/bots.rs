@@ -118,6 +118,7 @@ fn list_panel(s: &AppState, k: &Kit, fit: Fit) -> El {
         let toggle = forms::switch_only(
             bot.enabled,
             format!("Run {}", bot.name),
+            false,
             move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
             k,
         )
@@ -220,6 +221,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
             forms::switch_only(
                 bot.enabled,
                 format!("Turn {} {}", bot.name, if bot.enabled { "off" } else { "on" }),
+                false,
                 move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
                 k,
             )
@@ -423,6 +425,7 @@ fn profile_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) -
     let pinned = forms::switch_only(
         bot.pinned,
         format!("Pin {} to rail", bot.name),
+        false,
         move |st: &mut AppState| st.settings_bot_toggle_pinned(&pin_id),
         k,
     )
@@ -1585,6 +1588,7 @@ fn behaviour_section(
         forms::switch_only(
             bot.memory,
             "Memory",
+            false,
             move |st: &mut AppState| st.settings_bot_set_memory(!memory_on),
             k,
         )
@@ -1638,6 +1642,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.digests,
                     "Digests",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_digests(!digests_on),
                     k,
                 )
@@ -1654,6 +1659,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.focus,
                     "Focus mode",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_focus(!focus_on),
                     k,
                 )
@@ -1670,6 +1676,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.requests,
                     "Agent requests",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_requests(!requests_on),
                     k,
                 )
@@ -1702,6 +1709,7 @@ fn voice_section(
         forms::switch_only(
             bot.voice.enabled,
             "Voice calls",
+            false,
             move |st: &mut AppState| st.settings_bot_set_voice_enabled(!voice_on),
             k,
         )
@@ -1840,6 +1848,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
         forms::switch_only(
             bot.discord.enabled,
             "Answer on Discord",
+            false,
             move |st: &mut AppState| st.settings_bot_set_discord_enabled(!discord_on),
             k,
         )

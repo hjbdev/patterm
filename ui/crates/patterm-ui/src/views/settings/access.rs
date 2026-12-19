@@ -5,7 +5,7 @@
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::remote::{RemoteAccessMode, TailscaleView};
 use rune::{El, col, icon, row, text};
-use rune_kit::{ComboboxOption, Kit, Placement, Switch, TextInput};
+use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
@@ -174,14 +174,14 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         && !h.peers.is_empty()
         && let Some(assistant) = s.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID)
     {
-        let toggle = Switch::new(assistant.enabled)
-            .flat()
-            .label("Local assistant")
-            .hide_label()
-            .disabled(a.assistant_pending)
-            .on_toggle(|st: &mut AppState| st.access_toggle_local_assistant())
-            .build(k)
-            .key("settings-hosts-local-assistant");
+        let toggle = forms::switch_only(
+            assistant.enabled,
+            "Local assistant",
+            a.assistant_pending,
+            |st: &mut AppState| st.access_toggle_local_assistant(),
+            k,
+        )
+        .key("settings-hosts-local-assistant");
         content = content.child(settings_row(
             "Local assistant",
             Some("Turn off to stop and hide this machine’s built-in assistant when you use another host’s instead.".into()),
@@ -343,28 +343,19 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
     let draft_mode = a.draft.mode;
     let mode_desc = mode_description(draft_mode);
     let mode_idx = mode_index(draft_mode);
-    let mode_control = if view.is_none() {
-        forms::segmented_disabled(
-            &["This machine", "Tailscale", "Network"],
-            Some(mode_idx),
-            "Where browsers can open Patterm from",
-            k,
-        )
-    } else {
-        forms::segmented(
-            &["This machine", "Tailscale", "Network"],
-            None,
-            Some(mode_idx),
-            "Where browsers can open Patterm from",
-            |st: &mut AppState, index, tx| {
-                if let Some(mode) = mode_from_index(index) {
-                    st.access_set_remote_mode(mode);
-                    tx.instant();
-                }
-            },
-            k,
-        )
-    }
+    let mode_control = forms::segmented(
+        &["This machine", "Tailscale", "Network"],
+        Some(mode_idx),
+        "Where browsers can open Patterm from",
+        view.is_none(),
+        |st: &mut AppState, index, tx| {
+            if let Some(mode) = mode_from_index(index) {
+                st.access_set_remote_mode(mode);
+                tx.instant();
+            }
+        },
+        k,
+    )
     .key("settings-remote-mode");
 
     let mut reach = col().w_full().gap(20.0);
@@ -420,14 +411,14 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
                     ),
                     None => "This machine is tagged, so Tailscale cannot say whose it is.".into(),
                 };
-                let toggle = Switch::new(a.draft.owner_login.is_some())
-                    .flat()
-                    .label("Only me")
-                    .hide_label()
-                    .disabled(login.is_none())
-                    .on_toggle(|st: &mut AppState| st.access_toggle_remote_owner())
-                    .build(k)
-                    .key("settings-remote-owner");
+                let toggle = forms::switch_only(
+                    a.draft.owner_login.is_some(),
+                    "Only me",
+                    login.is_none(),
+                    |st: &mut AppState| st.access_toggle_remote_owner(),
+                    k,
+                )
+                .key("settings-remote-owner");
                 reach = reach.child(col().w_full().pl(24.0).child(settings_row(
                     "Only me",
                     Some(desc),

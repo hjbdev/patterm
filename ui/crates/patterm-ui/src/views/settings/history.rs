@@ -3,7 +3,7 @@
 //! are managed on that host.
 
 use rune::{Color, El, col, icon, row, text};
-use rune_kit::{Kit, Switch};
+use rune_kit::Kit;
 
 use super::{Fit, settings_row, settings_section};
 use crate::components::forms;
@@ -135,16 +135,17 @@ fn import_content(s: &AppState, k: &Kit, fit: Fit) -> El {
         content = content.child(recent_col);
     }
     let toasts = s.settings.appearance.history_import_toasts;
-    let toast_switch = Switch::new(toasts)
-        .flat()
-        .label("Import notifications")
-        .hide_label()
-        .on_toggle(|st: &mut AppState| {
+    let toast_switch = forms::switch_only(
+        toasts,
+        "Import notifications",
+        false,
+        |st: &mut AppState| {
             let on = !st.settings.appearance.history_import_toasts;
             st.settings_set_import_toasts(on);
-        })
-        .build(k)
-        .key("settings-history-import-toasts");
+        },
+        k,
+    )
+    .key("settings-history-import-toasts");
     content = content
         .child(settings_row(
             "Import notifications",

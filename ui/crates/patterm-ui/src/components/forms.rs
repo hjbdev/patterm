@@ -237,6 +237,7 @@ pub fn switch<S: 'static>(
 pub fn switch_only<S: 'static>(
     checked: bool,
     accessible_label: impl Into<String>,
+    disabled: bool,
     on_toggle: impl Fn(&mut S) + 'static,
     k: &Kit,
 ) -> El {
@@ -244,6 +245,7 @@ pub fn switch_only<S: 'static>(
         .flat()
         .label(accessible_label)
         .hide_label()
+        .disabled(disabled)
         .on_toggle(on_toggle)
         .build(k)
 }
@@ -287,38 +289,22 @@ pub fn xs_ghost_danger_button<S: 'static>(
 }
 
 /// Keyboard-navigable segmented control (`radiogroup`) with sliding raised indicator.
+/// Disabled, it shows its choice dimmed and can't be changed.
 pub fn segmented<S: 'static, L: AsRef<str>>(
     labels: &[L],
-    icons: Option<&[Option<&'static Icon>]>,
     selected: Option<usize>,
     accessible_label: impl Into<String>,
+    disabled: bool,
     on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
     k: &Kit,
 ) -> El {
-    let mut ctrl = SegmentedControl::new(labels, selected)
-        .label(accessible_label)
-        .fit()
-        .on_pick(on_pick);
-    if let Some(ic) = icons {
-        ctrl = ctrl.icons(ic);
+    let mut ctrl = SegmentedControl::new(labels, selected).label(accessible_label).fit();
+    if disabled {
+        ctrl = (0..labels.len()).fold(ctrl, |ctrl, i| ctrl.segment_state(i, State::Disabled));
+    } else {
+        ctrl = ctrl.on_pick(on_pick);
     }
     ctrl.build(k)
-}
-
-/// A segmented control that shows its choice dimmed and can't be changed for now.
-pub fn segmented_disabled<L: AsRef<str>>(
-    labels: &[L],
-    selected: Option<usize>,
-    accessible_label: impl Into<String>,
-    k: &Kit,
-) -> El {
-    (0..labels.len())
-        .fold(SegmentedControl::new(labels, selected), |ctrl, i| {
-            ctrl.segment_state(i, State::Disabled)
-        })
-        .label(accessible_label)
-        .fit()
-        .build(k)
 }
 
 /// Icon-only segmented control for narrow widths; each label stays as the segment's

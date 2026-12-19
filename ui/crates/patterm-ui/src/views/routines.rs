@@ -1551,9 +1551,9 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let saved = d.editing.as_deref().and_then(|id| s.routines.routine(id));
     let kinds = forms::segmented(
         &TRIGGER_LABELS,
-        None,
         TRIGGERS.iter().position(|t| *t == d.trigger),
         "How it repeats",
+        false,
         |st: &mut AppState, i, _| {
             if let Some(kind) = TRIGGERS.get(i) {
                 st.set_draft_trigger(*kind);

@@ -88,6 +88,7 @@ pub(super) fn about_block(s: &AppState, k: &Kit, fit: Fit) -> El {
                     forms::switch_only(
                         state.settings.auto_check,
                         "Check automatically",
+                        false,
                         |st: &mut AppState| st.settings_update_toggle_auto_check(),
                         k,
                     )
@@ -104,6 +105,7 @@ pub(super) fn about_block(s: &AppState, k: &Kit, fit: Fit) -> El {
                     forms::switch_only(
                         state.settings.channel == UpdateChannel::Prerelease,
                         "Include pre-releases",
+                        false,
                         |st: &mut AppState| {
                             let on = st.settings.updates.state.as_ref().is_some_and(|state| {
                                 state.settings.channel == UpdateChannel::Prerelease

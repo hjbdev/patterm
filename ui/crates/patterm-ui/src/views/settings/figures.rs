@@ -19,11 +19,11 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
     let toggle = forms::switch_only(
         enabled.unwrap_or(true),
         "Figures in replies",
+        enabled.is_none(),
         |st: &mut AppState| st.settings_toggle_figures(),
         k,
     )
-    .key("settings-figures-enabled")
-    .opacity(if enabled.is_none() { 0.5 } else { 1.0 });
+    .key("settings-figures-enabled");
     let agents = settings_section(
         "figures-agents",
         "Agents",
