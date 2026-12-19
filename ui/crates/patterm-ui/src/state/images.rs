@@ -1083,7 +1083,7 @@ mod tests {
             rt.frame(0.);
             rt.settle_all();
             rt.frame(1. / 60.);
-            let [x, _, w, h] = rt
+            let [x, y, w, h] = rt
                 .elements()
                 .into_iter()
                 .find(|e| e.key.as_deref() == Some("conv-media-viewer-image"))
@@ -1094,6 +1094,12 @@ mod tests {
                 (x + w / 2. - width / 2.).abs() <= 1.,
                 "width {width}, count {count}, x={x}, w={w}"
             );
+            if source == 240 {
+                rt.pointer_down(x + w / 2., y + h + 20.);
+                rt.pointer_up(x + w / 2., y + h + 20.);
+                rt.frame(1. / 60.);
+                assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+            }
         }
     }
 
@@ -1168,9 +1174,13 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(image))
             .unwrap()
             .visible;
+        assert!(visible_x <= 1. && visible_w >= 389., "zoom fills the width");
         assert!(
-            visible_x <= 1. && visible_w >= 389.,
-            "zoom fills the width under the arrows"
+            rt.elements().iter().all(|e| !matches!(
+                e.key.as_deref(),
+                Some("conv-media-prev" | "conv-media-next")
+            ) || e.exiting),
+            "zoom leaves no arrows to intercept a drag"
         );
         assert!(
             (zoom_x + zoom_w * 0.6 - anchor).abs() < 8.,
@@ -1183,6 +1193,18 @@ mod tests {
         rt.frame(1. / 60.);
         assert!(rect(&rt, image)[0] > zoom_x + 15., "a drag pans the zoomed image");
 
+        rt.touch(1, Started, anchor - 70., mid_y, 0.33);
+        rt.touch(2, Started, anchor + 70., mid_y, 0.34);
+        rt.touch(1, Moved, anchor - 10., mid_y, 0.35);
+        rt.touch(2, Moved, anchor + 10., mid_y, 0.36);
+        rt.touch(2, Ended, anchor + 10., mid_y, 0.37);
+        rt.touch(1, Ended, anchor - 10., mid_y, 0.38);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+        assert!(
+            rect(&rt, "conv-media-prev")[2] > 0.,
+            "the previous arrow returns at fit"
+        );
         let [nx, ny, nw, nh] = rect(&rt, "conv-media-next");
         rt.touch(1, Started, nx + nw / 2., ny + nh / 2., 0.4);
         rt.touch(1, Ended, nx + nw / 2., ny + nh / 2., 0.41);

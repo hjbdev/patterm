@@ -1415,27 +1415,31 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         max_w
     };
     let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
-    let matched = format!("media-{}", item.sha256);
-    let image = s.transcript_image(&item.sha256, item.name.as_deref());
+    let image = s
+        .transcript_image(&item.sha256, item.name.as_deref())
+        .filter(|image| image.error().is_none());
+    let natural = image.as_ref().and_then(|image| {
+        image.intrinsic_size().or_else(|| {
+            Some([item.width? as f32, item.height? as f32]).filter(|[w, h]| *w > 0.0 && *h > 0.0)
+        })
+    });
     let body = match image {
-        Some(image) if image.error().is_none() => {
-            let natural = image.intrinsic_size().or_else(|| {
-                Some([item.width? as f32, item.height? as f32])
-                    .filter(|[w, h]| *w > 0.0 && *h > 0.0)
-            });
-            let image = el()
-                .key("conv-media-viewer-image")
-                .radius(6.0)
-                .clip_rounded(6.0)
-                .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                .matched(matched)
-                .matched_crop()
-                .matched_motion(crate::motion::ACCORDION);
-            match natural {
-                Some(natural) => viewer_zoom(s, image, natural, [image_w, max_h], mobile),
-                None => image.w(image_w.min(640.0)).h(max_h.min(480.0)).animated_changes(),
+        Some(image) => match natural {
+            Some([w, h]) => {
+                let scale = (image_w / w).min(max_h / h).min(1.0);
+                el().key("conv-media-viewer-image")
+                    .w((w * scale).round())
+                    .h((h * scale).round())
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
             }
-        }
+            None => el()
+                .key("conv-media-viewer-image")
+                .w(image_w.min(640.0))
+                .h(max_h.min(480.0))
+                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        },
         _ => col()
             .key("conv-media-viewer-missing")
             .w(image_w.min(360.0))
@@ -1456,13 +1460,17 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .single_line(),
-            )
-            .animated_changes()
-            .matched(matched)
-            .matched_crop()
-            .matched_motion(crate::motion::ACCORDION),
+            ),
     };
 
+    let body = body
+        .matched(format!("media-{}", item.sha256))
+        .matched_crop()
+        .matched_motion(crate::motion::ACCORDION);
+    let (body, zoomed) = match natural {
+        Some(size) if mobile => viewer_zoom(s, body, size, [image_w, max_h]),
+        _ => (body.animated_changes(), false),
+    };
     let bar = row()
         .key("conv-media-viewer-bar")
         .w_full()
@@ -1487,20 +1495,15 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
 
     let stage = row().key("conv-media-viewer-stage").w_full().min_w(0.0).gap(12.0).center_y();
     let body = row().grow(1.0).min_w(0.0).center().child(body);
-    let stage = if total > 1 {
+    let stage = if total > 1 && !zoomed {
         let prev =
             viewer_step_button("conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1);
         let next = viewer_step_button("conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1);
         if mobile {
-            stage.child(body).child(
-                row()
-                    .pin(Some(20.0), Some(0.0), Some(20.0), Some(0.0))
-                    .center_y()
-                    .justify_between()
-                    .wheel_passes_below()
-                    .child(prev.wheel_passes_below())
-                    .child(next.wheel_passes_below()),
-            )
+            stage
+                .child(body)
+                .child(prev.pin(Some(20.0), None, None, None).wheel_passes_below())
+                .child(next.pin(None, None, Some(20.0), None).wheel_passes_below())
         } else {
             stage.child(prev).child(body).child(next)
         }
@@ -1565,65 +1568,53 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     )
 }
 
-fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2], mobile: bool) -> El {
-    let geom = ZoomPanGeom {
+fn viewer_zoom(s: &AppState, image: El, content: [f32; 2], viewport: [f32; 2]) -> (El, bool) {
+    let mut geom = ZoomPanGeom {
         content,
         viewport,
         min_scale: 0.0,
         ..Default::default()
     };
-    let fit = geom.fit_scale();
+    geom.min_scale = geom.fit_scale();
     s.with_media_zoom(|zoom| {
-        let (scale, [x, y]) = zoom.measure(ZoomPanGeom {
-            min_scale: fit,
-            ..geom
-        });
-        let image = if zoom.fitted() {
-            image.animated_changes()
-        } else {
-            image
-        };
-        let pane = el()
+        let (scale, [x, y]) = zoom.measure(geom);
+        let zoomed = scale > geom.min_scale;
+        let mut image = image
+            .absolute(x, y)
+            .size(content[0] * scale, content[1] * scale)
+            .live_offset(zoom.pan_live_binding());
+        if zoom.fitted() {
+            image = image.animated_changes();
+        }
+        let mut pane = el()
             .key("conv-media-viewer-zoom")
             .size(viewport[0], viewport[1])
             .clip_soft(0.0)
             .on_magnify(|st: &mut AppState, e, tx| {
                 st.with_media_zoom(|zoom| zoom.handle_magnify(e, tx))
             });
-        let pane = if zoom.overflows() {
-            pane.on_drag(|st: &mut AppState, d, tx| {
+        if zoom.overflows() {
+            pane = pane.on_drag(|st: &mut AppState, d, tx| {
                 st.with_media_zoom(|zoom| zoom.handle_drag(d, tx));
-            })
-        } else {
-            pane
-        };
-        let (pane, image) = if mobile && scale == fit {
-            (
-                viewer_backdrop(pane, mobile),
-                image.on_background_press(rune::TxHandler::any(|tx| tx.live_only())),
-            )
-        } else {
-            (pane, image)
-        };
-        pane.child(
-            image
-                .absolute(x, y)
-                .size(content[0] * scale, content[1] * scale)
-                .live_offset(zoom.pan_live_binding()),
-        )
+            });
+        } else if !zoomed {
+            pane = viewer_backdrop(pane, true);
+            image = image.on_background_press(rune::TxHandler::any(|tx| tx.live_only()));
+        }
+        (pane.child(image), zoomed)
     })
 }
 
 fn viewer_backdrop(el: El, mobile: bool) -> El {
-    let el = el.on_background_press(|st: &mut AppState, tx: &mut rune::Tx| {
+    let close = |st: &mut AppState, tx: &mut rune::Tx| {
         tx.animated();
         st.close_media_viewer();
-    });
+    };
     if mobile {
         // Rune suppresses a press past touch slop when the surface handles drags.
-        el.on_drag_any(|_, tx| tx.live_only())
+        el.on_background_press(close).on_drag_any(|_, tx| tx.live_only())
     } else {
-        el
+        el.on_press(close)
     }
 }
 
