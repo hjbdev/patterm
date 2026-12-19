@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - In Rune, “Manage bots” and links to a settings page open that page even if you left an old search in Settings. The old results used to show instead.
+- In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
   - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.
