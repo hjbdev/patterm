@@ -8457,8 +8457,8 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         &["rev-parse", "--verify", "-q", "patterm/feature-one"],
     );
 
-    // A project deleted while Git is still making its worktree leaves no
-    // folder or branch behind. The hook holds Git there until then.
+    // A project deleted while Git is still making its worktree keeps the
+    // folder, which may be in use. The hook holds Git there until then.
     let late = folders.path().join("late");
     let held = folders.path().join("held");
     let late = late.to_str().expect("UTF-8").to_owned();
@@ -8492,6 +8492,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     script(&format!(
         "touch {wait}; while [ -e {wait} ]; do sleep 0.02; done"
     ));
+    let draft = format!("{late}/.worktrees/too-late/draft.txt");
     let (made, ()) = tokio::join!(
         async {
             send(
@@ -8505,6 +8506,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
             while !held.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            std::fs::write(&draft, "mine").expect("draft");
             send("DELETE", format!("/api/projects/{deleted}"), json!({}))
                 .await
                 .assert_ok();
@@ -8513,12 +8515,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     );
     made.assert_status(409).assert_exact_json(json!({ "message":
         "Something this needs, such as its project, has been deleted. Refresh and try again." }));
-    assert!(!std::path::Path::new(&format!("{late}/.worktrees/too-late")).exists());
-    let branches = std::process::Command::new("git")
-        .args(["-C", &late, "branch", "--list", "patterm/too-late"])
-        .output()
-        .expect("git branch");
-    assert!(branches.stdout.is_empty(), "{branches:?}");
+    assert_eq!(std::fs::read_to_string(&draft).expect("draft"), "mine");
 
     // Timers: a reminder with the default message. The owner is a real
     // process row so the registration guard accepts it.

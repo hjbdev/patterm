@@ -38,10 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Rune reconnects much sooner after your network changes. It could look connected for most of a minute, then spend up to another minute trying connections that no longer worked.
+- The Rune app reconnects much sooner after your network changes. It could look connected for most of a minute, then spend up to another minute trying connections that no longer worked.
 - Your own terminal or agent no longer asks you to take control after a dropped connection. Control moves straight to the new connection unless another window has taken it.
 - Paired hosts notice a dead link within 20 seconds, down from 30. Typing to a host that is away now says it isn’t connected instead of asking you to take control.
-- A worktree’s folder and branch are cleaned up if its project is deleted while it’s being created. If Patterm stops partway, the worktree still appears in the list.
+- A worktree no longer goes missing from the list when Patterm stops, or a Git hook fails, while it’s being created.
 - Setting a timer for an agent that has closed, or for longer than a year, and saving something to a project that has just been deleted now say what’s wrong instead of “Internal server error”.
 - In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
 - A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.

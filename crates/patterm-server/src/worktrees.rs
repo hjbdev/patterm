@@ -113,7 +113,7 @@ pub async fn create(
     let mut tx = app.db.begin().await?;
     insert_in(&mut tx, &row, actor).await?;
     tx.commit().await?;
-    if let Err(error) = git::run(
+    let made = git::run(
         repo,
         &[
             "worktree",
@@ -126,37 +126,25 @@ pub async fn create(
         ],
     )
     .await
-    {
-        // Git can fail after making the folder, as when a hook does. It stays
-        // listed then, rather than left on disk unseen.
-        if tokio::fs::try_exists(&worktree_path).await? {
-            changed(app).await;
-        } else {
-            forget(app, &row.id).await?;
-        }
-        return Err(error.into_http());
+    .map_err(GitError::into_http);
+    // Git can fail after making the folder, as when a hook does. It stays
+    // listed then, rather than left on disk unseen.
+    if made.is_err() && !tokio::fs::try_exists(&worktree_path).await? {
+        forget(app, &row.id).await?;
     }
+    // The folder may be in use already, so a failure from here keeps it, as
+    // removing its project does.
     let finished = async {
+        made?;
         ignore_worktrees(repo).await?;
         let mut tx = app.db.begin().await?;
         record_in(&mut tx, &row, "worktree.created", actor).await?;
         tx.commit().await?;
-        Ok(())
-    };
-    if let Err(error) = finished.await {
-        // Nobody has been given this folder or branch yet.
-        for undo in [
-            ["worktree", "remove", "--force", &worktree_path].as_slice(),
-            &["branch", "-D", &branch],
-        ] {
-            if let Err(error) = git::run(repo, undo).await {
-                tracing::warn!(?error, worktree_path, "undoing a worktree failed");
-            }
-        }
-        forget(app, &row.id).await?;
-        return Err(error);
+        AppResult::Ok(())
     }
+    .await;
     changed(app).await;
+    finished?;
     Ok(CreatedWorktree {
         worktree: row.into(),
     })
