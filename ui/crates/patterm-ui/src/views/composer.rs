@@ -2497,6 +2497,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_prompt_holds_commands_picked_from_the_menu() {
+        for pending in [false, true] {
+            let mut rt = desk();
+            rt.update(|s, _| {
+                s.composer = rune::TextEdit::new("/rest");
+                s.conversation.starting_new = pending;
+                s.complete_slash("restart");
+            });
+            let left = rt.state.composer.text.as_str();
+            assert_eq!(left, if pending { "/rest" } else { "" });
+        }
+    }
+
+    #[test]
     fn goal_chip_pauses_and_clears_the_goal() {
         let mut rt = desk();
         assert!(live(&rt, "conv-goal-chip"));

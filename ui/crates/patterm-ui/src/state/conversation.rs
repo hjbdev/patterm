@@ -3610,6 +3610,10 @@ impl AppState {
             return;
         }
         if is_patterm_command(name) {
+            // These send at once, so whatever holds Send holds them too.
+            if self.prompt_pending() || !self.conversation_controlling() {
+                return;
+            }
             self.composer = TextEdit::new("");
             self.conversation.slash_active = 0;
             self.conversation.slash_dismissed_query = None;
