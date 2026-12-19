@@ -11,7 +11,7 @@ use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu
 
 use crate::components;
 use crate::components::status::{ProjectAgentState, WashSide};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::palette::{
     DayGroup, SidebarSection, SidebarViewOption, command_port, harness_label,
@@ -26,10 +26,9 @@ use crate::state::types::{
     native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
-use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     // `WorkbenchSidebar.vue:7`: `border-l border-white/[0.06] py-2 pl-2 pr-1.5`, a hairline
     // between the mode rail and the sidebar.
     let panel = col()
@@ -165,7 +164,7 @@ fn scroll_list(list: El) -> El {
 
 /// `ProjectHomePanel.vue` header: the project switcher (logo, name, chevrons) and `+`.
 fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let active_proj = s.selected_project_id.as_deref();
     let active_project = s.active_project();
     let proj_name = active_project
@@ -317,7 +316,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// `ProjectMenu.vue`: the `MoreHorizontal` (`h-8 w-8`) menu of the project's own actions.
 fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let open = s.project_menu_open;
     let trigger = ghost_btn("sb-project-menu", &icons::MORE, "Project actions", 32.0, |st| {
         st.project_menu_open = !st.project_menu_open;
@@ -378,7 +377,7 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// Mounts the one open project dialog (`ProjectActionDialogs.vue`, `ProjectLogoDialog.vue`,
 /// `ProjectSnoozeDialog.vue`) into the window's overlay layer.
 pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let c = theme::c();
+    let c = ds::c();
     // Row context menus mount over the whole window so process rows in the terminal drawer
     // work even while the sidebar is collapsed. Phones mount their drawer as a root child.
     if let Some(menu) = s.shell.sidebar_menu.as_ref() {
@@ -499,7 +498,7 @@ fn logo_dialog(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let c = theme::c();
+    let c = ds::c();
     let mut gallery = row().w_full().gap(6.0).flex_wrap();
     for (index, candidate) in form.candidates.iter().enumerate() {
         let data = candidate.data_url.clone();
@@ -601,7 +600,7 @@ fn snooze_dialog(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let c = theme::c();
+    let c = ds::c();
     let now = crate::state::shell::project_now();
     let one_hour = jiff::Timestamp::from_second(now.as_second() + 3_600).ok();
     let four_hours = jiff::Timestamp::from_second(now.as_second() + 4 * 3_600).ok();
@@ -699,7 +698,7 @@ fn remove_dialog(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let c = theme::c();
+    let c = ds::c();
     let mut body = col().w_full().gap(8.0);
     if form.live_agents > 0 {
         let agents = if form.live_agents == 1 {
@@ -908,7 +907,7 @@ fn agent_timer_dialog(
 
 /// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
 fn page_links(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let pid = s.selected_project_id.as_deref();
     let worktrees = s.worktrees.iter().filter(|w| pid.is_none_or(|id| w.project_id == id)).count();
     let link = |page: ProjectPageKind, glyph: &'static rune::Icon, count: usize| -> El {
@@ -978,7 +977,7 @@ fn page_links(s: &AppState) -> El {
 /// `SidebarList.vue` desktop header (`h-11`): the list's title, the one-click "Needs you"
 /// filter (`h-7 px-2 text-[12.5px]`), and the `+` new conversation button.
 fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let pressed = s.nav.sidebar.only_waiting;
     let waiting = if s.nav.sidebar.all_agents {
         let scope = visible_sidebar_scope(s);
@@ -1059,7 +1058,7 @@ pub fn view_options(
     title: &str,
     prefix: &'static str,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let open = s.nav.sidebar.view_options_open;
     let trigger = row()
         .key(format!("{prefix}-view-options"))
@@ -1121,7 +1120,7 @@ pub fn view_options(
 
 /// View-options rows shared by the desktop popover and the phone bottom drawer.
 fn view_options_rows(s: &AppState, prefix: &'static str, mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let item = |option: SidebarViewOption,
                 key: &'static str,
                 glyph: &'static rune::Icon,
@@ -1212,7 +1211,7 @@ pub(super) fn view_options_sheet(s: &AppState, bottom_pad: f32) -> El {
 
 /// A project sub-heading inside a day (Then by project): compact logo and name.
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
     let name =
         project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
@@ -1240,7 +1239,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
 
 /// `BotsPanel.vue` header: `Bots` and Manage bots.
 fn bots_header() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("sb-bots-header")
         .w_full()
@@ -1269,7 +1268,7 @@ fn bots_header() -> El {
 /// host, pin toggle and unread dot, then a second line: what it asks in amber, else its last
 /// reply, else its purview.
 fn bots_list(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).collect();
     let mut list = col().key("sb-bots").w_full().gap(2.0);
     if bots.is_empty() {
@@ -1403,7 +1402,7 @@ fn bots_list(s: &AppState) -> El {
 
 /// `SidebarList.vue:166-182` footer: the Terminals drawer toggle and the collapse button.
 fn footer(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let open = s.shell.terminal_drawer_open;
     let count = s.project_processes().len();
     row()
@@ -1476,7 +1475,7 @@ fn ghost_btn(
     size: f32,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -1501,7 +1500,7 @@ fn ghost_btn(
 /// A row's resting fill: selected `bg-primary/10`, else transparent (never an opaque fill
 /// under a translucent hover); rows needing the user carry a [`components::status::tab_wash`].
 fn row_rest(selected: bool) -> Color {
-    let c = theme::c();
+    let c = ds::c();
     if selected {
         c.row_active
     } else {
@@ -1510,7 +1509,7 @@ fn row_rest(selected: bool) -> Color {
 }
 
 fn row_hover(selected: bool) -> Color {
-    let c = theme::c();
+    let c = ds::c();
     if selected {
         c.row_active
     } else {
@@ -1741,7 +1740,7 @@ fn row_unread(s: &AppState, sess: &SessionEntry, members: &Members) -> Option<No
 
 /// The `6 idle ›` toggle at the end of a row's details.
 fn member_toggle(sess: &SessionEntry, members: &Members) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let idle = members.idle;
     if idle == 0 {
         return None;
@@ -1777,7 +1776,7 @@ fn member_toggle(sess: &SessionEntry, members: &Members) -> Option<El> {
 
 /// The `N idle ›` toggle for a native child's own nested children.
 fn native_member_toggle(sess: &SessionEntry, task: &Task, members: &NativeMembers) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let idle = members.idle;
     if idle == 0 {
         return None;
@@ -1826,7 +1825,7 @@ fn detail_button(key: String, label: String) -> El {
         .radius(r::BASE)
         .center_y()
         .fill(Color::TRANSPARENT)
-        .hover_fill(theme::c().chip_hover)
+        .hover_fill(ds::c().chip_hover)
 }
 
 /// The path from the open thread up to its root.
@@ -1879,7 +1878,7 @@ fn member_tree(
     path: Option<&[String]>,
 ) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
-    let c = theme::c();
+    let c = ds::c();
     let total = kids.shown.len() + kids.natives.len();
     let last = total.checked_sub(1)?;
     let indent = depth <= MAX_INDENT_DEPTH;
@@ -1977,7 +1976,7 @@ fn native_member_tree(
     native_path: Option<&[String]>,
 ) -> Option<El> {
     const MAX_INDENT_DEPTH: usize = 5;
-    let c = theme::c();
+    let c = ds::c();
     let last = kids.shown.len().checked_sub(1)?;
     let indent = depth <= MAX_INDENT_DEPTH;
     let members: Vec<El> = kids
@@ -2043,7 +2042,7 @@ fn native_row(
     native_path: Option<&[String]>,
     subagent: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let own = native_task_activity(task);
     let working = native_task_working(task)
         || sess.native_descendants_of(&task.id).iter().any(|x| native_task_working(x));
@@ -2052,7 +2051,7 @@ fn native_row(
         && s.selected_session_id.as_deref() == Some(sess.id.as_str())
         && s.selected_native_agent() == Some(task.id.as_str());
     let on_path = native_path.is_some_and(|p| p.contains(&task.id));
-    let leading = theme::status_dot(if !marked && working { "working" } else { own })
+    let leading = components::status_dot(if !marked && working { "working" } else { own })
         .key(format!("native-status-{}-{}", sess.id, task.id));
     let title_color = if selected {
         c.primary
@@ -2154,7 +2153,7 @@ fn native_row(
 /// The servers a thread runs, as `:5331`, the process's name or a count; pressing it opens the
 /// terminal. Alone on its line it reads `Server on :5331`.
 fn server_link(s: &AppState, sess: &SessionEntry, alone: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let owned = s.owned_processes(&sess.process_id);
     let first = owned.first()?;
     let (label, help) = if owned.len() == 1 {
@@ -2205,7 +2204,7 @@ fn row_details(
     members: &Members,
     parent_host: Option<&str>,
 ) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let quiet = |line: String| {
         text(line)
             .font(ty::caption())
@@ -2286,7 +2285,7 @@ fn agent_row(
     path: Option<&[String]>,
     subagent: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let own = row_activity(sess);
     let marked = matches!(own, "permission" | "question" | "error" | "closing" | "dead");
     let below = descendants(scope, &sess.id);
@@ -2327,7 +2326,7 @@ fn agent_row(
                     .looping(LoopSpec::rotation(1.1))
             }))
     } else {
-        theme::status_dot(if !marked && working { "working" } else { own })
+        components::status_dot(if !marked && working { "working" } else { own })
             .key(format!("sess-lead-status-{}", sess.id))
     };
 
@@ -2452,7 +2451,7 @@ fn day_heading(
     sessions: &[&SessionEntry],
     first: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let open = !s.nav.sidebar.folded_days.contains(day.id());
     let waiting = sessions
         .iter()
@@ -2611,7 +2610,7 @@ fn visible_sidebar_scope(s: &AppState) -> Vec<&SessionEntry> {
 }
 
 fn agents_list(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let view = &s.nav.sidebar;
     let scope = visible_sidebar_scope(s);
 
@@ -3921,7 +3920,7 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
         settle(&mut rt);
 
-        let c = crate::theme::c();
+        let c = crate::ds::c();
         let status = find(&rt, "sess-lead-status-sess_rune_spike").expect("root status mark");
         let elements = rt.elements();
         let tick = elements
@@ -4209,7 +4208,7 @@ mod tests {
             Some("sess_rune_spike"),
             "active session stays the managed parent"
         );
-        let c = crate::theme::c();
+        let c = crate::ds::c();
         assert_eq!(
             find(&rt, "native-title-sess_rune_spike-child_a").unwrap().text_color,
             Some(c.primary)
@@ -4652,7 +4651,7 @@ fn desktop_context_menu(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut built = context_menu("sb-ctx", el().w(0.0).h(0.0), Some(menu.point))
         .label("Row actions")
         .min_width(208.0)
@@ -4680,7 +4679,7 @@ fn desktop_context_menu(
 }
 
 fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tone = if action.danger { c.danger } else { c.primary };
     let mut row_el = row()
         .key(action.key)
@@ -4723,7 +4722,7 @@ fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
 /// The phone (and touch tablet) row drawer with the same actions as the desktop context menu.
 pub(super) fn sidebar_menu_sheet(s: &AppState, bottom_pad: f32) -> Option<El> {
     let menu = s.shell.sidebar_menu.as_ref()?;
-    let c = theme::c();
+    let c = ds::c();
     let mut rows = Vec::new();
     for action in sidebar_menu_actions(s, menu) {
         if action.separator_before {
@@ -4753,7 +4752,7 @@ fn project_item(
     label: &'static str,
     mobile: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role(if mobile { "button" } else { "menuitem" })
@@ -4772,7 +4771,7 @@ fn project_item(
 }
 
 pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let item = |key, glyph, label| project_item(key, glyph, label, mobile);
     let Some(project) = s.active_project() else {
         return el();
@@ -4878,10 +4877,10 @@ pub(super) fn snoozed_projects(s: &AppState) -> Vec<El> {
                 .center_y()
                 .gap(8.)
                 .px(10.)
-                .hover_fill(theme::c().row_hover)
+                .hover_fill(ds::c().row_hover)
                 .on_press(move |st: &mut AppState| st.wake_project(&id))
-                .child(icon(&icons::MOON, 16.).color(theme::c().text_muted))
-                .child(text(label).truncate().font(ty::ui_row()).color(theme::c().primary))
+                .child(icon(&icons::MOON, 16.).color(ds::c().text_muted))
+                .child(text(label).truncate().font(ty::ui_row()).color(ds::c().primary))
         })
         .collect()
 }

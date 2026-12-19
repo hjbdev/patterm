@@ -675,10 +675,10 @@ pub struct FamilyServer {
 pub fn command_port(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace().peekable();
     while let Some(word) = words.next() {
-        if matches!(word, "--port" | "-p" | "--listen") {
-            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
-                return Some(next);
-            }
+        if matches!(word, "--port" | "-p" | "--listen")
+            && let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return Some(next);
         }
         if let Some(port) = word.strip_prefix("--port=") {
             return Some(port);
@@ -1349,19 +1349,19 @@ impl AppState {
             query.push(format!("active_project_id={}", url_encode_component(pid)));
         }
         query.push(format!("active_tab={}", self.palette_tab_name()));
-        if self.tab == Tab::Conversation {
-            if let Some(sess) = self.active_session() {
-                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
-                query.push(format!(
-                    "active_process_id={}",
-                    url_encode_component(&sess.process_id)
-                ));
-            }
+        if self.tab == Tab::Conversation
+            && let Some(sess) = self.active_session()
+        {
+            query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
+            query.push(format!(
+                "active_process_id={}",
+                url_encode_component(&sess.process_id)
+            ));
         }
-        if self.tab == Tab::Terminal {
-            if let Some(pty) = &self.selected_pty_id {
-                query.push(format!("active_terminal_id={}", url_encode_component(pty)));
-            }
+        if self.tab == Tab::Terminal
+            && let Some(pty) = &self.selected_pty_id
+        {
+            query.push(format!("active_terminal_id={}", url_encode_component(pty)));
         }
         // A previous project's commands must never run in the current context.
         let palette = &mut self.nav.palette;
@@ -1801,10 +1801,10 @@ impl AppState {
     /// A `CommandRunResult.navigate`: open the project, then the tab, terminal, agent or
     /// process it names.
     fn apply_palette_navigate(&mut self, nav: &Value) {
-        if let Some(pid) = nav.get("projectId").and_then(Value::as_str) {
-            if self.selected_project_id.as_deref() != Some(pid) {
-                self.select_project(pid);
-            }
+        if let Some(pid) = nav.get("projectId").and_then(Value::as_str)
+            && self.selected_project_id.as_deref() != Some(pid)
+        {
+            self.select_project(pid);
         }
         if let Some(tab) = nav.get("tab").and_then(Value::as_str) {
             self.open_palette_tab(tab);
@@ -4058,17 +4058,17 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id) {
-            if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
-                self.context.session_worktrees.push(SessionWorktree {
-                    id: w.id.clone(),
-                    branch: w.branch.clone(),
-                    worktree_path: w.worktree_path.clone(),
-                    repo_path: w.repo_path.clone(),
-                    linked_at: None,
-                    own: false,
-                });
-            }
+        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id)
+            && let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id)
+        {
+            self.context.session_worktrees.push(SessionWorktree {
+                id: w.id.clone(),
+                branch: w.branch.clone(),
+                worktree_path: w.worktree_path.clone(),
+                repo_path: w.repo_path.clone(),
+                linked_at: None,
+                own: false,
+            });
         }
         self.session_context_mutate(
             "worktree_attach",
@@ -4102,12 +4102,12 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_todos.iter().any(|t| t.id == todo_id) {
-            if let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id) {
-                let mut t = t.clone();
-                t.assignments.push(session_id.clone());
-                self.context.session_todos.push(t);
-            }
+        if !self.context.session_todos.iter().any(|t| t.id == todo_id)
+            && let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id)
+        {
+            let mut t = t.clone();
+            t.assignments.push(session_id.clone());
+            self.context.session_todos.push(t);
         }
         self.session_context_mutate(
             "todo_assign",
@@ -4144,10 +4144,10 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id) {
-            if let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id) {
-                self.context.session_scratchpads.push(p.clone());
-            }
+        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id)
+            && let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id)
+        {
+            self.context.session_scratchpads.push(p.clone());
         }
         self.session_context_mutate(
             "scratchpad_attach",

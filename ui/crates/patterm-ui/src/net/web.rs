@@ -159,14 +159,15 @@ fn connect_flow(state: Rc<RefCell<WebState>>) {
         let session = api_url(&server_url, "/api/session");
         match fetch_with_init("GET", &session, None, Some(SESSION_TIMEOUT_MS)).await {
             Ok((status, body)) if (200..300).contains(&status) => {
-                if let Ok(session) = serde_json::from_str::<ServerSession>(&body) {
-                    if session.password_set && !session.signed_in {
-                        let sink = state.borrow().sink.clone();
-                        (sink)(NetEvent::AuthRequired {
-                            detail: "Sign in to connect to Patterm".to_owned(),
-                        });
-                        return;
-                    }
+                if let Ok(session) = serde_json::from_str::<ServerSession>(&body)
+                    && session.password_set
+                    && !session.signed_in
+                {
+                    let sink = state.borrow().sink.clone();
+                    (sink)(NetEvent::AuthRequired {
+                        detail: "Sign in to connect to Patterm".to_owned(),
+                    });
+                    return;
                 }
             }
             Ok((status, _)) => {

@@ -163,16 +163,16 @@ fn palette_row(
             .color(c.text_muted)
             .wrap(),
         );
-    } else if row_data.hint_below {
-        if let Some(hint) = &row_data.hint {
-            body = body.child(
-                text(hint.clone())
-                    .font(ty::meta_11())
-                    .color(c.text_muted_80)
-                    .w_full()
-                    .truncate(),
-            );
-        }
+    } else if row_data.hint_below
+        && let Some(hint) = &row_data.hint
+    {
+        body = body.child(
+            text(hint.clone())
+                .font(ty::meta_11())
+                .color(c.text_muted_80)
+                .w_full()
+                .truncate(),
+        );
     }
 
     let glyph = glyph_icon(&row_data.glyph).map(|g| {

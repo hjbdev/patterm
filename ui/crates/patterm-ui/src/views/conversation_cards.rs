@@ -17,7 +17,7 @@ use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, space
 use rune_kit::{Kit, SelectOption, TextInput};
 
 use crate::components::forms;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
@@ -25,7 +25,6 @@ use crate::state::conversation::{
     task_count_parts, task_inline_detail, task_kind_label, task_latest,
 };
 use crate::state::types::ConnState;
-use crate::theme::{self, icons};
 
 /// Every card above the composer, in Vue's order (`IntegratedConversation.vue:14-228`):
 /// recovery → permission → questions → forms → snooze → close → held queue → reconnecting →
@@ -69,7 +68,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
                 .role("status")
                 .w_full()
                 .font(ty::caption())
-                .color(theme::c().text_muted)
+                .color(ds::c().text_muted)
                 .single_line(),
         );
     }
@@ -93,7 +92,7 @@ pub(crate) enum Tone {
 }
 
 fn shell(key: impl Into<String>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(key.into())
         .w_full()
@@ -115,7 +114,7 @@ pub(crate) fn button(
     disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = label.into();
     let (fill, fg) = match tone {
         Tone::Primary => (c.primary, c.primary_fg),
@@ -148,7 +147,7 @@ pub(crate) fn button(
 }
 
 fn caption(key: impl Into<String>, body: impl Into<String>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     text(body.into())
         .key(key.into())
         .w_full()
@@ -162,7 +161,7 @@ fn caption(key: impl Into<String>, body: impl Into<String>) -> El {
 /// Vue `IntegratedConversation.vue:66`: `pre rounded-lg bg-muted/40 px-3 py-2 font-mono
 /// text-xs leading-5`, scrolling inside `max_h`.
 fn mono_block(key: impl Into<String>, body: impl Into<String>, color: Color, max_h: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = key.into();
     col()
         .key(key.clone())
@@ -196,7 +195,7 @@ fn inline_input(
     on_edit: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
     on_submit: Option<fn(&mut AppState)>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut input = TextInput::new(draft)
         .plain()
         .placeholder(placeholder.to_owned())
@@ -225,7 +224,7 @@ fn inline_input(
 // ---------------------------------------------------------------------------
 
 fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let ended = s.conversation_ended();
     let error = s.conversation.recovery_error.clone();
     let needs_server = s.conversation.restart_needs_server;
@@ -374,7 +373,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
 
 /// `patchLineClass`: headers muted, hunks primary, additions green, removals red.
 fn patch_line_color(line: &str) -> Color {
-    let c = theme::c();
+    let c = ds::c();
     if line.starts_with("+++") || line.starts_with("---") {
         c.text_muted
     } else if line.starts_with("@@") {
@@ -390,7 +389,7 @@ fn patch_line_color(line: &str) -> Color {
 
 /// The full patch, one coloured line per row, in a `max-h-56` scroller.
 fn patch_block(id: &str, patch: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(format!("perm-patch-{id}"))
         .label("Proposed change")
@@ -435,7 +434,7 @@ fn permission_card(
     total_count: usize,
     mobile: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let request_id = permission.id.clone();
     let busy = s.conversation.is_responding(&permission.id) || s.conversation.observing;
 
@@ -536,7 +535,7 @@ fn permission_card(
         }
         if let Some(plan) = &permission.plan {
             // Vue `:70`: the plan as rendered headings at the card's text size.
-            let md_style = theme::patterm_markdown_style(k);
+            let md_style = ds::patterm_markdown_style(k);
             body.push(
                 col()
                     .key("perm-plan")
@@ -746,7 +745,7 @@ fn phone_button_sized(
     disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let (fill, hover, fg) = match tone {
         Tone::Primary => (c.primary, None, c.primary_fg),
         Tone::Secondary => (c.muted, Some(c.muted_hover), c.primary),
@@ -823,7 +822,7 @@ fn permission_ask(permission: &Permission) -> String {
 /// desktop steps with header chips (`✓` when answered), a phone counts `Question 1 of N`;
 /// Back / Next / Send answers move through them, and Send stops at the first unanswered one.
 fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let total = request.questions.len();
     let step = s.conversation.question_step(request);
     let mut body: Vec<El> = Vec::new();
@@ -984,7 +983,7 @@ fn question_block(
     key: &str,
     mobile: bool,
 ) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let mut out = Vec::new();
     if let Some(header) = question.header.as_ref().filter(|_| request.questions.len() == 1) {
         out.push(
@@ -1158,7 +1157,7 @@ fn option_row(
     label: &str,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role(if multiple { "checkbox" } else { "radio" })
@@ -1186,7 +1185,7 @@ fn option_row(
 /// `Checkbox.vue` (`#FAFAFA` square + `#18181B` check) or `RADIO_CLASS` (filled ring with a
 /// dark centre), unchecked `white/25` hairline.
 fn choice_mark(multiple: bool, chosen: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mark = col()
         .w(16.0)
         .h(16.0)
@@ -1211,8 +1210,8 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
 /// `Urgent` pill and time), then a `rounded-lg border bg-card p-4` box with the message and,
 /// when a child's request went to its parent, `GitFork` "Sent to the parent agent".
 pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
-    let c = theme::c();
-    let md_style = theme::patterm_markdown_style(k);
+    let c = ds::c();
+    let md_style = ds::patterm_markdown_style(k);
     let id = request.id.clone();
     let mut header = row().w_full().min_w(0.0).mb(6.0).gap(8.0).center_y().child(
         text(request.title.clone())
@@ -1304,7 +1303,7 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 
 fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let busy = s.conversation.is_responding(&form.id) || s.conversation.observing;
     let mut body: Vec<El> = vec![
         text(form.title.clone())
@@ -1386,7 +1385,7 @@ fn form_field(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = field_key(&form.id, &field.key);
     let title = field.title.clone().unwrap_or_else(|| field.key.clone());
     let mut out = col().key(format!("form-field-{key}")).w_full().min_w(0.0).mt(12.0).child(
@@ -1522,7 +1521,7 @@ fn form_field(
 
 /// A 14px checkbox square (`Checkbox.vue` at the form's `text-xs` size).
 fn small_check(chosen: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mark = col().w(14.0).h(14.0).radius(r::BASE).center().a11y_hidden();
     if chosen {
         mark.fill(c.primary).child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
@@ -1540,7 +1539,7 @@ fn form_select(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let chosen = s
         .conversation
         .answers
@@ -1666,7 +1665,7 @@ fn form_select(
 // ---------------------------------------------------------------------------
 
 fn close_card(s: &AppState, k: &Kit) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let session = s.active_session()?;
     let request = session.close_request.clone()?;
     let busy = s.conversation.is_responding("close");
@@ -1757,7 +1756,7 @@ fn close_card(s: &AppState, k: &Kit) -> Option<El> {
 /// `SnoozeCard.vue`: `Moon` 16px, the caption and reminder, then ghost `Wake` (snoozed) or
 /// `Dismiss` (woken with a reminder still showing).
 fn snooze_card(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let snooze = s.active_session()?.snooze.clone()?;
     let snoozed = snooze.snoozed_at.is_some();
     let reminder = snooze.reminder.filter(|r| !r.trim().is_empty());
@@ -1846,7 +1845,7 @@ fn snooze_card(s: &AppState) -> Option<El> {
 // ---------------------------------------------------------------------------
 
 fn queue_list(s: &AppState, mobile: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let held = s.conversation.held_queue();
     if held.is_empty() {
         return None;
@@ -1888,7 +1887,7 @@ pub(crate) fn queue_summary(value: &str) -> String {
 }
 
 fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let busy = s.conversation.is_responding(&format!("queue:{}", entry.id));
     let cannot_reply = s.conversation.observing || s.conversation_ended();
     let unconfirmed = entry.delivery == QueueDelivery::Unconfirmed;
@@ -1993,7 +1992,7 @@ fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
 
 /// `Delivery uncertain` (`IntegratedConversation.vue:220-228`).
 fn uncertain_box(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let uncertain = s.conversation.uncertain.as_ref()?;
     Some(
         col()
@@ -2073,7 +2072,7 @@ fn uncertain_box(s: &AppState) -> Option<El> {
 /// `IntegratedTaskStatusIcon`: a spinning loader while it runs, `X` when it failed, a check
 /// when done, `Pause`, or a square once stopped.
 pub(crate) fn task_status_icon(status: TaskStatus) -> El {
-    let c = theme::c();
+    let c = ds::c();
     match status {
         TaskStatus::Running | TaskStatus::Pending => icon(&icons::LOADER_CIRCLE, 14.0)
             .color(c.primary)
@@ -2100,7 +2099,7 @@ fn task_kind_icon(task: &Task) -> &'static rune::Icon {
 /// The shelf docked flush on the composer's top edge (`mx-3 rounded-t-lg border border-b-0
 /// bg-muted/25`). Its list opens upwards, above the `h-8` trigger.
 pub fn task_shelf(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     // Native children live in the agent family sidebar, not the shell/job shelf.
     let tasks: Vec<&Task> = s
         .conversation
@@ -2240,7 +2239,7 @@ pub(crate) fn task_preview(value: &str) -> String {
 }
 
 fn task_row(s: &AppState, task: &Task) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
     let can_open = s.task_output_supported();
     // Vue's `<li>` holds the open button and, beside it, Stop or the chevron. A pressable
@@ -2434,7 +2433,7 @@ pub fn docked(s: &AppState, mobile: bool) -> bool {
 
 /// The usage ring's fill colour: calm until the context runs low.
 pub fn usage_tone(percent: Option<u32>) -> rune::Color {
-    let c = theme::c();
+    let c = ds::c();
     match percent {
         Some(percent) if percent >= 90 => c.danger,
         Some(percent) if percent >= 75 => c.warning,

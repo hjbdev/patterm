@@ -12,12 +12,11 @@ use crate::components::chips::context_chip_state;
 use crate::components::transcript::{
     self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
 };
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
-use crate::theme::{self, icons};
 use crate::views::composer;
 use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
 use crate::views::conversation_cards;
@@ -29,7 +28,7 @@ const ROW_ESTIMATE: f32 = 80.0;
 const TRANSCRIPT_GUTTER: f32 = 16.0;
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let header = header(s, k, mobile, layer);
 
     let md_style = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
@@ -354,7 +353,7 @@ const JUMP_TO_END_SIZE: f32 = 36.0;
 /// `MessageScrollerButton direction="end"`: a `ArrowDown` button centred
 /// `bottom-4` over the transcript once the reader scrolls up from the end.
 fn jump_to_end() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("conv-jump-row")
         .pin(Some(0.0), None, Some(0.0), Some(16.0))
@@ -391,7 +390,7 @@ fn jump_to_end() -> El {
 /// `ContextHeader.vue`: the agent's name, its goal line, then a chip per kind of thing attached
 /// to it in a fixed order (worktrees, links, servers, agents, todos, scratchpads) and `+`.
 fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let session = s.active_session();
     let title = session
         .map(|it| it.title.clone())
@@ -483,7 +482,7 @@ fn close_agent_menu(st: &mut AppState) {
 /// `PhoneAgentHeader.vue` `ACTION`: a 44×44 `rounded-lg` ghost holding a 20px `Ellipsis`,
 /// muted at rest and foreground while its menu is open.
 fn more_button(open: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("conv-more")
         .role("button")
@@ -515,7 +514,7 @@ fn agent_menu_row(
     danger: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tone = if danger { c.danger } else { c.primary };
     row()
         .key(key)
@@ -632,7 +631,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
 
     if let Some(error) = &ctx_state.session_error {
         strip = strip
-            .child(text(error.clone()).role("alert").font(ty::caption()).color(theme::c().danger));
+            .child(text(error.clone()).role("alert").font(ty::caption()).color(ds::c().danger));
     }
     let mut chip = |which: ContextPopover,
                     glyph: &'static Icon,
@@ -806,7 +805,7 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
     if mobile {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     let goal = s.active_session()?.goal.clone()?;
     let open = s.nav.goal_open;
     let label = text(goal)
@@ -849,7 +848,7 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
 /// The `+` chip (`ADD_CHIP`: `w-7 h-[30px]`, on a phone `w-8 h-8`) with a 16px `Plus` in
 /// `foreground/85`; it opens "Add to this agent".
 fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = if browser {
         "Add a worktree, todo, scratchpad, link or secret, or open the browser"
     } else {
@@ -880,7 +879,7 @@ fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
 /// `ROW` in `ContextList.vue` / `ContextHeader.vue`: `min-h-8 px-2 py-1 gap-2.5 rounded-md
 /// text-[13px] hover:bg-muted/40`, on a phone `min-h-11`.
 fn list_row(key: String, label: String, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -909,7 +908,7 @@ fn row_label(label: String, color: Color) -> El {
 
 /// `SEPARATOR`: `mx-2 my-1 h-px bg-white/[0.07]`.
 fn separator(key: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     el().key(key.to_owned())
         .mx(8.0)
         .my(4.0)
@@ -920,7 +919,7 @@ fn separator(key: &str) -> El {
 
 /// `ADD_ROW`: a muted `+` row at the foot of a list.
 fn add_row(key: &str, label: &str, mobile: bool, on_press: impl Fn(&mut AppState) + 'static) -> El {
-    let c = theme::c();
+    let c = ds::c();
     list_row(key.to_owned(), label.to_owned(), mobile)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
@@ -963,7 +962,7 @@ fn link_rows(s: &AppState, mobile: bool) -> Vec<El> {
 
 /// `ContextList.vue` servers: status, name and `:port`; Terminal logs and Open in browser.
 fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     servers
         .iter()
         .map(|server| {
@@ -972,7 +971,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             let open_pty = pty.clone();
             let open_url = url.clone();
             let lead = match &server.activity {
-                Some(activity) => theme::status_dot(activity),
+                Some(activity) => components::status_dot(activity),
                 None => icon(&icons::MONITOR_PLAY, 14.0).color(c.text_muted),
             };
             let main = list_row(
@@ -1064,7 +1063,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
 
 /// `ContextList.vue` agents: the rest of the family with their status and host.
 fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     agents
         .iter()
         .map(|member| {
@@ -1075,7 +1074,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
                     st.close_context_popover();
                     st.select_session(&id);
                 })
-                .child(theme::status_dot(&member.activity))
+                .child(components::status_dot(&member.activity))
                 .child(row_label(member.title.clone(), c.primary).grow(1.0))
                 .children(
                     member
@@ -1090,7 +1089,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
 
 /// The `+` chip's list: Worktree, Todo, Scratchpad and Link, each opening its picker.
 fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let Some(step) = s.nav.add_step else {
         let item = |step: AddStep, glyph: &'static Icon, label: &str| {
             list_row(format!("ctx-add-{}", label.to_lowercase()), label.to_owned(), mobile)
@@ -1252,7 +1251,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 /// (`h-9`, `border-b white/6%`). Full-bleed: the popover has no body padding, so the bar's
 /// hairline runs edge to edge (`-mx-1.5 -mt-1.5` in `ContextPinBar.vue:4`).
 fn pin_bar(which: ContextPopover) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let title = which.title();
     let action = |key: &str, glyph: &'static Icon, label: &str| {
         row()
@@ -1310,7 +1309,7 @@ fn context_popover(
     bottom_pad: f32,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = which.key();
     let title = which.title();
     if mobile {
@@ -1374,7 +1373,7 @@ fn figure_notice(s: &AppState) -> Option<El> {
     if figures == 0 {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     Some(
         row()
             .key("conv-figures-unavailable")
@@ -1409,7 +1408,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     let owner = s.active_agent_process_id().map(str::to_owned);
     let viewer = s.media_viewer(owner.as_deref())?;
     let item = viewer.items.get(viewer.index)?.clone();
-    let c = theme::c();
+    let c = ds::c();
     let (window_w, window_h) = cx.window_size();
     let total = viewer.items.len();
     let title = item
@@ -1575,7 +1574,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
 }
 
 fn viewer_close_button() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("conv-media-close")
         .role("button")
@@ -1602,7 +1601,7 @@ fn viewer_step_button(
     label: &'static str,
     delta: isize,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")

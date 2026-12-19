@@ -19,13 +19,12 @@ use rune_kit::{
 
 use crate::components;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
     HISTORY_PROVIDERS, HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm,
     today_days, todo_status_label,
 };
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
 
 /// `max-w-[960px]` Todos column.
 pub const TODOS_MAX_W: f32 = 960.0;
@@ -97,7 +96,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 
 /// The page, pushing its dialogs (todo detail, Create / Link worktree) into `layer`.
 pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let body = match s.context.page {
         ProjectPageKind::Todos => todos_page(s, k, mobile, layer),
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
@@ -119,7 +118,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
 
 /// Phones: `h-11` back + page title; the page itself follows.
 fn phone_header(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("project-phone-header")
         .w_full()
@@ -172,7 +171,7 @@ fn error_line(s: &AppState) -> Option<El> {
 }
 
 fn alert_line(key: &'static str, message: String) -> El {
-    let c = theme::c();
+    let c = ds::c();
     text(message)
         .key(key)
         .role("alert")
@@ -226,7 +225,7 @@ fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 
 fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     // `TodoQuickAdd.vue`: `h-9 rounded-md px-2`, Plus + bare input, `hover:bg-muted/30`.
     let quick_add = row()
         .key("todo-quick-add")
@@ -363,7 +362,7 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
 /// `TODO_STATUSES` / `TODO_BLOCKED` icon and colour.
 fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
-    let c = theme::c();
+    let c = ds::c();
     if todo.blocked && todo.status != TodoStatus::Completed {
         return (&icons::CIRCLE_SLASH, c.warning);
     }
@@ -419,7 +418,7 @@ fn priority_bars(priority: TodoPriority, color: Color) -> El {
 /// `TodosPage.vue` row: `h-9`-tall grid of status, title (+ waiting on), assignees (`10rem`),
 /// priority (`4.5rem`) and time (`5rem`); `hover:bg-muted/40`, open `bg-muted/60`.
 fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let status_id = todo.id.clone();
     let open = s.context.selected_todo.as_deref() == Some(todo.id.as_str());
@@ -552,7 +551,7 @@ fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
 /// `TodoDetail.vue` in a `sm:max-w-2xl` dialog: title, Status / Priority / Assignees
 /// properties, notes, what it waits on, and Save.
 fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let c = theme::c();
+    let c = ds::c();
     let Some(todo) = s.context.selected_todo_record() else {
         return;
     };
@@ -771,7 +770,7 @@ fn property_option(
     glyph: El,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("radio")
@@ -811,7 +810,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
     if s.context.scratch_open {
         return scratchpad_document(s, k, mobile);
     }
-    let c = theme::c();
+    let c = ds::c();
     let active_n = s
         .context
         .scratchpads
@@ -959,7 +958,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
 /// `h-10` row (`py-2.5`): NotebookText, title, relative time, and the Archive / Restore
 /// action revealed on hover.
 fn scratchpad_row(pad: &Scratchpad) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = pad.id.clone();
     let archive_id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
@@ -1030,7 +1029,7 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
 /// The scratchpad as a `max-w-[72ch]` document: back, title, meta, then the Markdown body,
 /// which turns into an editor on Edit.
 fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let Some(pad) = s.context.selected_scratchpad_record() else {
         return components::empty_state(
             "scratchpad-detail-empty",
@@ -1154,7 +1153,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .selectable(true)
             .scroll_wide(true)
             .wrap_anywhere(true)
-            .render(&theme::patterm_markdown_style(k))
+            .render(&ds::patterm_markdown_style(k))
     };
 
     let mut doc = col()
@@ -1222,7 +1221,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
 // ---------------------------------------------------------------------------
 
 fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let actions = row()
         .gap(4.0)
         .child(components::icon_button(
@@ -1269,7 +1268,7 @@ fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
 /// `rounded-xl border border-border/70 bg-card/40 p-4`: branch, mono path, diff stats,
 /// badges and actions.
 fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = wt.id.clone();
     let shell_id = wt.id.clone();
     let unlink_id = wt.id.clone();
@@ -1495,7 +1494,7 @@ fn history_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
 /// `HistoryTree.vue`: day headings (`h-7 text-[12.5px] font-medium` + count) over `34px`
 /// rows of harness icon, title and corner time.
 fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let today = today_days();
     let groups = s.context.history_groups(today);
     let mut rows = col().key("history-groups").w_full().px(6.0).pb(16.0);
@@ -1671,12 +1670,12 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El 
     if mobile {
         list.grow(1.0).w_full()
     } else {
-        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], theme::c().border_60)
+        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], ds::c().border_60)
     }
 }
 
 fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = entry.id.clone();
     let resume_id = entry.id.clone();
     let active = s.context.history_open.as_deref() == Some(entry.id.as_str());
@@ -1812,7 +1811,7 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
 
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
 fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let Some(open) = s.context.history_open.as_deref() else {
         return col().key("history-reader").grow(1.0).min_w(0.0).h_full().center().child(
             text("Choose a conversation to read it.")
@@ -1946,7 +1945,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .map(|notice| text(notice).font(ty::caption()).color(c.text_muted).wrap()),
         );
 
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let items: Vec<TranscriptItem<'_>> = s
         .context
         .history_rows

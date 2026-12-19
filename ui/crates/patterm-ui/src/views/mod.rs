@@ -34,13 +34,12 @@ use rune::{Color, Cursor, Cx, El, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::components;
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::{AppState, SidebarMode, Tab};
-use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
-    let kit = theme::patterm_kit();
+    let kit = ds::patterm_kit();
     // Android already interpolates the keyboard inset. A second layout spring here
     // leaves focused fields behind the keyboard. Limit this to inset-change commits.
     let inset = cx.keyboard_inset();
@@ -69,7 +68,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if phone {
             return inset_page(mobile::startup(s, kit), cx);
         }
-        let c = theme::c();
+        let c = ds::c();
         return inset_page(
             col()
                 .key("reconnecting")
@@ -124,7 +123,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.show_waiting_notice() {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.
-        let c = theme::c();
+        let c = ds::c();
         let label = if s.workbench_retrying() {
             "Retrying workspace…"
         } else {
@@ -170,7 +169,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         _ => None,
     };
     if let Some((label, glyph)) = notice {
-        let c = theme::c();
+        let c = ds::c();
         let failed = matches!(
             s.shell.feedback,
             Some((Feedback::ImportFailed(_) | Feedback::ActionFailed(_), _))
@@ -226,7 +225,7 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
     col()
         .w_full()
         .h_full()
-        .fill(theme::c().frame)
+        .fill(ds::c().frame)
         .pt(safe[0])
         .pr(safe[1])
         .pb(bottom)
@@ -235,7 +234,7 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
 }
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let window_w = cx.window_size().0;
     let mut root = row()
         .key("root-desktop")
@@ -267,7 +266,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
 /// `WorkbenchLayout.vue` `showStandalonePage`: Settings, Usage and Routines take the whole
 /// window, without the rail or sidebar, under an `h-11` header with a back button.
 fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let content = match s.tab {
         Tab::Settings => settings::view(s, k, cx, false, layer),
         Tab::Usage => usage::view(s, k, false, layer),
@@ -361,7 +360,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
 /// `SidebarModeRail.vue`: the three sidebar modes, pinned bots, then Search, Notifications
 /// and the app's own pages at the foot.
 fn mode_rail(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let waiting = s.threads_waiting_count();
     let bots_dot = s.bots_attention();
 
@@ -461,7 +460,7 @@ fn mode_btn(
     glyph: &'static rune::Icon,
     badge: Option<RailBadge>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let active = s.sidebar_mode() == mode;
     let label = mode.label();
     let slug = label.to_lowercase();
@@ -534,7 +533,7 @@ fn mode_btn(
 /// `SidebarModeRail.vue` pinned bots: a `w-6 bg-white/8%` divider, then each pinned bot's 24px
 /// avatar in a 40px rail button, with its unread dot and an amber dot while a helper waits.
 fn pinned_bots(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled && b.pinned).collect();
     if bots.is_empty() {
         return None;
@@ -629,7 +628,7 @@ fn utility_btn(
     active: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -661,7 +660,7 @@ pub(crate) fn workspace_card(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let content = match s.tab {
         Tab::Conversation => conversation::view(s, k, cx, mobile, layer),
         Tab::Bots => bots::view(s, k, cx, mobile),
@@ -709,7 +708,7 @@ enum CardEdge {
 /// filled page (a conversation, the terminal canvas) can never paint over the card's edge.
 fn card_chrome(card: El, edge: CardEdge) -> El {
     let radii = [r::XL; 4];
-    let c = theme::c();
+    let c = ds::c();
     let hairline = el()
         .key("workspace-card-border")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -801,11 +800,11 @@ mod verification {
                 description: Some(provider.into()),
             });
         }
-        if let Some(snapshot) = state.conversation.snapshot.as_mut() {
-            if let Some(sel) = snapshot.controls.selectors.iter_mut().find(|s| s.id == "model") {
-                sel.value = "gpt-6.2-astra".into();
-                sel.options = options;
-            }
+        if let Some(snapshot) = state.conversation.snapshot.as_mut()
+            && let Some(sel) = snapshot.controls.selectors.iter_mut().find(|s| s.id == "model")
+        {
+            sel.value = "gpt-6.2-astra".into();
+            sel.options = options;
         }
     }
 
@@ -4652,7 +4651,7 @@ mod verification {
 
     #[test]
     fn workspace_card_has_rounded_clip_and_hairline_over_its_content() {
-        let c = crate::theme::c();
+        let c = crate::ds::c();
         for (vw, vh, tab) in [
             (1280.0, 800.0, Tab::Conversation),
             (1280.0, 800.0, Tab::Terminal),
@@ -4755,7 +4754,7 @@ mod verification {
 
     #[test]
     fn sidebar_has_left_divider_and_vue_insets() {
-        let c = crate::theme::c();
+        let c = crate::ds::c();
         let rt = demo_rt(1280.0, 800.0);
         let rail = find_live(&rt, "mode-rail").expect("rail");
         let panel = find_live(&rt, "sidebar-panel").expect("sidebar");
@@ -5068,7 +5067,7 @@ module.exports = {
             (bar.target[1] - (logo.target[1] + logo.target[3] + 3.0)).abs() < 0.5,
             "5px below its top edge"
         );
-        assert_eq!(bar.fill, crate::theme::c().warning);
+        assert_eq!(bar.fill, crate::ds::c().warning);
 
         rt.update(|s, _| {
             for sess in s.sessions.iter_mut() {

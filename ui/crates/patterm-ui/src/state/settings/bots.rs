@@ -2209,10 +2209,10 @@ impl AppState {
         if !self.settings.host.holds(pin) {
             return false;
         }
-        if let Some(host) = pin.host.as_deref() {
-            if !self.settings_bots_live() || !self.host_connected(HostList::Connected, host) {
-                return false;
-            }
+        if let Some(host) = pin.host.as_deref()
+            && (!self.settings_bots_live() || !self.host_connected(HostList::Connected, host))
+        {
+            return false;
         }
         true
     }

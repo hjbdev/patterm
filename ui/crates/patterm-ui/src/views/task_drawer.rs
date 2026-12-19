@@ -9,7 +9,7 @@ use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, icon, row, spacer, t
 use rune_kit::Kit;
 
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::task_drawer::{
@@ -17,7 +17,6 @@ use crate::state::task_drawer::{
     format_number, status_word,
 };
 use crate::state::types::ConnState;
-use crate::theme::{self, icons};
 use crate::views::conversation_cards::{Tone, button, task_preview, task_status_icon};
 
 /// The `max-w-[var(--patterm-conversation-max-width)]` reading column.
@@ -27,7 +26,7 @@ fn column() -> El {
 
 /// The drawer's header icon: Vue spins while `active`, then X, a check or a small circle.
 fn drawer_status_icon(active: bool, status: TaskStatus) -> El {
-    let c = theme::c();
+    let c = ds::c();
     if active {
         icon(&icons::LOADER_CIRCLE, 14.0)
             .color(c.primary)
@@ -45,13 +44,13 @@ fn drawer_status_icon(active: bool, status: TaskStatus) -> El {
 fn slash() -> El {
     text("/")
         .font(ty::caption())
-        .color(theme::c().text_muted.alpha(0.60))
+        .color(ds::c().text_muted.alpha(0.60))
         .a11y_hidden()
 }
 
 /// A breadcrumb: `max-w-[10rem] truncate text-xs text-muted-foreground hover:text-foreground`.
 fn crumb(key: String, label: &str, length: usize) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -67,7 +66,7 @@ fn crumb(key: String, label: &str, length: usize) -> El {
 
 /// A shadcn `Badge`: `outline` bordered, `secondary` on muted.
 fn badge(label: impl Into<String>, outline: bool, h: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let b = row().h(h).px(6.0).radius(r::MD).center().child(
         text(label.into())
             .font(TextStyle::new(if h > 16.0 { 11.0 } else { 10.0 }, 400.0).lh(h - 4.0))
@@ -91,7 +90,7 @@ fn capitalised(word: &str) -> String {
 
 /// A `rounded-lg border border-border/60 bg-background/60` section.
 fn section(key: String) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(key)
         .w_full()
@@ -104,7 +103,7 @@ fn section(key: String) -> El {
 
 /// A section's `border-b bg-muted/20 px-3 py-2` header row.
 fn section_header() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .w_full()
         .min_w(0.0)
@@ -117,10 +116,7 @@ fn section_header() -> El {
 }
 
 fn muted(value: impl Into<String>) -> El {
-    text(value.into())
-        .font(ty::caption())
-        .color(theme::c().text_muted)
-        .single_line()
+    text(value.into()).font(ty::caption()).color(ds::c().text_muted).single_line()
 }
 
 /// `py-4 text-center text-muted-foreground`.
@@ -129,7 +125,7 @@ fn centred_note(key: &'static str, note: &'static str) -> El {
         .w_full()
         .py(16.0)
         .center()
-        .child(text(note).key(key).font(ty::caption()).color(theme::c().text_muted).wrap())
+        .child(text(note).key(key).font(ty::caption()).color(ds::c().text_muted).wrap())
 }
 
 fn drill_press(target: DrillTarget) -> impl Fn(&mut AppState) + 'static {
@@ -141,7 +137,7 @@ fn drill_press(target: DrillTarget) -> impl Fn(&mut AppState) + 'static {
 // ---------------------------------------------------------------------------
 
 fn workflow_agent(agent: &WorkflowAgent) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let drill = agent.drill();
     let mut stats = row().gap(8.0).center_y();
     if let Some(ms) = agent.duration_ms {
@@ -208,7 +204,7 @@ fn workflow_agent(agent: &WorkflowAgent) -> El {
 }
 
 fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut stats = row().gap(8.0).flex_wrap().center_y();
     if !workflow.agents.is_empty() {
         stats = stats.child(muted(format!(
@@ -401,7 +397,7 @@ fn workflow_view(s: &AppState, k: &Kit, workflow: &Workflow) -> El {
 // ---------------------------------------------------------------------------
 
 fn board_member(member: &BoardMember) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let (dot, tone) = match member.status.as_str() {
         "working" => (c.primary, c.primary),
         "killed" => (c.danger, c.danger),
@@ -451,7 +447,7 @@ fn board_member(member: &BoardMember) -> El {
 }
 
 fn board_view(k: &Kit, board: &Board) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut head = row()
@@ -551,7 +547,7 @@ fn board_view(k: &Kit, board: &Board) -> El {
 // ---------------------------------------------------------------------------
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let root = s.task_drawer_root()?;
     let target = s.task_drawer_target()?;
     let drawer = &s.conversation.task_drawer;

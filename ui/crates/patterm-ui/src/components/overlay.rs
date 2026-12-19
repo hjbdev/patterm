@@ -2,12 +2,11 @@
 
 use std::rc::Rc;
 
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::telemetry::UsageTelemetryHost;
-use crate::theme::icons;
 use rune::{Color, El, Link, PointerPress, ScrollSpec, Span, Tx, col, el, icon, row, text};
 
-use crate::ds::{self, r, ty};
 use crate::motion;
 
 /// Outside presses close the popover and still reach their original target.

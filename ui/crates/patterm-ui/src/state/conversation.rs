@@ -2069,10 +2069,10 @@ impl AppState {
         if !self.send_interaction("close", "patterm:agent:close-answer", arguments) {
             return;
         }
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.close_request = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.close_request = None;
         }
         self.conversation.close_feedback = TextEdit::new("");
     }
@@ -2098,10 +2098,10 @@ impl AppState {
             return;
         }
         self.process_delete("agent_unsnooze".into(), "/snooze");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.snooze = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.snooze = None;
         }
     }
 
@@ -2112,14 +2112,13 @@ impl AppState {
             return;
         }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                if let Some(snooze) = &mut session.snooze {
-                    snooze.reminder = None;
-                    if snooze.snoozed_at.is_none() {
-                        session.snooze = None;
-                    }
-                }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && let Some(snooze) = &mut session.snooze
+        {
+            snooze.reminder = None;
+            if snooze.snoozed_at.is_none() {
+                session.snooze = None;
             }
         }
     }
@@ -2473,11 +2472,11 @@ impl AppState {
                 .iter()
                 .any(|task| task.id == task_id && task.native_agent.is_some())
         });
-        if listed_native {
-            if let Some(session_id) = self.active_session().map(|session| session.id.clone()) {
-                self.open_native_agent(&session_id, task_id);
-                return;
-            }
+        if listed_native
+            && let Some(session_id) = self.active_session().map(|session| session.id.clone())
+        {
+            self.open_native_agent(&session_id, task_id);
+            return;
         }
         self.task_drawer_open(task_id);
     }
@@ -2522,11 +2521,11 @@ impl AppState {
             "patterm:agent:task-stop",
             serde_json::json!({ "task_id": task_id }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
-                task.status = TaskStatus::Stopped;
-                task.stoppable = false;
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
         }
     }
 
@@ -2539,11 +2538,10 @@ impl AppState {
             "patterm:agent:configure",
             serde_json::json!({ "selector": selector, "value": value }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
-            {
-                control.value = value.to_owned();
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
+        {
+            control.value = value.to_owned();
         }
         self.conversation.close_all_pickers();
     }

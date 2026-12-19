@@ -12,10 +12,9 @@ use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text}
 use rune_kit::Kit;
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons as kit_icons, r, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::{AppState, Tab};
-use crate::theme::{self, icons as kit_icons};
 
 pub(crate) mod icons {
     use rune::Icon;
@@ -46,7 +45,7 @@ fn row_text() -> TextStyle {
 
 /// Desktop drawer. Renders nothing (a zero-width column) unless open.
 pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     if !s.context.sidebar_open {
         return col().key("context-sidebar-closed").w(0.0).h_full();
     }
@@ -93,7 +92,7 @@ pub fn mobile_sheet(s: &AppState, k: &Kit, bottom_pad: f32) -> El {
 
 /// `SessionContextPanel.vue` header (`h-11 pl-4 pr-2.5`): the title and Close, no rule below.
 fn header() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("context-header")
         .w_full()
@@ -115,7 +114,7 @@ fn header() -> El {
 
 /// Close: a ghost `h-7 w-7` button holding a 16px `X` (`SessionContextPanel.vue:7`).
 fn close_button() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("context-close")
         .hover_group()
@@ -147,7 +146,7 @@ fn diff_stat_font() -> TextStyle {
 }
 
 fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let mut out = Vec::new();
 
     // The recap: its whole text, as the header's goal line opens to.
@@ -228,7 +227,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
 /// A flat section: `h-7` heading (`text-xs font-medium`, muted, or `muted/60` when empty) with
 /// its plain `11px muted/50` count and any action, then rows pulled out to the panel's edge (`-mx-2`).
 fn section(title: &str, action: Option<El>, rows: Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let count = rows.len();
     let header = row()
         .w_full()
@@ -270,7 +269,7 @@ pub(crate) fn row_action(
     always: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let btn = row()
         .key(key)
         .role("button")
@@ -298,7 +297,7 @@ pub(crate) fn row_action(
 
 /// `DiffStat.vue`: `+adds −dels` in mono `text-[11px]`, or `WorktreeChanges` "No changes".
 pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let (adds, dels) = stats?;
     if adds == 0 && dels == 0 {
         return Some(
@@ -339,7 +338,7 @@ pub(crate) fn worktree_row(
     dense: bool,
     mobile: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = wt.id.clone();
     let unlink_id = wt.id.clone();
     let name = worktree_name(wt);
@@ -407,7 +406,7 @@ pub(crate) fn worktree_row(
 
 /// `TodoStatusMenu.vue`'s 20px status button: the status glyph, cycling on press.
 fn todo_status_button(todo: &Todo) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let (glyph, color): (&'static Icon, Color) = if todo.blocked {
         (&kit_icons::CIRCLE_SLASH, c.warning)
@@ -449,7 +448,7 @@ fn clock_from_ms(ms: i64) -> String {
 /// `ContextTodoRow.vue`: status button, the wrapping title, "Waiting for …" per open blocker
 /// and "Owned until …" while leased, then Unassign on hover.
 pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let unassign_id = todo.id.clone();
     let completed = todo.status == TodoStatus::Completed;
@@ -531,7 +530,7 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
 
 /// `ContextScratchpadRow.vue`: note icon, title (muted with "Archived" once archived), Detach.
 pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = pad.id.clone();
     let detach_id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
@@ -610,7 +609,7 @@ fn link_detail(reference: &Reference) -> String {
 
 /// `ContextLinkRow.vue`: link icon, medium label and muted detail; Detach on hover.
 pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let url = reference.url.clone();
     let detach_id = reference.id.clone();
     let label = link_label(reference);

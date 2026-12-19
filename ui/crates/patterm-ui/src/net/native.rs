@@ -526,10 +526,10 @@ async fn run_loop(
             req.headers_mut().insert(ORIGIN, origin_hdr);
         }
         let sent = shared.cookie_header();
-        if let Some(cookie) = sent.as_deref() {
-            if let Ok(cookie_hdr) = HeaderValue::from_str(cookie) {
-                req.headers_mut().insert(COOKIE, cookie_hdr);
-            }
+        if let Some(cookie) = sent.as_deref()
+            && let Ok(cookie_hdr) = HeaderValue::from_str(cookie)
+        {
+            req.headers_mut().insert(COOKIE, cookie_hdr);
         }
 
         // A server that accepts the connection but never answers must not hold up the retry.

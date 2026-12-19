@@ -911,10 +911,10 @@ impl BotsState {
         if next == self.selected_bot_id {
             return;
         }
-        if let Some(id) = self.selected_bot_id.take() {
-            if !self.composer.text.is_empty() {
-                self.drafts.insert(id, std::mem::take(&mut self.composer));
-            }
+        if let Some(id) = self.selected_bot_id.take()
+            && !self.composer.text.is_empty()
+        {
+            self.drafts.insert(id, std::mem::take(&mut self.composer));
         }
         self.composer = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
         self.selected_bot_id = next;
@@ -1034,10 +1034,10 @@ impl BotsState {
             .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
             .collect();
         self.work_log.insert(bot_id.to_owned(), rows);
-        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-            if streaming {
-                bot.activity = "working".into();
-            }
+        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id)
+            && streaming
+        {
+            bot.activity = "working".into();
         }
     }
 
@@ -1535,15 +1535,15 @@ impl AppState {
         if !self.can_change() || !self.bot_controlling() {
             return;
         }
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone()) {
-                net.send(NetCommand::Rpc {
-                    id: format!("bot_interrupt:{process_id}"),
-                    tool: "patterm:agent:interrupt".into(),
-                    arguments: serde_json::json!({ "process_id": process_id }),
-                });
-                return;
-            }
+        if self.conn == ConnState::Live
+            && let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone())
+        {
+            net.send(NetCommand::Rpc {
+                id: format!("bot_interrupt:{process_id}"),
+                tool: "patterm:agent:interrupt".into(),
+                arguments: serde_json::json!({ "process_id": process_id }),
+            });
+            return;
         }
         if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
             item.activity = "idle".into();

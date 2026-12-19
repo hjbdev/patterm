@@ -320,11 +320,11 @@ impl TerminalCompositor {
         device_key: DeviceKey,
         format: wgpu::TextureFormat,
     ) {
-        if let Some(gpu) = self.gpu.as_mut() {
-            if gpu.device_key == device_key {
-                gpu.ensure_pipeline(device, format);
-                return;
-            }
+        if let Some(gpu) = self.gpu.as_mut()
+            && gpu.device_key == device_key
+        {
+            gpu.ensure_pipeline(device, format);
+            return;
         }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -655,23 +655,23 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         let slot_info = f.effect_slot(TERM_SLOT).map(|s| (s.rect, s.scale));
 
         let mut active = false;
-        if let Some((rect, scale)) = slot_info {
-            if let Some(grid) = f.rt.state.terminal_grid_for_compositor() {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
-                    self.prepare_terminal(
-                        device,
-                        queue,
-                        device_key,
-                        f.format,
-                        grid,
-                        f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
-                        rect,
-                        scale,
-                        [0.0, 0.0],
-                    );
-                    active = true;
-                }
-            }
+        if let Some((rect, scale)) = slot_info
+            && let Some(grid) = f.rt.state.terminal_grid_for_compositor()
+            && rect[2] > 1.0
+            && rect[3] > 1.0
+        {
+            self.prepare_terminal(
+                device,
+                queue,
+                device_key,
+                f.format,
+                grid,
+                f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
+                rect,
+                scale,
+                [0.0, 0.0],
+            );
+            active = true;
         }
         self.drew_terminal = active;
         let comet = f.effect_slot(COMET_SLOT).is_some();

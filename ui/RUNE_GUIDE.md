@@ -16,7 +16,7 @@ Keep work in clean, non-overlapping domain modules so parallel workers don't col
 
 ```txt
 ui/crates/patterm-ui/src/
-  theme.rs        — Dark-zinc color tokens (`theme::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
+  ds/             — Dark-zinc color tokens (`ds::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
   motion.rs       — Intentional spring & curve presets (`INDICATOR`, `ACCORDION`, `SHEET_ENTER`, `POPOVER_ENTER`, helpers)
   components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `transcript`, `chips`, `rows`, `overlay`, `notifications`, `status`) — views MUST compose these rather than hand-rolling raw widgets
   state/
@@ -35,7 +35,7 @@ ui/crates/patterm-ui/src/
 
 When adding a new feature (e.g. Bots, Todos, Scratchpads, History, Settings, Command Palette), add:
 - `src/state/<feature>.rs` (implementing methods on `AppState` or a dedicated sub-struct held by `AppState`)
-- `src/views/<feature>.rs` (building `El` using `theme::c()`, `motion::*`, and `components::*`)
+- `src/views/<feature>.rs` (building `El` using `ds::c()`, `motion::*`, and `components::*`)
 
 ## 3. Intentional Motion & Spring Rules
 Rune animates layout changes and mount/unmount opacity (`0.30s` enter / `0.24s` exit) **by default** on every `on_press` / `on_key` / `on_submit` commit. Without discipline, route swaps look like ghostly overlapping crossfades.

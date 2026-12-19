@@ -21,13 +21,12 @@ use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyph
 
 use crate::components::overlay::with_code_copy;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{self, r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
 use crate::state::conversation::{answer_key, send_unconfirmed};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
-use crate::theme::{self, icons};
 
 /// Lucide `phone`, for a voice call marker that has ended.
 static PHONE: Icon = Icon {
@@ -331,7 +330,7 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
                 .size(size + 6.0)
                 .color(c.primary.alpha(0.92))
                 .period(1.1)
-                .build(theme::patterm_kit())
+                .build(ds::patterm_kit())
                 .a11y_hidden()
                 .absolute(-3.0, -3.0),
         );
@@ -1053,10 +1052,8 @@ fn feed_rows(messages: &[BotMessage], offset: fn(i64) -> i64, now: i64) -> Vec<F
             && previous.is_some_and(|p| p.0 == role)
             && gap.is_none_or(|g| g < RUN_GAP_SECS);
         let stamp = stamped.then(|| at.map(|t| stamp_label(t, offset, now, new_day))).flatten();
-        if joins_above {
-            if let Some(last) = rows.last_mut() {
-                last.ends_run = false;
-            }
+        if joins_above && let Some(last) = rows.last_mut() {
+            last.ends_run = false;
         }
         rows.push(FeedRow {
             index,
@@ -1109,7 +1106,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
 /// `BotChat.vue` feed: `px-3 py-4 sm:px-4`, a centred `max-w-[50rem]` column of runs, with
 /// `Load older messages` above and the typing dots below while the bot responds.
 fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, touch: bool) -> El {
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let messages = s.bots.messages();
     let page = s.bots.page();
     let presence = s.bots.responding_presence(&bot.id);
@@ -1184,8 +1181,7 @@ fn load_older_button(loading: bool) -> El {
         .hover_fill(if loading { Color::TRANSPARENT } else { c.muted })
         .opacity(if loading { 0.6 } else { 1.0 })
         .children(
-            loading
-                .then(|| Loader::new().size(12.0).color(c.text_muted).build(theme::patterm_kit())),
+            loading.then(|| Loader::new().size(12.0).color(c.text_muted).build(ds::patterm_kit())),
         )
         .child(
             text(if loading {
@@ -1222,7 +1218,7 @@ fn empty_feed(s: &AppState, bot: &BotItem) -> El {
             .py(48.0)
             .gap(8.0)
             .center()
-            .child(Loader::new().size(14.0).color(c.text_muted).build(theme::patterm_kit()))
+            .child(Loader::new().size(14.0).color(c.text_muted).build(ds::patterm_kit()))
             .child(text("Loading chat…").font(ty::caption()).color(c.text_muted));
     }
     col()
@@ -1553,7 +1549,7 @@ fn typing_indicator(emoji: Option<&str>, label: Option<&str>) -> El {
 /// agent transcript (tools and reasoning) grouped as an agent's page shows it.
 fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     let c = ds::c();
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let rows = s.bots.work_log_rows();
     let items: Vec<TranscriptItem<'_>> = rows
         .iter()

@@ -1168,10 +1168,9 @@ impl AppState {
             Tab::Conversation => {
                 if let (Some(net), Some(proc_id)) =
                     (self.net.clone(), self.active_agent_process_id().map(str::to_owned))
+                    && self.conn == ConnState::Live
                 {
-                    if self.conn == ConnState::Live {
-                        self.fetch_and_subscribe_agent(net, &proc_id);
-                    }
+                    self.fetch_and_subscribe_agent(net, &proc_id);
                 }
             }
             Tab::Figure => {}
@@ -1227,10 +1226,10 @@ impl AppState {
         self.project_menu_open = false;
         self.shell.project_combo.close();
         self.switch_session(session);
-        if self.tab == Tab::Conversation {
-            if let Some(id) = self.selected_session_id.clone() {
-                self.bind_session(&id);
-            }
+        if self.tab == Tab::Conversation
+            && let Some(id) = self.selected_session_id.clone()
+        {
+            self.bind_session(&id);
         }
         if let Some(pty_id) = self
             .processes
@@ -1297,10 +1296,11 @@ impl AppState {
         let proc_id =
             self.sessions.iter().find(|s| s.id == session_id).map(|s| s.process_id.clone());
 
-        if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id) {
-            if !proc_id.is_empty() && self.conn == ConnState::Live {
-                self.fetch_and_subscribe_agent(net, &proc_id);
-            }
+        if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id)
+            && !proc_id.is_empty()
+            && self.conn == ConnState::Live
+        {
+            self.fetch_and_subscribe_agent(net, &proc_id);
         }
     }
 
@@ -2022,10 +2022,10 @@ impl AppState {
                         }
                         return;
                     }
-                    if let Some(err) = error {
-                        if let Some(message_id) = id.strip_prefix("agent_send:") {
-                            self.on_agent_send_failed(message_id, err);
-                        }
+                    if let Some(err) = error
+                        && let Some(message_id) = id.strip_prefix("agent_send:")
+                    {
+                        self.on_agent_send_failed(message_id, err);
                     }
                     return;
                 }
@@ -2052,14 +2052,13 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
-                } else if let Some(seq) = id.strip_prefix("__term_sub:") {
-                    if seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                        && !self.terminal_control_seen
-                        && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
-                        && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
-                    {
-                        self.set_terminal_control(sub.ok && sub.controlling);
-                    }
+                } else if let Some(seq) = id.strip_prefix("__term_sub:")
+                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
+                    && !self.terminal_control_seen
+                    && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
+                    && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
+                {
+                    self.set_terminal_control(sub.ok && sub.controlling);
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -2398,16 +2397,15 @@ impl AppState {
                 self.restore_location(location);
             }
         }
-        if let Some(pending) = self.shell.pending_drawer_process.clone() {
-            if let Some(pty) = self
+        if let Some(pending) = self.shell.pending_drawer_process.clone()
+            && let Some(pty) = self
                 .processes
                 .iter()
                 .find(|p| p.id == pending || p.pty_process_id == pending)
                 .map(|p| p.pty_process_id.clone())
-            {
-                self.shell.pending_drawer_process = None;
-                self.bind_drawer_pty(&pty);
-            }
+        {
+            self.shell.pending_drawer_process = None;
+            self.bind_drawer_pty(&pty);
         }
         self.resume_after_sync();
         self.rebind_live_subscriptions();
