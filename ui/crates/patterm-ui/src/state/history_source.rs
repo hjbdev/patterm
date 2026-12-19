@@ -288,7 +288,7 @@ pub(super) fn history_local_matches(
     let contains = |value: &str| value.to_lowercase().contains(&q);
     contains(&entry.display_title())
         || contains(&entry.provider)
-        || contains(super::palette::harness_label(&entry.provider))
+        || contains(super::harness_names::harness_label(&entry.provider))
         || source_label.is_some_and(contains)
         || entry.host.as_deref().is_some_and(contains)
         || entry.cwd.as_deref().is_some_and(contains)

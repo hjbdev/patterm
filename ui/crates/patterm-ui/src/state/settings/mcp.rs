@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::mcp_servers::{
     McpAuth, McpCallbackPaste, McpCallbackUrl, McpDelivery, McpImportResult, McpRedirect,
     McpServerList, McpServerView, McpSignInStart, McpSignInVia, McpSignedIn, McpTestResult,
@@ -780,14 +781,9 @@ fn validate_editor(ed: &McpEditor) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn harness_label_for_import(id: &str) -> String {
-    match id {
-        "claude" => "Claude Code".into(),
-        "codex" => "Codex".into(),
-        "opencode" => "OpenCode".into(),
-        "agy" => "Antigravity".into(),
-        other => other.to_owned(),
-    }
+/// A harness's name, or its ID when this version doesn't know it.
+pub(crate) fn harness_label_for_import(id: &str) -> &str {
+    HarnessId::parse(id).map_or(id, |harness| harness.label())
 }
 
 impl AppState {

@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
 - Fixed several small problems in Rune:
+  - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.
   - Opening a search result in History goes to the matching message. It used to open above it.
   - A bot’s Session context opens from its menu on a phone.
   - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.

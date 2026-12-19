@@ -9,7 +9,6 @@ use rune_kit::{ComboboxOption, Kit, Loader, Placement, TextArea};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
-use crate::state::palette::harness_label;
 
 /// `max-w-[40rem]` hero form.
 pub const HERO_MAX_W: f32 = 640.0;
@@ -22,7 +21,7 @@ const FAN_CURRENT: f32 = 52.0;
 /// a sibling's shows while it is hovered or focused.
 fn fan_name(harness: HarnessId, current: bool, open: bool) -> El {
     let c = ds::c();
-    let label = text(harness_label(harness.as_str()))
+    let label = text(harness.label())
         .font(ty::host_badge())
         .color(if current && open {
             c.primary
@@ -51,7 +50,7 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
         return col()
             .key(format!("hero-fan-{}", harness.as_str()))
             .role("img")
-            .label(harness_label(harness.as_str()))
+            .label(harness.label())
             .w(FAN_CURRENT)
             .h(FAN_CURRENT)
             .radius(r::XL)
@@ -77,7 +76,7 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
             row()
                 .role("button")
                 .focusable(true)
-                .label(format!("Use {}", harness_label(harness.as_str())))
+                .label(format!("Use {}", harness.label()))
                 .w(36.0)
                 .h(36.0)
                 .radius(r::MD)
@@ -596,7 +595,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         let can_send = !s.shell.launch_prompt.text.trim().is_empty()
             && !s.shell.launch_pending
             && s.attachments_block_send().is_none();
-        let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
+        let placeholder = format!("What should {} work on?", current.label());
         let (mention_bg, mention_fg) = (c.mention_bg, c.mention_fg);
         let pills = s.pill_styles(&s.shell.launch_prompt);
         // Vue `IntegratedComposer.vue:383`: `px-1 py-1 text-[15px] leading-6 min-h-6`.
@@ -649,7 +648,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .build(k)
                 .key("hero-starting")
                 .a11y_hidden();
-            let label = format!("Starting {}…", harness_label(current.as_str()));
+            let label = format!("Starting {}…", current.label());
             round_icon_button("hero-send", spinner, &label, true, false)
                 .role("status")
                 .focusable(false)

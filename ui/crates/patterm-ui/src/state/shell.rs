@@ -1386,7 +1386,7 @@ impl AppState {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(|line| truncate_label(line, 52))
-            .unwrap_or_else(|| format!("New {} agent", harness_label(harness)));
+            .unwrap_or_else(|| format!("New {} agent", harness.short_label()));
         let project_id = target.project_id.clone();
         self.sessions.insert(
             0,
@@ -4668,15 +4668,6 @@ pub fn describe_project_wake(until: &str) -> String {
         0 => format!("{time} today"),
         1 => format!("{time} tomorrow"),
         _ => format!("{} {time}", local.date()),
-    }
-}
-
-pub fn harness_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
     }
 }
 

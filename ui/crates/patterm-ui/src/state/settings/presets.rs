@@ -7,10 +7,7 @@ use patterm_protocol::harnesses::{
 use rune::TextEdit;
 use serde_json::Value;
 
-use super::{
-    AppState, CUSTOM_MODEL, ConnState, PresetEditor, SettingsConfirm, SettingsUiState,
-    harness_label,
-};
+use super::{AppState, CUSTOM_MODEL, ConnState, PresetEditor, SettingsConfirm, SettingsUiState};
 use crate::net::NetCommand;
 use crate::state::hosts::{HostList, HostPin};
 use crate::state::{Tab, uuid};
@@ -414,7 +411,7 @@ impl AppState {
         }) {
             return self.preset_editor_error(format!(
                 "{} already has a preset called {name}.",
-                harness_label(harness)
+                harness.label()
             ));
         }
         let Some(path) = self.presets_write_target(&pin) else {

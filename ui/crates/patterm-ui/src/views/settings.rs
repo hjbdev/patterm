@@ -27,8 +27,8 @@ use crate::state::hosts::HostList;
 use crate::state::settings::{
     CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
     NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm, SettingsSection, TERMINAL_FONTS,
-    UI_FONTS, bounded_value, harness_label, idle_compaction_on, idle_minutes_for,
-    sections_for_host, source_level, wire_name,
+    UI_FONTS, bounded_value, idle_compaction_on, idle_minutes_for, sections_for_host, source_level,
+    wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
@@ -2126,7 +2126,7 @@ fn harness_picker(
     on_pick: impl Fn(&mut AppState, HarnessId) + Clone + 'static,
     k: &Kit,
 ) -> El {
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
+    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
     forms::segmented(
         &labels,
