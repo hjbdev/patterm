@@ -74,18 +74,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     // The standalone shell's 44px header carries the desktop title and subtitle
     // (`header_subtitle`); phones keep their own back-button header.
     if let Some(err) = &s.usage.error {
-        content = content.child(
-            row()
-                .key("usage-error")
-                .role("alert")
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .radius(r::LG)
-                .fill(c.danger.alpha(0.10))
-                .border(1.0, c.danger.alpha(0.30))
-                .child(text(err.clone()).font(ty::caption()).color(c.danger).min_w(0.0).wrap()),
-        );
+        content = content.child(components::error_banner(err).key("usage-error"));
     }
     match &s.usage.summary {
         None => {

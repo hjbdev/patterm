@@ -1400,16 +1400,8 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
 
     let mut body = col().w_full().min_w(0.0).child(search).child(list);
     if let Some(error) = &picker.error {
-        body = body.child(
-            text(error.clone())
-                .key("resume-error")
-                .role("alert")
-                .px(20.0)
-                .pb(12.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        body =
+            body.child(components::error_line(error.clone()).key("resume-error").px(20.0).pb(12.0));
     }
     components::modal_dialog(
         "resume-dialog",

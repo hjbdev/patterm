@@ -148,12 +148,8 @@ pub(crate) fn peer_item(
     }
     if let Some(error) = ui.and_then(|ui| ui.error.as_deref()) {
         errors.push(
-            text(error.to_owned())
-                .key(format!("settings-peer-{}-error", peer.host_id))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+            components::error_line(error.to_owned())
+                .key(format!("settings-peer-{}-error", peer.host_id)),
         );
     }
 
@@ -586,12 +582,8 @@ fn link_form(
     }
     if let Some(error) = ui.and_then(|ui| ui.link_error.as_deref()) {
         form_col = form_col.child(
-            text(error.to_owned())
-                .key(format!("settings-peer-{}-link-error", peer.host_id))
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+            components::error_line(error.to_owned())
+                .key(format!("settings-peer-{}-link-error", peer.host_id)),
         );
     }
     let submit_id = peer.host_id.clone();

@@ -346,14 +346,7 @@ pub fn peek(
         .children(help)
         .child(stage)
         .children(browser.error.as_ref().map(|error| {
-            text(error.clone())
-                .key("browser-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .px(16.0)
-                .py(8.0)
-                .wrap()
+            components::error_line(error.clone()).key("browser-error").px(16.0).py(8.0)
         }));
 
     Some(

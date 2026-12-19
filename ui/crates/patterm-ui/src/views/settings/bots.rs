@@ -24,7 +24,7 @@ use crate::state::settings::bots::{
 use crate::state::settings::{SettingsSection, purview_label};
 
 use super::{
-    Fit, choice_segmented, dialog_width, divider, error_line, field, settings_panel, settings_row,
+    Fit, choice_segmented, dialog_width, divider, field, settings_panel, settings_row,
     settings_section,
 };
 
@@ -262,9 +262,12 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(back)
                 .child(head.key("settings-bot-heading"))
-                .children(s.settings.error.clone().map(|e| {
-                    text(e).key("settings-bot-error").font(ty::caption()).color(c.danger).wrap()
-                }))
+                .children(
+                    s.settings
+                        .error
+                        .clone()
+                        .map(|e| components::error_line(e).key("settings-bot-error")),
+                )
                 .children(
                     s.settings
                         .bots_ui
@@ -334,13 +337,12 @@ fn restart_banner(s: &AppState, k: &Kit, fit: Fit, bot: &Bot, offer: &bots::Rest
         .grow(1.0)
         .min_w(0.0)
         .child(text(text_line).font(ty::caption()).color(c.text_muted).wrap())
-        .children(offer.error.clone().map(|error| {
-            text(error)
-                .key("settings-bot-restart-error")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }));
+        .children(
+            offer
+                .error
+                .clone()
+                .map(|error| components::error_line(error).key("settings-bot-restart-error")),
+        );
     let body = if fit.roomy {
         row().w_full().gap(12.0).center_y().child(msg).child(buttons)
     } else {
@@ -364,13 +366,11 @@ fn row_with_error(
         row_el = row_el.pl(24.0);
     }
     if let Some(error) = error {
-        col().w_full().gap(4.0).child(row_el).child(
-            text(error.clone())
-                .role("alert")
-                .font(ty::caption())
-                .color(ds::c().danger)
-                .wrap(),
-        )
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(row_el)
+            .child(components::error_line(error.clone()))
     } else {
         col().w_full().child(row_el)
     }
@@ -603,14 +603,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         .child(controls);
     let mut body = col().w_full().gap(12.0).child(top);
     if let Some(error) = &ed.avatar_error {
-        body = body.child(
-            text(error.clone())
-                .key("bot-avatar-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        body = body.child(components::error_line(error.clone()).key("bot-avatar-error"));
     }
     match ed.avatar_kind {
         BotAvatarKind::Face => {
@@ -1272,7 +1265,6 @@ fn model_section(
     bot: &Bot,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = ds::c();
     let _ = bot;
     let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let harness_idx = HarnessId::ALL.iter().position(|h| *h == ed.model.harness).unwrap_or(0);
@@ -1450,14 +1442,7 @@ fn model_section(
             rows.child(settings_row("Speed", None, speed_control, false, fit).key("bot-speed-row"));
     }
     if let Some(error) = &ed.model_error {
-        rows = rows.child(
-            text(error.clone())
-                .key("bot-model-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        rows = rows.child(components::error_line(error.clone()).key("bot-model-error"));
     }
     settings_section("model", "Model", None, None, rows, fit)
 }
@@ -1922,15 +1907,8 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
             .pl(24.0),
         );
         if let Some(error) = &ed.discord_error {
-            rows = rows.child(
-                text(error.clone())
-                    .key("bot-discord-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap()
-                    .pl(24.0),
-            );
+            rows =
+                rows.child(components::error_line(error.clone()).key("bot-discord-error").pl(24.0));
         }
         if let Some(status) = &ed.discord_status {
             let (status_text, color) = discord_status_text(status);
@@ -2039,7 +2017,7 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .gap(14.0)
         .child(field("Name", name))
         .child(field("Harness", harness))
-        .children(error_line(&add.error));
+        .children(add.error.clone().map(components::error_line));
     components::modal_dialog(
         "bot-add-dialog",
         "Add bot",

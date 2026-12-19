@@ -716,9 +716,14 @@ fn settings_panel(
         .key(format!("settings-panel-{}", section.slug()))
         .w_full()
         .min_w(0.0)
-        .child(col().w_full().pb(20.0).gap(8.0).child(head).children(
-            error.map(|e| text(e).role("alert").font(ty::caption()).color(c.danger).wrap()),
-        ))
+        .child(
+            col()
+                .w_full()
+                .pb(20.0)
+                .gap(8.0)
+                .child(head)
+                .children(error.map(components::error_line)),
+        )
         .child(divider());
     let count = sections.len();
     for (i, sec) in sections.into_iter().enumerate() {
@@ -1946,10 +1951,6 @@ fn dialog_footer(
         ))
 }
 
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
-}
-
 /// One 24px OKLCH swatch (`h-6 w-6 rounded-full border`, wash fill + 10px dot), with a
 /// `ring-2 ring-foreground/80 ring-offset-2` when chosen.
 fn swatch(color: StatusLabelColor, selected: bool) -> El {
@@ -2046,7 +2047,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             mobile,
         ))
         .child(form_row("Preview", row().pt(6.0).child(preview), mobile))
-        .children(error_line(&ed.error));
+        .children(ed.error.clone().map(components::error_line));
     components::modal_dialog(
         "status-label-dialog",
         if ed.id.is_some() {

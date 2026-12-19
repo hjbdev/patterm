@@ -11,7 +11,7 @@ use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
-use super::{Fit, error_line, settings_list};
+use super::{Fit, settings_list};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -635,7 +635,7 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             .key("mcp-editor")
             .w_full()
             .gap(12.0)
-            .children(error_line(&ed.error))
+            .children(ed.error.clone().map(components::error_line))
             .child(
                 text("Close this dialog and try opening the server again.")
                     .font(ty::caption())
@@ -971,7 +971,7 @@ fn editor_body(
         .key("mcp-enabled"),
     );
 
-    body = body.children(error_line(&ed.error));
+    body = body.children(ed.error.clone().map(components::error_line));
     body
 }
 
@@ -1257,7 +1257,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         .min_w(0.0)
         .gap(12.0)
         .child(filter_row)
-        .children(error_line(&perms.error));
+        .children(perms.error.clone().map(components::error_line));
 
     let query = perms.filter.text.trim().to_lowercase();
     let tools: Vec<&McpToolPermission> = perms

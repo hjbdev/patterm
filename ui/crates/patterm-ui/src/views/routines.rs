@@ -184,18 +184,6 @@ fn opened_toolbar(s: &AppState, k: &Kit) -> El {
 // List
 // ---------------------------------------------------------------------------
 
-fn error_banner(err: &str) -> El {
-    let c = ds::c();
-    row()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .radius(r::LG)
-        .fill(c.danger.alpha(0.10))
-        .border(1.0, c.danger.alpha(0.30))
-        .child(text(err.to_owned()).font(ty::caption()).color(c.danger).min_w(0.0).wrap())
-}
-
 fn heading(label: &str) -> El {
     text(label.to_owned())
         .font(ty::compact())
@@ -245,7 +233,7 @@ fn blank(s: &AppState, k: &Kit, loading: bool) -> El {
         .padding(20.0)
         .gap(16.0)
         .center()
-        .children(s.routines.error.as_deref().map(error_banner))
+        .children(s.routines.error.as_deref().map(components::error_banner))
         .child(body)
 }
 
@@ -293,7 +281,7 @@ fn page_error(s: &AppState) -> Option<El> {
         .error
         .as_deref()
         .filter(|_| !s.routines.report_missing)
-        .map(error_banner)
+        .map(components::error_banner)
 }
 
 fn routine_row(
@@ -1612,7 +1600,7 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .key("routine-form")
         .gap(16.0)
         .child(row().w_full().min_w(0.0).gap(12.0).center_y().children(title).child(kinds))
-        .children(d.error.as_deref().map(error_banner))
+        .children(d.error.as_deref().map(components::error_banner))
         .child(field("Name", name))
         .child(sentence)
         .child(col().w_full().min_w(0.0).gap(8.0).children(action))
