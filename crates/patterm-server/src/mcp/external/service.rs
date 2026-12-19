@@ -441,7 +441,11 @@ async fn endpoint(
     tokens
         .endpoint(&row.config(), rejected.filter(|token| !token.is_empty()))
         .await
-        .map_err(|error| AppError::refused(error.to_string()))
+        .map_err(|error| match error {
+            // Patterm's own fault, which says nothing about the server.
+            patterm_mcp_client::Error::Store(_) => AppError::internal(error),
+            _ => AppError::refused(error.to_string()),
+        })
 }
 
 /// The socket's helper ops: `mcp-headers`, `mcp-proxy-headers`,
