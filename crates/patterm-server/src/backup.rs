@@ -7,7 +7,7 @@
 //! rotating it away for partly migrated copies. The set's random marker is also
 //! written to the live `app.db`'s `user_version`; a restored `app.db` predates
 //! it, so a later update is not mistaken for a retry of this one. The two
-//! newest sets are kept.
+//! newest sets with a readable manifest are kept, and any made since.
 //!
 //! `history.db` isn't backed up. It can be many gigabytes, and the history
 //! service imports it again from the harnesses' own transcripts.
@@ -229,15 +229,24 @@ fn backup_names(root: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn latest_manifest(
-    root: &Path,
-) -> Result<Option<Manifest>, Box<dyn std::error::Error + Send + Sync>> {
+/// The newest set's manifest. One that can't be read never stops Patterm
+/// starting: it counts as no earlier set, so a new one is made.
+fn latest_manifest(root: &Path) -> std::io::Result<Option<Manifest>> {
     let Some(name) = backup_names(root)?.pop() else {
         return Ok(None);
     };
-    let manifest: Manifest =
-        serde_json::from_slice(&std::fs::read(root.join(name).join(MANIFEST))?)?;
-    Ok((manifest.version == 2).then_some(manifest))
+    match read_manifest(&root.join(&name)) {
+        Ok(manifest) => Ok((manifest.version == 2).then_some(manifest)),
+        Err(error) => {
+            tracing::warn!(backup = name, %error, "a database backup's manifest could not be read");
+            Ok(None)
+        }
+    }
+}
+
+fn read_manifest(directory: &Path) -> std::io::Result<Manifest> {
+    let json = std::fs::read(directory.join(MANIFEST))?;
+    Ok(serde_json::from_slice(&json)?)
 }
 
 fn write_manifest(directory: &Path, manifest: &Manifest) -> std::io::Result<()> {
@@ -254,10 +263,16 @@ fn write_manifest(directory: &Path, manifest: &Manifest) -> std::io::Result<()> 
     std::fs::rename(&temporary, directory.join(MANIFEST))
 }
 
+/// A damaged set never takes the place of one that can be restored.
 fn prune(root: &Path) -> std::io::Result<()> {
-    let names = backup_names(root)?;
-    for name in &names[..names.len().saturating_sub(KEEP_BACKUPS)] {
-        std::fs::remove_dir_all(root.join(name))?;
+    let mut kept = 0;
+    for name in backup_names(root)?.iter().rev() {
+        let directory = root.join(name);
+        if kept == KEEP_BACKUPS {
+            std::fs::remove_dir_all(directory)?;
+        } else if read_manifest(&directory).is_ok() {
+            kept += 1;
+        }
     }
     Ok(())
 }
@@ -316,4 +331,43 @@ fn sha256(path: &Path) -> std::io::Result<String> {
         hash.update(&buffer[..read]);
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_manifest_counts_as_no_backup() {
+        let root = tempfile::tempdir().expect("directory");
+        let set = root.path().join(format!("{BACKUP_PREFIX}2026-12-19"));
+        std::fs::create_dir(&set).expect("set");
+        assert!(latest_manifest(root.path()).expect("missing").is_none());
+        std::fs::write(set.join(MANIFEST), "{\"version\": 2").expect("write");
+        assert!(latest_manifest(root.path()).expect("cut short").is_none());
+    }
+
+    #[test]
+    fn a_damaged_set_does_not_push_out_an_intact_one() {
+        let root = tempfile::tempdir().expect("directory");
+        let add = |day: &str, intact: bool| {
+            let set = root.path().join(format!("{BACKUP_PREFIX}{day}"));
+            std::fs::create_dir(&set).expect("set");
+            if intact {
+                let manifest = Manifest {
+                    version: 2,
+                    created_at: day.to_owned(),
+                    marker: 1,
+                    databases: BTreeMap::new(),
+                };
+                write_manifest(&set, &manifest).expect("manifest");
+            }
+            prune(root.path()).expect("prune");
+            backup_names(root.path()).expect("names").len()
+        };
+        assert_eq!(add("1", true), 1);
+        assert_eq!(add("2", false), 2);
+        assert_eq!(add("3", true), 3);
+        assert_eq!(add("4", true), 2);
+    }
 }
