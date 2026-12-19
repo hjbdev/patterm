@@ -24,7 +24,7 @@ pub mod serve;
 pub mod terminals;
 pub mod workbench;
 
-pub use client::socket;
+pub use client::{away, socket};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
