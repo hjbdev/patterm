@@ -8,7 +8,6 @@ use patterm_protocol::conversation::TaskStatus;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::Kit;
 
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::AppState;
@@ -18,6 +17,7 @@ use crate::state::task_drawer::{
 };
 use crate::state::types::ConnState;
 use crate::views::conversation_cards::{Tone, button, task_preview, task_status_icon};
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// The `max-w-[var(--patterm-conversation-max-width)]` reading column.
 fn column() -> El {

@@ -9,6 +9,7 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, ty};
 use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
+use crate::views::host_picker;
 use crate::views::project_folders::folder_list;
 
 /// Mounts the New Agent modal (`rune_kit::Dialog`) into `layer` when open.
@@ -265,7 +266,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
     };
     let mut picker_layer = Vec::new();
     let host_picker = if s.conn == ConnState::Live {
-        components::host_picker(
+        host_picker::host_picker(
             "new-project-host",
             s,
             HostList::SharingAgents,

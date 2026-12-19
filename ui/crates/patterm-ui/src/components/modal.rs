@@ -7,16 +7,15 @@
 use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Dialog, Kit};
 
-use crate::components::forms;
+use crate::components::{UsageTelemetryHost, forms};
 use crate::ds::{self, sz, ty};
-use crate::state::AppState;
 
 /// Focus-trapped, viewport-clamped modal dialog backed by `rune_kit::Dialog`.
 ///
 /// Renders any footer inside the padded body column (with `pt(16.0)`) so there is no
 /// horizontal divider rule — matching `DialogContent.vue`.
 #[allow(clippy::too_many_arguments)]
-pub fn modal_dialog(
+pub fn modal_dialog<S: UsageTelemetryHost>(
     key: impl Into<String>,
     title: impl Into<String>,
     description: Option<String>,
@@ -24,7 +23,7 @@ pub fn modal_dialog(
     width: f32,
     body: El,
     footer: Option<El>,
-    on_close: impl Fn(&mut AppState) + Clone + 'static,
+    on_close: impl Fn(&mut S) + Clone + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
@@ -41,7 +40,7 @@ pub fn modal_dialog(
     if let Some(f) = footer {
         stack = stack.child(row().w_full().center_y().child(spacer()).child(f));
     }
-    let stack = stack.on_any_press(crate::state::telemetry::observe_press);
+    let stack = stack.on_any_press(S::observe_usage_press);
 
     let mut dlg = Dialog::new(key, title)
         .open(open)
@@ -57,7 +56,7 @@ pub fn modal_dialog(
 
 /// Standard confirmation dialog matching `CloseConfirmDialog.vue` (`384px`, no dividers).
 #[allow(clippy::too_many_arguments)]
-pub fn confirm_dialog(
+pub fn confirm_dialog<S: UsageTelemetryHost>(
     key: impl Into<String>,
     heading: impl Into<String>,
     body: impl Into<String>,
@@ -66,8 +65,8 @@ pub fn confirm_dialog(
     danger: bool,
     open: bool,
     mobile: bool,
-    on_cancel: impl Fn(&mut AppState) + Clone + 'static,
-    on_confirm: impl Fn(&mut AppState) + 'static,
+    on_cancel: impl Fn(&mut S) + Clone + 'static,
+    on_confirm: impl Fn(&mut S) + 'static,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {

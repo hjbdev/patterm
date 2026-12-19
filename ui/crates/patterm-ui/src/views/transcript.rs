@@ -19,13 +19,13 @@ use rune_kit::MarkdownStyle;
 use rune_kit::diff as kdiff;
 use rune_kit::syntax::{self, Paint};
 
-use crate::components::overlay::with_code_copy;
 use crate::ds::{self, icons, r};
 use crate::motion;
 use crate::state::conversation::send_unconfirmed;
 use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
+use crate::views::message_text::{self, with_code_copy};
 
 /// Key of the conversation transcript's scroll viewport, for the jump-to-end button and for
 /// loading images as they come near it.
@@ -1012,7 +1012,7 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                 .mt(2.0)
                 .mb(4.0)
                 .child(
-                    crate::components::overlay::markdown(&m.text, ctx.mobile)
+                    message_text::markdown(&m.text, ctx.mobile)
                         .streaming(m.streaming)
                         .selectable(true)
                         .wrap_anywhere(true)
@@ -1518,7 +1518,7 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
                         .px(12.0)
                         .py(8.0)
                         .child(
-                            crate::components::overlay::markdown(plan, ctx.mobile)
+                            message_text::markdown(plan, ctx.mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&style),
@@ -2413,7 +2413,7 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     );
     if !m.notify_message.trim().is_empty() {
         card = card.child(
-            crate::components::overlay::markdown(&m.notify_message, ctx.mobile)
+            message_text::markdown(&m.notify_message, ctx.mobile)
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(ctx.md_style),
@@ -2631,10 +2631,10 @@ pub fn with_mentions(
 /// Without the app state (bot and history views), the text shows as written.
 fn mention_text(body: &str, ctx: &Ctx<'_>) -> El {
     let Some((state, _)) = ctx.hooks.media else {
-        return crate::components::overlay::message_text(body, ctx.mobile);
+        return message_text::message_text(body, ctx.mobile);
     };
     let display = state.mention_display(body);
-    crate::components::overlay::message_text(&display.text, ctx.mobile).pills(
+    message_text::message_text(&display.text, ctx.mobile).pills(
         display
             .chips
             .iter()
@@ -3280,7 +3280,7 @@ fn render_agent_message(
     let mut text_box = col().key(format!("{p}agent-body-{}", m.id)).w_full().min_w(0.0).child(
         with_code_copy(
             with_mentions(
-                crate::components::overlay::markdown(body, ctx.mobile),
+                message_text::markdown(body, ctx.mobile),
                 body,
                 ctx.hooks.media.map(|(state, _)| state),
             ),
@@ -3385,7 +3385,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let markdown_keyed =
         |source: &str, streaming: bool, part: usize, keys: Vec<(usize, String)>| {
             let md = with_mentions(
-                crate::components::overlay::markdown(source, ctx.mobile).block_keys(keys),
+                message_text::markdown(source, ctx.mobile).block_keys(keys),
                 source,
                 ctx.hooks.media.map(|(state, _)| state),
             );

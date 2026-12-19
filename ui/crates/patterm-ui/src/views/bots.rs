@@ -19,14 +19,14 @@ use rune::{
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
-use crate::components::overlay::with_code_copy;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
 use crate::state::conversation::{answer_key, send_unconfirmed};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
+use crate::views::message_text::{self, with_code_copy};
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// Lucide `phone`, for a voice call marker that has ended.
 static PHONE: Icon = Icon {
@@ -1356,7 +1356,7 @@ fn feed_row(
             .fill(c.composer_bg)
             .child(
                 with_code_copy(
-                    crate::components::overlay::markdown(&m.message.text, mobile),
+                    message_text::markdown(&m.message.text, mobile),
                     &m.message.text,
                     format!("bot-msg-{key}"),
                     copied_key,

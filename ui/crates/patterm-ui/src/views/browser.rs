@@ -12,6 +12,7 @@ use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::browser::{placeholder, short_url};
+use crate::views::message_text;
 
 pub static GLOBE: Icon = Icon {
     name: "globe",
@@ -226,7 +227,7 @@ pub fn peek(
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
         let button = action("browser-open-external", &EXTERNAL_LINK, "Open in your browser");
-        header = header.child(components::overlay::link_hold(button, &url, mobile).on_press(
+        header = header.child(message_text::link_hold(button, &url, mobile).on_press(
             move |_: &mut AppState, tx: &mut Tx| {
                 let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
             },

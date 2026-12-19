@@ -291,7 +291,7 @@ impl AppState {
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
-        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
+        if let Some((old, new)) = crate::views::transcript::renamed_group(&all, added)
             && self.expanded_rows.remove(&old)
         {
             self.expanded_rows.insert(new);
@@ -1495,10 +1495,7 @@ impl AppState {
         edit.pills()
             .filter_map(|(_, token)| {
                 let chip = self.mention_chip(token)?;
-                Some((
-                    token.to_owned(),
-                    crate::components::transcript::mention_pill_style(&chip),
-                ))
+                Some((token.to_owned(), crate::views::transcript::mention_pill_style(&chip)))
             })
             .collect()
     }

@@ -18,7 +18,7 @@ Keep work in clean, non-overlapping domain modules so parallel workers don't col
 ui/crates/patterm-ui/src/
   ds/             — Dark-zinc color tokens (`ds::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
   motion.rs       — Intentional spring & curve presets (`INDICATOR`, `ACCORDION`, `SHEET_ENTER`, `POPOVER_ENTER`, helpers)
-  components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `transcript`, `chips`, `rows`, `overlay`, `notifications`, `status`) — views MUST compose these rather than hand-rolling raw widgets
+  components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `chips`, `rows`, `overlay`, `status`), with no use of `state/` or `views/` — views MUST compose these rather than hand-rolling raw widgets
   state/
     mod.rs        — `AppState` root, navigation, live event routing, demo fixtures
     types.rs      — Core enums and projected records
@@ -50,7 +50,7 @@ Follow these rules:
    - **Selects, comboboxes, and inline mention/command popups:** **NEVER** hand-roll option dropdowns with `components::popover_card`! Always use `components::searchable_select` (`rune_kit::Combobox`, for >6 options or searchable lists like Models/Projects/Worktrees), `components::inline_select` (`rune_kit::Select`, for small option sets like Reasoning/Agent), or `components::mention_popup` (`rune_kit::PopupList` paired with `TextArea::on_key_preview`, triggered inline by typing `@`/`/` rather than a dedicated button). Mount all overlays into the root `layer: &mut Vec<El>` wrapped via `rune_kit::root(root, layer)` in `views/mod.rs` so they escape `clip_soft`, clamp to the viewport, scroll cleanly, and keep full keyboard support (`Up`/`Down`/`Enter`/`Escape`, search, focus return).
    - **Dialogs & confirmations:** Use `components::modal_dialog` and `components::confirm_dialog` (`rune_kit::Dialog`) mounted into root `layer` — gives focus trap, Escape/outside dismissal, focus return, and viewport-clamped height automatically.
    - **Form controls & tab bars:** Use `components::forms::{primary_button, secondary_button, ghost_button, danger_button, checkbox, switch, radio_group, segmented, segmented_tabs}` (`rune_kit::{Button, Checkbox, Switch, RadioGroup, SegmentedControl}`) instead of hand-rolled clickable rows.
-   - **Chat transcripts:** Both Agent Conversations and Bots compose `components::transcript::render_grouped` (one shared implementation of tool grouping, `fold_glide`, reasoning blocks, copy buttons, optimistic Pending/Failed + Retry bubbles, and streaming Markdown).
+   - **Chat transcripts:** Both Agent Conversations and Bots compose `views::transcript::render_grouped` (one shared implementation of tool grouping, `fold_glide`, reasoning blocks, copy buttons, optimistic Pending/Failed + Retry bubbles, and streaming Markdown).
    - **Non-select popovers (e.g. notification tray):** `components::popover_card(...)` (`motion::apply_popover`) with an explicit bounded `max_h` + `ScrollSpec::default()`.
    - **Mobile bottom sheets:** `components::bottom_sheet(...)` (`motion::apply_sheet` + `motion::apply_backdrop`).
    - **Tactile presses:** `.press_scale(0.95..0.97)` on buttons/chips; hover springs are inherited from root `.hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)`.

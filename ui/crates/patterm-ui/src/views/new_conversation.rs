@@ -9,6 +9,7 @@ use rune_kit::{ComboboxOption, Kit, Loader, Placement, TextArea};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
+use crate::views::project_logo;
 
 /// `max-w-[40rem]` hero form.
 pub const HERO_MAX_W: f32 = 640.0;
@@ -408,7 +409,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         let open = s.nav.launcher.project_combo.is_open();
         let trigger = picker_trigger(
             s.display_project_name(project).to_owned(),
-            Some(components::project_logo(s, project, 13.0)),
+            Some(project_logo::project_logo(s, project, 13.0)),
             host.as_deref().map(components::host_badge),
             open,
         );

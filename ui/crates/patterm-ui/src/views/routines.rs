@@ -17,6 +17,7 @@ use crate::state::routines::{
     parse_iso, routine_line, run_heading, run_result, run_time, running, until, zone_note,
 };
 use crate::state::{AppState, ConnState};
+use crate::views::{host_picker, message_text};
 
 const LIST_W: f32 = 320.0;
 /// Reading width for the open automation and the form.
@@ -39,7 +40,7 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
         st.select_routines_host(host);
     };
     if mobile {
-        components::host_picker_mobile(
+        host_picker::host_picker_mobile(
             "routines-host",
             s,
             ROUTINE_HOSTS,
@@ -51,7 +52,7 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
             s.sheet_bottom_inset(),
         )
     } else {
-        components::host_picker(
+        host_picker::host_picker(
             "routines-host",
             s,
             ROUTINE_HOSTS,
@@ -812,7 +813,7 @@ fn run_body(
     if let Some(report) = report.filter(|r| !r.is_empty()) {
         out.push(
             col().key(format!("run-report-{}", run.id)).w_full().min_w(0.0).child(
-                components::overlay::markdown(report, mobile)
+                message_text::markdown(report, mobile)
                     .selectable(true)
                     .scroll_wide(true)
                     .wrap_anywhere(true)

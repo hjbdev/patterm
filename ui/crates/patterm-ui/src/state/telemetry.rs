@@ -717,12 +717,7 @@ fn app_version() -> Option<String> {
     valid.then(|| version.to_owned())
 }
 
-/// A state whose pointer presses run through [`observe_press`] (only `AppState`).
-pub trait UsageTelemetryHost: 'static {
-    fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx);
-}
-
-impl UsageTelemetryHost for AppState {
+impl crate::components::UsageTelemetryHost for AppState {
     fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx) {
         observe_press(self, button, press, tx);
     }
