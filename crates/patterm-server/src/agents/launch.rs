@@ -510,7 +510,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         .cwd
         .or(row.process_cwd)
         .unwrap_or_else(|| "/".to_owned());
-    if !Path::new(&cwd).is_dir() {
+    if matches!(Path::new(&cwd).try_exists(), Ok(false)) {
         // The CLI would only report "No such file or directory", as if it were the one missing.
         return Err(AppError::http(
             StatusCode::CONFLICT,

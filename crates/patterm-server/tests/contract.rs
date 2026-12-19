@@ -8248,25 +8248,6 @@ async fn notifications_round_trip() {
         error.as_deref(),
         Some("unknown Integrated agent: process_12")
     );
-
-    // An agent whose folder was deleted while it slept says which folder.
-    run_sql(
-        &app.db,
-        "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
-           ('process_gone', 'project_alpha', 'agent', 'Gone', 'running', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
-         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, mcp_identity, cwd, started_at) values
-           ('session_gone', 'project_alpha', 'process_gone', 'codex', 'agent', 'thread_gone', 'mcp_gone', '/nowhere/gone', '2026-12-01T00:00:00.000Z')",
-    )
-    .await
-    .expect("sleeping agent");
-    let error = patterm_server::agents::launch::wake(app, "session_gone")
-        .await
-        .expect_err("a missing folder")
-        .to_string();
-    assert!(
-        error.contains("its folder is missing: /nowhere/gone."),
-        "{error}"
-    );
     mcp.stop();
 }
 
@@ -9678,6 +9659,57 @@ async fn voice_start_over_socket_requires_the_controlling_client() {
         )
         .await;
     assert_eq!(empty_sdp["error"], "A WebRTC offer is required");
+}
+
+#[tokio::test]
+async fn opening_an_agent_that_cannot_wake_says_why() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, None).await;
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at) values
+           ('project_gone', 'Gone', '/nowhere', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_gone', 'project_gone', 'agent', 'Gone', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, mcp_identity, interface_mode, cwd, started_at, runtime_state) values
+           ('session_gone', 'project_gone', 'process_gone', 'codex', 'agent', 'thread_gone', 'mcp_gone', 'integrated', '/nowhere/gone', '2026-12-01T00:00:00.000Z',
+            json_object('hibernatedAt', '2026-12-01T00:00:00.000Z'))",
+    )
+    .await
+    .expect("sleeping agent");
+    app.agents
+        .reconcile(app, Default::default())
+        .await
+        .expect("reconcile");
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let mut client = Client::connect(port, Some(&origin)).await.expect("client");
+    // Rune offers a sync token and older clients don't; their replies are built apart.
+    for sync in [json!({ "sync": "" }), json!({})] {
+        let mut args =
+            json!({ "process_id": "process_gone", "subscribed": true, "snapshot": true });
+        args.as_object_mut()
+            .expect("object")
+            .extend(sync.as_object().expect("object").clone());
+        let reply = client.call("patterm:agent:subscribe", args).await;
+        let error = reply["result"]["wake_error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("its folder is missing: /nowhere/gone."),
+            "{reply}"
+        );
+        assert!(reply["result"]["conversation"].is_object(), "{reply}");
+    }
 }
 
 #[tokio::test]
