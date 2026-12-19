@@ -1657,38 +1657,91 @@ impl AppState {
                 || (self.net.is_some() && self.active_agent_process_id().is_some()))
     }
 
-    pub(super) fn prompt_pending(&self) -> bool {
+    pub fn prompt_pending(&self) -> bool {
         self.conversation.sending()
             || self.conversation.uncertain.is_some()
             || self.conversation.restarting
             || self.conversation.starting_new
     }
 
+    /// What the open agent is doing, its pending prompts included: `working`, `error`,
+    /// `permission`, `question` or `idle`.
+    pub fn turn_status(&self) -> &'static str {
+        if self.conversation_status == "working" {
+            "working"
+        } else if self.conversation_status == "error" {
+            "error"
+        } else if !self.conversation.permissions().is_empty() {
+            "permission"
+        } else if !self.conversation.questions().is_empty() || !self.conversation.forms().is_empty()
+        {
+            "question"
+        } else {
+            "idle"
+        }
+    }
+
+    /// The agent is mid-turn. A pending approval or question still is: Vue keeps `Working…`
+    /// and Stop.
+    pub fn turn_running(&self) -> bool {
+        !self.conversation_ended()
+            && (matches!(self.conversation_status.as_str(), "working" | "thinking")
+                || matches!(self.turn_status(), "working" | "permission" | "question"))
+    }
+
+    /// The composer holds a goal to set, not a message.
+    pub fn composing_goal(&self) -> bool {
+        self.goal_mode() && !self.conversation_ended()
+    }
+
+    fn has_draft(&self) -> bool {
+        !outgoing_text(&self.composer).is_empty() || !self.conversation.attachments.is_empty()
+    }
+
+    /// Vue `stoppable`: Stop replaces Send while the draft is empty or can't go yet.
+    pub fn can_stop_turn(&self) -> bool {
+        self.turn_running()
+            && !self.composing_goal()
+            && self.conversation_controlling()
+            && (self.prompt_pending() || !self.has_draft())
+    }
+
+    /// Vue `canSend`, for the Send button and Enter alike. A goal needs only text.
+    pub fn can_send_message(&self) -> bool {
+        if !self.conversation_controlling() {
+            return false;
+        }
+        if self.composing_goal() {
+            return !self.composer.text.trim().is_empty();
+        }
+        // `pending`: a send in flight or of unknown delivery, a restart or `/new` holds the next
+        // send, so a repeated Enter cannot run anything twice. The uncertain card offers the
+        // explicit way on.
+        !self.prompt_pending()
+            && self.has_draft()
+            // Uploads must finish, and failed or remote files come off first.
+            && self.attachments_block_send().is_none()
+            && (!self.conversation_ended() || self.drafts_recovery_command())
+    }
+
+    /// `recoveryCommand`: a stopped agent takes only `/resume`, or `/restart` alone.
+    fn drafts_recovery_command(&self) -> bool {
+        self.slash_command(&outgoing_text(&self.composer))
+            .is_some_and(|(name, text)| name == "resume" || text.is_empty())
+    }
+
     pub fn send_chat_message(&mut self) {
-        if !self.can_change() || !self.prompt_target_ready() {
+        if !self.can_change() || !self.prompt_target_ready() || !self.can_send_message() {
             return;
         }
-        if self.goal_mode() {
+        if self.composing_goal() {
             self.submit_goal();
             return;
         }
         // Pills go out as their tokens, process IDs or launch tokens (`outgoingText`).
         let raw = outgoing_text(&self.composer);
-        if raw.is_empty() && self.conversation.attachments.is_empty() {
-            return;
-        }
-        // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
-        // the next send, so a repeated Enter cannot run anything twice. The uncertain card
-        // offers the explicit way on.
-        if self.prompt_pending() {
-            return;
-        }
         // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
         if let Some((name, text)) = self.slash_command(&raw) {
-            // `recoveryCommand`: a stopped agent takes `/restart` alone.
-            if self.conversation_ended() && name == "restart" && !text.is_empty() {
-                return;
-            }
             if is_patterm_command(&name) {
                 self.composer = TextEdit::new("");
                 self.ensure_mention_host_data();
@@ -1696,14 +1749,6 @@ impl AppState {
             } else {
                 self.send_native_command(name, text, raw);
             }
-            return;
-        }
-        // A stopped agent takes only `/restart` and `/resume`.
-        if self.conversation_ended() {
-            return;
-        }
-        // Like Vue's `canSend`: uploads must finish, and failed or remote files come off first.
-        if self.attachments_block_send().is_some() {
             return;
         }
         let attachments = Value::Array(
@@ -3565,6 +3610,10 @@ impl AppState {
             return;
         }
         if is_patterm_command(name) {
+            // These send at once, so whatever holds Send holds them too.
+            if !self.can_change() || self.prompt_pending() || !self.conversation_controlling() {
+                return;
+            }
             self.composer = TextEdit::new("");
             self.conversation.slash_active = 0;
             self.conversation.slash_dismissed_query = None;

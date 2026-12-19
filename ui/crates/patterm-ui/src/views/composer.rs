@@ -130,52 +130,17 @@ fn composer_card(
     layer: &mut Vec<El>,
 ) -> El {
     let c = ds::c();
-    let state = conversation_cards::effective_status(s);
+    let state = s.turn_status();
     let ended = s.conversation_ended();
     let controlling = s.conversation_controlling();
     let offline =
         s.reconnecting() || s.workbench_missing() || s.conversation.missing_peer.is_some();
     let sending = s.conversation.sending();
-    // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
-    let busy = !ended
-        && (matches!(s.conversation_status.as_str(), "working" | "thinking")
-            || matches!(state, "working" | "permission" | "question"));
+    let busy = s.turn_running();
     let working = state == "working" && !ended;
-    let goal_mode = s.goal_mode() && !ended;
-    let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
-    // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
-    let held = s.conversation.restarting
-        || s.conversation.starting_new
-        || s.conversation.uncertain.is_some();
-    let stoppable = !goal_mode && busy && controlling && (sending || held || !has_draft);
-    // `recoveryCommand`: a stopped agent that can resume takes `/restart` or `/resume`.
+    let goal_mode = s.composing_goal();
     let restartable = s.can_restart_agent();
-    let recovery_command = ended
-        && restartable
-        && {
-            let draft = s.composer.text.trim();
-            draft == "/restart"
-                || draft
-                    .strip_prefix("/resume")
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        }
-        && s.conversation.attachments.is_empty();
-    // Vue `pending`: `/new`, a restart or a send of unknown delivery holds the next send;
-    // a send in flight already counts as sending.
-    let pending = s.conversation.restarting
-        || s.conversation.starting_new
-        || s.conversation.uncertain.is_some();
-    // `canSend`: a goal needs only text.
-    let can_send = if goal_mode {
-        controlling && !s.composer.text.trim().is_empty()
-    } else {
-        controlling
-            && (!ended || recovery_command)
-            && !sending
-            && !pending
-            && has_draft
-            && s.attachments_block_send().is_none()
-    };
+    let can_send = s.can_send_message();
     let selectors_disabled = !controlling || sending || ended;
 
     let mention_bg = c.mention_bg;
@@ -414,7 +379,7 @@ fn composer_card(
                         .single_line(),
                 ),
         );
-    } else if stoppable {
+    } else if s.can_stop_turn() {
         toolbar = toolbar.child(
             row()
                 .key("conv-stop-btn")
@@ -435,10 +400,10 @@ fn composer_card(
     } else {
         let title = if goal_mode {
             "Set goal".to_owned()
-        } else if pending {
-            "Resolve the pending delivery before sending again".to_owned()
         } else if sending {
             "Sending".to_owned()
+        } else if s.prompt_pending() {
+            "Resolve the pending delivery before sending again".to_owned()
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
         } else if busy {
@@ -2491,6 +2456,50 @@ mod tests {
         assert!(rt.state.goal_mode());
         rt.update(|s, _| s.selected_session_id = Some("another".into()));
         assert!(!rt.state.goal_mode());
+    }
+
+    #[test]
+    fn a_stopped_agent_takes_only_restart_and_resume() {
+        for goal in [false, true] {
+            for (text, sends) in [
+                ("/restart", true),
+                ("/restart now", false),
+                ("/resume", true),
+                ("/new", false),
+                ("hello", false),
+            ] {
+                let mut rt = desk();
+                rt.update(|s, _| {
+                    s.goal_action("clear");
+                    if goal {
+                        s.enter_goal_mode();
+                    }
+                    let id = s.selected_session_id.clone();
+                    let session = s.sessions.iter_mut().find(|x| Some(&x.id) == id.as_ref());
+                    session.unwrap().status = "exited".into();
+                });
+                rt.update(|s, _| {
+                    s.composer = rune::TextEdit::new(text);
+                    s.send_chat_message();
+                });
+                let left = rt.state.composer.text.as_str();
+                assert_eq!(left.is_empty(), sends, "{text:?} with goal mode {goal}: {left:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_prompt_holds_commands_picked_from_the_menu() {
+        for pending in [false, true] {
+            let mut rt = desk();
+            rt.update(|s, _| {
+                s.composer = rune::TextEdit::new("/rest");
+                s.conversation.starting_new = pending;
+                s.complete_slash("restart");
+            });
+            let left = rt.state.composer.text.as_str();
+            assert_eq!(left, if pending { "/rest" } else { "" });
+        }
     }
 
     #[test]
