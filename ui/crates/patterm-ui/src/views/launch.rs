@@ -64,16 +64,16 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         forms::segmented_icons(&items, harness_idx, "Harness", choose_harness, k)
     } else {
         let labels: Vec<&str> = available.iter().map(|h| h.label()).collect();
-        forms::segmented(&labels, None, harness_idx, "Harness", choose_harness, k)
+        forms::segmented(&labels, harness_idx, "Harness", false, choose_harness, k)
     }
     .key("launch-harness-row");
 
     let preset_labels: Vec<&str> = presets.iter().map(|profile| profile.name.as_str()).collect();
     let preset_ctrl = forms::segmented(
         &preset_labels,
-        None,
         Some(s.shell.launch_preset.min(preset_labels.len().saturating_sub(1))),
         "Model preset",
+        false,
         |st: &mut AppState, i, _| st.shell.launch_preset = i,
         k,
     )

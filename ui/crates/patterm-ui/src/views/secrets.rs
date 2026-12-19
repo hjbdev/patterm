@@ -119,9 +119,9 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
     body = body.child(
         forms::segmented(
             &["API key", "Login"],
-            None,
             Some(usize::from(login)),
             "Secret type",
+            false,
             |st: &mut AppState, at, _| {
                 st.secrets.form.set_kind(if at == 1 {
                     SecretKind::Login
@@ -228,9 +228,9 @@ pub(crate) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
                 .child(
                     forms::segmented(
                         &labels,
-                        None,
                         LIFETIMES.iter().position(|days| *days == form.lifetime_days),
                         "Days it lasts",
+                        false,
                         |st: &mut AppState, at, _| st.secrets.form.lifetime_days = LIFETIMES[at],
                         k,
                     )
@@ -314,9 +314,9 @@ fn injection(s: &AppState, k: &Kit, mobile: bool) -> El {
     let form = &s.secrets.form;
     let place = forms::segmented(
         &["Header", "Query"],
-        None,
         Some(usize::from(form.place == InjectionPlace::Query)),
         "Send the key in",
+        false,
         |st: &mut AppState, at, _| {
             st.secrets.form.place = if at == 1 {
                 InjectionPlace::Query

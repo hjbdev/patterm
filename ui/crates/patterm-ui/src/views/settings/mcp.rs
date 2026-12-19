@@ -8,11 +8,10 @@ use patterm_protocol::mcp_servers::{
 };
 use rune::{Color, El, Span, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, Switch, TextArea,
-    TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
-use super::{Fit, settings_list};
+use super::{Fit, error_line, settings_list};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -266,14 +265,14 @@ fn xs_danger(
 
 fn toggle_switch(server: &McpServerView, busy: bool, k: &Kit) -> El {
     let id = server.id.clone();
-    Switch::new(server.enabled)
-        .flat()
-        .label(format!("Give {} to agents", server.name))
-        .hide_label()
-        .disabled(busy)
-        .on_toggle(move |st: &mut AppState| st.settings_toggle_mcp(&id))
-        .build(k)
-        .key(format!("settings-mcp-toggle-{}", server.id))
+    forms::switch_only(
+        server.enabled,
+        format!("Give {} to agents", server.name),
+        busy,
+        move |st: &mut AppState| st.settings_toggle_mcp(&id),
+        k,
+    )
+    .key(format!("settings-mcp-toggle-{}", server.id))
 }
 
 fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
@@ -696,10 +695,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     layer.extend(picker_layer);
 }
 
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
-}
-
 fn editor_body(
     s: &AppState,
     ed: &McpEditor,
@@ -731,24 +726,20 @@ fn editor_body(
 
     let labels = ["Remote URL", "Local command"];
     let selected = if ed.kind == McpKind::Http { 0 } else { 1 };
-    let transport = if ed.busy {
-        forms::segmented_disabled(&labels, Some(selected), "Server type", k)
-    } else {
-        forms::segmented(
-            &labels,
-            None,
-            Some(selected),
-            "Server type",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_kind(if index == 0 {
-                    McpKind::Http
-                } else {
-                    McpKind::Stdio
-                })
-            },
-            k,
-        )
-    }
+    let transport = forms::segmented(
+        &labels,
+        Some(selected),
+        "Server type",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_kind(if index == 0 {
+                McpKind::Http
+            } else {
+                McpKind::Stdio
+            })
+        },
+        k,
+    )
     .key("mcp-server-transport");
     body = body.child(super::field("Type", transport));
 
@@ -945,24 +936,20 @@ fn editor_body(
     } else {
         1
     };
-    let delivery = if ed.busy {
-        forms::segmented_disabled(&delivery_labels, Some(delivery_selected), "Delivery", k)
-    } else {
-        forms::segmented(
-            &delivery_labels,
-            None,
-            Some(delivery_selected),
-            "Delivery",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_delivery(if index == 1 {
-                    McpDelivery::Direct
-                } else {
-                    McpDelivery::Codemode
-                })
-            },
-            k,
-        )
-    }
+    let delivery = forms::segmented(
+        &delivery_labels,
+        Some(delivery_selected),
+        "Delivery",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_delivery(if index == 1 {
+                McpDelivery::Direct
+            } else {
+                McpDelivery::Codemode
+            })
+        },
+        k,
+    )
     .key("mcp-server-delivery");
     body = body.child(
         super::field("Delivery", delivery).child(

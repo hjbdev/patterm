@@ -781,13 +781,26 @@ fn settings_row(
     toggle: bool,
     fit: Fit,
 ) -> El {
+    settings_row_with(label, description, None, control, toggle, fit)
+}
+
+/// [`settings_row`] with a note, such as an error, under its description.
+fn settings_row_with(
+    label: &str,
+    description: Option<String>,
+    below: Option<El>,
+    control: El,
+    toggle: bool,
+    fit: Fit,
+) -> El {
     let c = ds::c();
     let left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
         .child(text(label.to_owned()).font(ty::tool_row()).color(c.primary).wrap())
-        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()));
+        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()))
+        .children(below);
     if toggle || fit.roomy {
         row()
             .w_full()
@@ -1007,6 +1020,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             forms::switch_only(
                 a.personal_project,
                 "Personal project",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.personal_project;
                     st.settings_set_personal_project(on);
@@ -1300,6 +1314,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
             forms::switch_only(
                 a.terminal_container,
                 "Frame terminals",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.terminal_container;
                     st.settings_set_terminal_container(on);
@@ -1411,9 +1426,9 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
-                None,
                 Some(s.prefetch_choice()),
                 "Prefetch conversations",
+                false,
                 |st: &mut AppState, index, _| st.set_prefetch_choice(index),
                 k,
             )
@@ -1436,22 +1451,18 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     };
     let breakout_labels: Vec<&str> = CONVERSATION_BREAKOUTS.iter().map(|(_, l, _)| *l).collect();
     // The saved choice stays, and applies again once the column is narrower than the pane.
-    let breakout = if full {
-        forms::segmented_disabled(&breakout_labels, breakout_idx, "Wide tables and media", k)
-    } else {
-        forms::segmented(
-            &breakout_labels,
-            None,
-            breakout_idx,
-            "Wide tables and media",
-            |st: &mut AppState, i, _| {
-                if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
-                    st.settings_set_conversation_breakout(*b);
-                }
-            },
-            k,
-        )
-    };
+    let breakout = forms::segmented(
+        &breakout_labels,
+        breakout_idx,
+        "Wide tables and media",
+        full,
+        |st: &mut AppState, i, _| {
+            if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
+                st.settings_set_conversation_breakout(*b);
+            }
+        },
+        k,
+    );
     vec![settings_section(
         "conversation-text",
         "Text and width",
@@ -1463,9 +1474,9 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 Some(width_desc.into()),
                 forms::segmented(
                     &width_labels,
-                    None,
                     width_idx,
                     "Conversation width",
+                    false,
                     |st: &mut AppState, i, _| {
                         if let Some((w, _, _)) = CONVERSATION_WIDTHS.get(i) {
                             st.settings_set_conversation_width(*w);
@@ -1490,6 +1501,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 forms::switch_only(
                     a.conversation_tool_names,
                     "Tool names",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.conversation_tool_names;
                         st.settings_set_tool_names(on);
@@ -1506,6 +1518,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 forms::switch_only(
                     a.history_import_toasts,
                     "Import notices",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.history_import_toasts;
                         st.settings_set_import_toasts(on);
@@ -1609,6 +1622,7 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             forms::switch_only(
                 idle_compaction_on(&st.idle_compaction, harness),
                 format!("Compact idle {label} agents"),
+                false,
                 move |st: &mut AppState| st.settings_toggle_idle_compaction(harness),
                 k,
             )
@@ -1644,9 +1658,9 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             None,
             forms::segmented(
                 &levels,
-                None,
                 Some(idx),
                 label,
+                false,
                 move |st: &mut AppState, i, _| {
                     let level = match i {
                         0 => DeliveryLevel::Off,
@@ -1675,9 +1689,9 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             Some("Quieter notifications stay in the app.".into()),
             forms::segmented(
                 &["Low", "Normal", "High"],
-                None,
                 Some(urgency_idx),
                 "Minimum urgency",
+                false,
                 |st: &mut AppState, i, _| {
                     st.settings_set_urgency(match i {
                         0 => NotificationUrgency::Low,
@@ -1741,6 +1755,7 @@ fn toggle_row(label: &str, desc: &str, on: bool, key: &'static str, k: &Kit, fit
         forms::switch_only(
             on,
             label.to_owned(),
+            false,
             move |st: &mut AppState| st.settings_toggle_notification(key),
             k,
         ),
@@ -2063,9 +2078,9 @@ fn harness_picker(
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
     forms::segmented(
         &labels,
-        None,
         idx,
         "Harness",
+        false,
         move |st: &mut AppState, i, _| {
             if let Some(h) = HarnessId::ALL.get(i) {
                 on_pick(st, *h);
