@@ -2200,12 +2200,8 @@ impl AppState {
                     st.idle_compaction_loaded = true;
                 }
             }
-            "idle_compaction_save" => {
-                if let Ok(i) = serde_json::from_value::<IdleCompactionSettings>(val) {
-                    st.idle_compaction = i;
-                    st.idle_compaction_loaded = true;
-                }
-            }
+            // What was saved already shows. A reply to an earlier switch must not undo a later one.
+            "idle_compaction_save" => {}
             "remote" => {
                 if let Ok(r) = serde_json::from_value::<RemoteAccessView>(val) {
                     st.remote = Some(r.clone());
@@ -4454,6 +4450,14 @@ mod tests {
         assert_eq!(s.settings.idle_minutes.unwrap().claude, 55);
         s.settings_toggle_idle_compaction("codex");
         assert!(s.settings.idle_compaction.codex && s.settings.error.is_none());
+        // The reply to the save before this one must not put the switch back.
+        s.settings_on_net_reply(
+            "settings:idle_compaction_save",
+            true,
+            Some(json!({ "claude": true, "codex": false, "opencode": false })),
+            None,
+        );
+        assert!(s.settings.idle_compaction.codex);
 
         s.settings_on_net_reply(
             "settings:auto_summaries",
