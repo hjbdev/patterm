@@ -247,6 +247,7 @@ impl AppState {
     /// Clears every loaded diff, as on a worktree switch or live hydration.
     pub(crate) fn reset_diff(&mut self) {
         self.diff_loaded_for = None;
+        self.diff_loading = false;
         self.diff_file_diffs.clear();
         self.diff_summary_label = "No changes".into();
         self.diff_error = None;

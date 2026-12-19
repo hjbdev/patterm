@@ -4238,8 +4238,16 @@ impl AppState {
             return;
         }
         if let Some(origin) = id.strip_prefix("opencode_restart:") {
-            // Only the agent it was asked for restarts, not whichever is open now.
+            // Only the agent it was asked for restarts, not whichever is open now. The
+            // server takes a restart only from the client with that agent open, so one
+            // left behind waits for its own Resume button.
             if self.selected_session_id.as_deref() != Some(origin) {
+                if ok {
+                    let done = "OpenCode has restarted. Open the stopped agent to resume it.";
+                    self.shell.feedback = Some((super::shell::Feedback::Notice(done.into()), None));
+                } else {
+                    self.action_failed(Some(error), "Could not restart OpenCode");
+                }
                 return;
             }
             self.conversation.restarting = false;
@@ -5603,6 +5611,9 @@ mod upload_tests {
         assert_eq!(app.composer.text, "/compact");
         assert!(app.conversation.restart_needs_server);
         assert!(app.conversation.recovery_error.is_some());
+        // The server restart finishing for an agent no longer open restarts nothing else.
+        app.on_agent_workflow_reply("opencode_restart:elsewhere", true, None, None);
+        assert!(!app.conversation.restarting && app.shell.feedback.is_some());
         app.conversation.command = Some(CommandSend {
             token: "t3".into(),
             name: "compact".into(),
