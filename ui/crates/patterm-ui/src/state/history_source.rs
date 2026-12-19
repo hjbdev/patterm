@@ -87,14 +87,6 @@ impl HistoryResumed {
     }
 }
 
-/// The history providers the filter offers, in the server's order.
-pub const HISTORY_PROVIDERS: [(&str, &str); 4] = [
-    ("claude", "Claude Code"),
-    ("codex", "Codex"),
-    ("opencode", "OpenCode"),
-    ("agy", "Antigravity"),
-];
-
 impl HistoryEntry {
     /// The matched passage excerpt, when this is a search hit.
     pub fn preview(&self) -> Option<&str> {
