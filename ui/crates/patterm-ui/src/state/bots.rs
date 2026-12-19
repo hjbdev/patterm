@@ -921,6 +921,9 @@ impl BotsState {
     }
 
     pub(super) fn interrupted(&mut self) {
+        if std::mem::take(&mut self.busy) {
+            self.error = Some("Connection lost. Check the bot before trying again.".into());
+        }
         for row in self.conversations.values_mut().flatten() {
             if row.send == SendState::Pending {
                 row.send = SendState::Failed;

@@ -819,16 +819,6 @@ impl AppState {
         }
     }
 
-    pub fn load_demo_data(&mut self) {
-        let net = self.net.clone();
-        let url = self.server_url.clone();
-        *self = Self::demo();
-        self.net = net;
-        self.server_url = url;
-        self.conn = ConnState::Demo;
-        self.conn_detail = "Demo preview".into();
-    }
-
     pub fn attach_net(&mut self, net: NetClient) {
         self.server_url = net.server_url().to_owned();
         self.net = Some(net);
@@ -1962,7 +1952,7 @@ impl AppState {
                 if id.starts_with("agent_command:")
                     || id.starts_with("agent_new:")
                     || id.starts_with("agent_restart")
-                    || id == "opencode_restart"
+                    || id.starts_with("opencode_restart:")
                     || id.starts_with("resume_pick:")
                 {
                     self.on_agent_workflow_reply(&id, ok, result, error);
@@ -2369,6 +2359,7 @@ impl AppState {
                 .iter()
                 .find(|w| Some(&w.project_id) == self.selected_project_id.as_ref())
                 .map(|w| w.id.clone());
+            self.reset_diff();
         }
         self.refresh_launch_target_fence();
 
