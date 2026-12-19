@@ -40,7 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The status choices in a todo wrap on a phone.
   - An automation that ended before reporting gives the reason once.
   - The sign-in screen no longer has a “Preview Demo” button.
-- Flipping two Idle compaction switches quickly in Rune no longer shows the second one flipping back for a moment.
 - Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
 - A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
 - A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
