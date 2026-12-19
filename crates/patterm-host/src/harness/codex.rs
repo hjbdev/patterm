@@ -362,18 +362,15 @@ impl Codex {
         note: &str,
     ) -> Result<Value, String> {
         let driver = self.driver.get()?;
-        {
+        let before = {
             let mut answered = lock(&self.answered_plan);
             if answered.as_deref() == Some(plan_id) {
                 return Err("This plan was already answered".into());
             }
-            *answered = Some(plan_id.to_owned());
-        }
-        {
-            let mut projection = self.projection.lock().await;
-            projection.set_answered_plan(Some(plan_id.to_owned()));
-            self.sink.send(projection.transcript().take_events());
-        }
+            answered.replace(plan_id.to_owned())
+        };
+        let mode = driver.snapshot().settings.mode;
+        self.show_answered_plan(Some(plan_id.to_owned())).await;
         if approved {
             driver.configure(CodexSetting::Mode(CollaborationMode::Default));
         }
@@ -384,11 +381,38 @@ impl Codex {
             (false, "") => return Ok(json!({})),
             (false, note) => note.to_owned(),
         };
-        self.send(CodexPrompt {
+        let prompt = CodexPrompt {
             text,
             ..CodexPrompt::default()
-        })
-        .await
+        };
+        match driver.prompt(prompt).await {
+            Ok(_) => Ok(json!({})),
+            // Asking again could send the answer twice.
+            Err(CodexError::Uncertain(error)) => Err(format!(
+                "Codex may not have received your answer to the plan. Check the conversation before sending it again. {error}"
+            )),
+            // It never arrived, so the plan still needs an answer.
+            Err(error) => {
+                lock(&self.answered_plan).clone_from(&before);
+                if approved {
+                    driver.configure(CodexSetting::Mode(mode));
+                }
+                self.show_answered_plan(before).await;
+                self.changed().await;
+                Err(match error {
+                    CodexError::Busy { .. } => {
+                        "Codex can't take your answer until its current turn ends. Answer the plan again then.".into()
+                    }
+                    error => error.to_string(),
+                })
+            }
+        }
+    }
+
+    async fn show_answered_plan(&self, plan: Option<String>) {
+        let mut projection = self.projection.lock().await;
+        projection.set_answered_plan(plan);
+        self.sink.send(projection.transcript().take_events());
     }
 
     async fn permission(
