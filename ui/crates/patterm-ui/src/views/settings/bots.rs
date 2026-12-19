@@ -659,6 +659,7 @@ fn face_preview_option(
         .label(format!("{row_label} {option_label}"))
         .help(option_label.to_owned())
         .checked(selected)
+        .focus_selected(selected)
         .focusable(true)
         .w(size)
         .h(size)

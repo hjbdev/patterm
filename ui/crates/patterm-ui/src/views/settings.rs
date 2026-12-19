@@ -1180,6 +1180,7 @@ fn choice_segmented(
                 .role("radio")
                 .label((*label).to_owned())
                 .checked(on)
+                .focus_selected(on)
                 .focusable(true)
                 .h_full()
                 .px(10.0)
@@ -1975,6 +1976,7 @@ fn swatch(color: StatusLabelColor, selected: bool) -> El {
         .help(color.as_str())
         .focusable(true)
         .checked(selected)
+        .focus_selected(selected)
         .w(32.0)
         .h(32.0)
         .radius(16.0)
@@ -2424,6 +2426,18 @@ mod verification {
         assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Drawer);
         press(&mut rt, Key::Text(" ".into()));
         assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Deck);
+        // Tab comes back to the chosen option, not the first.
+        press(&mut rt, Key::Tab);
+        assert!(!find(&rt, "settings-diff-layout-1").unwrap().focused);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "settings-diff-layout-1").unwrap().focused);
         assert_eq!(
             find(&rt, "settings-diff-layout-1").unwrap().fill,
             Color::WHITE.alpha(0.10)

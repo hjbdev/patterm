@@ -734,6 +734,7 @@ fn property_option(
         .focusable(true)
         .label(label.to_owned())
         .checked(active)
+        .focus_selected(active)
         .h(sz::BTN_XS)
         .px(8.0)
         .gap(6.0)
