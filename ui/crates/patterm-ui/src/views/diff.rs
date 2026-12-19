@@ -9,10 +9,9 @@ use rune_kit::Kit;
 use rune_kit::diff::{DiffMode, DiffView};
 
 use crate::components;
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::diff::{TreeRow, dir_name, file_name, status_letter};
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
 
 /// `w-72` changed-file tree.
 pub const TREE_W: f32 = 288.0;
@@ -35,7 +34,7 @@ pub fn tree_width(viewport_w: f32) -> f32 {
 }
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let deck = s.settings.appearance.diff_viewer == patterm_protocol::settings::DiffViewer::Deck;
     let active_wt = s.selected_worktree_id.as_deref();
     let wt_branch = active_wt
@@ -268,7 +267,7 @@ fn filter_toggle(
     on: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key.to_owned())
         .role("button")
@@ -337,7 +336,7 @@ fn diff_body(s: &AppState, k: &Kit) -> El {
 /// `WorktreeDiffDrawer.vue` file bar: `h-9 border-b border-border/60`, status chip + path
 /// (folder muted, name foreground, mono 12px) + DiffStat, `2 of 4`, Previous / Next.
 fn file_bar(s: &AppState, mobile: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let review = &s.diff_review;
     let file = review.selected_file()?;
     let total = review.visible().len();
@@ -440,7 +439,7 @@ fn step_button(
     disabled: bool,
     delta: i32,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut btn = row()
         .key(key.to_owned())
         .role("button")
@@ -464,7 +463,7 @@ fn step_button(
 
 /// `DiffFileStatus.vue`: `h-4 w-4 rounded-[4px]` letter chip tinted by status.
 fn status_chip(status: DiffFileStatus) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tint = match status {
         DiffFileStatus::Added => c.success,
         DiffFileStatus::Deleted => c.diff_remove,
@@ -492,7 +491,7 @@ fn status_chip(status: DiffFileStatus) -> El {
 
 /// `DiffStat.vue`: `+N` in diff-add, `−N` (U+2212) in diff-remove.
 fn diff_stat(additions: u64, deletions: u64) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .label(format!("{additions} additions, {deletions} deletions"))
         .gap(6.0)
@@ -514,7 +513,7 @@ fn diff_stat(additions: u64, deletions: u64) -> El {
 /// The desktop `aside` (`w-72 xl:w-80 border-r border-border/60`): `Files` + count, the tree, and
 /// the filter footnote.
 fn tree_panel(s: &AppState, width: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key("diff-tree")
         .w(width)
@@ -563,7 +562,7 @@ fn tree_panel(s: &AppState, width: f32) -> El {
 /// `DiffFileTree.vue`: `h-7` rows, `text-[13px]`, indent `depth * 12 + 10`, selected
 /// `bg-primary/10`, deleted names struck through, folder chevrons turning `rotate-90` open.
 fn tree_rows(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let selected = s.diff_review.selected.as_deref();
     col()
         .key("diff-tree-rows")
@@ -616,7 +615,7 @@ fn tree_rows(s: &AppState) -> El {
 }
 
 fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let name = file_name(&file.path).to_owned();
     let deleted = file.status == DiffFileStatus::Deleted;
     let path = file.path.clone();
@@ -670,7 +669,7 @@ fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
 fn files_sheet(s: &AppState) -> El {
     let mut children = vec![tree_rows(s)];
     if let Some(note) = s.diff_review.footnote() {
-        let c = theme::c();
+        let c = ds::c();
         children.insert(0, text(note).w_full().font(ty::caption()).color(c.text_muted).wrap());
     }
     components::bottom_sheet(

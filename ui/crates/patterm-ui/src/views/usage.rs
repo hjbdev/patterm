@@ -8,14 +8,15 @@ use rune_kit::Kit;
 
 use crate::components;
 use crate::ds::{self, r, ty};
+use crate::state::harness_names::short_harness_label;
 use crate::state::hosts::HostList;
-use crate::state::routines::harness_label;
 use crate::state::usage::{
     QuotaGroup, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series, chart_ticks,
     compact_tokens, daily_columns, day_label, format_metric, format_tick, format_usd, pace_label,
     processed_tokens, quota_groups, remaining_percent, series_color, until_label,
 };
 use crate::state::{AppState, ConnState};
+use crate::views::host_picker;
 
 /// `max-w-[44rem]`: 704px including the column's `px-4`, so 672px of content.
 const CONTENT_MAX_W: f32 = 704.0;
@@ -36,30 +37,17 @@ pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> 
         tx.instant();
         st.select_usage_host(host);
     };
-    if mobile {
-        components::host_picker_mobile(
-            "usage-host",
-            s,
-            HostList::Connected,
-            &s.usage.host,
-            |st: &mut AppState| &mut st.usage.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::host_picker(
-            "usage-host",
-            s,
-            HostList::Connected,
-            &s.usage.host,
-            |st: &mut AppState| &mut st.usage.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "usage-host",
+        s,
+        HostList::Connected,
+        &s.usage.host,
+        |st: &mut AppState| &mut st.usage.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `text-xl font-semibold` figures in the token strip.
@@ -86,18 +74,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     // The standalone shell's 44px header carries the desktop title and subtitle
     // (`header_subtitle`); phones keep their own back-button header.
     if let Some(err) = &s.usage.error {
-        content = content.child(
-            row()
-                .key("usage-error")
-                .role("alert")
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .radius(r::LG)
-                .fill(c.danger.alpha(0.10))
-                .border(1.0, c.danger.alpha(0.30))
-                .child(text(err.clone()).font(ty::caption()).color(c.danger).min_w(0.0).wrap()),
-        );
+        content = content.child(components::error_banner(err).key("usage-error"));
     }
     match &s.usage.summary {
         None => {
@@ -357,7 +334,7 @@ fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(harness_label(g.harness))
+                    text(short_harness_label(g.harness))
                         .font(ty::ui_control())
                         .color(c.primary)
                         .single_line(),
@@ -689,7 +666,7 @@ fn chart(s: &AppState, summary: &UsageSummary) -> El {
                     .gap(6.0)
                     .center_y()
                     .child(swatch(h))
-                    .child(caption(harness_label(h)))
+                    .child(caption(short_harness_label(h)))
             }))
     });
 
@@ -828,7 +805,11 @@ fn chart(s: &AppState, summary: &UsageSummary) -> El {
             )
             .children(day.segments.iter().rev().map(|(h, v)| {
                 figure(
-                    row().gap(6.0).center_y().child(swatch(h)).child(caption(harness_label(h))),
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(swatch(h))
+                        .child(caption(short_harness_label(h))),
                     format_metric(*v, metric),
                 )
             }))
@@ -992,7 +973,7 @@ fn model_section(summary: &UsageSummary, mobile: bool) -> Option<El> {
             format!("usage-model-{i}"),
             named(
                 m.model.clone().unwrap_or_else(|| "Unknown model".into()),
-                Some(harness_label(&m.provider).to_owned()),
+                Some(short_harness_label(&m.provider).to_owned()),
                 false,
             ),
             processed_tokens(&m.tokens) as f64 / largest as f64,
@@ -1065,7 +1046,7 @@ fn skills_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> Option<
         SKILL_LIMIT
     };
     let rows = summary.skills.iter().take(visible).enumerate().map(|(i, skill)| {
-        let providers: Vec<&str> = skill.providers.iter().map(|p| harness_label(p)).collect();
+        let providers: Vec<&str> = skill.providers.iter().map(|p| short_harness_label(p)).collect();
         list_row(
             format!("usage-skill-{i}"),
             named(skill.name.clone(), Some(providers.join(", ")), false),

@@ -10,73 +10,25 @@
 //! the `⋯` › Work log drawer.
 
 use patterm_protocol::agents::PermissionChoice;
-use patterm_protocol::bots::{BotAvatarKind, BotMessageRole, default_assistant_look};
+use patterm_protocol::bots::{BotAvatar, BotAvatarKind, BotMessageRole, default_assistant_look};
 use patterm_protocol::conversation::{FormRequest, Permission, Question, QuestionRequest};
 use patterm_protocol::harnesses::ProfileLook;
 use rune::{
-    Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
+    Color, Cx, El, GrowthSpec, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
     Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, TextInput, glyphs};
 
-use crate::components::overlay::with_code_copy;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{self, r, sz, ty};
+use crate::activity::AgentActivity;
+use crate::components;
+use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotControl, BotMessage, SendState, VoiceCall, VoiceStatus};
 use crate::state::conversation::{answer_key, send_unconfirmed};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
-use crate::theme::{self, icons};
-
-/// Lucide `phone`, for a voice call marker that has ended.
-static PHONE: Icon = Icon {
-    name: "phone",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>"#,
-};
-
-/// Lucide `audio-lines`, for the header's Voice call button.
-static AUDIO_LINES: Icon = Icon {
-    name: "audio-lines",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/>"#,
-};
-
-/// Lucide `message-square`, for returning to the chat from a call.
-static MESSAGE_SQUARE: Icon = Icon {
-    name: "message-square",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#,
-};
-
-/// Lucide `mic`.
-static MIC: Icon = Icon {
-    name: "mic",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `mic-off`.
-static MIC_OFF: Icon = Icon {
-    name: "mic-off",
-    view: 24.0,
-    body: r#"<line x1="2" x2="22" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 10v2a7 7 0 0 0 12 5"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `phone-off`, for ending a call.
-static PHONE_OFF: Icon = Icon {
-    name: "phone-off",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" x2="2" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-/// Lucide `shield-alert`, for an automation's approval.
-static SHIELD_ALERT: Icon = Icon {
-    name: "shield-alert",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></g>"#,
-};
+use crate::views::message_text::{self, with_code_copy};
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 
 /// `RUN_GAP` in `botChat.ts`: same sender within five minutes joins the run above.
 const RUN_GAP_SECS: i64 = 5 * 60;
@@ -178,12 +130,7 @@ fn picker_pane(s: &AppState, mobile: bool) -> El {
                 .color(c.text_muted)
                 .wrap(),
             )
-            .children(
-                s.bots
-                    .error
-                    .as_ref()
-                    .map(|error| text(error.clone()).font(ty::caption()).color(c.danger).wrap()),
-            )
+            .children(s.bots.error.as_ref().map(|error| components::error_line(error.clone())))
     } else {
         col()
             .key("bots-picker-scroll")
@@ -219,13 +166,13 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
     let selected = s.bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
     let working = s.bots.is_working(bot);
     let responding = s.bot_responding(&bot.id);
-    let needs_you = bot.activity == "permission" || bot.activity == "question";
+    let needs_you = bot.activity.awaits_input();
     let id = bot.id.clone();
     let line = if working {
         "Working…".to_owned()
     } else if needs_you {
         "Needs you".to_owned()
-    } else if bot.activity == "dead" {
+    } else if bot.activity == AgentActivity::Dead {
         "Stopped".to_owned()
     } else {
         bot.scope_label.clone()
@@ -294,23 +241,12 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
 /// while it replies (pass [`AppState::bot_responding`], never background work), a `?` badge when it needs you, and dimmed once it has exited.
 pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> El {
     let c = ds::c();
-    let dead = bot.activity == "dead";
-    let badge = matches!(bot.activity.as_str(), "permission" | "question" | "error");
+    let dead = bot.activity == AgentActivity::Dead;
+    let badge = bot.activity.awaits_input() || bot.activity == AgentActivity::Error;
     let avatar = s.bot_avatar(&bot.id);
 
     let body = match avatar {
-        Some(a) if a.kind == BotAvatarKind::Mark => mark_avatar(size),
-        Some(a) if a.kind == BotAvatarKind::Emoji && a.emoji.is_some() => {
-            emoji_avatar(a.emoji.as_deref().unwrap_or_default(), size)
-        }
-        // `object-cover` in a circle; a picture that won't decode falls back to its face.
-        Some(a) if a.kind == BotAvatarKind::Picture => a
-            .picture
-            .as_deref()
-            .and_then(|url| s.decode_data_url(url, size.max(32.0)))
-            .map(|img| picture_avatar(&img, size))
-            .unwrap_or_else(|| face_avatar(s, &a.look, size)),
-        Some(a) => face_avatar(s, &a.look, size),
+        Some(avatar) => avatar_el(s, avatar, size),
         // Before bot settings arrive, the assistant is still its little character.
         None if bot.assistant => face_avatar(s, &default_assistant_look(), size),
         None => monogram_avatar(bot, size),
@@ -331,7 +267,7 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
                 .size(size + 6.0)
                 .color(c.primary.alpha(0.92))
                 .period(1.1)
-                .build(theme::patterm_kit())
+                .build(ds::patterm_kit())
                 .a11y_hidden()
                 .absolute(-3.0, -3.0),
         );
@@ -348,14 +284,14 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
                 .absolute(size - b + 3.0, size - b + 3.0)
                 .child(
                     icon(
-                        if bot.activity == "error" {
+                        if bot.activity == AgentActivity::Error {
                             &icons::CLOSE
                         } else {
                             &icons::QUESTION_MARK
                         },
                         b * 0.8,
                     )
-                    .color(if bot.activity == "error" {
+                    .color(if bot.activity == AgentActivity::Error {
                         c.danger
                     } else {
                         c.warning
@@ -364,6 +300,22 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
         );
     }
     stack
+}
+
+/// The avatar alone: Patterm's mark, an emoji, a picture or a face. An emoji that isn't set or a
+/// picture that won't decode falls back to the face. Screen readers skip it: the name is beside it.
+pub fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
+    let drawn = match avatar.kind {
+        BotAvatarKind::Mark => Some(mark_avatar(size)),
+        BotAvatarKind::Emoji => avatar.emoji.as_deref().map(|emoji| emoji_avatar(emoji, size)),
+        BotAvatarKind::Picture => avatar
+            .picture
+            .as_deref()
+            .and_then(|url| s.decode_data_url(url, size.max(32.0)))
+            .map(|img| picture_avatar(&img, size)),
+        BotAvatarKind::Face => None,
+    };
+    drawn.unwrap_or_else(|| face_avatar(s, &avatar.look, size)).a11y_hidden()
 }
 
 /// `kind === 'mark'`: a muted disc with the sparkle at 55%, `text-foreground/80`.
@@ -412,7 +364,7 @@ fn picture_avatar(img: &rune::Image, size: f32) -> El {
 
 /// `ProfileFace.vue`: the look as SVG (`faceMarkup`), rasterised once at 32 pt or more so
 /// every 22–28 pt avatar shares a crisp cache entry and mips down.
-fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
+pub fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
     let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
     el().w(size).h(size).pixels_fit(img.pixels(), SurfaceFit::Fit).a11y_hidden()
 }
@@ -447,16 +399,12 @@ fn chat_pane(
 
     if let Some(error) = &s.bots.error {
         pane = pane.child(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key("bot-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
                 .w_full()
                 .px(16.0)
                 .py(6.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_subtle)
-                .wrap(),
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_subtle),
         );
     }
 
@@ -575,7 +523,17 @@ fn voice_button(s: &AppState, bot: &BotItem) -> Option<El> {
         .center()
         .fill(if open { c.muted } else { Color::TRANSPARENT })
         .opacity(if enabled { 1.0 } else { 0.5 })
-        .child(icon(if open { &MESSAGE_SQUARE } else { &AUDIO_LINES }, 16.0).color(c.text_soft));
+        .child(
+            icon(
+                if open {
+                    &icons::MESSAGE_SQUARE
+                } else {
+                    &icons::AUDIO_LINES
+                },
+                16.0,
+            )
+            .color(c.text_soft),
+        );
     if enabled {
         button = button.hover_fill(c.muted).press_scale(0.95).on_press(
             |st: &mut AppState, tx: &mut rune::Tx| {
@@ -647,13 +605,9 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
     if failure {
         status = status
             .child(
-                text(call.failure.clone())
+                components::error_line(call.failure.clone())
                     .key("bot-voice-failure")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .max_w(360.0)
-                    .wrap(),
+                    .max_w(360.0),
             )
             .children(failed.then_some(retry));
     } else if !call.caption.is_empty() {
@@ -684,7 +638,17 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .center_y()
         .opacity(if connected { 1.0 } else { 0.5 })
         .fill(Color::TRANSPARENT)
-        .child(icon(if call.muted { &MIC_OFF } else { &MIC }, 16.0).color(c.text_soft))
+        .child(
+            icon(
+                if call.muted {
+                    &icons::MIC_OFF
+                } else {
+                    &icons::MIC
+                },
+                16.0,
+            )
+            .color(c.text_soft),
+        )
         .child(
             text(if call.muted { "Unmute" } else { "Mute" })
                 .font(ty::compact())
@@ -718,7 +682,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
             tx.instant();
             st.end_bot_voice();
         })
-        .child(icon(&PHONE_OFF, 16.0).color(c.primary))
+        .child(icon(&icons::PHONE_OFF, 16.0).color(c.primary))
         .child(text("End voice").font(ty::compact()).color(c.primary).single_line());
 
     col()
@@ -745,24 +709,15 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
 
 fn back_to_picker() -> El {
     let c = ds::c();
-    row()
-        .key("bot-back")
-        .role("button")
-        .label("Back to bots")
-        .focusable(true)
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            st.show_bot_picker();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
+    components::touch_icon_button(
+        "bot-back",
+        "Back to bots",
+        icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft),
+    )
+    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+        tx.instant();
+        st.show_bot_picker();
+    })
 }
 
 /// The `⋯` (`h-8 w-8 rounded-tab`) bot actions menu (`DropdownMenuContent w-48`).
@@ -861,9 +816,9 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut 
     items.push(separator("bot-menu-sep"));
     items.push(work_log);
     items.push(item("bot-menu-context", "Session context".into(), true).on_press(
-        |st: &mut AppState, tx: &mut rune::Tx| {
+        move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
-            st.open_bot_context();
+            st.open_bot_context(mobile);
         },
     ));
     // A paired host's bot is set up and pinned on that host.
@@ -1053,10 +1008,8 @@ fn feed_rows(messages: &[BotMessage], offset: fn(i64) -> i64, now: i64) -> Vec<F
             && previous.is_some_and(|p| p.0 == role)
             && gap.is_none_or(|g| g < RUN_GAP_SECS);
         let stamp = stamped.then(|| at.map(|t| stamp_label(t, offset, now, new_day))).flatten();
-        if joins_above {
-            if let Some(last) = rows.last_mut() {
-                last.ends_run = false;
-            }
+        if joins_above && let Some(last) = rows.last_mut() {
+            last.ends_run = false;
         }
         rows.push(FeedRow {
             index,
@@ -1109,7 +1062,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
 /// `BotChat.vue` feed: `px-3 py-4 sm:px-4`, a centred `max-w-[50rem]` column of runs, with
 /// `Load older messages` above and the typing dots below while the bot responds.
 fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, touch: bool) -> El {
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let messages = s.bots.messages();
     let page = s.bots.page();
     let presence = s.bots.responding_presence(&bot.id);
@@ -1184,8 +1137,7 @@ fn load_older_button(loading: bool) -> El {
         .hover_fill(if loading { Color::TRANSPARENT } else { c.muted })
         .opacity(if loading { 0.6 } else { 1.0 })
         .children(
-            loading
-                .then(|| Loader::new().size(12.0).color(c.text_muted).build(theme::patterm_kit())),
+            loading.then(|| Loader::new().size(12.0).color(c.text_muted).build(ds::patterm_kit())),
         )
         .child(
             text(if loading {
@@ -1222,7 +1174,7 @@ fn empty_feed(s: &AppState, bot: &BotItem) -> El {
             .py(48.0)
             .gap(8.0)
             .center()
-            .child(Loader::new().size(14.0).color(c.text_muted).build(theme::patterm_kit()))
+            .child(Loader::new().size(14.0).color(c.text_muted).build(ds::patterm_kit()))
             .child(text("Loading chat…").font(ty::caption()).color(c.text_muted));
     }
     col()
@@ -1260,7 +1212,7 @@ fn voice_pill(m: &BotMessage) -> El {
             .looping(LoopSpec::opacity(1.6, 0.0, 0.45, 1.0))
             .a11y_hidden()
     } else {
-        icon(&PHONE, 14.0).color(c.text_muted).a11y_hidden()
+        icon(&icons::PHONE, 14.0).color(c.text_muted).a11y_hidden()
     };
     row().key(format!("bot-voice-{}", m.key())).w_full().my(4.0).center().child(
         row()
@@ -1360,7 +1312,7 @@ fn feed_row(
             .fill(c.composer_bg)
             .child(
                 with_code_copy(
-                    crate::components::overlay::markdown(&m.message.text, mobile),
+                    message_text::markdown(&m.message.text, mobile),
                     &m.message.text,
                     format!("bot-msg-{key}"),
                     copied_key,
@@ -1553,7 +1505,7 @@ fn typing_indicator(emoji: Option<&str>, label: Option<&str>) -> El {
 /// agent transcript (tools and reasoning) grouped as an agent's page shows it.
 fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     let c = ds::c();
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = ds::patterm_markdown_style(k);
     let rows = s.bots.work_log_rows();
     let items: Vec<TranscriptItem<'_>> = rows
         .iter()
@@ -2045,7 +1997,7 @@ fn permission_card(
     }
     let mut title = row().w_full().min_w(0.0).gap(8.0).center_y();
     if automation {
-        title = title.child(icon(&SHIELD_ALERT, 16.0).color(c.warning).a11y_hidden());
+        title = title.child(icon(&icons::SHIELD_ALERT, 16.0).color(c.warning).a11y_hidden());
     }
     card = card.child(
         title.child(
@@ -2324,25 +2276,17 @@ fn question_card(
     let error = form.and_then(|f| ui.form_errors.get(&f.id));
     if ui.question_attempted.contains(&id) && unanswered {
         footer = footer.child(
-            text("Answer this question to send.")
+            components::error_line("Answer this question to send.")
                 .key(format!("bot-question-missing-{id}"))
-                .role("alert")
                 .grow(1.0)
-                .min_w(0.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .min_w(0.0),
         );
     } else if let Some(error) = error {
         footer = footer.child(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key(format!("bot-form-error-{id}"))
-                .role("alert")
                 .grow(1.0)
-                .min_w(0.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .min_w(0.0),
         );
     } else if !mobile {
         footer = footer.child(rune::spacer());
@@ -2894,6 +2838,29 @@ mod tests {
         });
         settle(&mut rt);
         assert!(!rt.state.bots.menu_open && !live_key(&rt, "bot-menu-sheet"));
+        // Session context opens over the bot, and its secrets can be filled in from there.
+        click(&mut rt, "bot-menu-trigger");
+        click(&mut rt, "bot-menu-context");
+        rt.set_wheel_glide(false);
+        rt.wheel(195.0, 700.0, -2000.0);
+        settle(&mut rt);
+        // Drawn where the sheet scrolled it to, which its layout box doesn't show.
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ctx-secret-add") && !e.exiting)
+            .expect("Add a secret")
+            .rect;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        assert!(live_key(&rt, "secret-dialog-dialog"));
+        let uses = rt.state.secrets.form.uses.clone();
+        click(&mut rt, "secret-use-In commands");
+        assert_ne!(rt.state.secrets.form.uses, uses);
+        rt.state.close_secret_form();
+        rt.state.context.mobile_sheet_open = false;
+        settle(&mut rt);
         click(&mut rt, "bot-menu-trigger");
         click(&mut rt, "bot-menu-work-log");
         assert!(rt.state.bots.work_log_open && !rt.state.bots.menu_open);

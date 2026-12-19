@@ -196,6 +196,13 @@ impl AppState {
             }
             ui.responding.clear();
             ui.pending_interactions.clear();
+            if let Some(command) = ui.command.take() {
+                ui.uncertain = Some(command.uncertain("Connection lost.".into()));
+            }
+            if std::mem::take(&mut ui.restarting) | std::mem::take(&mut ui.starting_new) {
+                ui.recovery_error =
+                    Some("Connection lost. Check your agents before trying again.".into());
+            }
         }
         self.bots.interrupted();
     }
@@ -284,7 +291,7 @@ impl AppState {
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
-        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
+        if let Some((old, new)) = crate::views::transcript::renamed_group(&all, added)
             && self.expanded_rows.remove(&old)
         {
             self.expanded_rows.insert(new);
@@ -484,6 +491,18 @@ pub struct CommandSend {
     pub text: String,
     /// The draft as sent, so acceptance clears it only if it is unchanged.
     pub raw: String,
+}
+
+impl CommandSend {
+    /// The command as one that may or may not have arrived: never resent unasked.
+    fn uncertain(self, message: String) -> UncertainSend {
+        UncertainSend {
+            message_id: format!("command:{}", self.token),
+            text: self.raw,
+            message,
+            command: Some((self.name, self.text)),
+        }
+    }
 }
 
 /// `/resume`'s picker: this harness's resumable conversations in the agent's project,
@@ -842,16 +861,6 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
-fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static str {
-    use patterm_protocol::harnesses::HarnessId;
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
-    }
-}
-
 /// Session statuses that mean the agent's process is gone.
 pub fn session_ended(status: &str) -> bool {
     matches!(
@@ -1151,11 +1160,11 @@ impl ConversationUiState {
                         .cloned()
                         .unwrap_or_else(|| self.custom_text(&key).to_owned()),
                 ),
-                FormFieldType::Number => {
-                    self.custom_text(&key).parse::<f64>().map(Value::from).unwrap_or(Value::Null)
-                }
-                FormFieldType::Integer => {
-                    self.custom_text(&key).parse::<i64>().map(Value::from).unwrap_or(Value::Null)
+                FormFieldType::Number | FormFieldType::Integer => {
+                    match parse_number(field, self.custom_text(&key)) {
+                        Some(number) => number,
+                        None => continue,
+                    }
                 }
                 FormFieldType::Boolean => Value::Bool(self.chosen(&key, "true")),
                 FormFieldType::Multiselect => Value::Array(
@@ -1190,6 +1199,14 @@ impl ConversationUiState {
 /// The answers-map key for one question: `request:question`.
 pub fn answer_key(request: &str, question: &str) -> String {
     format!("{request}:{question}")
+}
+
+/// A number field's typed text as its value, or None when it isn't one.
+fn parse_number(field: &FormField, typed: &str) -> Option<Value> {
+    match field.kind {
+        FormFieldType::Integer => typed.parse::<i64>().ok().map(Value::from),
+        _ => typed.parse::<f64>().ok().filter(|number| number.is_finite()).map(Value::from),
+    }
 }
 
 /// The answers-map key for one form field: `form:field`.
@@ -1328,7 +1345,7 @@ impl AppState {
                     id: format!("preset:{}", preset.id),
                     label: preset.name.clone(),
                     name: preset.name.clone(),
-                    detail: Some(format!("{} preset", harness_label(preset.harness))),
+                    detail: Some(format!("{} preset", preset.harness.short_label())),
                     kind: MentionKind::Preset(harness.into()),
                     token: launch_token("preset", &value),
                 }
@@ -1336,8 +1353,8 @@ impl AppState {
             .collect();
         rows.extend(installed.into_iter().map(|harness| MentionCandidate {
             id: format!("launch:{}", harness.as_str()),
-            label: harness_label(harness).into(),
-            name: harness_label(harness).into(),
+            label: harness.short_label().into(),
+            name: harness.short_label().into(),
             detail: Some("New agent".into()),
             kind: MentionKind::Launcher(harness.as_str().into()),
             token: launch_token("harness", harness.as_str()),
@@ -1399,12 +1416,14 @@ impl AppState {
                 token: session.process_id.clone(),
             })
             .collect();
-        // Bots that are running, which the agent messages with send_message.
+        // Bots that are running, which the agent messages with send_message. A
+        // paired host's agent can't reach this host's bots.
+        let local = self.mention_target_host().is_none();
         let bots: Vec<MentionCandidate> = self
             .bots
             .bots
             .iter()
-            .filter(|bot| bot.enabled && !bot.remote)
+            .filter(|bot| local && bot.enabled && !bot.remote)
             .filter_map(|bot| {
                 let process_id = bot.process_id.as_deref().filter(|id| Some(*id) != own)?;
                 Some(MentionCandidate {
@@ -1447,7 +1466,7 @@ impl AppState {
         let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
         let (name, harness) = if kind == "harness" {
             let harness = parse(value);
-            (harness.map(harness_label).unwrap_or(value), harness)
+            (harness.map(HarnessId::short_label).unwrap_or(value), harness)
         } else if let Some((harness, name)) = value.split_once('/')
             && let Some(harness) = parse(harness)
         {
@@ -1476,10 +1495,7 @@ impl AppState {
         edit.pills()
             .filter_map(|(_, token)| {
                 let chip = self.mention_chip(token)?;
-                Some((
-                    token.to_owned(),
-                    crate::components::transcript::mention_pill_style(&chip),
-                ))
+                Some((token.to_owned(), crate::views::transcript::mention_pill_style(&chip)))
             })
             .collect()
     }
@@ -2008,6 +2024,25 @@ impl AppState {
                 .insert(form.id.clone(), format!("{name} is required."));
             return;
         }
+        let invalid = form.fields.iter().find(|field| {
+            let typed = self.conversation.custom_text(&field_key(&form.id, &field.key));
+            matches!(field.kind, FormFieldType::Number | FormFieldType::Integer)
+                && self.conversation.field_visible(form, field)
+                && !typed.is_empty()
+                && parse_number(field, typed).is_none()
+        });
+        if let Some(field) = invalid {
+            let name = field.title.clone().unwrap_or_else(|| field.key.clone());
+            let wanted = if field.kind == FormFieldType::Integer {
+                "a whole number"
+            } else {
+                "a number"
+            };
+            self.conversation
+                .form_errors
+                .insert(form.id.clone(), format!("{name} must be {wanted}."));
+            return;
+        }
         self.conversation.form_errors.remove(&form.id);
         self.reply_form(form, FormChoice::Accept);
     }
@@ -2021,10 +2056,10 @@ impl AppState {
         if !self.send_interaction("close", "patterm:agent:close-answer", arguments) {
             return;
         }
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.close_request = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.close_request = None;
         }
         self.conversation.close_feedback = TextEdit::new("");
     }
@@ -2050,10 +2085,10 @@ impl AppState {
             return;
         }
         self.process_delete("agent_unsnooze".into(), "/snooze");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.snooze = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.snooze = None;
         }
     }
 
@@ -2064,14 +2099,13 @@ impl AppState {
             return;
         }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                if let Some(snooze) = &mut session.snooze {
-                    snooze.reminder = None;
-                    if snooze.snoozed_at.is_none() {
-                        session.snooze = None;
-                    }
-                }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && let Some(snooze) = &mut session.snooze
+        {
+            snooze.reminder = None;
+            if snooze.snoozed_at.is_none() {
+                session.snooze = None;
             }
         }
     }
@@ -2425,11 +2459,11 @@ impl AppState {
                 .iter()
                 .any(|task| task.id == task_id && task.native_agent.is_some())
         });
-        if listed_native {
-            if let Some(session_id) = self.active_session().map(|session| session.id.clone()) {
-                self.open_native_agent(&session_id, task_id);
-                return;
-            }
+        if listed_native
+            && let Some(session_id) = self.active_session().map(|session| session.id.clone())
+        {
+            self.open_native_agent(&session_id, task_id);
+            return;
         }
         self.task_drawer_open(task_id);
     }
@@ -2474,11 +2508,11 @@ impl AppState {
             "patterm:agent:task-stop",
             serde_json::json!({ "task_id": task_id }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
-                task.status = TaskStatus::Stopped;
-                task.stoppable = false;
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
         }
     }
 
@@ -2491,11 +2525,10 @@ impl AppState {
             "patterm:agent:configure",
             serde_json::json!({ "selector": selector, "value": value }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
-            {
-                control.value = value.to_owned();
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
+        {
+            control.value = value.to_owned();
         }
         self.conversation.close_all_pickers();
     }
@@ -4189,7 +4222,19 @@ impl AppState {
             }
             return;
         }
-        if id == "opencode_restart" {
+        if let Some(origin) = id.strip_prefix("opencode_restart:") {
+            // Only the agent it was asked for restarts, not whichever is open now. The
+            // server takes a restart only from the client with that agent open, so one
+            // left behind waits for its own Resume button.
+            if self.selected_session_id.as_deref() != Some(origin) {
+                if ok {
+                    let done = "OpenCode has restarted. Open the stopped agent to resume it.";
+                    self.shell.feedback = Some((super::shell::Feedback::Notice(done.into()), None));
+                } else {
+                    self.action_failed(Some(error), "Could not restart OpenCode");
+                }
+                return;
+            }
             self.conversation.restarting = false;
             if ok {
                 self.restart_agent();
@@ -4227,12 +4272,7 @@ impl AppState {
         }
         // A lost reply may follow acceptance: never resend it, let the owner decide.
         if uncertain {
-            ui.uncertain = Some(UncertainSend {
-                message_id: format!("command:{}", command.token),
-                text: command.raw,
-                message: error,
-                command: Some((command.name, command.text)),
-            });
+            ui.uncertain = Some(command.uncertain(error));
         } else if here {
             ui.restart_needs_server = is_opencode_version_mismatch(&error);
             ui.recovery_error = Some(error);
@@ -4259,9 +4299,11 @@ impl AppState {
         {
             return;
         }
-        let Some(net) = &self.net else { return };
+        let (Some(net), Some(session)) = (&self.net, &self.selected_session_id) else {
+            return;
+        };
         net.send(NetCommand::HttpPost {
-            id: "opencode_restart".into(),
+            id: format!("opencode_restart:{session}"),
             path: "/api/harnesses/opencode/restart".into(),
             body: None,
         });
@@ -5524,6 +5566,19 @@ mod upload_tests {
         assert_eq!(app.composer.text, "");
         assert_eq!(app.messages.len(), rows);
 
+        // Losing the connection meanwhile frees Send and asks, never resending by itself.
+        app.composer = TextEdit::new("/compact");
+        app.conversation.command = Some(CommandSend {
+            token: "t0".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.bots.busy = true;
+        app.mark_delivery_interrupted();
+        assert!(app.conversation.command.is_none() && !app.bots.busy);
+        assert!(app.conversation.uncertain.take().is_some_and(|sent| sent.command.is_some()));
+
         // A rejection keeps the draft and shows why; a lost reply is uncertain, never resent.
         app.composer = TextEdit::new("/compact");
         app.conversation.command = Some(CommandSend {
@@ -5541,6 +5596,9 @@ mod upload_tests {
         assert_eq!(app.composer.text, "/compact");
         assert!(app.conversation.restart_needs_server);
         assert!(app.conversation.recovery_error.is_some());
+        // The server restart finishing for an agent no longer open restarts nothing else.
+        app.on_agent_workflow_reply("opencode_restart:elsewhere", true, None, None);
+        assert!(!app.conversation.restarting && app.shell.feedback.is_some());
         app.conversation.command = Some(CommandSend {
             token: "t3".into(),
             name: "compact".into(),

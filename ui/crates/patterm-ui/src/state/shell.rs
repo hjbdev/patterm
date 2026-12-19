@@ -25,9 +25,11 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::automations::AutomationRunRecord;
 
 use super::hosts::{self, HostScope};
+use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 
 /// Request IDs for sidebar row actions (snooze, timer, wake) handled by
@@ -337,7 +339,7 @@ pub enum ProjectAction {
     Snooze(ProjectSnoozeUi),
     Remove(ProjectRemoveUi),
     AgentSnooze(AgentSnoozeUi),
-    AgentTimer(AgentTimerUi),
+    AgentTimer(Box<AgentTimerUi>),
 }
 
 impl ProjectAction {
@@ -605,6 +607,7 @@ pub struct ShellUiState {
     /// The pinned target of the create request in flight.
     pending_project_create: Option<PendingProjectCreate>,
     pub project_path: TextEdit,
+    pub project_folders: Box<ProjectFolders>,
     pub project_name: TextEdit,
     pub project_create_dir: bool,
     pub project_error: Option<String>,
@@ -691,6 +694,7 @@ impl ShellUiState {
             project_host_id: None,
             pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -834,6 +838,7 @@ impl ShellUiState {
             project_host_id: None,
             pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -883,6 +888,7 @@ impl ShellUiState {
         self.project_host_id = None;
         self.pending_project_create = None;
         self.project_path = TextEdit::new("");
+        self.project_folders.reset();
         self.project_name = TextEdit::new("");
         self.project_error = None;
         self.project_pending = false;
@@ -1198,7 +1204,7 @@ fn window_focused() -> bool {
 
 /// Whether an agent asks for real input: a permission or a question.
 pub fn session_awaiting_input(sess: &SessionEntry) -> bool {
-    sess.asking.is_some() || matches!(sess.activity.as_str(), "permission" | "question")
+    sess.asking.is_some() || sess.activity.awaits_input()
 }
 
 /// Whether an agent needs the user in the sidebar: real input or a close request.
@@ -1211,8 +1217,27 @@ pub fn session_waiting(sess: &SessionEntry) -> bool {
 /// and project summaries.
 pub fn session_attention(sess: &SessionEntry) -> bool {
     session_awaiting_input(sess)
-        || sess.activity == "error"
+        || sess.activity == AgentActivity::Error
         || crate::state::conversation::session_ended(&sess.status)
+}
+
+/// A row's own activity as the sidebar shows it (`sidebar.activity` / `sessionPulse`): an
+/// agent asking to close is `closing` even at a prompt; real input stays permission/question.
+pub fn row_activity(sess: &SessionEntry) -> AgentActivity {
+    if super::conversation::session_ended(&sess.status) {
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        AgentActivity::Dead
+    } else if sess.close_request.is_some() {
+        AgentActivity::Closing
+    } else if session_waiting(sess) {
+        if sess.activity == AgentActivity::Permission {
+            AgentActivity::Permission
+        } else {
+            AgentActivity::Question
+        }
+    } else {
+        sess.activity
+    }
 }
 
 /// The `/api/agents` body a launch sends: the target host's selected harness, real preset
@@ -1381,7 +1406,7 @@ impl AppState {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(|line| truncate_label(line, 52))
-            .unwrap_or_else(|| format!("New {} agent", harness_label(harness)));
+            .unwrap_or_else(|| format!("New {} agent", harness.short_label()));
         let project_id = target.project_id.clone();
         self.sessions.insert(
             0,
@@ -1425,6 +1450,7 @@ impl AppState {
         self.shell.project_host_id = None;
         self.shell.project_path = TextEdit::new("");
         self.shell.project_name = TextEdit::new("");
+        self.restart_project_folders();
     }
 
     pub fn close_new_project(&mut self) {
@@ -1455,6 +1481,7 @@ impl AppState {
             host.as_deref().and_then(|name| self.project_peer_host_id(name));
         self.shell.project_path = TextEdit::new("");
         self.shell.project_error = None;
+        self.restart_project_folders();
     }
 
     fn project_create_target(&self) -> Result<PendingProjectCreate, String> {
@@ -1594,16 +1621,16 @@ impl AppState {
         self.project_menu_open = false;
         self.shell.project_dialog_id = super::uuid::new_v4();
         self.shell.project_action = Some(ProjectAction::Logo(form));
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpGet {
-                    id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
-                    path: format!(
-                        "/api/projects/{}/logo-candidates",
-                        super::url_encode_component(project_id)
-                    ),
-                });
-            }
+        if self.conn == ConnState::Live
+            && let Some(net) = &self.net
+        {
+            net.send(NetCommand::HttpGet {
+                id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/logo-candidates",
+                    super::url_encode_component(project_id)
+                ),
+            });
         }
     }
 
@@ -2870,7 +2897,7 @@ impl AppState {
         }
         self.close_project_action();
         self.shell.project_dialog_id = super::uuid::new_v4();
-        self.shell.project_action = Some(ProjectAction::AgentTimer(AgentTimerUi {
+        self.shell.project_action = Some(ProjectAction::AgentTimer(Box::new(AgentTimerUi {
             target,
             session_label,
             duration: TextEdit::new(""),
@@ -2878,7 +2905,7 @@ impl AppState {
             busy: false,
             attempt: None,
             error: None,
-        }));
+        })));
         true
     }
 
@@ -3079,33 +3106,30 @@ impl AppState {
                 process_id
             }
         };
-        if let Some(net) = self.net.clone() {
-            if !process_id.is_empty() {
-                let token = self.next_close_token();
-                net.send(NetCommand::HttpPost {
-                    id: format!("close_process:{token}"),
-                    path: format!(
-                        "/api/processes/{}/close",
-                        super::url_encode_component(&process_id)
-                    ),
-                    body: None,
-                });
-                if let Some((session_id, process_id)) = optimistic {
-                    // The close's unsubscribe above already covers this process; don't let
-                    // the selection fallback send it a second time.
-                    if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
-                        self.subscribed_agent_process = None;
-                    }
-                    self.shell.pending_closes.push(PendingClose {
-                        token: token.to_string(),
-                        session_id,
-                        process_id,
-                        acked: false,
-                        restore_selection: None,
-                    });
-                    let index = self.shell.pending_closes.len() - 1;
-                    self.optimistic_selection_after_close(index);
+        if let Some(net) = self.net.clone()
+            && !process_id.is_empty()
+        {
+            let token = self.next_close_token();
+            net.send(NetCommand::HttpPost {
+                id: format!("close_process:{token}"),
+                path: format!("/api/processes/{}/close", super::url_encode_component(&process_id)),
+                body: None,
+            });
+            if let Some((session_id, process_id)) = optimistic {
+                // The close's unsubscribe above already covers this process; don't let
+                // the selection fallback send it a second time.
+                if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
+                    self.subscribed_agent_process = None;
                 }
+                self.shell.pending_closes.push(PendingClose {
+                    token: token.to_string(),
+                    session_id,
+                    process_id,
+                    acked: false,
+                    restore_selection: None,
+                });
+                let index = self.shell.pending_closes.len() - 1;
+                self.optimistic_selection_after_close(index);
             }
         }
     }
@@ -3879,7 +3903,7 @@ impl AppState {
     pub fn next_waiting_session(&self) -> Option<&SessionEntry> {
         let current = self.selected_session_id.as_deref().map(|id| self.family_root_id(id));
         self.sidebar_scope().into_iter().find(|sess| {
-            matches!(sess.activity.as_str(), "permission" | "question")
+            sess.activity.awaits_input()
                 && !super::conversation::session_ended(&sess.status)
                 && current.as_ref().is_none_or(|id| self.family_root_id(&sess.id) != *id)
         })
@@ -4034,7 +4058,7 @@ impl AppState {
     /// unread reply, `None` when quiet.
     pub fn bots_attention(&self) -> Option<bool> {
         let enabled = || self.bots.bots.iter().filter(|b| b.enabled);
-        if enabled().any(|b| matches!(b.activity.as_str(), "question" | "permission")) {
+        if enabled().any(|b| b.activity.awaits_input()) {
             return Some(true);
         }
         enabled()
@@ -4059,13 +4083,11 @@ impl AppState {
                 .selected_pty_id
                 .as_deref()
                 .is_none_or(|id| !self.project_processes().iter().any(|p| p.pty_process_id == id))
-            {
-                if let Some(first) =
+                && let Some(first) =
                     self.project_processes().first().map(|p| p.pty_process_id.clone())
-                {
-                    self.bind_drawer_pty(&first);
-                    return;
-                }
+            {
+                self.bind_drawer_pty(&first);
+                return;
             }
             self.ensure_terminal_subscribed();
         }
@@ -4183,10 +4205,11 @@ impl AppState {
                 if epoch.parse().ok() != Some(self.shell.notif.epoch) {
                     return true;
                 }
-                if !ok && self.shell.notif.read_locally.remove(tag) {
-                    if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag) {
-                        item.read = false;
-                    }
+                if !ok
+                    && self.shell.notif.read_locally.remove(tag)
+                    && let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag)
+                {
+                    item.read = false;
                 }
                 self.refresh_notification_state();
                 true
@@ -4226,37 +4249,36 @@ impl AppState {
                 self.shell.project_pending = false;
                 let target = self.shell.pending_project_create.take();
                 if ok {
-                    if let Some(val) = result {
-                        if let Some(project) = val
+                    if let Some(val) = result
+                        && let Some(project) = val
                             .get("project")
                             .cloned()
                             .and_then(|v| serde_json::from_value::<Project>(v).ok())
-                        {
-                            let host = project
-                                .host
-                                .clone()
-                                .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
-                            let host_id = target
-                                .as_ref()
-                                .filter(|t| t.host.is_some() && t.host == host)
-                                .and_then(|t| t.host_id.clone())
-                                .or_else(|| {
-                                    host.as_deref().and_then(|name| self.project_peer_host_id(name))
-                                });
-                            if !self.projects.iter().any(|p| p.id == project.id) {
-                                self.projects.push(ProjectEntry {
-                                    id: project.id.clone(),
-                                    name: project.name.clone(),
-                                    path: project.path.clone(),
-                                    kind: project.kind,
-                                    host,
-                                    host_id,
-                                    remotes: Vec::new(),
-                                    logo: project.logo.clone(),
-                                });
-                            }
-                            self.select_project(&project.id);
+                    {
+                        let host = project
+                            .host
+                            .clone()
+                            .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
+                        let host_id = target
+                            .as_ref()
+                            .filter(|t| t.host.is_some() && t.host == host)
+                            .and_then(|t| t.host_id.clone())
+                            .or_else(|| {
+                                host.as_deref().and_then(|name| self.project_peer_host_id(name))
+                            });
+                        if !self.projects.iter().any(|p| p.id == project.id) {
+                            self.projects.push(ProjectEntry {
+                                id: project.id.clone(),
+                                name: project.name.clone(),
+                                path: project.path.clone(),
+                                kind: project.kind,
+                                host,
+                                host_id,
+                                remotes: Vec::new(),
+                                logo: project.logo.clone(),
+                            });
                         }
+                        self.select_project(&project.id);
                     }
                     self.shell.mobile_section = MobileSection::Threads;
                     self.close_new_project();
@@ -4666,15 +4688,6 @@ pub fn describe_project_wake(until: &str) -> String {
         0 => format!("{time} today"),
         1 => format!("{time} tomorrow"),
         _ => format!("{} {time}", local.date()),
-    }
-}
-
-pub fn harness_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
     }
 }
 
@@ -6350,12 +6363,8 @@ mod sidebar_action_tests {
         state.submit_sidebar_agent_timer();
         let first = form_attempt(&state);
         assert!(matches!(
-            state.shell.project_action,
-            Some(ProjectAction::AgentTimer(AgentTimerUi {
-                busy: true,
-                error: None,
-                ..
-            }))
+            &state.shell.project_action,
+            Some(ProjectAction::AgentTimer(form)) if form.busy && form.error.is_none()
         ));
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         // A duplicate submit while in flight is refused, not dispatched.

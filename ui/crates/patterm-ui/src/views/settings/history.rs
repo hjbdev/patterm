@@ -3,14 +3,13 @@
 //! are managed on that host.
 
 use rune::{Color, El, col, icon, row, text};
-use rune_kit::{Kit, Switch};
+use rune_kit::Kit;
 
 use super::{Fit, settings_row, settings_section};
-use crate::components::forms;
-use crate::ds::{self, r, ty};
+use crate::components::{self, forms};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::settings::SettingsConfirm;
-use crate::theme::icons;
 
 const IMPORT_REMOTE_NOTE: &str = "History imports are managed directly on that host.";
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) -> Vec<El> {
@@ -40,13 +39,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit, _layer: &mut Vec<El>) ->
 }
 
 fn alert(key: &str, message: &str) -> El {
-    text(message.to_owned())
-        .key(key)
-        .role("alert")
-        .w_full()
-        .font(ty::caption())
-        .color(ds::c().danger)
-        .wrap()
+    components::error_line(message.to_owned()).key(key).w_full()
 }
 
 fn import_content(s: &AppState, k: &Kit, fit: Fit) -> El {
@@ -136,16 +129,17 @@ fn import_content(s: &AppState, k: &Kit, fit: Fit) -> El {
         content = content.child(recent_col);
     }
     let toasts = s.settings.appearance.history_import_toasts;
-    let toast_switch = Switch::new(toasts)
-        .flat()
-        .label("Import notifications")
-        .hide_label()
-        .on_toggle(|st: &mut AppState| {
+    let toast_switch = forms::switch_only(
+        toasts,
+        "Import notifications",
+        false,
+        |st: &mut AppState| {
             let on = !st.settings.appearance.history_import_toasts;
             st.settings_set_import_toasts(on);
-        })
-        .build(k)
-        .key("settings-history-import-toasts");
+        },
+        k,
+    )
+    .key("settings-history-import-toasts");
     content = content
         .child(settings_row(
             "Import notifications",

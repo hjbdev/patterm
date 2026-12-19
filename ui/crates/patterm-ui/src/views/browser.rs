@@ -9,22 +9,10 @@ use rune::{Color, Cx, El, Icon, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, i
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextInput};
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::browser::{placeholder, short_url};
-use crate::theme::{self, icons};
-
-pub static GLOBE: Icon = Icon {
-    name: "globe",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>"#,
-};
-
-pub static EXTERNAL_LINK: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
-};
+use crate::views::message_text;
 
 /// The Browser chip in the context strip (`ContextHeader.vue`): shown once the selected
 /// agent's browser runs, with a dot while it needs the user.
@@ -35,7 +23,7 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     }
     let open = s.browser.is_open();
     let mut trigger = components::chips::context_chip_state(
-        &GLOBE,
+        &icons::GLOBE,
         "Browser",
         open,
         false,
@@ -57,7 +45,7 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
                 .w(6.0)
                 .h(6.0)
                 .radius(r::FULL)
-                .fill(theme::c().primary)
+                .fill(ds::c().primary)
                 .label("needs you"),
         );
     }
@@ -72,7 +60,7 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
         return None;
     }
     let card = s.browser.card.as_ref()?;
-    let c = theme::c();
+    let c = ds::c();
     let button = |key: &'static str, label: String| {
         row()
             .key(key)
@@ -101,7 +89,7 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
                 tx.instant();
                 st.open_server_card_page();
             })
-            .child(icon(&GLOBE, 16.0).color(c.text_muted))
+            .child(icon(&icons::GLOBE, 16.0).color(c.text_muted))
             .child(
                 text(address)
                     .font(ty::mono_sm())
@@ -152,7 +140,7 @@ pub fn peek(
     if !s.browser.is_open() || s.browser.process != s.browser_owner() {
         return None;
     }
-    let c = theme::c();
+    let c = ds::c();
     let (window_w, _) = cx.window_size();
     let width = if mobile {
         window_w
@@ -196,38 +184,23 @@ pub fn peek(
             })
             .collect();
         let choose_tab = |st: &mut AppState, id: &str, _tx: &mut Tx| st.browser_select_tab(id);
-        header = header.child(if mobile {
-            components::select::inline_select_mobile(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::select::inline_select(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-            )
-        });
+        header = header.child(components::select::inline_select(
+            "browser-tabs",
+            &browser.tabs_select,
+            &options,
+            |st: &mut AppState| &mut st.browser.tabs_select,
+            state.and_then(|s| s.active_target_id.as_deref()),
+            format!("{} tabs", tabs.len()),
+            Placement::BottomEnd,
+            choose_tab,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
-        let button = action("browser-open-external", &EXTERNAL_LINK, "Open in your browser");
-        header = header.child(components::overlay::link_hold(button, &url, mobile).on_press(
+        let button = action("browser-open-external", &icons::EXTERNAL_LINK, "Open in your browser");
+        header = header.child(message_text::link_hold(button, &url, mobile).on_press(
             move |_: &mut AppState, tx: &mut Tx| {
                 let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
             },
@@ -373,14 +346,7 @@ pub fn peek(
         .children(help)
         .child(stage)
         .children(browser.error.as_ref().map(|error| {
-            text(error.clone())
-                .key("browser-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .px(16.0)
-                .py(8.0)
-                .wrap()
+            components::error_line(error.clone()).key("browser-error").px(16.0).py(8.0)
         }));
 
     Some(
@@ -407,7 +373,7 @@ pub fn peek(
 }
 
 fn action(key: &'static str, glyph: &'static Icon, label: &'static str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")

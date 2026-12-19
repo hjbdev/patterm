@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
+- Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
+- Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
 - Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
 - Choose a connected host when creating a project in Rune.
 - Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.
 
 ### Changed
 
+- Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.
+- Conversation history lists load faster, most of all the first time, because counting each conversation’s messages no longer reads them.
 - Agents that abandon a worktree now delete its folder too, so finished worktrees no longer pile up on disk. Patterm refuses if the folder has uncommitted work or something is still running in it, and the branch always stays. “Unlink worktree” still keeps the files.
 - Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.
 - Create or edit an automation in Rune by filling in a sentence: when it runs, who it asks and in which project. The form shows the next three runs before you save, and can start a new agent with a saved preset or send its report to a bot.
@@ -31,6 +36,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
 - OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
+- Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
+- Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
+- Fixed several small problems in Rune:
+  - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.
+  - Opening a search result in History goes to the matching message. It used to open above it.
+  - A bot’s Session context opens from its menu on a phone.
+  - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
+  - A worktree’s diff goes away with the worktree.
+  - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.
+  - A form tells you when a number isn’t valid. It used to send nothing in its place.
+  - `@` no longer offers this computer’s bots to an agent on a paired host, which can’t reach them.
+  - The status choices in a todo wrap on a phone.
+  - An automation that ended before reporting gives the reason once.
+  - The sign-in screen no longer has a “Preview Demo” button.
+- Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
+- A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
+- A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
 - Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
 - Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
 - Codex starts even if Patterm’s local MCP proxy can’t, without your HTTP servers. It used to refuse to start.

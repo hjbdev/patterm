@@ -5,17 +5,16 @@
 use rune::{Color, El, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::palette::command_port;
 use crate::terminal::TERM_SLOT;
-use crate::theme::{self, icons};
 
 /// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
 pub const DRAWER_H: f32 = 280.0;
 
 pub fn view(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let procs = s.project_processes();
     let active_pty = s.selected_pty_id.as_deref();
     let active = procs.iter().find(|p| active_pty == Some(p.pty_process_id.as_str())).copied();
@@ -69,7 +68,7 @@ pub fn view(s: &AppState) -> El {
                     tx.instant();
                     st.select_drawer_pty(&pty);
                 })
-                .child(theme::status_dot(p.activity.as_str()))
+                .child(components::status_dot(p.activity))
                 .child(
                     text(p.name.clone())
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))
@@ -265,7 +264,7 @@ fn drawer_btn(
     glyph_size: f32,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")

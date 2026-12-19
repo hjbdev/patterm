@@ -1407,15 +1407,6 @@ pub const TERMINAL_FONTS: [(TerminalFontPreset, &str); 10] = [
     (TerminalFontPreset::Custom, "Custom"),
 ];
 
-pub fn harness_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Claude => "Claude Code",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
-    }
-}
-
 pub fn purview_label(purview: &BotPurview) -> String {
     match purview {
         BotPurview::None => "No projects".into(),

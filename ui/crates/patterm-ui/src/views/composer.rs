@@ -273,17 +273,18 @@ fn composer_card(
                 .shrink(),
         );
     }
-    if !mobile && s.conversation.selectors().is_empty() {
-        if let Some(model) = active_model(s) {
-            toolbar = toolbar.child(
-                text(model)
-                    .font(ty::compact())
-                    .color(c.text_muted)
-                    .min_w(0.0)
-                    .shrink()
-                    .truncate(),
-            );
-        }
+    if !mobile
+        && s.conversation.selectors().is_empty()
+        && let Some(model) = active_model(s)
+    {
+        toolbar = toolbar.child(
+            text(model)
+                .font(ty::compact())
+                .color(c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
     }
 
     // The goal toggle and chip take the free space (`flex-1`); without them a spacer does.
@@ -1032,55 +1033,30 @@ fn selector_control(
     let access_id = selector.id.clone();
     let choose_id = selector.id.clone();
     let current = selector.value.clone();
-    if mobile {
-        components::searchable_select_mobile(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            format!("Search {}…", selector.label.to_lowercase()),
-            sz::CONTROL_PICKER_W,
-            Placement::TopStart,
-            Some(trigger),
-            None,
-            move |st: &mut AppState, val, _| {
-                if val == current {
-                    st.conversation.close_all_pickers();
-                } else {
-                    st.configure_selector(&choose_id, val);
-                }
-            },
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            format!("Search {}…", selector.label.to_lowercase()),
-            sz::CONTROL_PICKER_W,
-            Placement::TopStart,
-            Some(trigger),
-            None,
-            move |st: &mut AppState, val, _| {
-                // `choose`: picking the current value only closes the menu.
-                if val == current {
-                    st.conversation.close_all_pickers();
-                } else {
-                    st.configure_selector(&choose_id, val);
-                }
-            },
-            k,
-            layer,
-        )
-    }
+    components::searchable_select(
+        key,
+        state,
+        &options,
+        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+        Some(selector.value.as_str()),
+        selector.label.clone(),
+        format!("Search {}…", selector.label.to_lowercase()),
+        sz::CONTROL_PICKER_W,
+        Placement::TopStart,
+        Some(trigger),
+        None,
+        move |st: &mut AppState, val, _| {
+            // `choose`: picking the current value only closes the menu.
+            if val == current {
+                st.conversation.close_all_pickers();
+            } else {
+                st.configure_selector(&choose_id, val);
+            }
+        },
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `mentionRuns`: the name with its matched characters in `font-semibold text-primary`.
@@ -1267,7 +1243,7 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         return;
     };
     let c = ds::c();
-    let label = crate::state::palette::harness_label(&picker.provider);
+    let label = crate::state::harness_names::harness_label(&picker.provider);
     let input = TextArea::new(&picker.query)
         .plain()
         .placeholder(format!("Resume a {label} conversation\u{2026}"))
@@ -1424,22 +1400,13 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
 
     let mut body = col().w_full().min_w(0.0).child(search).child(list);
     if let Some(error) = &picker.error {
-        body = body.child(
-            text(error.clone())
-                .key("resume-error")
-                .role("alert")
-                .px(20.0)
-                .pb(12.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        body =
+            body.child(components::error_line(error.clone()).key("resume-error").px(20.0).pb(12.0));
     }
     components::modal_dialog(
         "resume-dialog",
         "Resume a conversation",
         None,
-        true,
         if mobile { 366.0 } else { 672.0 },
         body,
         None,

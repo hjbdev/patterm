@@ -809,6 +809,9 @@ async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
         app.bots_relay
             .handle_notification(&app, notification(Some("project_b"), "B notice"))
             .await?;
+        // A held prompt is also retried in the background, which could send this one before its
+        // project goes. Claim that pass, so only the delivery below can send it.
+        lock(&app.agents.ledger.flushing).insert("process_assistant".to_owned(), false);
         app.bots_relay.flush_pending_digest(&app, "assistant").await;
         assert_eq!(count_op(&script, "prompt"), 1);
         let payload: String = sqlx::query_scalar(
@@ -1183,6 +1186,64 @@ async fn focus_dispatch_revokes_project_during_memory_barrier() {
     }
     .await
     .expect("revocation barrier");
+}
+
+#[tokio::test]
+async fn a_slow_output_search_does_not_hold_up_other_timers() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "workspace", "held body").await?;
+        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
+        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        // The host answers one request at a time, so the search waits here.
+        let dispatch = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.agents
+                    .focus_dispatch(&app, "assistant", "process_assistant", &digest)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            .await
+            .expect("memory barrier")
+            .expect("memory sender");
+
+        app.timers.activate();
+        let owner = || "process_assistant".to_owned();
+        let search = app
+            .timers
+            .set_output(
+                &app,
+                crate::timers::OutputWait {
+                    process_id: owner(),
+                    pattern: "never printed".to_owned(),
+                    owner_process_id: owner(),
+                    body: "found".to_owned(),
+                    max_wait_seconds: None,
+                    label: None,
+                },
+            )
+            .await?;
+        let delay = app
+            .timers
+            .set_delay(&app, 0.0, Some(owner()), "timer body".to_owned(), None)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), app.timers.fire_due_now(&app))
+            .await
+            .expect("the search held up the loop")?;
+        assert!(app.timers.find(&delay.id).is_none());
+        assert!(app.timers.find(&search.id).is_some());
+
+        release.send(()).expect("release memory");
+        dispatch.await.expect("dispatch")?;
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("slow search");
 }
 
 #[tokio::test]
@@ -1689,8 +1750,11 @@ async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
         dir: data.path().to_owned(),
     };
     app.harnesses.retire_stopped(&generation).await;
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
     wait_for_launch_rows(|| {
         let db = app.db.clone();
+        // The files go just after the rows change.
+        let files_gone = !files.dir.exists();
         let session_id = session_id.clone();
         let process_id = process_id.clone();
         async move {
@@ -1705,12 +1769,10 @@ async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
                 .fetch_one(db.read())
                 .await
                 .expect("process row");
-            session.0.is_some() && session.1.is_none() && status == "failed"
+            files_gone && session.0.is_some() && session.1.is_none() && status == "failed"
         }
     })
     .await;
-    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
-    assert!(!files.dir.exists());
     assert_eq!(count_op(&script, "start"), started);
 }
 
@@ -1824,7 +1886,8 @@ async fn pending_bot_keeps_its_output_watch_until_it_can_receive_the_callback() 
     *script.hide_started.lock().unwrap() = false;
     wait_for_launch_rows(|| async {
         app.timers.fire_due_now(&app).await.unwrap();
-        app.timers.list().iter().all(|t| t.id != watch.id)
+        // A timer goes from the list just before its callback is sent.
+        app.timers.list().iter().all(|t| t.id != watch.id) && count_op(&script, "prompt") > 0
     })
     .await;
     assert_eq!(count_op(&script, "prompt"), 1);

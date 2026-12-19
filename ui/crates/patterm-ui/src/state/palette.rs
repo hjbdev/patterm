@@ -18,12 +18,17 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
+use super::harness_names::harness_label;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
 use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 
 mod paired_commands;
+mod search;
+
+pub use search::PALETTE_SEARCH_ID;
 
 /// Request IDs this module owns on the shared `RpcReply` channel.
 pub const PALETTE_LIST_ID: &str = "palette_commands:";
@@ -92,6 +97,8 @@ pub enum PaletteSection {
     Worktrees,
     Projects,
     App,
+    /// Agents and conversations found by their content, after everything else.
+    Search,
 }
 
 impl PaletteSection {
@@ -118,6 +125,7 @@ impl PaletteSection {
             Self::Worktrees => "Worktrees",
             Self::Projects => "Projects",
             Self::App => "Patterm",
+            Self::Search => "Search",
         }
     }
 }
@@ -172,6 +180,12 @@ pub enum PaletteAction {
         task_id: String,
     },
     GotoProject(String),
+    /// A saved conversation, at a message if the search matched one.
+    OpenHistory {
+        project: Option<String>,
+        conversation: String,
+        message: Option<String>,
+    },
     GotoTerminal(String),
     /// Drill into one of the open conversation's selectors.
     OpenSelector {
@@ -519,6 +533,7 @@ pub struct PaletteState {
     pending_renames: Vec<PendingRename>,
     /// In-flight typed owner commands for paired palette rows.
     paired_commands: paired_commands::PairedCommandState,
+    search: search::PaletteSearch,
 }
 
 impl PaletteState {
@@ -541,6 +556,7 @@ impl PaletteState {
             rename_seq: 0,
             pending_renames: Vec::new(),
             paired_commands: paired_commands::PairedCommandState::default(),
+            search: search::PaletteSearch::default(),
         }
     }
 
@@ -591,6 +607,7 @@ pub enum ContextPopover {
     Agents,
     Todos,
     Scratchpads,
+    Secrets,
     /// The `+` chip's `w-56` "Add to this agent" list.
     Add,
 }
@@ -604,6 +621,7 @@ impl ContextPopover {
             Self::Agents => "Agents",
             Self::Todos => "Todos",
             Self::Scratchpads => "Scratchpads",
+            Self::Secrets => "Secrets",
             Self::Add => "Add to this agent",
         }
     }
@@ -617,6 +635,7 @@ impl ContextPopover {
             Self::Agents => "ctx-pop-agents",
             Self::Todos => "ctx-pop-todos",
             Self::Scratchpads => "ctx-pop-scratchpads",
+            Self::Secrets => "ctx-pop-secrets",
             Self::Add => "ctx-pop-add",
         }
     }
@@ -627,7 +646,7 @@ impl ContextPopover {
             Self::Worktrees => Some(ProjectPageKind::Worktrees),
             Self::Todos => Some(ProjectPageKind::Todos),
             Self::Scratchpads => Some(ProjectPageKind::Scratchpads),
-            Self::Links | Self::Servers | Self::Agents | Self::Add => None,
+            Self::Links | Self::Servers | Self::Agents | Self::Secrets | Self::Add => None,
         }
     }
 }
@@ -650,7 +669,7 @@ pub struct FamilyServer {
     pub port: Option<String>,
     /// The process's terminal, for its Logs button.
     pub pty_process_id: Option<String>,
-    pub activity: Option<String>,
+    pub activity: Option<AgentActivity>,
     pub url: Option<String>,
 }
 
@@ -658,10 +677,10 @@ pub struct FamilyServer {
 pub fn command_port(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace().peekable();
     while let Some(word) = words.next() {
-        if matches!(word, "--port" | "-p" | "--listen") {
-            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
-                return Some(next);
-            }
+        if matches!(word, "--port" | "-p" | "--listen")
+            && let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return Some(next);
         }
         if let Some(port) = word.strip_prefix("--port=") {
             return Some(port);
@@ -836,16 +855,6 @@ impl DayGroup {
     }
 }
 
-pub fn harness_label(harness: &str) -> &'static str {
-    match HarnessId::parse(harness) {
-        Some(HarnessId::Claude) => "Claude Code",
-        Some(HarnessId::Codex) => "Codex",
-        Some(HarnessId::OpenCode) => "OpenCode",
-        Some(HarnessId::Agy) => "Antigravity",
-        None => "Agent",
-    }
-}
-
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil`).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -903,9 +912,9 @@ fn session_subject(sess: &SessionEntry) -> String {
     let state = if session_awaiting_input(sess) {
         "Needs you"
     } else {
-        match sess.activity.as_str() {
-            "working" | "thinking" => "Working",
-            "error" => "Failed",
+        match sess.activity {
+            activity if activity.is_working() => "Working",
+            AgentActivity::Error => "Failed",
             _ => "Idle",
         }
     };
@@ -1128,6 +1137,7 @@ impl AppState {
         p.pages.clear();
         p.root_query.clear();
         p.root_highlighted = 0;
+        p.search.reset();
         p.rename_draft = None;
         p.rename_attempt = None;
         self.nav.popover = None;
@@ -1331,19 +1341,19 @@ impl AppState {
             query.push(format!("active_project_id={}", url_encode_component(pid)));
         }
         query.push(format!("active_tab={}", self.palette_tab_name()));
-        if self.tab == Tab::Conversation {
-            if let Some(sess) = self.active_session() {
-                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
-                query.push(format!(
-                    "active_process_id={}",
-                    url_encode_component(&sess.process_id)
-                ));
-            }
+        if self.tab == Tab::Conversation
+            && let Some(sess) = self.active_session()
+        {
+            query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
+            query.push(format!(
+                "active_process_id={}",
+                url_encode_component(&sess.process_id)
+            ));
         }
-        if self.tab == Tab::Terminal {
-            if let Some(pty) = &self.selected_pty_id {
-                query.push(format!("active_terminal_id={}", url_encode_component(pty)));
-            }
+        if self.tab == Tab::Terminal
+            && let Some(pty) = &self.selected_pty_id
+        {
+            query.push(format!("active_terminal_id={}", url_encode_component(pty)));
         }
         // A previous project's commands must never run in the current context.
         let palette = &mut self.nav.palette;
@@ -1680,6 +1690,7 @@ impl AppState {
         self.nav.palette.rename_draft = None;
         self.nav.palette.rename_attempt = None;
         self.nav.palette.loading = false;
+        self.nav.palette.search.reset();
         self.palette_paired_on_disconnect();
     }
 
@@ -1782,10 +1793,10 @@ impl AppState {
     /// A `CommandRunResult.navigate`: open the project, then the tab, terminal, agent or
     /// process it names.
     fn apply_palette_navigate(&mut self, nav: &Value) {
-        if let Some(pid) = nav.get("projectId").and_then(Value::as_str) {
-            if self.selected_project_id.as_deref() != Some(pid) {
-                self.select_project(pid);
-            }
+        if let Some(pid) = nav.get("projectId").and_then(Value::as_str)
+            && self.selected_project_id.as_deref() != Some(pid)
+        {
+            self.select_project(pid);
         }
         if let Some(tab) = nav.get("tab").and_then(Value::as_str) {
             self.open_palette_tab(tab);
@@ -1876,10 +1887,7 @@ impl AppState {
                 rows.push(parent);
             } else {
                 // Vue's `RESPONDING`: working, thinking, a permission prompt, or a question.
-                let responding = matches!(
-                    sess.activity.as_str(),
-                    "working" | "thinking" | "permission" | "question"
-                );
+                let responding = sess.activity.is_working() || sess.activity.awaits_input();
                 if responding {
                     rows.push(row(
                         format!("integrated:interrupt:{}", sess.process_id),
@@ -1951,7 +1959,7 @@ impl AppState {
                 PaletteGlyph::Rocket,
                 PaletteAction::OpenLaunch,
             );
-            launch.hint = Some(harness_label(self.shell.launch_harness.as_str()).into());
+            launch.hint = Some(self.shell.launch_harness.label().into());
             launch.drills = true;
             rows.push(launch);
             // Saved conversations resume in place or beside the open agent.
@@ -2454,7 +2462,7 @@ impl AppState {
         };
         let mut go = row(
             "launch:go".into(),
-            format!("Launch {}", harness_label(harness.as_str())),
+            format!("Launch {}", harness.label()),
             (!self.nav.palette.query.text.trim().is_empty())
                 .then(|| "With this first message".into()),
             PaletteGlyph::Rocket,
@@ -2473,7 +2481,7 @@ impl AppState {
             row(
                 "launch:field:harness".into(),
                 "Agent".into(),
-                Some(harness_label(harness.as_str()).to_owned()),
+                Some(harness.label().to_owned()),
                 PaletteGlyph::Harness(harness.as_str().to_owned()),
                 PaletteAction::OpenLaunchField(PaletteLaunchField::Harness),
             ),
@@ -2566,7 +2574,7 @@ impl AppState {
                 .map(|candidate| {
                     row(
                         format!("launch:set:harness:{}", candidate.as_str()),
-                        harness_label(candidate.as_str()).to_owned(),
+                        candidate.label().to_owned(),
                         None,
                         PaletteGlyph::Harness(candidate.as_str().to_owned()),
                         candidate == harness,
@@ -2765,7 +2773,12 @@ impl AppState {
         if !query.trim().is_empty() {
             scored.sort_by_key(|(s, i, _)| (*s, *i));
         }
-        scored.into_iter().map(|(_, _, row)| row).collect()
+        let mut rows: Vec<PaletteRow> = scored.into_iter().map(|(_, _, row)| row).collect();
+        if *page == PalettePage::Root && !query.trim().is_empty() {
+            let found = self.palette_search_rows(&rows);
+            rows.extend(found);
+        }
+        rows
     }
 
     /// Visible rows grouped under section headings; a query flattens them. The open agent's
@@ -2775,11 +2788,20 @@ impl AppState {
         let page = self.nav.palette.page();
         let filtered = !page.is_entry() && !self.nav.palette.query.text.trim().is_empty();
         if filtered {
-            return vec![PaletteGroup {
-                title: None,
-                divider: false,
-                rows: rows.into_iter().enumerate().collect(),
-            }];
+            let (found, commands): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .enumerate()
+                .partition(|(_, row)| row.section == PaletteSection::Search);
+            let divider = !commands.is_empty();
+            return [(commands, false), (found, divider)]
+                .into_iter()
+                .filter(|(rows, _)| !rows.is_empty())
+                .map(|(rows, divider)| PaletteGroup {
+                    title: None,
+                    divider,
+                    rows,
+                })
+                .collect();
         }
         let on_page = *page != PalettePage::Root;
         let current_title = self.active_session().map(|s| s.title.clone());
@@ -3044,6 +3066,11 @@ impl AppState {
                 }
                 self.select_project(&id);
             }
+            PaletteAction::OpenHistory {
+                project,
+                conversation,
+                message,
+            } => self.palette_open_history(project.as_deref(), &conversation, message.as_deref()),
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
                 self.palette_send_run(&id, confirmation.is_some());
@@ -3757,8 +3784,7 @@ impl AppState {
     /// `working`): a family waiting on the user never counts.
     pub fn family_working(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn busy(x: &SessionEntry) -> bool {
-            matches!(x.activity.as_str(), "working" | "thinking")
-                || x.native_tasks().any(native_task_working)
+            x.activity.is_working() || x.native_tasks().any(native_task_working)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope
@@ -3972,7 +3998,7 @@ impl AppState {
                 label: p.name.clone(),
                 port: command_port(&p.command).map(str::to_owned),
                 pty_process_id: Some(p.pty_process_id.clone()),
-                activity: Some(p.activity.clone()),
+                activity: Some(p.activity),
                 url: None,
             })
             .collect();
@@ -4020,17 +4046,17 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id) {
-            if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
-                self.context.session_worktrees.push(SessionWorktree {
-                    id: w.id.clone(),
-                    branch: w.branch.clone(),
-                    worktree_path: w.worktree_path.clone(),
-                    repo_path: w.repo_path.clone(),
-                    linked_at: None,
-                    own: false,
-                });
-            }
+        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id)
+            && let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id)
+        {
+            self.context.session_worktrees.push(SessionWorktree {
+                id: w.id.clone(),
+                branch: w.branch.clone(),
+                worktree_path: w.worktree_path.clone(),
+                repo_path: w.repo_path.clone(),
+                linked_at: None,
+                own: false,
+            });
         }
         self.session_context_mutate(
             "worktree_attach",
@@ -4064,12 +4090,12 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_todos.iter().any(|t| t.id == todo_id) {
-            if let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id) {
-                let mut t = t.clone();
-                t.assignments.push(session_id.clone());
-                self.context.session_todos.push(t);
-            }
+        if !self.context.session_todos.iter().any(|t| t.id == todo_id)
+            && let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id)
+        {
+            let mut t = t.clone();
+            t.assignments.push(session_id.clone());
+            self.context.session_todos.push(t);
         }
         self.session_context_mutate(
             "todo_assign",
@@ -4106,10 +4132,10 @@ impl AppState {
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
-        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id) {
-            if let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id) {
-                self.context.session_scratchpads.push(p.clone());
-            }
+        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id)
+            && let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id)
+        {
+            self.context.session_scratchpads.push(p.clone());
         }
         self.session_context_mutate(
             "scratchpad_attach",

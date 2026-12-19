@@ -3,12 +3,11 @@
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::ds::{r, ty};
+use crate::ds::{self, r, ty};
 use crate::state::AppState;
-use crate::theme;
 
 pub(super) fn bar(s: &AppState, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let ui = &s.terminal_grid.ui;
     let subscription = s.terminal_subscribe_seq;
     let mut field = TextInput::new(&ui.line)

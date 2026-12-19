@@ -16,9 +16,9 @@ Keep work in clean, non-overlapping domain modules so parallel workers don't col
 
 ```txt
 ui/crates/patterm-ui/src/
-  theme.rs        — Dark-zinc color tokens (`theme::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
+  ds/             — Dark-zinc color tokens (`ds::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
   motion.rs       — Intentional spring & curve presets (`INDICATOR`, `ACCORDION`, `SHEET_ENTER`, `POPOVER_ENTER`, helpers)
-  components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `transcript`, `chips`, `rows`, `overlay`, `notifications`, `status`) — views MUST compose these rather than hand-rolling raw widgets
+  components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `chips`, `rows`, `overlay`, `status`), with no use of `state/` or `views/` — views MUST compose these rather than hand-rolling raw widgets
   state/
     mod.rs        — `AppState` root, navigation, live event routing, demo fixtures
     types.rs      — Core enums and projected records
@@ -35,7 +35,7 @@ ui/crates/patterm-ui/src/
 
 When adding a new feature (e.g. Bots, Todos, Scratchpads, History, Settings, Command Palette), add:
 - `src/state/<feature>.rs` (implementing methods on `AppState` or a dedicated sub-struct held by `AppState`)
-- `src/views/<feature>.rs` (building `El` using `theme::c()`, `motion::*`, and `components::*`)
+- `src/views/<feature>.rs` (building `El` using `ds::c()`, `motion::*`, and `components::*`)
 
 ## 3. Intentional Motion & Spring Rules
 Rune animates layout changes and mount/unmount opacity (`0.30s` enter / `0.24s` exit) **by default** on every `on_press` / `on_key` / `on_submit` commit. Without discipline, route swaps look like ghostly overlapping crossfades.
@@ -49,8 +49,8 @@ Follow these rules:
    - **Session / route switches inside animated growth stacks:** Call `tx.instant()` inside `.on_press_tx(...)` on session/project/mobile-back navigation handlers so switching sessions still snaps cleanly without crossfading.
    - **Selects, comboboxes, and inline mention/command popups:** **NEVER** hand-roll option dropdowns with `components::popover_card`! Always use `components::searchable_select` (`rune_kit::Combobox`, for >6 options or searchable lists like Models/Projects/Worktrees), `components::inline_select` (`rune_kit::Select`, for small option sets like Reasoning/Agent), or `components::mention_popup` (`rune_kit::PopupList` paired with `TextArea::on_key_preview`, triggered inline by typing `@`/`/` rather than a dedicated button). Mount all overlays into the root `layer: &mut Vec<El>` wrapped via `rune_kit::root(root, layer)` in `views/mod.rs` so they escape `clip_soft`, clamp to the viewport, scroll cleanly, and keep full keyboard support (`Up`/`Down`/`Enter`/`Escape`, search, focus return).
    - **Dialogs & confirmations:** Use `components::modal_dialog` and `components::confirm_dialog` (`rune_kit::Dialog`) mounted into root `layer` — gives focus trap, Escape/outside dismissal, focus return, and viewport-clamped height automatically.
-   - **Form controls & tab bars:** Use `components::forms::{primary_button, secondary_button, ghost_button, danger_button, checkbox, switch, radio_group, segmented, segmented_tabs}` (`rune_kit::{Button, Checkbox, Switch, RadioGroup, SegmentedControl}`) instead of hand-rolled clickable rows.
-   - **Chat transcripts:** Both Agent Conversations and Bots compose `components::transcript::render_grouped` (one shared implementation of tool grouping, `fold_glide`, reasoning blocks, copy buttons, optimistic Pending/Failed + Retry bubbles, and streaming Markdown).
+   - **Form controls & tab bars:** Use `components::forms::{primary_button, secondary_button, ghost_button, danger_button, checkbox, switch, segmented, segmented_tabs}` (`rune_kit::{Button, Checkbox, Switch, SegmentedControl}`) instead of hand-rolled clickable rows.
+   - **Chat transcripts:** Both Agent Conversations and Bots compose `views::transcript::render_grouped` (one shared implementation of tool grouping, `fold_glide`, reasoning blocks, copy buttons, optimistic Pending/Failed + Retry bubbles, and streaming Markdown).
    - **Non-select popovers (e.g. notification tray):** `components::popover_card(...)` (`motion::apply_popover`) with an explicit bounded `max_h` + `ScrollSpec::default()`.
    - **Mobile bottom sheets:** `components::bottom_sheet(...)` (`motion::apply_sheet` + `motion::apply_backdrop`).
    - **Tactile presses:** `.press_scale(0.95..0.97)` on buttons/chips; hover springs are inherited from root `.hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)`.
@@ -61,7 +61,7 @@ Follow these rules:
    - `AppState::demo()` is reserved strictly for `--snap`, `--demo`, and tests. Any new demo-seeded field must also be wiped in `AppState::clear_demo_state_for_live()`.
 
 ## 4. Known Rune & WebGL2 Pitfalls
-- **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `theme::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.
+- **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `ds::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.
 - **Avoid full-screen `Rgba16Float` offscreen passes on WebGL2:**
   - Do **not** put `.clip_rounded(...)` or `.scroll_edge_fade(...)` on full-screen/workspace cards or scrolling panes containing custom WebGPU slots (`TERM_SLOT`) — they allocate `Rgba16Float` offscreen targets that trigger WebGL2 validation issues and hurt phone performance. Use `.radius(...).continuous_corners().clip_soft(0.0)` instead.
   - On `rune_kit` overlay primitives (`Combobox`, `Select`, `PopupList`, `Popover`), always pass `.surface_fill(c.popover).backdrop_blur(0.0)` so Rune does not allocate blurred backdrop passes on WebGL2.

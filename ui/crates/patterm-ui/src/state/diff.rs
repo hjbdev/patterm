@@ -34,12 +34,12 @@ impl AppState {
         self.diff_scope = scope;
         self.diff_loaded_for = None;
         self.diff_error = None;
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), scope));
-                fetch_diff(net, wt, scope);
-                self.diff_loading = true;
-            }
+        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id)
+            && self.conn == ConnState::Live
+        {
+            self.diff_loaded_for = Some((wt.clone(), scope));
+            fetch_diff(net, wt, scope);
+            self.diff_loading = true;
         }
     }
 
@@ -50,12 +50,12 @@ impl AppState {
 
     pub fn refresh_diff(&mut self) {
         self.diff_error = None;
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
-                fetch_diff(net, wt, self.diff_scope);
-                self.diff_loading = true;
-            }
+        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id)
+            && self.conn == ConnState::Live
+        {
+            self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
+            fetch_diff(net, wt, self.diff_scope);
+            self.diff_loading = true;
         }
     }
 
@@ -247,6 +247,7 @@ impl AppState {
     /// Clears every loaded diff, as on a worktree switch or live hydration.
     pub(crate) fn reset_diff(&mut self) {
         self.diff_loaded_for = None;
+        self.diff_loading = false;
         self.diff_file_diffs.clear();
         self.diff_summary_label = "No changes".into();
         self.diff_error = None;

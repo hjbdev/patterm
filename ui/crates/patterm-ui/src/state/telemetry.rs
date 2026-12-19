@@ -156,12 +156,12 @@ impl UsageTelemetryState {
 
     /// Close the current page's time slice at `now` and continue from `now` if visible.
     fn close_page(&mut self, now: f64, visible: bool) {
-        if let Some(page) = &self.page {
-            if let Some(since) = page.since {
-                let elapsed = (now - since).max(0.0);
-                if elapsed > 0.0 {
-                    add_seconds(&mut self.seconds, &page.name, elapsed);
-                }
+        if let Some(page) = &self.page
+            && let Some(since) = page.since
+        {
+            let elapsed = (now - since).max(0.0);
+            if elapsed > 0.0 {
+                add_seconds(&mut self.seconds, &page.name, elapsed);
             }
         }
         if let Some(page) = &mut self.page {
@@ -717,12 +717,7 @@ fn app_version() -> Option<String> {
     valid.then(|| version.to_owned())
 }
 
-/// A state whose pointer presses run through [`observe_press`] (only `AppState`).
-pub trait UsageTelemetryHost: 'static {
-    fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx);
-}
-
-impl UsageTelemetryHost for AppState {
+impl crate::components::UsageTelemetryHost for AppState {
     fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx) {
         observe_press(self, button, press, tx);
     }

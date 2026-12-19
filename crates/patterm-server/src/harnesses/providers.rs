@@ -11,7 +11,6 @@ use super::run::Output;
 
 pub struct Provider {
     pub id: HarnessId,
-    pub display_name: &'static str,
     /// Names to look for on PATH, in order.
     pub executable_candidates: &'static [&'static str],
     /// Arguments that print a version, or `None` to skip the probe.
@@ -36,7 +35,6 @@ pub struct SignInCheck {
 pub const PROVIDERS: [Provider; 4] = [
     Provider {
         id: HarnessId::Claude,
-        display_name: "Claude Code",
         executable_candidates: &["claude"],
         version_args: Some(&["--version"]),
         install_url: "https://code.claude.com/docs/en/setup",
@@ -50,7 +48,6 @@ pub const PROVIDERS: [Provider; 4] = [
     },
     Provider {
         id: HarnessId::Codex,
-        display_name: "Codex",
         executable_candidates: &["codex"],
         version_args: Some(&["--version"]),
         install_url: "https://developers.openai.com/codex/cli",
@@ -64,7 +61,6 @@ pub const PROVIDERS: [Provider; 4] = [
     },
     Provider {
         id: HarnessId::OpenCode,
-        display_name: "OpenCode",
         executable_candidates: &["opencode"],
         version_args: Some(&["--version"]),
         install_url: "https://opencode.ai/docs",
@@ -79,7 +75,6 @@ pub const PROVIDERS: [Provider; 4] = [
     },
     Provider {
         id: HarnessId::Agy,
-        display_name: "Antigravity",
         executable_candidates: &["agy"],
         version_args: Some(&["--version"]),
         install_url: "https://antigravity.google/download",

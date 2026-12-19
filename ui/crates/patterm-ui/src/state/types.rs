@@ -1,5 +1,6 @@
 //! Core UI state enums and projected workbench records.
 
+use crate::activity::AgentActivity;
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role, Task, TaskStatus};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::snooze::AgentSnooze;
@@ -130,7 +131,7 @@ pub struct SessionEntry {
     pub title: String,
     pub process_id: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,
@@ -223,12 +224,12 @@ impl SessionEntry {
 }
 
 /// The activity indicator a native child row shows for its task status.
-pub fn native_task_activity(task: &Task) -> &'static str {
+pub fn native_task_activity(task: &Task) -> AgentActivity {
     match task.status {
-        TaskStatus::Running | TaskStatus::Pending | TaskStatus::Paused => "working",
-        TaskStatus::Failed => "error",
-        TaskStatus::Stopped => "dead",
-        TaskStatus::Completed => "idle",
+        TaskStatus::Running | TaskStatus::Pending | TaskStatus::Paused => AgentActivity::Working,
+        TaskStatus::Failed => AgentActivity::Error,
+        TaskStatus::Stopped => AgentActivity::Dead,
+        TaskStatus::Completed => AgentActivity::Idle,
     }
 }
 
@@ -281,7 +282,7 @@ pub struct ProcessEntry {
     pub name: String,
     pub command: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub pty_process_id: String,
     pub worktree_id: Option<String>,
     pub host: Option<String>,
@@ -324,8 +325,7 @@ pub struct BotItem {
     /// The bot's live session process, when it is running.
     pub process_id: Option<String>,
     pub session_id: Option<String>,
-    /// `idle`, `working`, `permission`, `question`, `error` or `dead`.
-    pub activity: String,
+    pub activity: AgentActivity,
 }
 
 /// A bot/assistant session projected from the hidden `bots` and `assistant`
@@ -338,7 +338,7 @@ pub struct BotSessionEntry {
     pub process_id: String,
     pub title: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,

@@ -13,11 +13,11 @@ use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::{
     ActionKind, AutomationAction, AutomationRecord, AutomationRunRecord, AutomationStatus,
     AutomationTrigger, DaySet, DraftLaunch, DraftTarget, IntervalUnit, ROUTINE_HOSTS, RoutineGroup,
-    RunTone, STRIP_RUNS, TriggerKind, ago, day_and_time, day_short, harness_id, harness_label,
-    is_code, next_line, parse_iso, routine_line, run_heading, run_result, run_time, running, until,
-    zone_note,
+    RunTone, STRIP_RUNS, TriggerKind, ago, day_and_time, day_short, harness_id, is_code, next_line,
+    parse_iso, routine_line, run_heading, run_result, run_time, running, until, zone_note,
 };
 use crate::state::{AppState, ConnState};
+use crate::views::{host_picker, message_text};
 
 const LIST_W: f32 = 320.0;
 /// Reading width for the open automation and the form.
@@ -39,30 +39,17 @@ fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Opti
         tx.instant();
         st.select_routines_host(host);
     };
-    if mobile {
-        components::host_picker_mobile(
-            "routines-host",
-            s,
-            ROUTINE_HOSTS,
-            &s.routines.host,
-            |st: &mut AppState| &mut st.routines.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::host_picker(
-            "routines-host",
-            s,
-            ROUTINE_HOSTS,
-            &s.routines.host,
-            |st: &mut AppState| &mut st.routines.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "routines-host",
+        s,
+        ROUTINE_HOSTS,
+        &s.routines.host,
+        |st: &mut AppState| &mut st.routines.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 /// `Button size="sm" class="h-7 gap-1 px-2.5 text-xs"` with a leading plus.
@@ -170,26 +157,18 @@ fn list_toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// the form.
 fn opened_toolbar(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let back = row()
-        .key("routines-back")
-        .role("button")
-        .focusable(true)
-        .label(if s.routines.editor_open {
+    let back = components::touch_icon_button(
+        "routines-back",
+        if s.routines.editor_open {
             "Close without saving"
         } else {
             "Back to automations"
-        })
-        .w(sz::TOUCH_MIN_H)
-        .h(sz::TOUCH_MIN_H)
-        .radius(r::LG)
-        .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState| {
-            st.routines_step_back();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary));
+        },
+        icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+    )
+    .on_press(|st: &mut AppState| {
+        st.routines_step_back();
+    });
     let mut children = vec![back];
     if s.routines.editor_open {
         children.push(toolbar_title(&editor_title(s)));
@@ -204,18 +183,6 @@ fn opened_toolbar(s: &AppState, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 // List
 // ---------------------------------------------------------------------------
-
-fn error_banner(err: &str) -> El {
-    let c = ds::c();
-    row()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .radius(r::LG)
-        .fill(c.danger.alpha(0.10))
-        .border(1.0, c.danger.alpha(0.30))
-        .child(text(err.to_owned()).font(ty::caption()).color(c.danger).min_w(0.0).wrap())
-}
 
 fn heading(label: &str) -> El {
     text(label.to_owned())
@@ -266,7 +233,7 @@ fn blank(s: &AppState, k: &Kit, loading: bool) -> El {
         .padding(20.0)
         .gap(16.0)
         .center()
-        .children(s.routines.error.as_deref().map(error_banner))
+        .children(s.routines.error.as_deref().map(components::error_banner))
         .child(body)
 }
 
@@ -314,7 +281,7 @@ fn page_error(s: &AppState) -> Option<El> {
         .error
         .as_deref()
         .filter(|_| !s.routines.report_missing)
-        .map(error_banner)
+        .map(components::error_banner)
 }
 
 fn routine_row(
@@ -804,6 +771,8 @@ fn run_body(
         (Some(output), None) if !script && a.is_some() => (None, Some(output)),
         pair => pair,
     };
+    // A run that ended early keeps its reason in both, ahead of its output.
+    let report = report.filter(|report| !output.is_some_and(|output| output.starts_with(report)));
     let mut out = Vec::new();
     if let Some(output) = output.map(script_output).filter(|o| !o.is_empty()) {
         out.push(output_block(format!("run-output-{}", run.id), output));
@@ -811,7 +780,7 @@ fn run_body(
     if let Some(report) = report.filter(|r| !r.is_empty()) {
         out.push(
             col().key(format!("run-report-{}", run.id)).w_full().min_w(0.0).child(
-                components::overlay::markdown(report, mobile)
+                message_text::markdown(report, mobile)
                     .selectable(true)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
@@ -1022,7 +991,6 @@ struct Form<'a, 'l> {
 
 impl Form<'_, '_> {
     /// A searchable choice in the sentence.
-    #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
         key: &str,
@@ -1037,42 +1005,23 @@ impl Form<'_, '_> {
     ) -> El {
         let trigger = slot(value, name, state.is_open());
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
-        if self.mobile {
-            components::searchable_select_mobile(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                placeholder,
-                300.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                self.k,
-                self.layer,
-                self.s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                placeholder,
-                340.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                self.k,
-                self.layer,
-            )
-        }
+        components::searchable_select(
+            key,
+            state,
+            options,
+            access,
+            Some(current),
+            name,
+            placeholder,
+            340.0,
+            Placement::BottomStart,
+            Some(trigger),
+            None,
+            choose,
+            self.k,
+            self.layer,
+            self.mobile.then(|| self.s.sheet_bottom_inset()),
+        )
     }
 
     /// A short choice in the sentence.
@@ -1088,34 +1037,19 @@ impl Form<'_, '_> {
     ) -> El {
         let c = ds::c();
         let choose = move |st: &mut AppState, value: &str, _: &mut rune::Tx| choose(st, value);
-        let trigger = if self.mobile {
-            components::inline_select_mobile(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                Placement::BottomStart,
-                choose,
-                self.k,
-                self.layer,
-                self.s.sheet_bottom_inset(),
-            )
-        } else {
-            components::inline_select(
-                key,
-                state,
-                options,
-                access,
-                Some(current),
-                name,
-                Placement::BottomStart,
-                choose,
-                self.k,
-                self.layer,
-            )
-        };
+        let trigger = components::inline_select(
+            key,
+            state,
+            options,
+            access,
+            Some(current),
+            name,
+            Placement::BottomStart,
+            choose,
+            self.k,
+            self.layer,
+            self.mobile.then(|| self.s.sheet_bottom_inset()),
+        );
         trigger
             .h(WORD_H)
             .px(10.0)
@@ -1249,7 +1183,7 @@ impl Form<'_, '_> {
         let mut options: Vec<ComboboxOption> = RoutineHarness::ALL
             .into_iter()
             .map(|h| {
-                let label = format!("New {} agent", harness_label(h.as_str()));
+                let label = format!("New {} agent", harness_id(h).short_label());
                 ComboboxOption::new(DraftTarget::Spawn(h).key(), label)
             })
             .collect();
@@ -1604,9 +1538,9 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let saved = d.editing.as_deref().and_then(|id| s.routines.routine(id));
     let kinds = forms::segmented(
         &TRIGGER_LABELS,
-        None,
         TRIGGERS.iter().position(|t| *t == d.trigger),
         "How it repeats",
+        false,
         |st: &mut AppState, i, _| {
             if let Some(kind) = TRIGGERS.get(i) {
                 st.set_draft_trigger(*kind);
@@ -1665,7 +1599,7 @@ fn editor(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .key("routine-form")
         .gap(16.0)
         .child(row().w_full().min_w(0.0).gap(12.0).center_y().children(title).child(kinds))
-        .children(d.error.as_deref().map(error_banner))
+        .children(d.error.as_deref().map(components::error_banner))
         .child(field("Name", name))
         .child(sentence)
         .child(col().w_full().min_w(0.0).gap(8.0).children(action))
@@ -1780,8 +1714,6 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         },
         None,
         "Delete",
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.cancel_delete_routine(),
         |st: &mut AppState| st.confirm_delete_routine(),

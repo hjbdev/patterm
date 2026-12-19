@@ -772,6 +772,7 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
             .await?;
     let now = now_iso();
     let mut ended = 0;
+    let mut tx = db.begin().await?;
     for row in rows {
         let terminal = row
             .pty_process_id
@@ -785,7 +786,7 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
             .bind(&now)
             .bind(&row.id)
             .bind(&terminal.activity)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
             continue;
         }
@@ -799,10 +800,11 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
         .bind(code)
         .bind(&now)
         .bind(&row.id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
         ended += 1;
     }
+    tx.commit().await?;
     Ok(ended)
 }
 
@@ -810,24 +812,26 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
 /// survives.
 pub async fn mark_all_stopped(db: &Database) -> AppResult<()> {
     let now = now_iso();
+    let mut tx = db.begin().await?;
     sqlx::query(
         "update processes set status = 'exited', activity = 'idle',
            exited_at = coalesce(exited_at, ?), updated_at = ? where status = 'running'",
     )
     .bind(&now)
     .bind(&now)
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?;
     sqlx::query("update processes set pty_process_id = null where pty_process_id is not null")
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
     // Hibernated agents ended with the rest, as TS's stopAll had them.
     sqlx::query(
         "update sessions set runtime_state = json_remove(runtime_state, '$.hibernatedAt')
          where json_extract(runtime_state, '$.hibernatedAt') is not null",
     )
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

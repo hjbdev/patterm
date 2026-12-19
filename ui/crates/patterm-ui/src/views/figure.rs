@@ -3,11 +3,11 @@
 use rune::{Cx, El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
+use crate::ds::{self, icons};
 use crate::state::AppState;
-use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let figure_el = s.figure.view(cx);
     let metrics = s.figure.metrics();
     let answers = s.figure.answers();

@@ -211,10 +211,10 @@ impl AppState {
         result: Option<&Value>,
         error: Option<&str>,
     ) {
-        if let Some((generation, hash)) = key.split_once(':') {
-            if generation == self.media.generation {
-                self.on_media_reply(hash, ok, result, error);
-            }
+        if let Some((generation, hash)) = key.split_once(':')
+            && generation == self.media.generation
+        {
+            self.on_media_reply(hash, ok, result, error);
         }
     }
 

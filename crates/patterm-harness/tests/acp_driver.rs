@@ -389,7 +389,7 @@ fn fake() {
         .join(SESSION)
         .join(".system_generated/logs");
     std::fs::create_dir_all(&transcript).unwrap();
-    let transcript = transcript.join("transcript.jsonl");
+    let transcript = transcript.join("transcript_full.jsonl");
     let mut out = std::io::stdout();
     let mut send = |value: Value| {
         writeln!(out, "{value}").unwrap();

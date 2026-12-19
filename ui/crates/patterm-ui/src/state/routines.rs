@@ -1930,19 +1930,9 @@ pub fn harness_id(h: RoutineHarness) -> HarnessId {
     }
 }
 
-pub fn harness_label(harness: &str) -> &'static str {
-    match harness {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" => "Antigravity",
-        _ => "Agent",
-    }
-}
-
 /// "a new Claude agent".
 pub fn new_agent(harness: RoutineHarness) -> String {
-    format!("a new {} agent", harness_label(harness.as_str()))
+    format!("a new {} agent", harness_id(harness).short_label())
 }
 
 pub fn running(run: &AutomationRunRecord) -> bool {
@@ -2594,10 +2584,10 @@ pub(super) fn local_iana_timezone() -> Option<String> {
         }
         if let Ok(link) = std::fs::read_link("/etc/localtime") {
             let text = link.to_string_lossy();
-            if let Some((_, zone)) = text.split_once("zoneinfo/") {
-                if !zone.is_empty() {
-                    return Some(zone.to_owned());
-                }
+            if let Some((_, zone)) = text.split_once("zoneinfo/")
+                && !zone.is_empty()
+            {
+                return Some(zone.to_owned());
             }
         }
         None
@@ -2711,7 +2701,6 @@ pub fn format_iso_offset(epoch: i64, offset: i64) -> String {
 fn demo_fixtures() -> (Vec<Routine>, HashMap<String, Vec<AutomationRunRecord>>) {
     let iso = |offset: i64| format_iso(DEMO_NOW + offset);
     let h = 3600;
-    #[allow(clippy::too_many_arguments)]
     let run = |automation: &str,
                id: &str,
                ago: i64,

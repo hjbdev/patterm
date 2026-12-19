@@ -8,11 +8,10 @@ use patterm_protocol::mcp_servers::{
 };
 use rune::{Color, El, Span, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, Switch, TextArea,
-    TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
-use super::{Fit, settings_list};
+use super::{Fit, item_shell, settings_list};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -127,7 +126,7 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
     if !result.added.is_empty() {
         let mut list = col().w_full().gap(4.0);
         for item in &result.added {
-            let from: Vec<String> =
+            let from: Vec<&str> =
                 item.from.iter().map(|harness| harness_label_for_import(harness)).collect();
             list = list.child(
                 row()
@@ -194,31 +193,6 @@ fn sign_in_status(server: &McpServerView) -> Option<(&'static str, Color)> {
     }
 }
 
-fn row_item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
-    let actions_row =
-        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
-    let header = if fit.roomy {
-        row()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
-            .children(actions_row.map(|actions| actions.ml(-8.0)))
-    };
-    col().key(key).w_full().min_w(0.0).child(header)
-}
-
 fn xs_ghost(
     key: String,
     label: impl Into<String>,
@@ -266,14 +240,14 @@ fn xs_danger(
 
 fn toggle_switch(server: &McpServerView, busy: bool, k: &Kit) -> El {
     let id = server.id.clone();
-    Switch::new(server.enabled)
-        .flat()
-        .label(format!("Give {} to agents", server.name))
-        .hide_label()
-        .disabled(busy)
-        .on_toggle(move |st: &mut AppState| st.settings_toggle_mcp(&id))
-        .build(k)
-        .key(format!("settings-mcp-toggle-{}", server.id))
+    forms::switch_only(
+        server.enabled,
+        format!("Give {} to agents", server.name),
+        busy,
+        move |st: &mut AppState| st.settings_toggle_mcp(&id),
+        k,
+    )
+    .key(format!("settings-mcp-toggle-{}", server.id))
 }
 
 fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
@@ -397,7 +371,7 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
     ));
 
     let control = toggle_switch(server, busy, k);
-    let mut item = row_item_shell(
+    let mut item = item_shell(
         format!("settings-mcp-{}", server.id),
         main,
         actions,
@@ -568,7 +542,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         |st: &mut AppState| st.mcp_open_permissions("patterm", "Patterm"),
         k,
     );
-    let item = row_item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
+    let item = item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
     let content = settings_list("mcp-patterm-tools", vec![item], "");
     super::settings_section(
         "mcp-permissions",
@@ -636,7 +610,7 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             .key("mcp-editor")
             .w_full()
             .gap(12.0)
-            .children(error_line(&ed.error))
+            .children(ed.error.clone().map(components::error_line))
             .child(
                 text("Close this dialog and try opening the server again.")
                     .font(ty::caption())
@@ -686,7 +660,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         "mcp-dialog",
         title,
         Some("Agents see this server under the name you give it.".into()),
-        true,
         super::dialog_width(mobile),
         body,
         footer,
@@ -695,10 +668,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         layer,
     );
     layer.extend(picker_layer);
-}
-
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone().map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
 }
 
 fn editor_body(
@@ -732,24 +701,20 @@ fn editor_body(
 
     let labels = ["Remote URL", "Local command"];
     let selected = if ed.kind == McpKind::Http { 0 } else { 1 };
-    let transport = if ed.busy {
-        forms::segmented_disabled(&labels, Some(selected), "Server type", k)
-    } else {
-        forms::segmented(
-            &labels,
-            None,
-            Some(selected),
-            "Server type",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_kind(if index == 0 {
-                    McpKind::Http
-                } else {
-                    McpKind::Stdio
-                })
-            },
-            k,
-        )
-    }
+    let transport = forms::segmented(
+        &labels,
+        Some(selected),
+        "Server type",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_kind(if index == 0 {
+                McpKind::Http
+            } else {
+                McpKind::Stdio
+            })
+        },
+        k,
+    )
     .key("mcp-server-transport");
     body = body.child(super::field("Type", transport));
 
@@ -783,38 +748,21 @@ fn editor_body(
             "none"
         };
         let key = "mcp-server-auth";
-        let auth_select = if mobile {
-            components::inline_select_mobile(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::inline_select(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-            )
-        };
+        let auth_select = components::inline_select(
+            key,
+            &ed.auth_select,
+            &options,
+            |st: &mut AppState| {
+                &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
+            },
+            Some(current),
+            "Authentication",
+            Placement::BottomStart,
+            |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
+            k,
+            picker_layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        );
         body = body.child(super::field("Authentication", auth_select));
 
         body = body.child(key_value_editor(
@@ -963,24 +911,20 @@ fn editor_body(
     } else {
         1
     };
-    let delivery = if ed.busy {
-        forms::segmented_disabled(&delivery_labels, Some(delivery_selected), "Delivery", k)
-    } else {
-        forms::segmented(
-            &delivery_labels,
-            None,
-            Some(delivery_selected),
-            "Delivery",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_delivery(if index == 1 {
-                    McpDelivery::Direct
-                } else {
-                    McpDelivery::Codemode
-                })
-            },
-            k,
-        )
-    }
+    let delivery = forms::segmented(
+        &delivery_labels,
+        Some(delivery_selected),
+        "Delivery",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_delivery(if index == 1 {
+                McpDelivery::Direct
+            } else {
+                McpDelivery::Codemode
+            })
+        },
+        k,
+    )
     .key("mcp-server-delivery");
     body = body.child(
         super::field("Delivery", delivery).child(
@@ -1002,7 +946,7 @@ fn editor_body(
         .key("mcp-enabled"),
     );
 
-    body = body.children(error_line(&ed.error));
+    body = body.children(ed.error.clone().map(components::error_line));
     body
 }
 
@@ -1288,7 +1232,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         .min_w(0.0)
         .gap(12.0)
         .child(filter_row)
-        .children(error_line(&perms.error));
+        .children(perms.error.clone().map(components::error_line));
 
     let query = perms.filter.text.trim().to_lowercase();
     let tools: Vec<&McpToolPermission> = perms
@@ -1349,52 +1293,28 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             let choose = move |st: &mut AppState, value: &str, _: &mut Tx| {
                 st.mcp_set_tool_policy(&choose_name, value)
             };
-            let select = if mobile {
-                components::inline_select_mobile(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                    s.sheet_bottom_inset(),
-                )
-            } else {
-                components::inline_select(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                )
-            };
+            let select = components::inline_select(
+                select_key,
+                state_ref,
+                &options,
+                move |st: &mut AppState| {
+                    st.settings
+                        .mcp
+                        .permissions
+                        .as_mut()
+                        .expect("mcp permissions")
+                        .selects
+                        .entry(access_name.clone())
+                        .or_default()
+                },
+                Some(current),
+                format!("Permission for {}", tool.name),
+                Placement::BottomEnd,
+                choose,
+                k,
+                &mut picker_layer,
+                mobile.then(|| s.sheet_bottom_inset()),
+            );
             let left = col().grow(1.0).min_w(0.0).gap(4.0).child(
                 row()
                     .min_w(0.0)
@@ -1451,13 +1371,11 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             "Control how code-mode scripts may call each tool. Rules apply across all projects and harnesses."
                 .into(),
         ),
-        true,
         width,
         body,
         None,
         |st: &mut AppState| st.mcp_close_permissions(),
         k,
-        layer,
-    );
+        layer);
     layer.extend(picker_layer);
 }
