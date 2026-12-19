@@ -43,6 +43,24 @@ impl HarnessId {
         }
     }
 
+    /// The product's name, as shown to people.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::Agy => "Antigravity",
+        }
+    }
+
+    /// For tight spaces and phrases such as "a new Claude agent".
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            _ => self.label(),
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|id| id.as_str() == value)
     }

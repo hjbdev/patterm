@@ -1930,19 +1930,9 @@ pub fn harness_id(h: RoutineHarness) -> HarnessId {
     }
 }
 
-pub fn harness_label(harness: &str) -> &'static str {
-    match harness {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" => "Antigravity",
-        _ => "Agent",
-    }
-}
-
 /// "a new Claude agent".
 pub fn new_agent(harness: RoutineHarness) -> String {
-    format!("a new {} agent", harness_label(harness.as_str()))
+    format!("a new {} agent", harness_id(harness).short_label())
 }
 
 pub fn running(run: &AutomationRunRecord) -> bool {
