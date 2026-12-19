@@ -868,6 +868,11 @@ impl AppState {
         }
         if self.context.loaded_key.as_ref().map(|(id, _)| id) != Some(&project_id) {
             self.history_resume_clear_error();
+            // Another project's rows must not show, or be changed, under this one.
+            self.context.todos.clear();
+            self.context.scratchpads.clear();
+            self.context.worktrees.clear();
+            self.context.history.clear();
         }
         let key = (project_id.clone(), self.context_revision_for(&project_id));
         if self.context.loaded_key.as_ref() == Some(&key) {
@@ -1518,8 +1523,8 @@ impl AppState {
         self.context.todo_edit.disconnected();
         self.context.scratch_edit.disconnected();
         if self.conn == ConnState::Live {
-            self.context.loaded_key = None;
-            self.context.session_key = None;
+            // Reads again, while the keys still say whose rows are showing.
+            self.context.revision = self.context.revision.wrapping_add(1);
         }
     }
 
@@ -1527,9 +1532,8 @@ impl AppState {
         self.context.recent_sessions.clear();
         self.context.revision = self.context.revision.wrapping_add(1);
         if self.conn == ConnState::Live {
-            // Invalidate reads; the write's reply refetches once it lands. The session's
-            // key holds the revision, so it's stale already and still says whose rows show.
-            self.context.loaded_key = None;
+            // The new revision makes both reads stale; the write's reply refetches once it
+            // lands. The keys still say whose rows are showing.
             return;
         }
         // Demo data is authoritative offline; keep it and just move the key.
@@ -3885,12 +3889,27 @@ mod tests {
         read(&mut app, session(bot.session_id.as_deref().unwrap(), "wt_bot"));
         assert_eq!(shown(&app), ["wt_bot"]);
 
-        // A record opened from there is read from the bot's project until its page is left.
+        // A record opened from there is read from the bot's project until its page is left,
+        // and neither project's lists show under the other.
+        app.tab = Tab::ProjectPages;
+        app.ensure_context_loaded();
+        list_pad(&mut app, 1);
+        app.tab = Tab::Bots;
         app.select_todo("todo");
         assert_eq!(app.context_project_id(), bot.project_id);
+        assert!(
+            app.context.scratchpads.is_empty(),
+            "the selected project's pads were showing"
+        );
+        list_pad(&mut app, 1);
         app.open_tab(Tab::ProjectPages);
         assert_eq!(app.context_project_id().as_deref(), Some("proj_a"));
+        assert!(app.context.scratchpads.is_empty(), "the bot's pads were showing");
 
+        // Reconnecting keeps the rows, and still knows they are the bot's.
+        app.tab = Tab::Bots;
+        app.context_invalidate();
+        assert_eq!(shown(&app), ["wt_bot"]);
         app.tab = Tab::Conversation;
         assert!(app.follow_session_context());
         assert!(shown(&app).is_empty(), "the bot's context was still showing");

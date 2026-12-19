@@ -1183,7 +1183,9 @@ impl BotsState {
                 if item.model.is_none() {
                     item.model = session.model.clone();
                 }
-            } else if item.process_id.as_deref() == Some(session.process_id.as_str()) {
+            } else if item.process_id.as_ref().is_none_or(|process| *process == session.process_id)
+            {
+                // Ended sessions come oldest first, so a stopped bot keeps its latest.
                 item.process_id = None;
                 item.session_id = Some(session.id.clone());
                 item.activity = "dead".into();
