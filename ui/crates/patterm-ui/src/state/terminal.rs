@@ -23,6 +23,10 @@ pub struct TerminalMouse {
     /// link gets where the pointer is rather than everywhere it has been.
     moving: bool,
     next_move: Option<serde_json::Value>,
+    /// The link a click would open where the pointer is, and the one the press under way
+    /// started on.
+    hovered_link: Option<String>,
+    pressed_link: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +324,40 @@ impl AppState {
         self.terminal_controlling && self.terminal_mouse.reporting.motion
     }
 
+    /// The link a click on a cell opens. Shift keeps the press for selecting text, and a
+    /// program with the mouse keeps plain clicks, though it never gets touch.
+    fn terminal_link_at(&self, at: Option<CellPoint>, mods: Mods, touch: bool) -> Option<&str> {
+        let programs = self.terminal_takes_mouse() && !touch && !mods.ctrl && !mods.cmd;
+        at.filter(|_| !mods.shift && !programs)
+            .and_then(|at| self.terminal_grid.link_at(at))
+    }
+
+    pub fn hovered_terminal_link(&self) -> Option<&str> {
+        self.terminal_mouse.hovered_link.as_deref()
+    }
+
+    /// True when the pointer has moved onto, off or between links.
+    pub fn hover_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods) -> bool {
+        let link = self.terminal_link_at(at, mods, false);
+        if link == self.hovered_terminal_link() {
+            return false;
+        }
+        self.terminal_mouse.hovered_link = link.map(str::to_owned);
+        true
+    }
+
+    /// Whether a press started on a link, which a click would open.
+    pub fn press_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods, touch: bool) -> bool {
+        self.terminal_mouse.pressed_link = self.terminal_link_at(at, mods, touch).map(Into::into);
+        self.terminal_mouse.pressed_link.is_some()
+    }
+
+    /// Forgets the pressed link, returning it if it's still at the cell.
+    pub fn take_pressed_terminal_link(&mut self, at: CellPoint) -> Option<String> {
+        let link = self.terminal_mouse.pressed_link.take()?;
+        (self.terminal_grid.link_at(at) == Some(link.as_str())).then_some(link)
+    }
+
     /// Whether the press under way went to the program.
     pub fn terminal_mouse_held(&self) -> bool {
         self.terminal_mouse.held.is_some()
@@ -551,6 +589,73 @@ mod tests {
         rt.state.terminal_controlling = false;
         rt.pointer_down(x, y);
         rt.frame(0.6);
+        assert!(!rt.state.terminal_mouse_held());
+    }
+
+    #[test]
+    fn a_click_opens_a_link_that_a_drag_shift_or_the_program_leaves_alone() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Terminal;
+        state.mobile_screen = crate::state::MobileScreen::Detail;
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let (x, y) = canvas(&rt);
+        let link = |rt: &mut Runtime<AppState>, url: &str| {
+            for cell in &mut rt.state.terminal_grid.cells {
+                cell.hyperlink = Some(url.into());
+            }
+        };
+        let hold = |rt: &mut Runtime<AppState>, mods| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        };
+        let click = |rt: &mut Runtime<AppState>, dx: f32| {
+            rt.pointer_move(x, y);
+            rt.frame(0.1);
+            let hovered = rt.state.hovered_terminal_link().is_some();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + dx, y);
+            rt.pointer_up(x + dx, y);
+            settle(rt);
+            (hovered, rt.take_url_requests())
+        };
+        let docs = "https://example.com/docs";
+        let opened = || (true, vec![docs.to_owned()]);
+
+        link(&mut rt, "file:///etc/hosts");
+        assert_eq!(click(&mut rt, 0.0), (false, vec![]));
+        link(&mut rt, docs);
+        assert_eq!(click(&mut rt, 0.0), opened());
+        assert!(rt.state.terminal_grid.ui.selection.is_none());
+        assert_eq!(click(&mut rt, 60.0), (true, vec![]));
+
+        // Output that arrives during the press can't swap the link.
+        rt.pointer_down(x, y);
+        rt.frame(0.2);
+        link(&mut rt, "https://example.com/other");
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert!(rt.take_url_requests().is_empty());
+        link(&mut rt, docs);
+
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        };
+        hold(&mut rt, shift);
+        assert_eq!(click(&mut rt, 0.0), (false, vec![]));
+        hold(&mut rt, Mods::default());
+
+        rt.state.terminal_controlling = true;
+        rt.state.terminal_mouse.reporting.click = true;
+        settle(&mut rt);
+        assert_eq!(click(&mut rt, 0.0), (false, vec![]));
+        hold(&mut rt, ctrl);
+        assert_eq!(click(&mut rt, 0.0), opened());
         assert!(!rt.state.terminal_mouse_held());
     }
 

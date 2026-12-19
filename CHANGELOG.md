@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
+- Click a link in a Rune terminal to open it, or tap it on a phone. Pointing at one shows its address. When a program is using the mouse, hold Ctrl or Cmd as you click.
 - Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
 - Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
 - Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
