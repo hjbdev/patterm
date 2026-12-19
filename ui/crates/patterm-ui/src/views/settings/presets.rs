@@ -11,7 +11,7 @@ use super::{
 use crate::components::{self, forms};
 use crate::ds::{self, icons, ty};
 use crate::state::AppState;
-use crate::state::settings::{CUSTOM_MODEL, SettingsConfirm, harness_label};
+use crate::state::settings::{CUSTOM_MODEL, SettingsConfirm};
 
 pub(super) fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let c = ds::c();
@@ -30,7 +30,7 @@ pub(super) fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .gap(8.0)
                 .center_y()
                 .child(icon(icons::harness_icon(h.harness.as_str()), 14.0).color(c.text_soft))
-                .child(super::item_title(harness_label(h.harness).to_owned()))
+                .child(super::item_title(h.harness.label().to_owned()))
                 .children(
                     h.version
                         .clone()
@@ -162,7 +162,7 @@ fn harness_section(
                 .center_y()
                 .child(icon(icons::harness_icon(harness.as_str()), 14.0).color(c.text_soft))
                 .child(
-                    text(harness_label(harness).to_owned())
+                    text(harness.label().to_owned())
                         .font(ty::tool_row_medium())
                         .color(c.primary)
                         .wrap(),
@@ -170,7 +170,7 @@ fn harness_section(
         )
         .child(description)
         .children(action.map(|a| row().pt(8.0).gap(8.0).child(a)));
-    let empty = format!("No profiles. {} launches with its own model.", harness_label(harness));
+    let empty = format!("No profiles. {} launches with its own model.", harness.label());
     let content = settings_list(&format!("presets-{}", harness.as_str()), items, &empty);
     if fit.wide {
         row()
@@ -402,7 +402,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
         .child(
             forms::checkbox(
                 ed.make_default,
-                format!("Default for {}", harness_label(ed.harness)),
+                format!("Default for {}", ed.harness.label()),
                 None,
                 |st: &mut AppState| {
                     if let Some(ed) = st.settings.preset_editor.as_mut() {
@@ -417,7 +417,7 @@ pub(super) fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec
     let title = if ed.id.is_some() {
         format!("Edit {}", ed.name.text.trim())
     } else {
-        format!("Add {} profile", harness_label(ed.harness))
+        format!("Add {} profile", ed.harness.label())
     };
     let title = match ed.pin.host.as_deref() {
         Some(host) => format!("{title} on {host}"),

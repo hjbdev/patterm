@@ -127,7 +127,7 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
     if !result.added.is_empty() {
         let mut list = col().w_full().gap(4.0);
         for item in &result.added {
-            let from: Vec<String> =
+            let from: Vec<&str> =
                 item.from.iter().map(|harness| harness_label_for_import(harness)).collect();
             list = list.child(
                 row()

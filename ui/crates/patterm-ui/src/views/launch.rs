@@ -2,7 +2,6 @@
 //! on our shared `components::modal` (`rune_kit::Dialog`), `components::forms`
 //! (`SegmentedControl`, `Checkbox`, `Button`), and `components::searchable_select` (`Combobox`).
 
-use patterm_protocol::harnesses::HarnessId;
 use rune::{El, col, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
@@ -12,15 +11,6 @@ use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
 use crate::views::project_folders::folder_list;
-
-fn short_harness_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Agy",
-    }
-}
 
 /// Mounts the New Agent modal (`rune_kit::Dialog`) into `layer` when open.
 pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -59,23 +49,23 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         st.choose_launch_target(value);
     };
 
-    let harness_labels: Vec<&str> = available.iter().map(|h| short_harness_label(*h)).collect();
-    let harness_icons: Vec<Option<&'static rune::Icon>> =
-        available.iter().map(|h| Some(icons::harness_icon(h.as_str()))).collect();
     let harness_idx = available.iter().position(|h| *h == harness);
-
-    let harness_ctrl = forms::segmented(
-        &harness_labels,
-        Some(&harness_icons),
-        harness_idx,
-        "Harness",
-        |st: &mut AppState, i, _| {
-            if let Some(&h) = st.launch_harnesses().get(i) {
-                st.choose_launch_harness(h);
-            }
-        },
-        k,
-    )
+    let choose_harness = |st: &mut AppState, i: usize, _: &mut rune::Tx| {
+        if let Some(&h) = st.launch_harnesses().get(i) {
+            st.choose_launch_harness(h);
+        }
+    };
+    // Four names don't fit across a phone, so it shows icons and names the choice in the label.
+    let mut harness_field = "Harness".to_owned();
+    let harness_ctrl = if mobile && !available.is_empty() {
+        harness_field = format!("Harness: {}", harness.label());
+        let items: Vec<(&str, &'static rune::Icon)> =
+            available.iter().map(|h| (h.label(), icons::harness_icon(h.as_str()))).collect();
+        forms::segmented_icons(&items, harness_idx, "Harness", choose_harness, k)
+    } else {
+        let labels: Vec<&str> = available.iter().map(|h| h.label()).collect();
+        forms::segmented(&labels, None, harness_idx, "Harness", choose_harness, k)
+    }
     .key("launch-harness-row");
 
     let preset_labels: Vec<&str> = presets.iter().map(|profile| profile.name.as_str()).collect();
@@ -179,13 +169,15 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         .w_full()
         .gap(12.0)
         .child(col().w_full().gap(6.0).child(forms::field_label("Target")).child(target_picker))
-        .child(col().w_full().gap(6.0).child(forms::field_label("Harness")).child(
-            if available.is_empty() {
-                text("No harness available")
-            } else {
-                harness_ctrl
-            },
-        ))
+        .child(
+            col().w_full().gap(6.0).child(forms::field_label(&harness_field)).child(
+                if available.is_empty() {
+                    text("No harness available")
+                } else {
+                    harness_ctrl
+                },
+            ),
+        )
         .child(
             col()
                 .w_full()

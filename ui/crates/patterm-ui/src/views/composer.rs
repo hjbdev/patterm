@@ -1267,7 +1267,7 @@ fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         return;
     };
     let c = ds::c();
-    let label = crate::state::palette::harness_label(&picker.provider);
+    let label = crate::state::harness_names::harness_label(&picker.provider);
     let input = TextArea::new(&picker.query)
         .plain()
         .placeholder(format!("Resume a {label} conversation\u{2026}"))

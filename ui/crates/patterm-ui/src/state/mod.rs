@@ -11,6 +11,7 @@ pub mod conversation;
 pub mod diff;
 pub mod figures;
 pub mod gallery;
+pub mod harness_names;
 pub mod history_source;
 pub mod host_edit;
 pub mod hosts;

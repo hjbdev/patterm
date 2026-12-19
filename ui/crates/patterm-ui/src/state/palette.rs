@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
+use super::harness_names::harness_label;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
 use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
@@ -850,16 +851,6 @@ impl DayGroup {
             Self::Yesterday => "yesterday",
             Self::Earlier => "earlier",
         }
-    }
-}
-
-pub fn harness_label(harness: &str) -> &'static str {
-    match HarnessId::parse(harness) {
-        Some(HarnessId::Claude) => "Claude Code",
-        Some(HarnessId::Codex) => "Codex",
-        Some(HarnessId::OpenCode) => "OpenCode",
-        Some(HarnessId::Agy) => "Antigravity",
-        None => "Agent",
     }
 }
 
@@ -1970,7 +1961,7 @@ impl AppState {
                 PaletteGlyph::Rocket,
                 PaletteAction::OpenLaunch,
             );
-            launch.hint = Some(harness_label(self.shell.launch_harness.as_str()).into());
+            launch.hint = Some(self.shell.launch_harness.label().into());
             launch.drills = true;
             rows.push(launch);
             // Saved conversations resume in place or beside the open agent.
@@ -2473,7 +2464,7 @@ impl AppState {
         };
         let mut go = row(
             "launch:go".into(),
-            format!("Launch {}", harness_label(harness.as_str())),
+            format!("Launch {}", harness.label()),
             (!self.nav.palette.query.text.trim().is_empty())
                 .then(|| "With this first message".into()),
             PaletteGlyph::Rocket,
@@ -2492,7 +2483,7 @@ impl AppState {
             row(
                 "launch:field:harness".into(),
                 "Agent".into(),
-                Some(harness_label(harness.as_str()).to_owned()),
+                Some(harness.label().to_owned()),
                 PaletteGlyph::Harness(harness.as_str().to_owned()),
                 PaletteAction::OpenLaunchField(PaletteLaunchField::Harness),
             ),
@@ -2585,7 +2576,7 @@ impl AppState {
                 .map(|candidate| {
                     row(
                         format!("launch:set:harness:{}", candidate.as_str()),
-                        harness_label(candidate.as_str()).to_owned(),
+                        candidate.label().to_owned(),
                         None,
                         PaletteGlyph::Harness(candidate.as_str().to_owned()),
                         candidate == harness,

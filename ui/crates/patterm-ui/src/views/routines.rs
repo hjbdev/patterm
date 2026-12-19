@@ -13,9 +13,8 @@ use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::{
     ActionKind, AutomationAction, AutomationRecord, AutomationRunRecord, AutomationStatus,
     AutomationTrigger, DaySet, DraftLaunch, DraftTarget, IntervalUnit, ROUTINE_HOSTS, RoutineGroup,
-    RunTone, STRIP_RUNS, TriggerKind, ago, day_and_time, day_short, harness_id, harness_label,
-    is_code, next_line, parse_iso, routine_line, run_heading, run_result, run_time, running, until,
-    zone_note,
+    RunTone, STRIP_RUNS, TriggerKind, ago, day_and_time, day_short, harness_id, is_code, next_line,
+    parse_iso, routine_line, run_heading, run_result, run_time, running, until, zone_note,
 };
 use crate::state::{AppState, ConnState};
 
@@ -1251,7 +1250,7 @@ impl Form<'_, '_> {
         let mut options: Vec<ComboboxOption> = RoutineHarness::ALL
             .into_iter()
             .map(|h| {
-                let label = format!("New {} agent", harness_label(h.as_str()));
+                let label = format!("New {} agent", harness_id(h).short_label());
                 ComboboxOption::new(DraftTarget::Spawn(h).key(), label)
             })
             .collect();

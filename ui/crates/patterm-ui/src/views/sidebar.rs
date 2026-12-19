@@ -13,9 +13,8 @@ use crate::components;
 use crate::components::status::{ProjectAgentState, WashSide};
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
-use crate::state::palette::{
-    DayGroup, SidebarSection, SidebarViewOption, command_port, harness_label,
-};
+use crate::state::harness_names::harness_label;
+use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
