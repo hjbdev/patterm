@@ -17,7 +17,7 @@ pub struct DirectoryQuery {
     pub show_hidden: bool,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "directories.ts")]
 pub struct DirectoryListing {
     pub path: String,
@@ -30,7 +30,7 @@ pub struct DirectoryListing {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "directories.ts")]
 pub struct DirectoryEntry {
     pub name: String,

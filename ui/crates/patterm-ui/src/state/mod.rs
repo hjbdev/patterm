@@ -20,6 +20,7 @@ pub mod launch_targets;
 pub mod palette;
 #[cfg(target_arch = "wasm32")]
 mod preview;
+pub mod project_folders;
 pub mod record_edit;
 pub mod resume;
 pub mod routines;
@@ -1616,6 +1617,7 @@ impl AppState {
                 self.request_notifications();
                 self.browser_on_connected();
                 self.read_secrets();
+                self.restart_project_folders();
             }
             NetEvent::Disconnected { reason } => {
                 if let Some(net) = &self.net {
@@ -1950,6 +1952,10 @@ impl AppState {
                 }
                 if id.starts_with("usage:") {
                     self.on_usage_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with(project_folders::PROJECT_FOLDERS_ID) {
+                    self.project_folders_on_reply(&id, ok, result, error);
                     return;
                 }
                 if matches!(

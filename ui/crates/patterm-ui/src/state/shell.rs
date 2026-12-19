@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::automations::AutomationRunRecord;
 
 use super::hosts::{self, HostScope};
+use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
@@ -605,6 +606,7 @@ pub struct ShellUiState {
     /// The pinned target of the create request in flight.
     pending_project_create: Option<PendingProjectCreate>,
     pub project_path: TextEdit,
+    pub project_folders: Box<ProjectFolders>,
     pub project_name: TextEdit,
     pub project_create_dir: bool,
     pub project_error: Option<String>,
@@ -691,6 +693,7 @@ impl ShellUiState {
             project_host_id: None,
             pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -834,6 +837,7 @@ impl ShellUiState {
             project_host_id: None,
             pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -883,6 +887,7 @@ impl ShellUiState {
         self.project_host_id = None;
         self.pending_project_create = None;
         self.project_path = TextEdit::new("");
+        self.project_folders.reset();
         self.project_name = TextEdit::new("");
         self.project_error = None;
         self.project_pending = false;
@@ -1425,6 +1430,7 @@ impl AppState {
         self.shell.project_host_id = None;
         self.shell.project_path = TextEdit::new("");
         self.shell.project_name = TextEdit::new("");
+        self.restart_project_folders();
     }
 
     pub fn close_new_project(&mut self) {
@@ -1455,6 +1461,7 @@ impl AppState {
             host.as_deref().and_then(|name| self.project_peer_host_id(name));
         self.shell.project_path = TextEdit::new("");
         self.shell.project_error = None;
+        self.restart_project_folders();
     }
 
     fn project_create_target(&self) -> Result<PendingProjectCreate, String> {
