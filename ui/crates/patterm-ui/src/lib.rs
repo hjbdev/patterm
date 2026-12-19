@@ -31,6 +31,7 @@ use crate::state::conversation::ConversationUiState;
 use crate::state::settings::SettingsSection;
 use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
+use patterm_protocol::conversation::DeliveryStatus;
 use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::workbench::CloseRequestDto;
 
@@ -100,7 +101,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_prompts();
-        s.conversation_status = "permission".into();
+        s.conversation_status = DeliveryStatus::Permission;
         for row in &mut s.messages {
             row.streaming = false;
         }
@@ -113,7 +114,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_shell();
-        s.conversation_status = "idle".into();
+        s.conversation_status = DeliveryStatus::Idle;
         for row in &mut s.messages {
             row.streaming = false;
         }
@@ -134,7 +135,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_form();
-        s.conversation_status = "question".into();
+        s.conversation_status = DeliveryStatus::Question;
         for row in &mut s.messages {
             row.streaming = false;
         }
@@ -144,7 +145,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_working();
-        s.conversation_status = "working".into();
+        s.conversation_status = DeliveryStatus::Working;
         s.demo_failed_send();
     }),
     // Wave 2 Slice B: composer menus and attachments, notify cards, phone drawer, diff tree.
@@ -159,7 +160,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
             snapshot.goal = None;
         }
         s.conversation.attachments = ConversationUiState::demo_attachments();
-        s.conversation_status = "idle".into();
+        s.conversation_status = DeliveryStatus::Idle;
         s.composer = rune::TextEdit::new("/co");
         s.composer.anchor = 3;
         s.composer.focus = 3;
@@ -173,7 +174,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_notify();
-        s.conversation_status = "idle".into();
+        s.conversation_status = DeliveryStatus::Idle;
         s.composer = rune::TextEdit::new("");
         for row in &mut s.messages {
             row.streaming = false;
@@ -184,7 +185,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
         s.conversation = ConversationUiState::demo_drawer();
-        s.conversation_status = "idle".into();
+        s.conversation_status = DeliveryStatus::Idle;
         s.composer = rune::TextEdit::new("");
         for row in &mut s.messages {
             row.streaming = false;
