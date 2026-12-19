@@ -24,6 +24,9 @@ use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
 
 mod paired_commands;
+mod search;
+
+pub use search::PALETTE_SEARCH_ID;
 
 /// Request IDs this module owns on the shared `RpcReply` channel.
 pub const PALETTE_LIST_ID: &str = "palette_commands:";
@@ -92,6 +95,8 @@ pub enum PaletteSection {
     Worktrees,
     Projects,
     App,
+    /// Agents and conversations found by their content, after everything else.
+    Search,
 }
 
 impl PaletteSection {
@@ -118,6 +123,7 @@ impl PaletteSection {
             Self::Worktrees => "Worktrees",
             Self::Projects => "Projects",
             Self::App => "Patterm",
+            Self::Search => "Search",
         }
     }
 }
@@ -172,6 +178,12 @@ pub enum PaletteAction {
         task_id: String,
     },
     GotoProject(String),
+    /// A saved conversation, at a message if the search matched one.
+    OpenHistory {
+        project: Option<String>,
+        conversation: String,
+        message: Option<String>,
+    },
     GotoTerminal(String),
     /// Drill into one of the open conversation's selectors.
     OpenSelector {
@@ -519,6 +531,7 @@ pub struct PaletteState {
     pending_renames: Vec<PendingRename>,
     /// In-flight typed owner commands for paired palette rows.
     paired_commands: paired_commands::PairedCommandState,
+    search: search::PaletteSearch,
 }
 
 impl PaletteState {
@@ -541,6 +554,7 @@ impl PaletteState {
             rename_seq: 0,
             pending_renames: Vec::new(),
             paired_commands: paired_commands::PairedCommandState::default(),
+            search: search::PaletteSearch::default(),
         }
     }
 
@@ -1131,6 +1145,7 @@ impl AppState {
         p.pages.clear();
         p.root_query.clear();
         p.root_highlighted = 0;
+        p.search.reset();
         p.rename_draft = None;
         p.rename_attempt = None;
         self.nav.popover = None;
@@ -1683,6 +1698,7 @@ impl AppState {
         self.nav.palette.rename_draft = None;
         self.nav.palette.rename_attempt = None;
         self.nav.palette.loading = false;
+        self.nav.palette.search.reset();
         self.palette_paired_on_disconnect();
     }
 
@@ -2768,7 +2784,12 @@ impl AppState {
         if !query.trim().is_empty() {
             scored.sort_by_key(|(s, i, _)| (*s, *i));
         }
-        scored.into_iter().map(|(_, _, row)| row).collect()
+        let mut rows: Vec<PaletteRow> = scored.into_iter().map(|(_, _, row)| row).collect();
+        if *page == PalettePage::Root && !query.trim().is_empty() {
+            let found = self.palette_search_rows(&rows);
+            rows.extend(found);
+        }
+        rows
     }
 
     /// Visible rows grouped under section headings; a query flattens them. The open agent's
@@ -2778,11 +2799,20 @@ impl AppState {
         let page = self.nav.palette.page();
         let filtered = !page.is_entry() && !self.nav.palette.query.text.trim().is_empty();
         if filtered {
-            return vec![PaletteGroup {
-                title: None,
-                divider: false,
-                rows: rows.into_iter().enumerate().collect(),
-            }];
+            let (found, commands): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .enumerate()
+                .partition(|(_, row)| row.section == PaletteSection::Search);
+            let divider = !commands.is_empty();
+            return [(commands, false), (found, divider)]
+                .into_iter()
+                .filter(|(rows, _)| !rows.is_empty())
+                .map(|(rows, divider)| PaletteGroup {
+                    title: None,
+                    divider,
+                    rows,
+                })
+                .collect();
         }
         let on_page = *page != PalettePage::Root;
         let current_title = self.active_session().map(|s| s.title.clone());
@@ -3047,6 +3077,11 @@ impl AppState {
                 }
                 self.select_project(&id);
             }
+            PaletteAction::OpenHistory {
+                project,
+                conversation,
+                message,
+            } => self.palette_open_history(project.as_deref(), &conversation, message.as_deref()),
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
                 self.palette_send_run(&id, confirmation.is_some());

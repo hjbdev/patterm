@@ -920,6 +920,7 @@ impl AppState {
         self.import_notices_poll(now, tx);
         changed |= self.history_search_poll(now, tx);
         changed |= self.resume_poll(now, tx);
+        changed |= self.palette_search_poll(now, tx);
         changed |= self.resume_picker_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
@@ -1904,6 +1905,10 @@ impl AppState {
                 }
                 if id.starts_with(shell::SIDEBAR_ACTION_ID) {
                     self.sidebar_action_on_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with(palette::PALETTE_SEARCH_ID) {
+                    self.palette_search_on_reply(&id, ok, result);
                     return;
                 }
                 if id.starts_with(palette::PALETTE_LIST_ID)
