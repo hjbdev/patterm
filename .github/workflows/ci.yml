@@ -195,7 +195,9 @@ jobs:
             Wait-Health
             & $service stop
             if ($LASTEXITCODE) { throw "stop exited with $LASTEXITCODE" }
-            if (Get-Process patterm-server -ErrorAction SilentlyContinue) { throw 'the server outlived its service' }
+            # Windows lists a process that ended for as long as anyone holds a handle to it.
+            $left = @(Get-Process patterm-server -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited })
+            if ($left) { throw "the server outlived its service: $($left.Id)" }
             if (Compare-Object $hosts (Get-Hosts)) { throw 'the hosts did not outlive the server' }
           } finally {
             Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
