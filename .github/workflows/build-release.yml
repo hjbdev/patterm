@@ -1,7 +1,8 @@
 name: Build release packages
 
-# The Linux packages and the Android APK, for release.yml, release-rust.yml and
-# warm-release.yml. Everything compiles at once; only packaging waits.
+# The Linux packages and the Android APK, for release.yml and release-rust.yml.
+# Everything compiles at once; only packaging waits. Dependencies aren't cached:
+# they need 4.7 GB, which would push out the caches pull requests use.
 # Intermediate artifacts have no hyphen, so release.yml leaves them out.
 on:
   workflow_call:
@@ -20,7 +21,7 @@ permissions:
 
 env:
   VERSION: ${{ inputs.version }}
-  # Nothing is rebuilt on the same runner, and it would only swell the caches.
+  # Nothing is rebuilt on the same runner.
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -37,18 +38,13 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup target add wasm32-unknown-unknown
-      - uses: ./.github/actions/cache-release
-        with:
-          name: web
-          directory: ui
       - name: Build the locked Rune browser client
         env:
           RUNE_SKIP_SIZES: '1'
           RUNE_WEB_OUT: dist/experimental
         run: |
           version="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' ui/Cargo.lock)"
-          [[ "$(wasm-bindgen --version 2>/dev/null)" == "wasm-bindgen $version" ]] \
-            || cargo install wasm-bindgen-cli --locked --force --version "=$version"
+          cargo install wasm-bindgen-cli --locked --version "=$version"
           bash ui/scripts/build-web.sh
           test -s dist/experimental/app_bg.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,10 +87,6 @@ jobs:
           echo "KOTLIN_HOME=$RUNNER_TEMP/kotlinc" >> "$GITHUB_ENV"
           rustup update stable --no-self-update
           rustup target add aarch64-linux-android
-      - uses: ./.github/actions/cache-release
-        with:
-          name: android
-          directory: ui
       - name: Build the unsigned ARM64 APK
         run: |
           version="${VERSION#v}"
@@ -128,10 +120,6 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libdbus-1-dev libx11-dev
       - name: Install Rust
         run: rustup update stable --no-self-update
-      - uses: ./.github/actions/cache-release
-        with:
-          name: server
-          directory: .
       - name: Build the Rust release binaries
         run: |
           cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim
@@ -156,10 +144,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: rustup update stable --no-self-update
-      - uses: ./.github/actions/cache-release
-        with:
-          name: desktop
-          directory: ui
       - name: Build the native Rune desktop app
         run: |
           cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
