@@ -12,6 +12,9 @@ on:
       - ui/Cargo.toml
       - .github/actions/cache-release/**
       - .github/workflows/build-release.yml
+  # Unused caches expire after seven days, and each Rust release needs new ones.
+  schedule:
+    - cron: '0 4 */3 * *'
   workflow_dispatch:
 
 permissions:

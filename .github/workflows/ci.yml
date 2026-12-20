@@ -37,19 +37,18 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
             printf '%s\n' "$files"
-            # Intel runners are slow, so they check main and releases only.
-            macos="[$arm]"
-            # The licence notices cover ui's dependencies, so its manifests count as core.
-            grep -qvE '^(ui/|docs/|README\.md$|CHANGELOG\.md$)|^$' <<< "$files" \
-              || grep -qE '^ui/(.*/)?Cargo\.(toml|lock)$' <<< "$files" || core=false
+            changed() { grep -qE "$1" <<< "$files"; }
+            # Core is the Node app and its Windows and macOS packages. They use none of
+            # these, but the licence notices cover every Cargo manifest.
+            grep -qvE '^(ui/|crates/patterm-(server|harness|history|host|mcp-client)/|docs/|README\.md$|CHANGELOG\.md$)|^$' <<< "$files" \
+              || changed '/Cargo\.(toml|lock)$' || core=false
+            rust=()
+            if $core || changed '^crates/'; then rust+=("$server"); fi
             # Everything the client compiles in from outside ui/.
-            ui_changed=true
-            grep -qE '^(ui/|crates/patterm-protocol/|resources/js/assets/fonts/|\.github/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)' <<< "$files" || ui_changed=false
-            case "$core:$ui_changed" in
-              true:false) rust="[$server]" ;;
-              false:true) rust="[$ui]" ;;
-              false:false) rust='[]' ;;
-            esac
+            if changed '^(ui/|crates/patterm-protocol/|resources/js/assets/fonts/|\.github/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust+=("$ui"); fi
+            rust="[$(IFS=,; echo "${rust[*]}")]"
+            # Intel runners are slow: main, releases and changes to the Mac build only.
+            changed '^(\.github/|scripts/release/.*macos|tests/mac)' || macos="[$arm]"
           fi
           printf '%s\n' "core=$core" "rust=$rust" "macos=$macos" | tee -a "$GITHUB_OUTPUT"
 
