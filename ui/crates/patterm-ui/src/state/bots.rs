@@ -2757,12 +2757,6 @@ fn parse_bot(value: &Value) -> Option<Bot> {
         purview: field_or(object, "purview", BotPurview::None),
         instructions: opt_str("instructions").unwrap_or_default(),
         enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        memory: object.get("memory").and_then(Value::as_bool).unwrap_or(true),
-        memory_budget_tokens: object
-            .get("memoryBudgetTokens")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(4000),
         voice: field_or(object, "voice", Default::default()),
         digests: object.get("digests").and_then(Value::as_bool).unwrap_or(false),
         focus: object.get("focus").and_then(Value::as_bool).unwrap_or(false),

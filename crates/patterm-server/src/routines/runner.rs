@@ -18,12 +18,13 @@ use super::{
     schedule::{self, Schedule},
 };
 use crate::app::App;
+use crate::bots::ASSISTANT_PROJECT_ID;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events;
-use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 use crate::util::lock;
+use patterm_protocol::bots::ASSISTANT_BOT_ID;
 
 impl Routines {
     /// Starts a run of a routine `within` reaches now, outside the

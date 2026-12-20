@@ -208,9 +208,7 @@ impl SettingsSection {
             Self::Harnesses => {
                 "profiles presets models reasoning add profile installed path cli claude codex opencode antigravity default"
             }
-            Self::Bots => {
-                "assistant voice add bot avatar model memory digests focus requests discord"
-            }
+            Self::Bots => "assistant voice add bot avatar model digests focus requests discord",
             Self::AutoSummaries => {
                 "titles summaries summary recap enable provider model reasoning interval summariser"
             }
@@ -1358,8 +1356,6 @@ fn new_bot(id: &str, name: &str, harness: HarnessId) -> Bot {
         purview: BotPurview::None,
         instructions: String::new(),
         enabled: true,
-        memory: true,
-        memory_budget_tokens: 4000,
         voice: Default::default(),
         digests: false,
         focus: false,
@@ -6937,8 +6933,7 @@ mod tests {
         assert_eq!(nova.model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(nova.reasoning.as_deref(), Some("high"));
         assert_eq!(nova.purview, BotPurview::None);
-        assert!(nova.enabled && nova.memory);
-        assert_eq!(nova.memory_budget_tokens, 4000);
+        assert!(nova.enabled);
         assert!(!nova.voice.enabled && nova.voice.voice.is_none());
         assert_eq!(nova.voice.profile, Default::default());
         assert_eq!(nova.voice.acknowledgements, Default::default());
@@ -7084,12 +7079,6 @@ mod tests {
         assert_eq!(bot(&s).purview, BotPurview::None);
 
         // Behaviour and voice.
-        s.settings_bot_set_memory_budget("8000");
-        assert_eq!(bot(&s).memory_budget_tokens, 8000);
-        s.settings_bot_set_memory_budget("3000");
-        assert_eq!(bot(&s).memory_budget_tokens, 8000);
-        s.settings_bot_set_memory(false);
-        assert!(!bot(&s).memory);
         s.settings_bot_set_digests(true);
         s.settings_bot_set_focus(true);
         s.settings_bot_set_requests(true);

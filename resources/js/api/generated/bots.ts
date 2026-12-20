@@ -19,11 +19,7 @@ instructions: string,
 /**
  * Off stops the bot and hides it until it is turned back on.
  */
-enabled: boolean,
-/**
- * Saved notes the bot keeps across conversations.
- */
-memory: boolean, memoryBudgetTokens: 2000 | 4000 | 8000, voice: BotVoice,
+enabled: boolean, voice: BotVoice,
 /**
  * Notifications raised for the user are summarised to the bot.
  */

@@ -25,14 +25,12 @@ use tokio::sync::mpsc;
 use super::{Bots, CurrentSession, current, emit, settings};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::memory::{self, MemoryCaller};
 
 const VOICE_BRIEF_MESSAGES: usize = 16;
 const VOICE_BRIEF_LINE_CHARS: usize = 300;
 const VOICE_BRIEF_AGENT_CHARS: usize = 160;
 const VOICE_BRIEF_AGENTS: usize = 12;
 const VOICE_BRIEF_CHARS: usize = 6_000;
-const VOICE_MEMORY_BYTES: usize = 2_400;
 /// Shell PCM chunks waiting for the host while the previous one is sent.
 const AUDIO_QUEUE: usize = 8;
 /// One base64 PCM16 chunk, and its samples, stay small enough that a slow
@@ -685,21 +683,6 @@ impl Bots {
                 activity: Some(activity),
             })
             .collect();
-        let caller = MemoryCaller {
-            role: if bot.id == ASSISTANT_BOT_ID {
-                memory::Role::Assistant
-            } else {
-                memory::Role::Bot
-            },
-            bot: (bot.id != ASSISTANT_BOT_ID).then(|| bot.id.clone()),
-            project_id: None,
-            session_id: Some(session.session_id.clone()),
-            name: Some(bot.name.clone()),
-            harness: Some("codex".to_owned()),
-        };
-        let memory = memory::snapshot(&app.db, &caller, Some(VOICE_MEMORY_BYTES))
-            .await
-            .unwrap_or_default();
         let recent = crate::bots::messages::recent_text(&app.db, &bot.id, 16)
             .await
             .unwrap_or_default();
@@ -720,9 +703,9 @@ impl Bots {
                     )
                 })
                 .collect();
-            return voice_brief(&messages, &agents, &memory);
+            return voice_brief(&messages, &agents);
         }
-        voice_brief(&conversation.snapshot.messages, &agents, &memory)
+        voice_brief(&conversation.snapshot.messages, &agents)
     }
 
     /// Passes a native realtime notification to the clients and settles a
@@ -972,11 +955,7 @@ pub(super) fn format_voice_call_label(status: &str, duration_secs: u64) -> Strin
     }
 }
 
-pub(super) fn voice_brief(
-    messages: &[Message],
-    agents: &[VoiceBriefAgent],
-    memory: &str,
-) -> Option<String> {
+pub(super) fn voice_brief(messages: &[Message], agents: &[VoiceBriefAgent]) -> Option<String> {
     let mut lines: Vec<String> = messages
         .iter()
         .filter(|message| message.kind == MessageKind::Text && message.parent_id.is_none())
@@ -1026,26 +1005,18 @@ pub(super) fn voice_brief(
             )
         })
         .collect();
-    if lines.is_empty() && running.is_empty() && memory.is_empty() {
+    if lines.is_empty() && running.is_empty() {
         return None;
     }
     let head = "[Context from earlier, not from the user. This is a new voice call, so you do not remember earlier calls. Use this for continuity, do not read it out, and hand over anything that needs the current state.]";
-    let tail = format!(
-        "{}{}",
-        if running.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\nAgents the assistant started that are still running:\n{}",
-                running.join("\n")
-            )
-        },
-        if memory.is_empty() {
-            String::new()
-        } else {
-            format!("\n\n{memory}")
-        }
-    );
+    let tail = if running.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nAgents the assistant started that are still running:\n{}",
+            running.join("\n")
+        )
+    };
     while !lines.is_empty() && brief_text(head, &lines, &tail).len() > VOICE_BRIEF_CHARS {
         lines.remove(0);
     }
@@ -1232,7 +1203,7 @@ mod tests {
             ),
             message("plain user text"),
         ];
-        let brief = voice_brief(&messages, &[], "").unwrap();
+        let brief = voice_brief(&messages, &[]).unwrap();
         assert!(brief.contains("User: ship it"));
         assert!(brief.contains("User: plain user text"));
         assert!(!brief.contains("synthetic background"));

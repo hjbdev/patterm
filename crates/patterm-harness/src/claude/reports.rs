@@ -38,8 +38,6 @@ impl State {
                 // old context is stale.
                 self.usage.context_tokens =
                     compact_metadata.as_ref().and_then(|meta| meta.post_tokens);
-                // Errors wait for the next memory update to fail it.
-                let _ = self.refresh_memory();
                 self.emit(ClaudeEvent::Usage);
             }
             SystemKind::LocalCommandOutput { content, .. } => self.follow_model_command(content),
@@ -853,7 +851,6 @@ mod tests {
                 context: String::new(),
                 context_file: PathBuf::new(),
                 settings: None,
-                memory_hook: None,
                 model: None,
                 effort: None,
                 capture: None,
@@ -893,8 +890,6 @@ mod tests {
             spawn_tool_agent: ToolOwners::default(),
             usage: ClaudeUsage::default(),
             unhandled: BTreeMap::new(),
-            memory_snapshot: String::new(),
-            memory_refresh: false,
         }
     }
 

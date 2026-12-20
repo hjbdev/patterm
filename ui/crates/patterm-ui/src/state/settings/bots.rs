@@ -1,5 +1,5 @@
 //! Settings › Bots: the bot list, the full Vue `BotSettings` / `BotEditorSettings`
-//! editor, project selection, memory, voice, Discord and restart prompts.
+//! editor, project selection, voice, Discord and restart prompts.
 //!
 //! Core bot reads and writes go through the page's existing `settings_get` /
 //! `settings_send` paths so the host-routing layer applies unchanged. Requests
@@ -32,7 +32,6 @@ use super::SettingsSection;
 
 pub const CUSTOM_MODEL: &str = "__custom__";
 pub const DEFAULT_MODEL: &str = "";
-pub const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
 pub const EMOJI: [&str; 10] = ["🦊", "🐙", "🦉", "🐢", "🤖", "🌱", "⚡", "🧠", "🎩", "🍄"];
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
 const MAX_PICTURE_DATA_URL: usize = (MAX_PICTURE_BYTES * 4).div_ceil(3) + 64;
@@ -120,7 +119,6 @@ pub struct BotEditor {
     pub model_select: SelectState,
     pub reasoning_select: SelectState,
     pub speed_select: SelectState,
-    pub memory_select: SelectState,
     pub voice_select: SelectState,
 }
 
@@ -1200,8 +1198,6 @@ impl AppState {
             purview: patterm_protocol::bots::BotPurview::None,
             instructions: String::new(),
             enabled: true,
-            memory: true,
-            memory_budget_tokens: 4000,
             voice: Default::default(),
             digests: false,
             focus: false,
@@ -1273,7 +1269,6 @@ impl AppState {
             model_select: SelectState::default(),
             reasoning_select: SelectState::default(),
             speed_select: SelectState::default(),
-            memory_select: SelectState::default(),
             voice_select: SelectState::default(),
         });
         self.settings_bots_cancel_editor_requests();
@@ -1910,20 +1905,6 @@ impl AppState {
     }
 
     // ── Behaviour / voice ─────────────────────────────────────────────────
-
-    pub fn settings_bot_set_memory(&mut self, on: bool) {
-        self.settings_bot_field(|bot| bot.memory = on);
-    }
-
-    pub fn settings_bot_set_memory_budget(&mut self, value: &str) {
-        let Ok(budget) = value.parse::<u32>() else {
-            return;
-        };
-        if !MEMORY_BUDGETS.contains(&budget) {
-            return;
-        }
-        self.settings_bot_field(|bot| bot.memory_budget_tokens = budget);
-    }
 
     pub fn settings_bot_set_digests(&mut self, on: bool) {
         self.settings_bot_field(|bot| bot.digests = on);

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Agents use less context: shorter launch instructions and tool notes, compact JSON results, and `help` lists that give names and one-line descriptions until you search or ask about one tool.
+- `execute` reports each tool a successful program used once, instead of every call. Failed calls and failed programs are still reported in full.
+- `assistant_overview` is offered only to the assistant and workspace routines, and `whoami` is reached through `execute`. `get_project_status` still says who the agent is.
+
+### Removed
+
+- Saved memory: its tools, the notes loaded into agents, bots and voice calls, the nightly review tools, and the Memory settings for bots. Notes already saved stay in the database but nothing reads them. Delete any routine that reviews memory, since its tools are gone.
+
 ## [0.9.0-beta.10] - 2026-12-19
 
 ### Added

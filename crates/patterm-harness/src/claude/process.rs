@@ -57,7 +57,7 @@ impl State {
             // ExitPlanMode only when a permission prompt tool is named.
             .args(["--permission-prompt-tool", "stdio"]);
         // The context always goes through an owner-only file: it carries
-        // shared memory, private bot instructions and handoffs, which must
+        // private bot instructions and handoffs, which must
         // never appear in process arguments. Each launch rewrites it, so a
         // restart that resumes reads it afresh.
         write_context(&launch.context_file, &launch.context).map_err(ClaudeError::Spawn)?;
@@ -174,15 +174,7 @@ impl State {
         if let Some(child) = &self.child {
             child.terminate();
         }
-        for path in [
-            Some(&self.launch.context_file),
-            self.launch.memory_hook.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(&self.launch.context_file);
     }
 
     pub(super) fn write(&mut self, frame: &Outbound) -> Result<(), ClaudeError> {

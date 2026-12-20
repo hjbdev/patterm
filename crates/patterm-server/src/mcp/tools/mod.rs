@@ -13,7 +13,6 @@ pub mod focus;
 pub mod harness;
 pub mod history;
 pub mod hosts;
-pub mod memory;
 pub mod meta;
 pub mod processes;
 pub mod project;

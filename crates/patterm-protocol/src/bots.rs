@@ -185,12 +185,6 @@ pub struct Bot {
     /// Off stops the bot and hides it until it is turned back on.
     #[serde(default = "on")]
     pub enabled: bool,
-    /// Saved notes the bot keeps across conversations.
-    #[serde(default = "on")]
-    pub memory: bool,
-    #[serde(default = "memory_budget")]
-    #[ts(type = "2000 | 4000 | 8000")]
-    pub memory_budget_tokens: u32,
     #[serde(default)]
     pub voice: BotVoice,
     /// Notifications raised for the user are summarised to the bot.
@@ -215,10 +209,6 @@ fn codex() -> HarnessId {
 
 fn on() -> bool {
     true
-}
-
-fn memory_budget() -> u32 {
-    4000
 }
 
 /// The assistant's face before the user changes it.

@@ -36,8 +36,8 @@ struct Script {
     started: Mutex<Option<SessionInfo>>,
     hide_started: Mutex<bool>,
     fail_start: Mutex<bool>,
-    memory_seen: Mutex<Option<oneshot::Sender<()>>>,
-    memory_release: Mutex<Option<oneshot::Receiver<()>>>,
+    wake_seen: Mutex<Option<oneshot::Sender<()>>>,
+    wake_release: Mutex<Option<oneshot::Receiver<()>>>,
     prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
     prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -232,6 +232,13 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                         continue;
                     }
                     script.log.lock().expect("log").push("subscribe".to_owned());
+                    if let Some(seen) = script.wake_seen.lock().expect("wake").take() {
+                        let _ = seen.send(());
+                    }
+                    let release = script.wake_release.lock().expect("wake").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
                     Ok(json!({
                         "epoch": "epoch",
                         "snapshot": serde_json::to_value(snapshot()).expect("snapshot"),
@@ -242,16 +249,6 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     let op = command["op"].as_str().unwrap_or_default();
                     script.log.lock().expect("log").push(op.to_owned());
                     match op {
-                        "memory" => {
-                            if let Some(seen) = script.memory_seen.lock().expect("memory").take() {
-                                let _ = seen.send(());
-                            }
-                            let release = script.memory_release.lock().expect("memory").take();
-                            if let Some(release) = release {
-                                let _ = release.await;
-                            }
-                            Ok(json!({}))
-                        }
                         "prompt" | "focus_prompt" => {
                             let text = command["text"].as_str().unwrap_or_default();
                             let native_id = command["client_message_id"]
@@ -969,8 +966,8 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         seed_wake(&app).await?;
         let process = "process_assistant";
 
-        // A generic held prompt wins over the digest, with no wake,
-        // Memory or Prompt.
+        // A generic held prompt wins over the digest, with no wake
+        // or Prompt.
         sqlx::query(
             "insert into integrated_held_prompts
                (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
@@ -1002,9 +999,8 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         let position = |entry: &str| log.iter().position(|line| line == entry);
         let start = position("start").expect("start");
         let subscribe = position("subscribe").expect("subscribe");
-        let memory = position("memory").expect("memory");
         let prompt = log.iter().position(|line| line.contains("not the user")).expect("prompt");
-        assert!(start < subscribe && subscribe < memory && memory < prompt, "{log:?}");
+        assert!(start < subscribe && subscribe < prompt, "{log:?}");
         let native = log
             .iter()
             .find_map(|line| line.strip_prefix("native:"))
@@ -1109,8 +1105,7 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
             FocusOutcome::Uncertain(_)
         ));
 
-        // A stale process with any digest never wakes or reaches Memory
-        // or Prompt.
+        // A stale process with any digest never wakes or reaches Prompt.
         let before = count_op(&script, "prompt");
         assert_eq!(
             app.agents
@@ -1126,8 +1121,7 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         assert_eq!(count_op(&script, "prompt"), before);
 
         // A persisted running row with no tracked route is refused
-        // before wake and memory, even though a host registration may
-        // still exist.
+        // before wake, even though a host registration may still exist.
         let digest = hold_claim(&app.db, "workspace", "untracked body").await?;
         app.agents.forget("session_assistant");
         let prompts = count_op(&script, "prompt");
@@ -1145,28 +1139,28 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
 }
 
 #[tokio::test]
-async fn focus_dispatch_revokes_project_during_memory_barrier() {
+async fn focus_dispatch_revokes_project_during_wake() {
     let (app, _data, script) = test_app().await;
     async {
         seed_wake(&app).await?;
         let digest = hold_claim(&app.db, "project:project_a", "revoked body").await?;
-        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (wake_seen, wake_seen_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
-        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        *script.wake_seen.lock().expect("wake") = Some(wake_seen);
+        *script.wake_release.lock().expect("wake") = Some(release_rx);
 
         let dispatch = app
             .agents
             .focus_dispatch(&app, "assistant", "process_assistant", &digest);
         let revoke = async {
-            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            tokio::time::timeout(Duration::from_secs(2), wake_seen_rx)
                 .await
-                .expect("memory barrier")
-                .expect("memory sender");
+                .expect("wake barrier")
+                .expect("wake sender");
             sqlx::query("delete from projects where id = 'project_a'")
                 .execute(app.db.write())
                 .await?;
-            release.send(()).expect("release memory");
+            release.send(()).expect("release wake");
             Ok::<_, AppError>(())
         };
         let (outcome, revoked) = tokio::join!(dispatch, revoke);
@@ -1195,10 +1189,10 @@ async fn a_slow_output_search_does_not_hold_up_other_timers() {
     async {
         seed_wake(&app).await?;
         let digest = hold_claim(&app.db, "workspace", "held body").await?;
-        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (prompt_seen, prompt_seen_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
-        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        *script.prompt_seen.lock().expect("prompt") = Some(prompt_seen);
+        *script.prompt_release.lock().expect("prompt") = Some(release_rx);
         // The host answers one request at a time, so the search waits here.
         let dispatch = tokio::spawn({
             let app = app.clone();
@@ -1208,10 +1202,10 @@ async fn a_slow_output_search_does_not_hold_up_other_timers() {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+        tokio::time::timeout(Duration::from_secs(2), prompt_seen_rx)
             .await
-            .expect("memory barrier")
-            .expect("memory sender");
+            .expect("prompt barrier")
+            .expect("prompt sender");
 
         app.timers.activate();
         let owner = || "process_assistant".to_owned();
@@ -1239,7 +1233,7 @@ async fn a_slow_output_search_does_not_hold_up_other_timers() {
         assert!(app.timers.find(&delay.id).is_none());
         assert!(app.timers.find(&search.id).is_some());
 
-        release.send(()).expect("release memory");
+        release.send(()).expect("release prompt");
         dispatch.await.expect("dispatch")?;
         Ok::<_, AppError>(())
     }
@@ -1248,24 +1242,24 @@ async fn a_slow_output_search_does_not_hold_up_other_timers() {
 }
 
 #[tokio::test]
-async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
+async fn focus_dispatch_held_prompt_during_wake_still_goes_first() {
     let (app, _data, script) = test_app().await;
     async {
         seed_wake(&app).await?;
         let digest = hold_claim(&app.db, "workspace", "behind held body").await?;
-        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (wake_seen, wake_seen_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
-        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        *script.wake_seen.lock().expect("wake") = Some(wake_seen);
+        *script.wake_release.lock().expect("wake") = Some(release_rx);
 
         let dispatch = app
             .agents
             .focus_dispatch(&app, "assistant", "process_assistant", &digest);
         let hold = async {
-            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            tokio::time::timeout(Duration::from_secs(2), wake_seen_rx)
                 .await
-                .expect("memory barrier")
-                .expect("memory sender");
+                .expect("wake barrier")
+                .expect("wake sender");
             sqlx::query(
                 "insert into integrated_held_prompts
                    (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
@@ -1273,7 +1267,7 @@ async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
             )
             .execute(app.db.write())
             .await?;
-            release.send(()).expect("release memory");
+            release.send(()).expect("release wake");
             Ok::<_, AppError>(())
         };
         let (outcome, held) = tokio::join!(dispatch, hold);
@@ -1605,14 +1599,18 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
 fn launch_instructions_follow_the_display_client_and_figure_switch() {
     use crate::agents::context::project;
     for code_mode in [true, false] {
-        let browser = project("project", true, code_mode, false);
+        let browser = project("project", true, code_mode, false, false);
         assert!(browser.contains("html_render") && !browser.contains("figure_render"));
-        let rune = project("project", true, code_mode, true);
+        let rune = project("project", true, code_mode, true, false);
         assert!(rune.contains("figure_render"));
         for native in [true, false] {
-            let disabled = project("project", false, code_mode, native);
+            let disabled = project("project", false, code_mode, native, false);
             assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
         }
+        assert_eq!(rune.contains("execute"), code_mode);
+        assert!(!rune.contains("report_to_parent"));
+        let child = project("project", true, code_mode, true, true);
+        assert!(child.contains("report_to_parent"));
     }
 }
 

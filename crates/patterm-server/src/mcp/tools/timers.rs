@@ -14,10 +14,12 @@ const IDLE_NOTES_END: [&str; 3] = [
     "Substantive LLM work, including adversarial reviews, can be quiet for 20+ minutes. Do not use tiny 5-30 second fallbacks; omit max_wait_seconds or use a true rescue value such as 1200+ seconds.",
     "After setting the timer, wait for the callback; do not loop get_process_output while waiting.",
 ];
-const REPORT_WAKES: &str = "A watched process that exits or stops without reporting also wakes the timer. For the assistant's timers, a watched agent's send_message to the assistant does too. The callback says which.";
-const REPORT_SAME_MESSAGE: &str = "When a report satisfies the timer, the callback arrives in the same message as the report, not separately.";
-const REPORT_EARLY: &str = "Reports made since you spawned or last messaged a watched agent count, even before the timer is set. If they already satisfy it, the result has status already_satisfied and the callback text, and nothing fires later.";
-const REPORT_QUIET: &str = "LLM-heavy reviews and investigations can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout, not a polling interval; omit it or use a true rescue value such as 1200+ seconds.";
+/// What the two report timers share.
+const REPORT_NOTES: &[&str] = &[
+    "Use it to wait for delegated agents, then end your turn: the callback arrives as a message, with the report that satisfied it. Do not poll or nudge the children meanwhile.",
+    "Reports made since you spawned or last messaged a watched agent count. If they already satisfy the timer, the result is already_satisfied with the callback text, and nothing fires later.",
+    "Agents can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout: omit it or use 1200+ seconds.",
+];
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -54,14 +56,7 @@ pub fn register(registry: &mut Registry) {
             "cli.timer",
             "Fire when any watched agent reports or stops running; for the assistant, also when one messages it.",
         )
-        .usage(&[
-            "Use after spawning delegated agents when work can continue after the first child calls report_to_parent.",
-            REPORT_WAKES,
-            REPORT_SAME_MESSAGE,
-            REPORT_EARLY,
-            REPORT_QUIET,
-            "After setting the timer, wait for its callback. Do not nudge watched children for status or ask them to wrap up.",
-        ])
+        .usage(REPORT_NOTES)
         .handle(async |call: Call, args: Watch| reported(call, args, TimerKind::ReportAny).await);
     registry
         .tool(
@@ -69,14 +64,7 @@ pub fn register(registry: &mut Registry) {
             "cli.timer",
             "Fire when every watched agent has reported or stopped running; for the assistant, also when one has messaged it.",
         )
-        .usage(&[
-            "Use after delegating work to sub-agents when work should resume only after every child calls report_to_parent.",
-            REPORT_WAKES,
-            REPORT_SAME_MESSAGE,
-            REPORT_EARLY,
-            REPORT_QUIET,
-            "After setting the timer, wait for its callback. An early report does not justify nudging the remaining children or asking them to wrap up.",
-        ])
+        .usage(REPORT_NOTES)
         .handle(async |call: Call, args: Watch| reported(call, args, TimerKind::ReportAll).await);
     registry
         .tool("timer_cancel", "cli.timer", "Cancel a timer.")
