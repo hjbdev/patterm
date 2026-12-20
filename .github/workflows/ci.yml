@@ -160,8 +160,42 @@ jobs:
       - uses: ./.github/actions/cache-rust
         with:
           variant: windows-rust
-      - run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-server -- -D warnings
+      - run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -- -D warnings
       - run: cargo test --locked -p patterm-platform -p patterm-service
+      - run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+      - name: Run the service
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'patterm'
+          $bin = Join-Path $root 'target\release'
+          New-Item -ItemType Directory -Force $bin, "$root\dist\renderer" | Out-Null
+          Set-Content "$root\dist\renderer\index.html" '<html><body>ok</body></html>'
+          Copy-Item target\debug\patterm-*.exe $bin
+          & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $root --data-dir "$root\data" --port 18797
+          if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
+          $service = "$bin\patterm-service.exe"
+          function Wait-Health {
+            Invoke-WebRequest http://127.0.0.1:18797/health -UseBasicParsing -MaximumRetryCount 30 -RetryIntervalSec 1 | Out-Null
+          }
+          function Get-Hosts { (Get-Process patterm-host).Id | Sort-Object }
+          try {
+            & $service start
+            if ($LASTEXITCODE) { throw "start exited with $LASTEXITCODE" }
+            Wait-Health
+            $hosts = Get-Hosts
+            if ($hosts.Count -ne 2) { throw "expected two hosts, found $($hosts.Count)" }
+            # The service starts a server that died again, and it finds its hosts.
+            Stop-Process -Name patterm-server -Force
+            Start-Sleep 2
+            Wait-Health
+            & $service stop
+            if ($LASTEXITCODE) { throw "stop exited with $LASTEXITCODE" }
+            if (Get-Process patterm-server -ErrorAction SilentlyContinue) { throw 'the server outlived its service' }
+            if (Compare-Object $hosts (Get-Hosts)) { throw 'the hosts did not outlive the server' }
+          } finally {
+            Get-Content "$root\data\logs\server.log" -ErrorAction SilentlyContinue
+            Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
 
   build-windows:
     # Gitea Actions also runs .github/workflows; its mirror must not.

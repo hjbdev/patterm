@@ -410,7 +410,7 @@ fn create_directory(folder: &Path) -> AppResult<bool> {
 
 /// Compares real paths, so a symlink can't alias a hidden project's folder.
 async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResult<bool> {
-    let Ok(target) = patterm_platform::fs::canonicalize(&folder) else {
+    let Ok(target) = patterm_platform::fs::canonicalize(folder) else {
         return Ok(false);
     };
     let internal: Vec<String> =
@@ -419,7 +419,7 @@ async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResu
             .await?;
     Ok(internal
         .iter()
-        .any(|path| patterm_platform::fs::canonicalize(&path).is_ok_and(|real| real == target)))
+        .any(|path| patterm_platform::fs::canonicalize(path).is_ok_and(|real| real == target)))
 }
 
 fn unknown(project_id: &str) -> AppError {

@@ -124,7 +124,7 @@ For Antigravity, install the [official CLI](https://antigravity.google/docs/inst
 and run `agy acp --login` on the machine hosting Patterm, then choose
 **Antigravity** in a new conversation. Model choices come from `agy models`;
 you can configure profiles and MCP servers in Settings. Native history imports
-automatically. Hidden memory updates and automatic idle compaction are not
+automatically. Automatic idle compaction is not
 supported for agy yet. Native questions and supported MCP forms appear in the
 conversation.
 

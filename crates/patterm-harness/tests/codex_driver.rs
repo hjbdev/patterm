@@ -60,9 +60,6 @@ fn main() -> ExitCode {
             ("native_subagent_ownership", || {
                 Box::pin(native_subagent_ownership())
             }),
-            ("compaction_marks_memory_stale", || {
-                Box::pin(compaction_marks_memory_stale())
-            }),
             ("realtime_bridges_offer_answer_and_notifications", || {
                 Box::pin(realtime_bridges_offer_answer_and_notifications())
             }),
@@ -870,19 +867,6 @@ async fn native_subagent_ownership() {
     assert_eq!(running_b.status, TaskStatus::Running);
     assert!(running_b.stoppable);
     driver.stop().await;
-}
-
-async fn compaction_marks_memory_stale() {
-    let scratch = Scratch::new("codex-compact");
-    let (driver, mut events) = start(&scratch).await;
-    driver.prompt(prompt("compact")).await.unwrap();
-    next(&mut events, |event| *event == CodexEvent::MemoryStale).await;
-    assert!(driver.snapshot().memory_stale);
-    // Changes alone do not settle it; the whole memory does.
-    driver.inject("changes", false).await.unwrap();
-    assert!(driver.snapshot().memory_stale);
-    driver.inject("everything", true).await.unwrap();
-    assert!(!driver.snapshot().memory_stale);
 }
 
 /// The fake app-server.

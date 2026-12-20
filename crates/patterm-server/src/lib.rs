@@ -29,7 +29,6 @@ pub mod http;
 pub mod import;
 pub mod lifecycle;
 pub mod mcp;
-pub mod memory;
 pub mod notifications;
 pub mod onboarding;
 pub mod outbound_http;

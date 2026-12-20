@@ -10,8 +10,8 @@
 //! - A prompt that may have reached the agent is never sent again: it shows
 //!   as unconfirmed until the transcript proves it arrived.
 //!
-//! One send runs per agent at a time. Memory pushes and bots' scoped
-//! prompts also go through this path.
+//! One send runs per agent at a time. Bots' scoped prompts also go through
+//! this path.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,8 +74,8 @@ pub struct Resolved {
     /// starts leaves the agent's open notices alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_attention: bool,
-    /// A bot-bound prompt's immutable source scope, rechecked after wake,
-    /// memory and on held-queue replay. `source_scope` is the older
+    /// A bot-bound prompt's immutable source scope, rechecked after wake
+    /// and on held-queue replay. `source_scope` is the older
     /// single-scope form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_scope: Option<String>,
@@ -515,8 +515,7 @@ impl Agents {
         }
         let result = match self.session_of(process_id) {
             Some(session_id) => {
-                self.push_memory(app, process_id, &session_id).await;
-                // The source scope is checked again after waking and memory,
+                // The source scope is checked again after waking,
                 // immediately before the native handoff.
                 if !resolved.scope_set().is_empty()
                     && !crate::bots::relay::Relay::allow_held_prompt(app, process_id, resolved)
@@ -553,29 +552,6 @@ impl Agents {
             lock(&self.preserved_attention).remove(process_id);
         }
         sent
-    }
-
-    /// Brings an assistant's or bot's memory up to date before its prompt.
-    /// A failed update never holds the prompt back; the next one is whole.
-    async fn push_memory(&self, app: &App, process_id: &str, session_id: &str) {
-        if !crate::memory::push::supported(self.harness_of(process_id).as_deref()) {
-            return;
-        }
-        app.memory_push
-            .deliver(&app.db, process_id, async |update| {
-                app.harnesses
-                    .command(
-                        session_id,
-                        Command::Memory {
-                            changes: update.changes.unwrap_or_default(),
-                            snapshot: update.snapshot,
-                            full: update.full,
-                        },
-                    )
-                    .await
-                    .map(drop)
-            })
-            .await;
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,

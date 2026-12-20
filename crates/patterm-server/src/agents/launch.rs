@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
+use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
     AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
@@ -28,7 +29,6 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::child_environment;
 use crate::mcp::external::delivery::LaunchEntries;
-use crate::memory::{ASSISTANT_BOT_ID, MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -98,48 +98,17 @@ async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String,
             app.bots.context(&app.db, bot_id, &plan.harness).await
         }
         "routine" => Ok((context::routine(), None)),
-        _ => {
-            let text = context::project(
+        role => Ok((
+            context::project(
                 &plan.project_id,
                 figures,
                 uses_code_mode(&plan.harness),
                 plan.rune_figures,
-            );
-            Ok((with_memory(&app.db, plan, text).await?, None))
-        }
+                role == "child",
+            ),
+            None,
+        )),
     }
-}
-
-/// The most a launch context holds with its memory, as JSON.
-const CONTEXT_BYTES: usize = 7900;
-
-/// A project agent's context with as much of the shared-memory snapshot as
-/// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
-/// shrinks until the whole text fits. Routines get theirs another way.
-async fn with_memory(db: &Database, plan: &Plan, text: String) -> AppResult<String> {
-    let caller = MemoryCaller {
-        role: Role::Agent,
-        bot: None,
-        project_id: Some(plan.project_id.clone()),
-        session_id: None,
-        name: None,
-        harness: Some(plan.harness.clone()),
-    };
-    let json_len = |value: &str| serde_json::to_string(value).map_or(usize::MAX, |json| json.len());
-    let room = CONTEXT_BYTES.saturating_sub(json_len(&text).saturating_add(2));
-    let mut limit = room.min(4000);
-    while limit >= 1000 {
-        let snapshot = crate::memory::snapshot(db, &caller, Some(limit)).await?;
-        if snapshot.is_empty() {
-            break;
-        }
-        let joined = format!("{text}\n\n{snapshot}");
-        if json_len(&joined) <= CONTEXT_BYTES {
-            return Ok(joined);
-        }
-        limit -= 500;
-    }
-    Ok(text)
 }
 
 /// Registers the agent and starts it. Returns once the harness host holds
@@ -762,9 +731,6 @@ fn assemble(
                     .map_err(io)?,
                 context,
                 settings: None,
-                // The assistant and bots get their memory before each prompt.
-                memory_hook: matches!(plan.session_role.as_str(), "assistant" | "bot")
-                    && crate::memory::push::supported(Some("claude")),
                 model: plan.model.clone(),
                 effort: plan.reasoning.clone(),
             })

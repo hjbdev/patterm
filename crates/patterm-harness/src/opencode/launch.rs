@@ -199,9 +199,9 @@ impl Shared {
         // so a failed bridge never creates an orphan session or changes an
         // existing session's model or instructions.
         let install = (self.config.mcp)();
-        let instructions = |session: &str| {
+        let instructions = |session: &str, key: &str| {
             format!(
-                "/api/experimental/session/{}/instructions/entries/patterm",
+                "/api/experimental/session/{}/instructions/entries/{key}",
                 component(session)
             )
         };
@@ -218,7 +218,13 @@ impl Shared {
                     "OpenCode session directory does not match the Patterm launch directory",
                 ));
             }
-            let (entry, selection) = (instructions(session), format!("{route}/model"));
+            // Older versions left saved notes in the session, which OpenCode
+            // keeps giving the model. Deleting an absent entry succeeds.
+            for key in ["patterm-memory", "patterm-memory-changes"] {
+                self.api(&cli, Method::DELETE, &instructions(session, key), None)
+                    .await?;
+            }
+            let (entry, selection) = (instructions(session, "patterm"), format!("{route}/model"));
             let instructed = self.api(&cli, Method::PUT, &entry, Some(context));
             match model {
                 Some(model) => {
@@ -250,8 +256,13 @@ impl Shared {
             .as_str()
             .filter(|id| id.starts_with("ses"))
             .ok_or_else(|| OpenCodeError::refused("OpenCode did not return a session ID"))?;
-        self.api(&cli, Method::PUT, &instructions(session), Some(context))
-            .await?;
+        self.api(
+            &cli,
+            Method::PUT,
+            &instructions(session, "patterm"),
+            Some(context),
+        )
+        .await?;
         Ok(session.to_owned())
     }
 

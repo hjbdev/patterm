@@ -18,8 +18,7 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::settings::bots::{
-    self, BotEditor, BotPurviewDraft, CUSTOM_MODEL, DEFAULT_MODEL, EMOJI, FacePart, MEMORY_BUDGETS,
-    RestartNeed,
+    self, BotEditor, BotPurviewDraft, CUSTOM_MODEL, DEFAULT_MODEL, EMOJI, FacePart, RestartNeed,
 };
 use crate::state::settings::{SettingsSection, purview_label};
 use crate::views::bots::{avatar_el, face_avatar};
@@ -244,7 +243,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
         avatar_section(s, k, fit, ed, bot),
         model_section(s, k, fit, ed, bot, layer),
         projects_section(s, k, fit, ed, bot),
-        behaviour_section(s, k, fit, ed, bot, layer),
+        behaviour_section(k, fit, bot),
         voice_section(s, k, fit, ed, bot, layer),
     ];
     if s.settings.host.selected().is_none() {
@@ -1478,76 +1477,13 @@ fn projects_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
     settings_section("projects", "Projects", None, None, body, fit)
 }
 
-fn behaviour_section(
-    s: &AppState,
-    k: &Kit,
-    fit: Fit,
-    ed: &BotEditor,
-    bot: &Bot,
-    layer: &mut Vec<El>,
-) -> El {
-    let id = bot.id.clone();
-    let memory_on = bot.memory;
+fn behaviour_section(k: &Kit, fit: Fit, bot: &Bot) -> El {
     let digests_on = bot.digests;
     let focus_on = bot.focus;
     let requests_on = bot.requests;
-    let memory = settings_row(
-        "Memory",
-        Some(if bot.id == ASSISTANT_BOT_ID {
-            "Shared memory for the assistant, routines and agents in every project.".into()
-        } else {
-            "Reads and adds to the shared memory.".into()
-        }),
-        forms::switch_only(
-            bot.memory,
-            "Memory",
-            false,
-            move |st: &mut AppState| st.settings_bot_set_memory(!memory_on),
-            k,
-        )
-        .key("bot-memory"),
-        true,
-        fit,
-    )
-    .key("bot-memory-row");
-    let mut rows = col().w_full().gap(20.0).child(memory);
-    if bot.memory {
-        let options: Vec<SelectOption> = MEMORY_BUDGETS
-            .into_iter()
-            .map(|budget| {
-                SelectOption::new(budget.to_string(), format!("≈ {} tokens", thousands(budget)))
-            })
-            .collect();
-        let _ = &id;
-        let budget = bot.memory_budget_tokens.to_string();
-        let choose =
-            |st: &mut AppState, value: &str, _: &mut Tx| st.settings_bot_set_memory_budget(value);
-        let control = select_control(
-            s,
-            k,
-            fit,
-            layer,
-            "bot-memory-budget",
-            &ed.memory_select,
-            &options,
-            Some(budget.as_str()),
-            "Memory context budget",
-            |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").memory_select,
-            choose,
-        );
-        rows = rows.child(
-            settings_row(
-                "Budget",
-                Some("How much memory it reads at the start of a conversation.".into()),
-                control,
-                false,
-                fit,
-            )
-            .key("bot-memory-budget-row")
-            .pl(24.0),
-        );
-    }
-    rows = rows
+    let rows = col()
+        .w_full()
+        .gap(20.0)
         .child(
             settings_row(
                 "Digests",
@@ -2011,15 +1947,4 @@ fn bot_confirm_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         k,
         layer,
     );
-}
-
-fn thousands(n: u32) -> String {
-    let mut digits = n.to_string();
-    let mut out = String::new();
-    while digits.len() > 3 {
-        let split = digits.len() - 3;
-        out = format!(",{}{}", &digits[split..], out);
-        digits.truncate(split);
-    }
-    format!("{digits}{out}")
 }

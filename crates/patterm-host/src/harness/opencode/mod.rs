@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use patterm_harness::opencode::{
-    self, GoalAction, MemoryUpdate, OpenCodeError, OpenCodeEvent, OpenCodeProjection,
-    OpenCodeSession, OpenCodeSetting, PromptFile, QueueAction, SessionSpec,
+    self, GoalAction, OpenCodeError, OpenCodeEvent, OpenCodeProjection, OpenCodeSession,
+    OpenCodeSetting, PromptFile, QueueAction, SessionSpec,
 };
 use patterm_harness::projection::{Change, DeliveryStatus, OlderPage, Snapshot, iso};
 use patterm_harness::{Delivery, FormAction, PermissionReply};
@@ -310,19 +310,6 @@ impl OpenCode {
                 let title = session.title().await.map_err(|error| error.to_string())?;
                 Ok(json!({ "title": title }))
             }
-            Command::Memory {
-                changes,
-                snapshot,
-                full,
-            } => done(
-                session
-                    .update_memory(MemoryUpdate {
-                        changes,
-                        full,
-                        snapshot: Box::new(move || snapshot),
-                    })
-                    .await,
-            ),
             Command::Goal { action, objective } => {
                 let action = match action {
                     harness_host::GoalAction::Set => {

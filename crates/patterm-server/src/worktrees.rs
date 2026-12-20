@@ -369,7 +369,7 @@ async fn user_of(app: &App, directory: &Path) -> AppResult<Option<String>> {
     .fetch_all(app.db.read())
     .await?;
     if let Some((name, _)) = live.into_iter().find(|(_, cwd)| {
-        patterm_platform::fs::canonicalize(&cwd).is_ok_and(|cwd| cwd.starts_with(directory))
+        patterm_platform::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(directory))
     }) {
         return Ok(Some(name));
     }

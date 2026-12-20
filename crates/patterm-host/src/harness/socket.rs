@@ -302,7 +302,6 @@ fn ordered(command: &Command) -> bool {
             | Command::FocusPrompt(_)
             | Command::UpdateQueued { .. }
             | Command::Configure { .. }
-            | Command::Memory { .. }
             | Command::Goal { .. }
             | Command::Compact
             | Command::Command { .. }

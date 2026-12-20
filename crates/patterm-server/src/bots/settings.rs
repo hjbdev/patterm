@@ -42,7 +42,6 @@ const LEGACY_KEY: &str = "assistant.settings.v1";
 const MAX_BOTS: usize = 21;
 /// Pictures ride along with every bot, so they stay as small as logos.
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
-const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
 
 static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$")
@@ -409,8 +408,6 @@ struct Legacy {
     voice_profile: BotVoiceProfile,
     voice_acknowledgements: BotVoiceAcknowledgements,
     user_name: Option<String>,
-    memory_enabled: bool,
-    memory_budget_tokens: u32,
 }
 
 impl Default for Legacy {
@@ -423,8 +420,6 @@ impl Default for Legacy {
             voice_profile: BotVoiceProfile::Codex,
             voice_acknowledgements: BotVoiceAcknowledgements::Default,
             user_name: None,
-            memory_enabled: true,
-            memory_budget_tokens: 4000,
         }
     }
 }
@@ -467,7 +462,6 @@ fn read_legacy(saved: &Value) -> Option<Legacy> {
     Some(Legacy {
         enabled: switch("enabled")?,
         forward_notifications: switch("forwardNotifications")?,
-        memory_enabled: switch("memoryEnabled")?,
         voice: serde_json::from_value(caught("voice")).unwrap_or(None),
         preset_id: fields
             .get("presetId")
@@ -484,12 +478,6 @@ fn read_legacy(saved: &Value) -> Option<Legacy> {
             .map(js_trim)
             .filter(|name| !name.is_empty() && utf16_len(name) <= 60)
             .map(str::to_owned),
-        memory_budget_tokens: fields
-            .get("memoryBudgetTokens")
-            .and_then(Value::as_u64)
-            .and_then(|budget| u32::try_from(budget).ok())
-            .filter(|budget| MEMORY_BUDGETS.contains(budget))
-            .unwrap_or(4000),
     })
 }
 
@@ -515,8 +503,6 @@ fn default_assistant(legacy: Option<&Legacy>, presets: &HarnessPresetSettings) -
         purview: BotPurview::All,
         instructions: String::new(),
         enabled: legacy.enabled,
-        memory: legacy.memory_enabled,
-        memory_budget_tokens: legacy.memory_budget_tokens,
         voice: BotVoice {
             enabled: true,
             voice: legacy.voice,
@@ -595,12 +581,6 @@ fn checked_bot(saved: &Value) -> Result<Bot, Invalid> {
         return Err(Invalid::at(
             "instructions",
             "must be at most 2000 characters",
-        ));
-    }
-    if !MEMORY_BUDGETS.contains(&bot.memory_budget_tokens) {
-        return Err(Invalid::at(
-            "memoryBudgetTokens",
-            "must be 2000, 4000 or 8000",
         ));
     }
     let ids = &mut bot.discord.allowed_user_ids;

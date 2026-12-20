@@ -181,7 +181,7 @@ pub struct Start {
 ///
 /// MCP servers arrive already in each harness's form: the server applies
 /// each one's delivery (code mode or direct) and credentials stay behind
-/// Patterm's shims. The host writes the context and memory hook files
+/// Patterm's shims. The host writes the context file
 /// itself, owner-only, in the session's private directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "lowercase")]
@@ -215,8 +215,6 @@ pub struct ClaudeLaunch {
     pub mcp_config: PathBuf,
     pub context: String,
     pub settings: Option<PathBuf>,
-    /// Keep the memory hook's file current for this session.
-    pub memory_hook: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -460,12 +458,6 @@ pub enum Command {
     },
     Title {
         prompt: String,
-    },
-    /// The saved memory: what changed, and the whole of it.
-    Memory {
-        changes: String,
-        snapshot: String,
-        full: bool,
     },
     Goal {
         action: GoalAction,

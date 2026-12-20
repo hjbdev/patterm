@@ -231,7 +231,7 @@ fn stable_root(root: &Path) -> PathBuf {
     let current = home.join("current");
     match (
         patterm_platform::fs::canonicalize(&current),
-        patterm_platform::fs::canonicalize(&root),
+        patterm_platform::fs::canonicalize(root),
     ) {
         (Ok(named), Ok(root)) if named == root => current,
         _ => root.to_path_buf(),

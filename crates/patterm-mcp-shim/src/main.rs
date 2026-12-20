@@ -278,7 +278,7 @@ mod ipc {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for i in 0..16 {
                 w[i] = u32::from_be_bytes([
@@ -893,7 +893,6 @@ fn enable_kill_on_exit_job() {
             || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
         {
             CloseHandle(job);
-            return;
         }
         // Keep the job handle open for the process lifetime so the OS ends
         // every spawned child if this shim is killed.
@@ -1706,8 +1705,7 @@ fn format_tool_content(result: Value) -> Vec<Value> {
     if let Value::Object(mut obj) = result {
         if let Some(Value::Array(images)) = obj.get("mcp_images").cloned() {
             obj.remove("mcp_images");
-            let text = serde_json::to_string_pretty(&Value::Object(obj))
-                .unwrap_or_else(|_| "{}".to_string());
+            let text = Value::Object(obj).to_string();
             let mut content = vec![json!({ "type": "text", "text": text })];
             for image in images {
                 if let Some(img) = image.as_object()
@@ -1725,11 +1723,10 @@ fn format_tool_content(result: Value) -> Vec<Value> {
             }
             return content;
         }
-        let text =
-            serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
+        let text = Value::Object(obj).to_string();
         return vec![json!({ "type": "text", "text": text })];
     }
-    let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| "null".to_string());
+    let text = result.to_string();
     vec![json!({ "type": "text", "text": text })]
 }
 

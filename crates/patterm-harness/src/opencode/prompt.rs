@@ -1,4 +1,4 @@
-//! Prompts, the native inbox and the memory instruction entries.
+//! Prompts and the native inbox.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -12,8 +12,6 @@ use super::transport::component;
 use super::{OpenCodeError, OpenCodeEvent, OpenCodeSession, rows};
 use crate::Delivery;
 
-// Past this the baseline entry is replaced instead of growing the changes.
-const MEMORY_CHANGES_BYTES: usize = 2048;
 const TRACKED_LIMIT: usize = 50;
 
 // What Node's `pathToFileURL` escapes in a POSIX path, which is how
@@ -100,16 +98,6 @@ pub enum TrackedState {
     Pending,
     /// It left the inbox without reaching the transcript.
     Dropped,
-}
-
-/// Memory to leave for the model's next step.
-pub struct MemoryUpdate {
-    /// What changed since the last update, or the whole memory when `full`.
-    pub changes: String,
-    pub full: bool,
-    /// Renders the whole current memory, for when the changes have outgrown
-    /// their entry.
-    pub snapshot: Box<dyn FnOnce() -> String + Send>,
 }
 
 // Where an accepted prompt is now.
@@ -297,58 +285,6 @@ impl OpenCodeSession {
             "/interrupt"
         });
         self.native_api(Method::POST, &route, None).await.map(drop)
-    }
-
-    /// Memory lives in two instruction entries: the whole memory as a
-    /// baseline, and the changes since it. OpenCode announces an entry to
-    /// the model only when its value changes, at the next step, and re-bases
-    /// entries after compaction, so nothing is re-sent while memory stays
-    /// the same.
-    pub async fn update_memory(&self, update: MemoryUpdate) -> Result<(), OpenCodeError> {
-        if update.changes.is_empty() {
-            return Ok(());
-        }
-        let entry = |key: &str| {
-            format!(
-                "/api/experimental/session/{}/instructions/entries/{key}",
-                component(&self.id)
-            )
-        };
-        let changes = if update.full {
-            String::new()
-        } else {
-            let held = self.state(|session| session.memory_changes.clone())?;
-            [held.as_str(), update.changes.as_str()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        if update.full || changes.len() > MEMORY_CHANGES_BYTES {
-            // Accepted changes stay until both writes land, so a failed
-            // rebase is retried as a rebase and never drops them.
-            let baseline = if update.full {
-                update.changes
-            } else {
-                (update.snapshot)()
-            };
-            self.native_api(
-                Method::PUT,
-                &entry("patterm-memory"),
-                Some(json!({ "value": baseline })),
-            )
-            .await?;
-            self.native_api(Method::DELETE, &entry("patterm-memory-changes"), None)
-                .await?;
-            return self.state(|session| session.memory_changes.clear());
-        }
-        self.native_api(
-            Method::PUT,
-            &entry("patterm-memory-changes"),
-            Some(json!({ "value": changes })),
-        )
-        .await?;
-        self.state(|session| session.memory_changes = changes)
     }
 
     // A prompt or command that starts work was accepted.

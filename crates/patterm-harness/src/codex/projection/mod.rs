@@ -296,7 +296,7 @@ impl CodexProjection {
                 });
                 false
             }
-            CodexEvent::Goal(_) | CodexEvent::Usage | CodexEvent::MemoryStale => false,
+            CodexEvent::Goal(_) | CodexEvent::Usage => false,
         };
         // Only a snapshot carries requests, tasks and the goal.
         if pending {
@@ -803,7 +803,6 @@ mod tests {
             usage: CodexUsage::default(),
             goal: None,
             mcp_failures: Vec::new(),
-            memory_stale: false,
         }
     }
 

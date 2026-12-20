@@ -20,14 +20,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "notify_user",
             "cli.coordination",
-            "Ask the user for attention when you are blocked on a human decision. Root agents reach the user in the app, on the desktop, and on subscribed phones; child agents are routed to their parent agent.",
+            "Ask for the user's attention when you are blocked on something only they can resolve, such as a decision, credentials or approval. A child agent's request goes to its parent instead.",
         )
         .usage(&[
-            "Use only when you need the user: a decision, credentials, approval, or a blocker you cannot resolve. Do not use it for routine progress updates.",
-            "The notification belongs to your own process and clears when the user answers you.",
-            "Child agents: the request goes to your parent as a message and the result has status routed_to_parent. Report final results with report_to_parent as usual.",
-            "Agents without a parent, including detached agents, reach the user directly.",
-            "Requests are rate-limited per process. Keep title short and put details in message.",
+            "Do not use it for routine progress updates.",
+            "It clears when the user answers you. Requests are rate-limited. Keep title short and put details in message.",
+            "Child agents: the result has status routed_to_parent. Still report final results with report_to_parent.",
         ])
         .changes(&[])
         .handle(notify_user);
@@ -36,12 +34,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "request_close",
             "cli.coordination",
-            "Ask to be closed because your task is fully complete. Root agents wait for the user to allow it; child agents are routed to their parent agent.",
+            "Ask to be closed because your task is fully complete. The user decides; a child agent's request goes to its parent instead.",
         )
         .usage(&[
-            "Call it only when nothing is left to do: the work is finished, verified, and handed off (for example a PR is opened or merged), and you are not waiting on anything. Do not call it to end a turn or when you have open questions.",
-            "Root agents: the user sees the request and chooses Close or Keep open. Keep open may arrive as a message with their reason; otherwise you simply stay open. A new message from the user withdraws the request.",
-            "Child agents: the request goes to your parent as a message and the result has status routed_to_parent. Report results with report_to_parent first.",
+            "Call it only when the work is finished, verified and handed off (for example, a PR is opened or merged) and you are not waiting on anything. Do not call it to end a turn or when you have open questions.",
+            "The user may keep you open, with or without a message saying why. A new message from the user withdraws the request.",
+            "Child agents: call report_to_parent first. The result has status routed_to_parent.",
         ])
         .handle(request_close);
 
@@ -51,7 +49,9 @@ pub fn register(registry: &mut Registry) {
             "notification",
             "List notifications for your project, open ones by default, to check whether a request is still waiting for the user.",
         )
-        .usage(&["Read-only. Agents cannot mark notifications read or resolved; the user does that."])
+        .usage(&[
+            "Only the user can mark notifications read or resolved.",
+        ])
         .reads()
         .handle(notification_list);
 }

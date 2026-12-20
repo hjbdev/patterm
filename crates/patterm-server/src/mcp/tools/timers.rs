@@ -9,44 +9,35 @@ use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry};
 use crate::timers::{OutputState, OutputWait, ReportWatch, Timers, WaitOptions};
 
-const IDLE_NOTES_END: [&str; 3] = [
-    "Prefer idle detection callbacks over elapsed timer polling for quietness/readiness; max_wait_seconds is a rescue timeout, not a progress check.",
-    "Substantive LLM work, including adversarial reviews, can be quiet for 20+ minutes. Do not use tiny 5-30 second fallbacks; omit max_wait_seconds or use a true rescue value such as 1200+ seconds.",
-    "After setting the timer, wait for the callback; do not loop get_process_output while waiting.",
+/// What the two idle timers share.
+const IDLE_NOTES: &[&str] = &[
+    "For delegated agents, prefer timer_fire_when_reported_any/all.",
+    "After setting it, wait for the callback; do not loop get_process_output.",
+    "Agents can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout, not a progress check: omit it or use 1200+ seconds.",
 ];
-const REPORT_WAKES: &str = "A watched process that exits or stops without reporting also wakes the timer. For the assistant's timers, a watched agent's send_message to the assistant does too. The callback says which.";
-const REPORT_SAME_MESSAGE: &str = "When a report satisfies the timer, the callback arrives in the same message as the report, not separately.";
-const REPORT_EARLY: &str = "Reports made since you spawned or last messaged a watched agent count, even before the timer is set. If they already satisfy it, the result has status already_satisfied and the callback text, and nothing fires later.";
-const REPORT_QUIET: &str = "LLM-heavy reviews and investigations can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout, not a polling interval; omit it or use a true rescue value such as 1200+ seconds.";
+/// What the two report timers share.
+const REPORT_NOTES: &[&str] = &[
+    "Use it to wait for delegated agents, then end your turn: the callback arrives as a message, with the report that satisfied it. Do not poll or nudge the children meanwhile.",
+    "Reports made since you spawned or last messaged a watched agent count. If they already satisfy the timer, the result is already_satisfied with the callback text, and nothing fires later.",
+    "Agents can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout: omit it or use 1200+ seconds.",
+];
 
 pub fn register(registry: &mut Registry) {
     registry
         .tool(
             "timer_fire_when_idle_any",
             "cli.timer",
-            "Fire when any watched process becomes terminal-idle; use for readiness, quietness, or first-result-wins checks.",
+            "Fire when any watched process goes quiet or stops running. Use it for readiness, quietness, or first-result-wins checks.",
         )
-        .usage(&[
-            "Use when work can continue as soon as one watched process becomes terminal-quiet or stops running, such as readiness checks or first-result-wins tasks.",
-            "For delegated sub-agent completion, prefer timer_fire_when_reported_any/all.",
-            IDLE_NOTES_END[0],
-            IDLE_NOTES_END[1],
-            IDLE_NOTES_END[2],
-        ])
+        .usage(IDLE_NOTES)
         .handle(async |call: Call, args: Watch| idle(call, args, TimerKind::IdleAny).await);
     registry
         .tool(
             "timer_fire_when_idle_all",
             "cli.timer",
-            "Fire when all watched processes become terminal-idle; use for quietness checks, not delegated-agent completion.",
+            "Fire when every watched process has gone quiet or stopped running. Use it for quietness checks.",
         )
-        .usage(&[
-            "Use when work should resume after every watched process becomes terminal-quiet or stops running.",
-            "For delegated sub-agent completion, prefer timer_fire_when_reported_all.",
-            IDLE_NOTES_END[0],
-            IDLE_NOTES_END[1],
-            IDLE_NOTES_END[2],
-        ])
+        .usage(IDLE_NOTES)
         .handle(async |call: Call, args: Watch| idle(call, args, TimerKind::IdleAll).await);
     registry
         .tool(
@@ -54,14 +45,7 @@ pub fn register(registry: &mut Registry) {
             "cli.timer",
             "Fire when any watched agent reports or stops running; for the assistant, also when one messages it.",
         )
-        .usage(&[
-            "Use after spawning delegated agents when work can continue after the first child calls report_to_parent.",
-            REPORT_WAKES,
-            REPORT_SAME_MESSAGE,
-            REPORT_EARLY,
-            REPORT_QUIET,
-            "After setting the timer, wait for its callback. Do not nudge watched children for status or ask them to wrap up.",
-        ])
+        .usage(REPORT_NOTES)
         .handle(async |call: Call, args: Watch| reported(call, args, TimerKind::ReportAny).await);
     registry
         .tool(
@@ -69,14 +53,7 @@ pub fn register(registry: &mut Registry) {
             "cli.timer",
             "Fire when every watched agent has reported or stopped running; for the assistant, also when one has messaged it.",
         )
-        .usage(&[
-            "Use after delegating work to sub-agents when work should resume only after every child calls report_to_parent.",
-            REPORT_WAKES,
-            REPORT_SAME_MESSAGE,
-            REPORT_EARLY,
-            REPORT_QUIET,
-            "After setting the timer, wait for its callback. An early report does not justify nudging the remaining children or asking them to wrap up.",
-        ])
+        .usage(REPORT_NOTES)
         .handle(async |call: Call, args: Watch| reported(call, args, TimerKind::ReportAll).await);
     registry
         .tool("timer_cancel", "cli.timer", "Cancel a timer.")
@@ -111,12 +88,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "wait_for_pattern",
             "cli.process",
-            "Watch a process for literal text without blocking. Returns at once: matched or exited when that is already true, otherwise watching with a timer_id. Patterm then messages you once, when the text appears, the process ends without it, or timeout_seconds passes.",
+            "Watch a process for literal text without blocking. Returns matched or exited at once when that is already true, otherwise watching with a timer_id. You then get one message when the text appears, the process ends without it, or timeout_seconds passes.",
         )
         .usage(&[
-            "This tool never waits. When it returns watching, end your turn; the callback arrives as a new message. Do not poll get_process_output meanwhile.",
-            "Output the process printed before the call counts, scrollback included, so a pattern already printed returns matched straight away.",
-            "Use it for readiness (\"ready on port\") and for completion of long commands. Cancel a watch with timer_cancel; timer_list shows pending watches.",
+            "When it returns watching, end your turn. Do not poll get_process_output meanwhile.",
+            "Text the process printed before the call counts, scrollback included.",
+            "Use it for readiness (\"ready on port\") and for long commands finishing. timer_list shows pending watches; timer_cancel ends one.",
         ])
         .reads()
         .handle(wait_for_pattern);

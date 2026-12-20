@@ -50,10 +50,12 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
-use crate::memory::{ASSISTANT_PROJECT_ID, MemoryCaller, Role};
 use crate::timers::Timers;
 use crate::util::lock;
 use handoff::Handoff;
+
+/// The assistant's own hidden project.
+pub const ASSISTANT_PROJECT_ID: &str = "project_assistant";
 
 /// The hidden project a bot's sessions belong to.
 pub fn project_id(bot_id: &str) -> String {
@@ -500,9 +502,6 @@ impl Bots {
         else {
             return Ok(None);
         };
-        if context_has_memory(&bot) {
-            return Ok(None);
-        }
         let Some(running) = current(&app.db, bot_id).await? else {
             return Ok(None);
         };
@@ -1011,7 +1010,6 @@ async fn emit(app: &App, bot_id: &str) {
 /// The instructions a bot's session launches with, without a handoff:
 /// what a settings change can alter in a running session.
 async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
-    let memory_push = crate::memory::push::supported(Some(bot.harness.as_str()));
     let brief = BotBrief {
         name: &bot.name,
         instructions: &bot.instructions,
@@ -1020,31 +1018,7 @@ async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
         discord: bot.discord.enabled,
     };
     if bot.id == ASSISTANT_BOT_ID {
-        // Where Patterm keeps memory current, launch instructions carry none;
-        // harnesses that cap them rely on reading memory with tools.
-        let memory = if memory_push {
-            String::new()
-        } else {
-            crate::memory::snapshot(
-                db,
-                &MemoryCaller {
-                    role: Role::Assistant,
-                    bot: None,
-                    project_id: None,
-                    session_id: None,
-                    name: None,
-                    harness: Some(bot.harness.as_str().to_owned()),
-                },
-                None,
-            )
-            .await?
-        };
-        return Ok(context::assistant(
-            &memory,
-            &brief,
-            max_context_bytes(bot.harness),
-            memory_push,
-        ));
+        return Ok(context::assistant(&brief, max_context_bytes(bot.harness)));
     }
     let projects = match &bot.purview {
         BotPurview::All => BotProjects::All,
@@ -1058,11 +1032,7 @@ async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
                 .collect(),
         ),
     };
-    Ok(context::bot(&brief, &projects, memory_push))
-}
-
-fn context_has_memory(bot: &Bot) -> bool {
-    bot.id == ASSISTANT_BOT_ID && !crate::memory::push::supported(Some(bot.harness.as_str()))
+    Ok(context::bot(&brief, &projects))
 }
 
 /// OpenCode caps launch instructions.

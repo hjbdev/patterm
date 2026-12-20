@@ -313,7 +313,7 @@ fn real_directory(candidate: &str) -> Option<String> {
     if !path.is_dir() {
         return None;
     }
-    patterm_platform::fs::canonicalize(&path)
+    patterm_platform::fs::canonicalize(path)
         .ok()
         .map(|real| real.to_string_lossy().into_owned())
 }
