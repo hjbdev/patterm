@@ -60,10 +60,8 @@ pub async fn blob(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, Gi
 }
 
 pub async fn root(cwd: &Path) -> Result<String, GitError> {
-    Ok(run(cwd, &["rev-parse", "--show-toplevel"])
-        .await?
-        .trim()
-        .to_owned())
+    let root = run(cwd, &["rev-parse", "--show-toplevel"]).await?;
+    Ok(patterm_platform::path::stored(root.trim()))
 }
 
 pub async fn branch(cwd: &Path) -> Result<Option<String>, GitError> {

@@ -1,5 +1,6 @@
 //! Application state, runtime initialization, and logging setup.
 
+use std::io::IsTerminal as _;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -261,7 +262,11 @@ pub fn init_logging() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(std::io::stderr().is_terminal())
+                    .with_writer(std::io::stderr),
+            )
             .try_init()?;
     }
     Ok(())

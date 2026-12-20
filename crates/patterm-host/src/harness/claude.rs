@@ -89,14 +89,16 @@ pub(super) async fn start(
 /// Where Claude keeps its own files: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
 fn config_dir(env: &[(String, String)]) -> PathBuf {
     env_var(env, "CLAUDE_CONFIG_DIR")
-        .or_else(|| env_var(env, "HOME").map(|home| home.join(".claude")))
+        .or_else(|| {
+            patterm_platform::environment::home(env.iter().map(|(key, value)| (key, value)))
+                .map(|home| home.join(".claude"))
+        })
         .unwrap_or_else(|| PathBuf::from(".claude"))
 }
 
 fn env_var(env: &[(String, String)], name: &str) -> Option<PathBuf> {
-    env.iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| PathBuf::from(value))
+    patterm_platform::environment::find(env.iter().map(|(key, value)| (key, value)), name)
+        .map(PathBuf::from)
 }
 
 impl Claude {

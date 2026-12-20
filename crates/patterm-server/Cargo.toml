@@ -19,6 +19,7 @@ flate2 = "1.1.11"
 patterm-harness = { path = "../patterm-harness" }
 patterm-history = { workspace = true }
 patterm-mcp-client = { path = "../patterm-mcp-client" }
+patterm-platform = { path = "../patterm-platform" }
 patterm-protocol = { workspace = true, features = ["schemars"] }
 
 # The vault reads the TypeScript server's AES-256-GCM secrets as they are.
@@ -42,7 +43,7 @@ jiff = { workspace = true }
 # The importer's search for plaintext in the staged database.
 memchr = "2.8"
 minisign-verify = { workspace = true }
-nix = { workspace = true, features = ["process", "signal"] }
+
 oxc_allocator = "=0.159.0"
 oxc_ast = "=0.159.0"
 oxc_ast_visit = "=0.159.0"

@@ -22,9 +22,7 @@ use crate::projection::{
 };
 
 pub(crate) use task_output::is_task_id;
-#[cfg(unix)]
-pub use task_output::task_root;
-pub use task_output::{ClaudeTaskLocation, read_task_output};
+pub use task_output::{ClaudeTaskLocation, read_task_output, task_root};
 pub use workflow::{LiveWorkflow, LiveWorkflowAgent, LiveWorkflowPhase};
 
 const TEXT_LIMIT: usize = 200_000;

@@ -530,7 +530,7 @@ pub(super) async fn worktree_for_directory(
 /// True when the directory lies in the project or one of its registered
 /// worktrees once symlinks are resolved, so a link can't lead outside.
 async fn within_project(db: &Database, project_id: &str, directory: &Path) -> AppResult<bool> {
-    let Ok(target) = directory.canonicalize() else {
+    let Ok(target) = patterm_platform::fs::canonicalize(directory) else {
         return Ok(false);
     };
     let project: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
@@ -541,12 +541,12 @@ async fn within_project(db: &Database, project_id: &str, directory: &Path) -> Ap
     Ok(project
         .iter()
         .chain(worktrees.iter().map(|row| &row.worktree_path))
-        .filter_map(|root| Path::new(root).canonicalize().ok())
+        .filter_map(|root| patterm_platform::fs::canonicalize(Path::new(root)).ok())
         .any(|root| target.starts_with(root)))
 }
 
 fn real(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    patterm_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn message(error: &AppError) -> String {

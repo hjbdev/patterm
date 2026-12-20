@@ -162,13 +162,13 @@ pub async fn identity(db: &Database) -> AppResult<HostIdentity> {
         return Ok(identity);
     }
     let stamp = now_iso();
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let hostname = patterm_platform::environment::host_name();
     sqlx::query(
         "insert or ignore into host_identity (singleton, host_id, name, created_at, updated_at)
          values (1, ?, ?, ?, ?)",
     )
     .bind(format!("host_{}", Uuid::new_v4()))
-    .bind(default_host_name(hostname.trim()))
+    .bind(default_host_name(&hostname))
     .bind(&stamp)
     .bind(&stamp)
     .execute(db.write())

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
+use patterm_platform::fs::FileId;
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -27,7 +28,7 @@ static OVERSIZE_FIELDS: LazyLock<[Regex; 5]> = LazyLock::new(|| {
 pub(super) struct Tail {
     path: Option<PathBuf>,
     offset: u64,
-    identity: Option<(u64, u64)>,
+    identity: Option<FileId>,
     skip_partial: bool,
     pub(super) modified: Option<SystemTime>,
     pub(super) has_more: bool,
@@ -66,7 +67,9 @@ impl Tail {
             return Vec::new();
         }
         self.modified = metadata.modified().ok();
-        let identity = file_identity(&metadata);
+        let Ok((identity, _)) = patterm_platform::fs::identity(&file) else {
+            return Vec::new();
+        };
         let size = metadata.len();
         // A replaced or truncated file starts again.
         if self.identity.is_some_and(|known| known != identity) || size < self.offset {
@@ -183,17 +186,4 @@ fn summarize_oversized(head: &str, tail: &str) -> Option<String> {
     };
     row.insert("content".into(), content.into());
     Some(Value::Object(row).to_string())
-}
-
-fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        (metadata.dev(), metadata.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        (0, 0)
-    }
 }

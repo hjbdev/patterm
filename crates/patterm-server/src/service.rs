@@ -10,6 +10,9 @@
 //! names `current`, so an update only swaps the symlink. The data directory
 //! is always separate from the release tree.
 //!
+//! On Windows it renders only the environment file, which `patterm-service`
+//! reads. The service keeps the user's own HOME and PATH there.
+//!
 //! Hosts are not units here. The server starts each `patterm-host` role as
 //! its own transient systemd unit from `<data>/hosts`, so restarting the
 //! server leaves them running.
@@ -19,6 +22,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use patterm_platform::supervision::SYSTEMD;
 use url::Url;
 
 const USAGE: &str = "usage: patterm-server install-service --output-dir DIR [--app-root DIR] [--data-dir DIR] [--port PORT] [--public-origin ORIGIN]\n\
@@ -168,9 +172,11 @@ pub fn install(args: Vec<String>) -> Result<(), ServiceError> {
         public_origin: origin,
     };
     let written = write(&options, &Environment::from_process()?)?;
+    if SYSTEMD {
+        println!("Rendered: {}", written.unit.display());
+    }
     println!(
-        "Rendered: {}\nConfiguration: {}\nNo live configuration, service, or Tailscale settings were changed. Review the files, then install them when live installation is ported.",
-        written.unit.display(),
+        "Configuration: {}\nNo live configuration, service, or Tailscale settings were changed. Review the files, then install them when live installation is ported.",
         written.config.display()
     );
     Ok(())
@@ -223,7 +229,10 @@ fn stable_root(root: &Path) -> PathBuf {
         return root.to_path_buf();
     };
     let current = home.join("current");
-    match (std::fs::canonicalize(&current), std::fs::canonicalize(root)) {
+    match (
+        patterm_platform::fs::canonicalize(&current),
+        patterm_platform::fs::canonicalize(&root),
+    ) {
         (Ok(named), Ok(root)) if named == root => current,
         _ => root.to_path_buf(),
     }
@@ -264,6 +273,10 @@ pub fn render(options: &Options, environment: &Environment) -> Result<Rendered, 
     ];
     let mut config = String::new();
     for (name, value) in pairs {
+        if !SYSTEMD && !name.starts_with("PATTERM_") {
+            // Sign-in gives the Windows service the rest.
+            continue;
+        }
         config.push_str(name);
         config.push('=');
         config.push_str(&environment_value(value, name)?);
@@ -298,7 +311,9 @@ pub fn write(options: &Options, environment: &Environment) -> Result<Written, Se
     let unit = options.output_dir.join("patterm.service");
     let config = options.output_dir.join("patterm.env");
     write_private(&config, rendered.config.as_bytes())?;
-    write_private(&unit, rendered.unit.as_bytes())?;
+    if SYSTEMD {
+        write_private(&unit, rendered.unit.as_bytes())?;
+    }
     Ok(Written { unit, config })
 }
 
@@ -418,7 +433,7 @@ fn resolve_path(path: &Path) -> PathBuf {
         target_parts.extend(parts);
         parts = target_parts;
     }
-    std::fs::canonicalize(&current).unwrap_or(current)
+    patterm_platform::fs::canonicalize(&current).unwrap_or(current)
 }
 
 fn directive_path(path: &Path, name: &str, glob: bool) -> Result<String, ServiceError> {

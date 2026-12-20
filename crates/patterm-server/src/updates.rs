@@ -5,7 +5,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
@@ -29,22 +28,18 @@ use crate::outbound_http::OutboundHttp;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
 
+mod installer;
+
+pub use installer::{InstallerPlan, installer_plan};
+use installer::{Watched, installer_unavailable};
+
 pub const RELEASE_REPO: &str = "hjbdev/patterm";
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const ANNOUNCED_VERSIONS: usize = 20;
-const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// A release package is far smaller than this; the bound also keeps a hostile
 /// response from filling memory before it is verified.
 const MAX_PACKAGE_BYTES: usize = 1 << 30;
-/// Server variables the Linux installer reads, passed to its transient unit.
-const SERVER_INSTALLER_ENV: [&str; 5] = [
-    "PATTERM_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CONFIG_HOME",
-    "PATTERM_PORT",
-    "PATTERM_RELEASE_URL",
-];
 const RESTART_DETAIL: &str = "The server restarts to install the update. Agents and commands keep running, and browsers reconnect.";
 
 impl Setting for UpdateSettings {
@@ -472,86 +467,6 @@ fn is_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// How the server runs the release installer: in its own transient systemd
-/// unit, outside the service's control group, which the installer stops and
-/// starts again. The unit outlives a failure, so its result can be read, and
-/// is unloaded once it succeeds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstallerPlan {
-    pub command: String,
-    pub args: Vec<String>,
-    pub log: String,
-    pub unit: String,
-    /// The installer, which the release package must contain.
-    pub installer: PathBuf,
-}
-
-/// `supervised` is whether systemd runs this server, which the installer
-/// restarts; `env` reads the variables passed on to the installer.
-pub fn installer_plan(
-    install: &ReleaseInstall,
-    staged: &StagedRelease,
-    supervised: bool,
-    env: &dyn Fn(&str) -> Option<String>,
-    unit: &str,
-) -> Result<InstallerPlan, String> {
-    if install.platform != "linux" {
-        return Err("Update this server with its installer.".to_owned());
-    }
-    if !supervised {
-        return Err(
-            "This server is not running as the patterm service. Update it with install.sh --update."
-                .to_owned(),
-        );
-    }
-    let Some(home) = versions_home(&install.root) else {
-        return Err("This server was not installed by the release installer.".to_owned());
-    };
-    let installer = install.root.join("scripts/install-release.sh");
-    let mut variables: BTreeMap<&str, String> = SERVER_INSTALLER_ENV
-        .iter()
-        .filter_map(|name| Some((*name, env(name).filter(|value| !value.is_empty())?)))
-        .collect();
-    variables.insert("PATTERM_HOME", home.to_string_lossy().into_owned());
-    let mut args = vec![
-        "--user".to_owned(),
-        "--quiet".to_owned(),
-        format!("--unit={unit}"),
-    ];
-    args.extend(
-        SERVER_INSTALLER_ENV
-            .iter()
-            .filter_map(|name| Some(format!("--setenv={name}={}", variables.get(name)?))),
-    );
-    args.extend([
-        installer.to_string_lossy().into_owned(),
-        "--version".to_owned(),
-        staged.version.clone(),
-        "--update".to_owned(),
-        "--sha256".to_owned(),
-        staged.sha256.clone(),
-        "--package".to_owned(),
-        staged.package.to_string_lossy().into_owned(),
-        "--manifest".to_owned(),
-        staged.manifest.to_string_lossy().into_owned(),
-        "--signature".to_owned(),
-        staged.signature.to_string_lossy().into_owned(),
-    ]);
-    Ok(InstallerPlan {
-        command: "systemd-run".to_owned(),
-        args,
-        log: format!("journalctl --user -u {unit}"),
-        unit: unit.to_owned(),
-        installer,
-    })
-}
-
-/// Release installers keep each version in `<home>/versions/<version>`.
-fn versions_home(root: &Path) -> Option<PathBuf> {
-    let parent = root.parent()?;
-    (parent.file_name()? == "versions").then(|| parent.parent().map(Path::to_path_buf))?
 }
 
 #[derive(Debug, Default)]
@@ -1078,7 +993,7 @@ impl Updates {
         };
         // Recorded first: the installer may stop this process before it returns.
         let started = match record_pending(app, pending("")).await {
-            Ok(()) => start_installer(&plan).await,
+            Ok(()) => installer::start(&plan).await,
             Err(error) => Err(error.to_string()),
         };
         if let Err(error) = started {
@@ -1097,7 +1012,7 @@ impl Updates {
         let bg_app = app.clone();
         tokio::spawn(async move {
             let started_at = started_at;
-            let outcome = watch_installer(&plan.unit, &plan.log).await;
+            let outcome = installer::watch(&plan.unit, &plan.log).await;
             let result = match outcome {
                 // A lost installer leaves the record for the next launch to confirm.
                 Ok(Watched::Lost) => Ok(()),
@@ -1169,39 +1084,6 @@ async fn record_pending(app: &App, pending: PendingUpdate) -> AppResult<()> {
     .map(drop)
 }
 
-/// Why this install can't run its installer, if it can't. Only a Rust release
-/// that carries both the installer and the server verifier may update itself.
-fn installer_unavailable(install: &ReleaseInstall, supervised: bool) -> Option<String> {
-    if install.platform != "linux" {
-        return Some("Update this server with its installer.".to_owned());
-    }
-    if !supervised {
-        return Some(
-            "This server is not running as the patterm service. Update it with install.sh --update."
-                .to_owned(),
-        );
-    }
-    if versions_home(&install.root).is_none() {
-        return Some("This server was not installed by the release installer.".to_owned());
-    }
-    let installer = install.root.join("scripts/install-release.sh");
-    if !installer.is_file() {
-        return Some(format!(
-            "This release package has no {}; update it with install.sh --update.",
-            installer
-                .file_name()
-                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
-        ));
-    }
-    if !install.root.join("target/release/patterm-server").is_file() {
-        return Some(
-            "This release package cannot verify an update. Update it with install.sh --update."
-                .to_owned(),
-        );
-    }
-    None
-}
-
 /// Writes the exact verified package and the signed manifest that approved it
 /// into a private directory. The installer consumes these paths, so a source
 /// path cannot be swapped between the check and the install.
@@ -1211,9 +1093,7 @@ fn stage_verified(
     signed: &SignedRelease,
 ) -> Result<StagedRelease, String> {
     let directory = data_dir.join("updates");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
+    patterm_platform::fs::ensure_private_dir(&directory).map_err(|error| error.to_string())?;
     let package = directory.join(&verified.file);
     write_private(&package, &verified.archive)?;
     let manifest = directory.join("manifest.json");
@@ -1293,81 +1173,6 @@ async fn request_bounded(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-async fn start_installer(plan: &InstallerPlan) -> Result<(), String> {
-    let status = tokio::process::Command::new(&plan.command)
-        .args(&plan.args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map_err(|error| error.to_string())?;
-    if status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "systemd-run exited with {}",
-        status
-            .code()
-            .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
-    ))
-}
-
-enum Watched {
-    Finished,
-    /// This process can no longer tell, as when the installer stopped it.
-    Lost,
-}
-
-/// Follows the installer's unit until it ends. The installer stops this
-/// service when it succeeds, which also ends the watch: a check that cannot
-/// run reports the installer as lost, never as failed.
-async fn watch_installer(unit: &str, log: &str) -> Result<Watched, String> {
-    loop {
-        tokio::time::sleep(WATCH_INTERVAL).await;
-        let Ok(output) = tokio::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "--property=LoadState,ActiveState,Result",
-                unit,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .await
-        else {
-            return Ok(Watched::Lost);
-        };
-        if !output.status.success() {
-            return Ok(Watched::Lost);
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let property = |name: &str| {
-            stdout
-                .lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        if property("LoadState") == "not-found" {
-            return Ok(Watched::Finished);
-        }
-        let active = property("ActiveState");
-        if ["active", "activating", "deactivating", "reloading"].contains(&active.as_str()) {
-            continue;
-        }
-        let result = property("Result");
-        if result == "success" {
-            return Ok(Watched::Finished);
-        }
-        return Err(format!(
-            "the installer ended with {}; see {log}",
-            if result.is_empty() { active } else { result }
-        ));
-    }
 }
 
 #[cfg(test)]

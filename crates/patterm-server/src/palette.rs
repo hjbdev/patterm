@@ -656,11 +656,7 @@ fn worktree_rows(project: &ProjectWorkbench) -> Vec<Command> {
                 .branch
                 .clone()
                 .or_else(|| {
-                    worktree
-                        .worktree_path
-                        .rsplit('/')
-                        .find(|part| !part.is_empty())
-                        .map(str::to_owned)
+                    patterm_platform::path::name(&worktree.worktree_path).map(str::to_owned)
                 })
                 .unwrap_or_else(|| worktree.id.clone());
             Command {

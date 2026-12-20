@@ -15,7 +15,6 @@
 //! TypeScript did; everything sealed since binds to [`field`].
 
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -224,16 +223,9 @@ fn create(path: &Path) -> Result<[u8; KEY_BYTES], VaultError> {
         key: BASE64.encode(key),
     };
     if let Some(folder) = path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
+        patterm_platform::fs::create_private_dir(folder)?;
     }
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut out = patterm_platform::fs::create_new_private(path)?;
     out.write_all(&serde_json::to_vec(&file).map_err(std::io::Error::other)?)?;
     out.sync_all()?;
     Ok(key)

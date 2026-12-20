@@ -149,6 +149,20 @@ jobs:
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
 
+  check-windows-rust:
+    # The Rust server, its hosts and its service on Windows.
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cache-rust
+        with:
+          variant: windows-rust
+      - run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-server -- -D warnings
+      - run: cargo test --locked -p patterm-platform -p patterm-service
+
   build-windows:
     # Gitea Actions also runs .github/workflows; its mirror must not.
     if: github.server_url == 'https://github.com'

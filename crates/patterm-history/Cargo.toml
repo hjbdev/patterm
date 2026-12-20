@@ -14,9 +14,9 @@ fancy-regex = "0.16"
 hex = { workspace = true }
 # The same bundled SQLite as sqlx; used directly to register history_text.
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
-nix = { workspace = true }
 # Watches history sources for new transcripts.
 notify = { version = "8", default-features = false }
+patterm-platform = { path = "../patterm-platform" }
 regex = { workspace = true }
 serde = { workspace = true }
 ts-rs = { workspace = true }

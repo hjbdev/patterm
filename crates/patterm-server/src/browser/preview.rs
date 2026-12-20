@@ -82,7 +82,8 @@ async fn capture_owned(app: &App, html: &str, width: u32) -> Result<Preview, Str
     tokio::fs::create_dir_all(&profile)
         .await
         .map_err(|error| error.to_string())?;
-    let mut child = tokio::process::Command::new(&chrome.executable)
+    let mut command = tokio::process::Command::new(&chrome.executable);
+    command
         .args([
             "--headless=new",
             "--remote-debugging-port=0",
@@ -100,10 +101,9 @@ async fn capture_owned(app: &App, html: &str, width: u32) -> Result<Preview, Str
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| error.to_string())?;
+        .kill_on_drop(true);
+    let (mut child, _group) =
+        patterm_platform::process::spawn_group(&mut command).map_err(|error| error.to_string())?;
     let pid = child.id();
     let mut guard = GroupGuard::new(browsers, pid);
     let drawn = async {

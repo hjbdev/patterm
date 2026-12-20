@@ -15,34 +15,9 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Creates `directory` recursively with `0o700` permissions on Unix.
-pub fn create_private_dir(directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(directory)
-    }
-}
+pub use patterm_platform::fs::{create_private_dir, ensure_private_dir};
 
-/// Creates `directory` recursively and ensures `0o700` permissions on Unix.
-pub fn ensure_private_dir(directory: &Path) -> io::Result<()> {
-    create_private_dir(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-/// Atomically writes `contents` to `path` via a unique `0o600` temp file,
+/// Atomically writes `contents` to `path` via a unique private temp file,
 /// `sync_all`, and rename.
 pub fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
@@ -57,14 +32,10 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
+        let mut file = patterm_platform::fs::private(&mut options).open(&temporary)?;
         file.write_all(contents)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, path)
     })();
     if written.is_err() {
@@ -73,50 +44,20 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     written
 }
 
-/// Writes `contents` to `path` with mode `0o600` on Unix.
+/// Writes `contents` to `path` for this user alone.
 pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    patterm_platform::fs::private(&mut options)
+        .open(path)?
+        .write_all(contents)?;
+    patterm_platform::fs::restrict_file(path)
 }
 
-/// Sends `SIGKILL` to a process group identified by `pgid`. It may already be gone.
-pub fn kill_pgid(pgid: Option<i32>) {
-    #[cfg(unix)]
-    if let Some(pgid) = pgid {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-    }
-    #[cfg(not(unix))]
-    let _ = pgid;
-}
-
-/// Kills a process group when dropped, such as when a command's caller stops
-/// waiting for it.
-pub struct GroupGuard(pub Option<i32>);
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        kill_pgid(self.0);
-    }
-}
-
-/// Sends `SIGKILL` to the process group led by `pid`. It may already be gone.
+/// Kills the process group led by `pid`. It may already be gone.
 pub fn kill_process_group(pid: Option<u32>) {
-    kill_pgid(pid.and_then(|pid| i32::try_from(pid).ok()));
+    if let Some(pid) = pid {
+        patterm_platform::process::kill_group(pid);
+    }
 }

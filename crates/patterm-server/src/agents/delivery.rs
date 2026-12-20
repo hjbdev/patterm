@@ -9,7 +9,6 @@
 //! configuration through the MCP hub.
 
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -37,23 +36,10 @@ pub struct SessionFiles {
 impl SessionFiles {
     pub fn create(config: &ServerConfig, session_id: &str) -> std::io::Result<Self> {
         let root = config.agents_dir();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)?;
+        patterm_platform::fs::create_private_dir(&root)?;
         let dir = root.join(session_id);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .or_else(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            })?;
         // A directory left by an earlier run keeps only its owner out.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        patterm_platform::fs::ensure_private_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -202,13 +188,10 @@ pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
         uuid::Uuid::new_v4()
     ));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut file = patterm_platform::fs::create_new_private(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, path)
     })();
     if written.is_err() {

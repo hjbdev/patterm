@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
+use patterm_platform::fs::FileId;
 use serde_json::Value;
 
 use super::ClaudeSession;
@@ -19,8 +20,7 @@ const CHUNK_BYTES: usize = 1024 * 1024;
 pub(super) struct GoalReader {
     session: ClaudeSession,
     file: Option<PathBuf>,
-    #[cfg(unix)]
-    ino: u64,
+    identity: Option<FileId>,
     offset: u64,
     carry: Vec<u8>,
     log: GoalLog,
@@ -31,8 +31,7 @@ impl GoalReader {
         Self {
             session,
             file: None,
-            #[cfg(unix)]
-            ino: 0,
+            identity: None,
             offset: 0,
             carry: Vec::new(),
             log: GoalLog::default(),
@@ -88,15 +87,11 @@ impl GoalReader {
         let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         let size = metadata.len();
-        #[cfg(unix)]
-        let replaced = {
-            use std::os::unix::fs::MetadataExt;
-            let replaced = self.ino != 0 && metadata.ino() != self.ino;
-            self.ino = metadata.ino();
-            replaced
-        };
-        #[cfg(not(unix))]
-        let replaced = false;
+        let identity = patterm_platform::fs::identity(&file)?.0;
+        let replaced = self
+            .identity
+            .replace(identity)
+            .is_some_and(|known| known != identity);
         // A shorter or replaced file is read again from the start.
         if size < self.offset || replaced {
             self.offset = 0;

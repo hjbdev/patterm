@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use patterm_platform::fs::FileId;
 use serde_json::Value;
 
 const MAX_READ_BYTES: u64 = 1024 * 1024;
@@ -28,7 +29,7 @@ pub(crate) struct Receipt {
     transcript: PathBuf,
     inbox: PathBuf,
     offset: u64,
-    identity: Option<FileIdentity>,
+    identity: Option<FileId>,
     skip_partial: bool,
     seen: HashSet<String>,
     // agy stamps receipts to the second, and a newly created transcript can
@@ -59,7 +60,7 @@ impl Receipt {
                     return None;
                 }
                 offset = metadata.len();
-                identity = Some(FileIdentity::of(&metadata));
+                identity = Some(patterm_platform::fs::identity(&file).ok()?.0);
                 if offset > 0 {
                     let mut last = [0u8];
                     file.seek(SeekFrom::Start(offset - 1)).ok()?;
@@ -103,7 +104,7 @@ impl Receipt {
             Err(_) => return Some(false),
         };
         let metadata = file.metadata().ok()?;
-        let identity = FileIdentity::of(&metadata);
+        let identity = patterm_platform::fs::identity(&file).ok()?.0;
         if !metadata.is_file()
             || metadata.len() < self.offset
             || self.identity.is_some_and(|known| known != identity)
@@ -215,32 +216,6 @@ impl Receipt {
                     text == self.text && same_images(&images, &self.image_types)
                 }),
         )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-}
-
-impl FileIdentity {
-    fn of(metadata: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            Self {}
-        }
     }
 }
 

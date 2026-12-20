@@ -10,7 +10,6 @@
 //! Drivers know nothing of Patterm's transcript model, database or server.
 
 pub mod acp;
-#[cfg(unix)]
 pub mod auto_summary;
 pub mod claude;
 pub mod codex;
@@ -130,9 +129,9 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(bytes)
+    patterm_platform::fs::private(&mut options)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// Creates an owner-only `directory` if needed, then replaces `name` inside
@@ -143,11 +142,7 @@ fn replace_private(
     name: &str,
     bytes: &[u8],
 ) -> std::io::Result<std::path::PathBuf> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)?;
+    patterm_platform::fs::create_private_dir(directory)?;
     let destination = directory.join(name);
     let temporary = directory.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let written =

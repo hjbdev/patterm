@@ -3,8 +3,6 @@
 
 use std::path::Path;
 
-use tokio::process::Command;
-
 use super::*;
 
 /// Where [`CodexLaunch::identity`] is written. MCP launch settings name this
@@ -111,17 +109,16 @@ impl CodexDriver {
         }
         lock(&self.state).files = files;
 
-        let mut command = Command::new(&launch.executable);
-        command
-            .current_dir(&launch.cwd)
-            .env_clear()
-            .envs(launch.env.iter().map(|(key, value)| (key, value)))
-            .args([
-                "-c",
-                "approval_policy=\"on-request\"",
-                "-c",
-                "approvals_reviewer=\"auto_review\"",
-            ]);
+        let mut command = patterm_platform::command::command(
+            &launch.executable,
+            launch.env.iter().map(|(key, value)| (key, value)),
+        );
+        command.current_dir(&launch.cwd).args([
+            "-c",
+            "approval_policy=\"on-request\"",
+            "-c",
+            "approvals_reviewer=\"auto_review\"",
+        ]);
         for value in &launch.config {
             command.args(["-c", value]);
         }

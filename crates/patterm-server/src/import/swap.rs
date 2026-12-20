@@ -1,7 +1,6 @@
 //! Swaps a verified import directory into the live location on the same
 //! filesystem, keeping an untouched `.ts-backup-*` sibling on disk.
 
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
@@ -12,12 +11,12 @@ use anyhow::{Context as _, bail, ensure};
 pub fn swap_live(live: &Path, target: &Path) -> anyhow::Result<PathBuf> {
     let live_parent = live.parent().context("live directory has no parent")?;
     let target_parent = target.parent().context("target directory has no parent")?;
-    let live_dev = std::fs::metadata(live_parent)
+    let live_dev = patterm_platform::fs::path_identity(live_parent)
         .with_context(|| format!("reading {}", live_parent.display()))?
-        .dev();
-    let target_dev = std::fs::metadata(target_parent)
+        .volume;
+    let target_dev = patterm_platform::fs::path_identity(target_parent)
         .with_context(|| format!("reading {}", target_parent.display()))?
-        .dev();
+        .volume;
     ensure!(
         live_dev == target_dev,
         "live ({}) and target ({}) must be on the same filesystem for --swap",

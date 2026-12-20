@@ -207,7 +207,7 @@ impl<'a> Linker<'a> {
             .context
             .worktrees
             .iter()
-            .filter(|worktree| worktree.worktree_path == cwd)
+            .filter(|worktree| patterm_platform::path::same(&worktree.worktree_path, cwd))
             .max_by(|a, b| a.created_at.cmp(&b.created_at));
         if let Some(worktree) = worktree {
             return Some(Link {
@@ -223,14 +223,19 @@ impl<'a> Linker<'a> {
             self.context
                 .worktrees
                 .iter()
-                .filter(|worktree| worktree.repo_path.as_deref() == Some(cwd))
+                .filter(|worktree| {
+                    worktree
+                        .repo_path
+                        .as_deref()
+                        .is_some_and(|repo| patterm_platform::path::same(repo, cwd))
+                })
                 .filter(|worktree| project.is_none_or(|id| worktree.project_id == id))
                 .max_by(|a, b| a.created_at.cmp(&b.created_at))
         };
         if let Some(project) = self
             .projects
             .iter()
-            .find(|project| path_contains(&project.path, cwd))
+            .find(|project| patterm_platform::path::text_contains(&project.path, cwd))
             && scope.is_none_or(|scope| scope == project.id)
         {
             // A repository root still carries its own project's newest
@@ -302,20 +307,13 @@ impl<'a> Linker<'a> {
     }
 }
 
-/// True when `child` is `parent` or lies beneath it.
-pub(crate) fn path_contains(parent: &str, child: &str) -> bool {
-    child == parent
-        || child
-            .strip_prefix(parent)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
 fn real_directory(candidate: &str) -> Option<String> {
-    let path = Path::new(candidate);
+    let path = patterm_platform::path::native(candidate);
+    let path = Path::new(&path);
     if !path.is_dir() {
         return None;
     }
-    std::fs::canonicalize(path)
+    patterm_platform::fs::canonicalize(&path)
         .ok()
         .map(|real| real.to_string_lossy().into_owned())
 }
@@ -326,9 +324,9 @@ fn containing_root(root: &str, directory: &str, real_target: Option<&str>) -> Op
     if let Some(target) = real_target
         && let Some(real_root) = real_directory(root)
     {
-        return path_contains(&real_root, target).then_some(real_root);
+        return patterm_platform::path::text_contains(&real_root, target).then_some(real_root);
     }
-    path_contains(root, directory).then(|| root.to_owned())
+    patterm_platform::path::text_contains(root, directory).then(|| root.to_owned())
 }
 
 fn overlaps(

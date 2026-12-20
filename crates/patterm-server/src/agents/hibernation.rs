@@ -15,7 +15,7 @@
 //! daemon serves all its sessions, so there's no process to retire.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -485,11 +485,8 @@ fn claude_conversation_saved(cwd: Option<&str>, resume_id: &str) -> bool {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            environment
-                .get("HOME")
-                .map(|home| Path::new(home).join(".claude"))
-        })
-        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")));
+            patterm_platform::environment::home(&environment).map(|home| home.join(".claude"))
+        });
     let Some(config) = config else {
         return false;
     };

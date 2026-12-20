@@ -929,17 +929,13 @@ fn lock(target: &Path) -> Result<std::fs::File> {
 }
 
 fn refuse_aliases(source: &Path, written: &[&Path]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let source_meta = std::fs::metadata(source).map_err(|error| {
+    let source_id = patterm_platform::fs::path_identity(source).map_err(|error| {
         Error::Verification(format!("could not read {}: {error}", source.display()))
     })?;
     for base in written {
         for suffix in DATABASE_SUFFIXES {
             let path = sidecar(base, suffix);
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.dev() == source_meta.dev()
-                && meta.ino() == source_meta.ino()
-            {
+            if patterm_platform::fs::path_identity(&path).is_ok_and(|id| id == source_id) {
                 return Err(Error::Verification(format!(
                     "the source is {}, which the import writes",
                     path.display()

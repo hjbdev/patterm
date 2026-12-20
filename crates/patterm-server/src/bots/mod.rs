@@ -896,13 +896,7 @@ impl Bots {
         } else {
             self.data_dir.join("bots").join(safe(&bot.id))
         };
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&cwd)?;
-        }
+        patterm_platform::fs::create_private_dir(&cwd)?;
         let cwd = cwd.to_string_lossy().into_owned();
         let now = crate::time::now_iso();
         sqlx::query(

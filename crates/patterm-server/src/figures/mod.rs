@@ -395,7 +395,7 @@ impl Roots {
             .collect();
         let mut real = Vec::new();
         for root in &named {
-            if let Ok(resolved) = tokio::fs::canonicalize(root).await {
+            if let Ok(resolved) = patterm_platform::fs::canonicalize_async(&root).await {
                 real.push(resolved);
             }
         }
@@ -408,7 +408,7 @@ impl Roots {
     /// The real path of a file the page names, when it is inside a root.
     async fn file(&self, requested: &str) -> Option<PathBuf> {
         let base = self.cwd.as_ref()?;
-        let real = tokio::fs::canonicalize(lexical(&base.join(requested)))
+        let real = patterm_platform::fs::canonicalize_async(&lexical(&base.join(requested)))
             .await
             .ok()?;
         self.contains(&real).then_some(real)

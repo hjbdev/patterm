@@ -114,9 +114,9 @@ pub async fn before_migrations(data_dir: &Path) -> Result<Option<PathBuf>, Backu
             databases,
         };
         write_manifest(&partial, &manifest)?;
-        fsync(&partial)?;
+        patterm_platform::fs::sync(&partial)?;
         std::fs::rename(&partial, &directory)?;
-        fsync(&root)?;
+        patterm_platform::fs::sync(&root)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
@@ -149,15 +149,8 @@ async fn copy_database(
 ) -> Result<(String, u64), Box<dyn std::error::Error + Send + Sync>> {
     assert_free_space(directory, file)?;
     let target = directory.join("app.db");
-    // VACUUM INTO accepts an empty target, so the copy keeps mode 0600.
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)?;
-    }
+    // VACUUM INTO accepts an empty target, so the copy stays private.
+    patterm_platform::fs::create_new_private(&target)?;
     let mut source = open(file, true).await?;
     // Includes committed WAL pages, which copying the file would miss.
     sqlx::query("vacuum into ?")
@@ -165,7 +158,7 @@ async fn copy_database(
         .execute(&mut source)
         .await?;
     source.close().await?;
-    fsync(&target)?;
+    patterm_platform::fs::sync(&target)?;
 
     let mut copy = open(&target, true).await?;
     let check: Vec<String> = sqlx::query_scalar("pragma integrity_check")
@@ -209,10 +202,8 @@ async fn write_marker(file: &Path, marker: i32) -> Result<(), sqlx::Error> {
 }
 
 fn backup_root(data_dir: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = data_dir.join("backups");
-    crate::runtime_lock::create_private_dir(&root)?;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    patterm_platform::fs::ensure_private_dir(&root)?;
     Ok(root)
 }
 
@@ -250,16 +241,13 @@ fn read_manifest(directory: &Path) -> std::io::Result<Manifest> {
 }
 
 fn write_manifest(directory: &Path, manifest: &Manifest) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     let temporary = directory.join(format!("{PARTIAL_PREFIX}{MANIFEST}"));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let mut file = patterm_platform::fs::private(&mut options).open(&temporary)?;
     serde_json::to_writer_pretty(&mut file, manifest)?;
     file.sync_all()?;
+    drop(file);
     std::fs::rename(&temporary, directory.join(MANIFEST))
 }
 
@@ -300,8 +288,7 @@ fn assert_free_space(
     let mut wal = file.as_os_str().to_owned();
     wal.push("-wal");
     let needed = size(file) + size(Path::new(&wal)) + FREE_SPACE_MARGIN;
-    let stats = nix::sys::statvfs::statvfs(directory)?;
-    let available = stats.blocks_available() * stats.fragment_size();
+    let available = patterm_platform::fs::free_bytes(directory)?;
     if available < needed {
         let mib = |bytes: u64| bytes / 1024 / 1024;
         return Err(format!(
@@ -313,10 +300,6 @@ fn assert_free_space(
         .into());
     }
     Ok(())
-}
-
-fn fsync(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
 }
 
 fn sha256(path: &Path) -> std::io::Result<String> {

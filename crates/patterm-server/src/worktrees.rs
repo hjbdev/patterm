@@ -169,14 +169,18 @@ pub async fn link(
             path.display()
         )));
     }
-    let real = tokio::fs::canonicalize(&path).await?;
+    let real = patterm_platform::fs::canonicalize_async(&path).await?;
     // One link at a time, so two for one checkout share its registration.
     static LINKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _linking = LINKING.lock().await;
     for row in list(&app.db, project_id).await? {
         let registered = Path::new(&row.worktree_path);
         if registered == path
-            || tokio::fs::canonicalize(registered).await.ok().as_ref() == Some(&real)
+            || patterm_platform::fs::canonicalize_async(&registered)
+                .await
+                .ok()
+                .as_ref()
+                == Some(&real)
         {
             return Ok(CreatedWorktree {
                 worktree: row.into(),
@@ -282,8 +286,8 @@ pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<Ab
 }
 
 async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
-    let path = match tokio::fs::canonicalize(path).await {
-        Ok(real) if real == path => real,
+    let path = match patterm_platform::fs::canonicalize_async(&path).await {
+        Ok(real) if patterm_platform::path::same(&real, path) => real,
         // A symlink may lead to another checkout than when this was linked.
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -364,24 +368,17 @@ async fn user_of(app: &App, directory: &Path) -> AppResult<Option<String>> {
     )
     .fetch_all(app.db.read())
     .await?;
-    if let Some((name, _)) = live
-        .into_iter()
-        .find(|(_, cwd)| std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(directory)))
-    {
+    if let Some((name, _)) = live.into_iter().find(|(_, cwd)| {
+        patterm_platform::fs::canonicalize(&cwd).is_ok_and(|cwd| cwd.starts_with(directory))
+    }) {
         return Ok(Some(name));
     }
     let directory = directory.to_owned();
     tokio::task::spawn_blocking(move || {
-        for entry in std::fs::read_dir("/proc")?.flatten() {
-            let process = entry.path();
-            if std::fs::read_link(process.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&directory))
-            {
-                let name = std::fs::read_to_string(process.join("comm")).unwrap_or_default();
-                let pid = entry.file_name();
-                return Ok(Some(format!("{} ({})", name.trim(), pid.display())));
-            }
-        }
-        Ok(None)
+        Ok(patterm_platform::process::working_directories()?
+            .into_iter()
+            .find(|working| patterm_platform::path::contains(&directory, &working.directory))
+            .map(|working| format!("{} ({})", working.name, working.pid)))
     })
     .await
     .map_err(AppError::internal)?
@@ -509,6 +506,7 @@ async fn ignore_worktrees(repo: &Path) -> AppResult<()> {
 /// A path as Node's `path.resolve` gives it: against the server's working
 /// directory, with `.` and `..` resolved by name.
 fn absolute(path: &str) -> AppResult<PathBuf> {
+    let path = patterm_platform::path::native(path);
     Ok(crate::paths::normalise(
         &std::env::current_dir()?.join(path),
     ))

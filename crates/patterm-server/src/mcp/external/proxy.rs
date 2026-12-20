@@ -309,7 +309,6 @@ fn new_secret() -> String {
 /// Writes the state beside its final path and renames it in, so a crash
 /// leaves the old file or the new one.
 fn write_state(path: &Path, port: u16, secret: &str) -> Result<(), ProxyError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     let failed = |source| ProxyError::Write {
         path: path.to_owned(),
         source,
@@ -318,22 +317,17 @@ fn write_state(path: &Path, port: u16, secret: &str) -> Result<(), ProxyError> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let mut file = patterm_platform::fs::private(&mut options)
         .open(&temporary)
         .map_err(failed)?;
     // An older file may have been created with wider permissions.
-    std::fs::set_permissions(
-        &temporary,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .map_err(failed)?;
+    patterm_platform::fs::restrict_file(&temporary).map_err(failed)?;
     file.write_all(&text)
         .and_then(|()| file.sync_all())
         .map_err(failed)?;
+    drop(file);
     std::fs::rename(&temporary, path).map_err(failed)
 }
 

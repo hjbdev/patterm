@@ -35,7 +35,10 @@ impl State {
 
     pub(super) fn command(&self, force_resume: bool) -> Result<Command, ClaudeError> {
         let launch = &self.launch;
-        let mut command = Command::new(&launch.executable);
+        let mut command = patterm_platform::command::command(
+            &launch.executable,
+            launch.env.iter().map(|(key, value)| (key, value)),
+        );
         command
             .args([
                 "-p",
@@ -83,10 +86,7 @@ impl State {
             },
             &session,
         ]);
-        command
-            .current_dir(&launch.cwd)
-            .env_clear()
-            .envs(launch.env.iter().map(|(key, value)| (key, value)));
+        command.current_dir(&launch.cwd);
         // Headless Claude leaves the Artifact tool out unless asked, though
         // terminal sessions have it; publishing must not open a browser on
         // the host. Session state events are the one signal for turns Claude

@@ -24,7 +24,6 @@ use agent_client_protocol_schema::v1::{
     ToolCallContent, ToolCallStatus, ToolKind,
 };
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -430,12 +429,11 @@ impl AcpDriver {
         launch: AcpLaunch,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Event<AcpEvent>>), AcpError> {
         let (events, receiver) = mpsc::unbounded_channel();
-        let mut command = Command::new(&launch.executable);
-        command
-            .arg("acp")
-            .current_dir(&launch.cwd)
-            .env_clear()
-            .envs(launch.env.iter().map(|(key, value)| (key, value)));
+        let mut command = patterm_platform::command::command(
+            &launch.executable,
+            launch.env.iter().map(|(key, value)| (key, value)),
+        );
+        command.arg("acp").current_dir(&launch.cwd);
         let state = Arc::new_cyclic(|weak: &Weak<Mutex<State>>| {
             Mutex::new(State {
                 session_id: launch.resume_id.clone().unwrap_or_default(),

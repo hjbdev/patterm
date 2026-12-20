@@ -52,7 +52,7 @@ fn utf8_args() -> anyhow::Result<Vec<String>> {
 
 fn main() -> ExitCode {
     // Files the server creates are this user's alone.
-    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    patterm_platform::process::private_by_default();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -250,10 +250,7 @@ fn open_regular(
     path: &std::path::Path,
     label: &str,
 ) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+    let file = patterm_platform::fs::no_follow(std::fs::OpenOptions::new().read(true))
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let metadata = file
@@ -533,7 +530,7 @@ async fn serve() -> anyhow::Result<u8> {
     let code = tokio::select! {
         () = app.lifecycle.restart_requested() => RESTART_EXIT_CODE,
         () = app.lifecycle.quit_requested() => 0,
-        signal = stop_signal() => {
+        signal = patterm_platform::supervision::stop_requested() => {
             signal?;
             0
         }
@@ -664,16 +661,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .context("reconciling processes failed")?;
     let updates_app = app.clone();
     tokio::spawn(async move { updates_app.updates.run(&updates_app).await });
-    Ok(())
-}
-
-async fn stop_signal() -> anyhow::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        _ = terminate.recv() => {}
-    }
     Ok(())
 }
 

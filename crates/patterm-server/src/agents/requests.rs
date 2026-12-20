@@ -1404,13 +1404,13 @@ fn can_approve(source: &Agent, permission: &Permission, capabilities: Interactio
     {
         return false;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::home_dir();
     let logical_cwd = resolve(Path::new("/"), Path::new(cwd));
-    let Ok(canonical_cwd) = std::fs::canonicalize(&logical_cwd) else {
+    let Ok(canonical_cwd) = patterm_platform::fs::canonicalize(&logical_cwd) else {
         return false;
     };
     let requested = resolve(&logical_cwd, &expand_home(resource, home.as_deref()));
-    let Ok(file) = std::fs::canonicalize(&requested) else {
+    let Ok(file) = patterm_platform::fs::canonicalize(&requested) else {
         return false;
     };
     if !std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
@@ -1426,7 +1426,7 @@ fn can_approve(source: &Agent, permission: &Permission, capabilities: Interactio
             home.join(".gemini/config/skills"),
             home.join(".gemini/antigravity-cli/builtin/skills"),
         ] {
-            if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+            if let Ok(canonical) = patterm_platform::fs::canonicalize(&candidate) {
                 roots.push((canonical, resolve(Path::new("/"), &candidate), false));
             }
         }
@@ -1445,7 +1445,7 @@ fn inside_ordinary(root: &Path, target: &Path, workspace: bool) -> bool {
     let Ok(relative) = target.strip_prefix(root) else {
         return false;
     };
-    let relative = relative.to_string_lossy();
+    let relative = patterm_platform::path::slashed(relative);
     if relative.is_empty() {
         return false;
     }
@@ -1476,7 +1476,10 @@ fn expand_home(resource: &str, home: Option<&Path>) -> PathBuf {
         if resource == "~" {
             return home.to_owned();
         }
-        if let Some(rest) = resource.strip_prefix("~/") {
+        if let Some(rest) = resource
+            .strip_prefix('~')
+            .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+        {
             return home.join(rest);
         }
     }

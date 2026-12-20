@@ -1101,17 +1101,15 @@ fn valid_name(name: &str) -> AppResult<&str> {
 }
 
 fn shell_argv(command: Option<&str>) -> Vec<String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-    match command {
-        Some(command) => vec![shell, "-lc".to_owned(), command.to_owned()],
-        None => vec![shell],
-    }
+    let shell = patterm_platform::command::default_shell(&std::env::vars().collect());
+    patterm_platform::command::shell_argv(&shell, command)
 }
 
 /// What a `shell_argv` runs, or "" for a plain shell.
 fn command_of(argv: &[String]) -> String {
     match argv {
         [_, flag, rest @ ..] if flag == "-lc" => rest.join(" "),
+        [_, logo, flag, rest @ ..] if logo == "-NoLogo" && flag == "-Command" => rest.join(" "),
         _ => String::new(),
     }
 }

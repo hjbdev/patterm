@@ -528,10 +528,10 @@ impl PromptFile {
 }
 
 fn file_url(path: &Path) -> String {
-    format!(
-        "file://{}",
-        utf8_percent_encode(&path.to_string_lossy(), FILE_PATH)
-    )
+    let path = patterm_platform::path::slashed(path);
+    // A drive needs a root before it: `file:///C:/x`.
+    let root = if path.starts_with('/') { "" } else { "/" };
+    format!("file://{root}{}", utf8_percent_encode(&path, FILE_PATH))
 }
 
 #[cfg(test)]

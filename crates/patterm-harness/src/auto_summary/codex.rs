@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use patterm_protocol::auto_summaries::SummaryProvider;
@@ -28,11 +27,13 @@ impl SummaryRunner {
         prompt: &str,
         input: &str,
     ) -> Result<(String, Vec<SummaryUsage>), SummaryError> {
-        let environment = codex_environment(cli.directory.path(), cli.environment)?;
+        let (environment, login) = codex_environment(cli.directory.path(), cli.environment)?;
         let cli = Cli {
             environment: &environment,
             ..cli
         };
+        // Declared after the CLI, so it drops before the CLI's directory goes.
+        let _login = login;
         let directory = cli.directory.path();
         let stamp = ExecutableStamp::of(&cli.executable);
         let help = self.probe(&cli, stamp.as_ref(), Probe::CodexHelp).await?;
@@ -68,13 +69,11 @@ impl SummaryRunner {
 fn codex_environment(
     directory: &Path,
     env: &HashMap<String, String>,
-) -> Result<HashMap<String, String>, SummaryError> {
+) -> Result<(HashMap<String, String>, Option<AuthCopy>), SummaryError> {
     let source = if let Some(home) = env.get("CODEX_HOME") {
         PathBuf::from(home)
     } else {
-        env.get("HOME")
-            .map(PathBuf::from)
-            .or_else(std::env::home_dir)
+        patterm_platform::environment::home(env)
             .ok_or(SummaryError::CodexLogin)?
             .join(".codex")
     };
@@ -84,19 +83,56 @@ fn codex_environment(
         return Err(SummaryError::CodexLogin);
     }
     let home = directory.join("codex");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&home)
-        .map_err(|_| SummaryError::Directory)?;
+    patterm_platform::fs::create_private_dir(&home).map_err(|_| SummaryError::Directory)?;
     // Native refreshes write through the link. The temporary home admits no
     // other native files, including config.toml and global AGENTS.md.
-    symlink(auth, home.join("auth.json")).map_err(|_| SummaryError::Directory)?;
+    let link = home.join("auth.json");
+    let copy = match patterm_platform::fs::link_file(&auth, &link) {
+        Ok(()) => None,
+        Err(_) => Some(AuthCopy::new(auth, link).map_err(|_| SummaryError::Directory)?),
+    };
     let mut env = env.clone();
     env.insert(
         "CODEX_HOME".into(),
         home.to_str().ok_or(SummaryError::Directory)?.into(),
     );
-    Ok(env)
+    Ok((env, copy))
+}
+
+/// Codex's login, copied where it can't be linked, as across Windows drives.
+/// Dropping it returns tokens Codex refreshed, written in place as Codex does.
+/// A login another Codex changed meanwhile stays: refresh tokens rotate, so
+/// the newer one is valid.
+struct AuthCopy {
+    source: PathBuf,
+    copy: PathBuf,
+    original: Vec<u8>,
+}
+
+impl AuthCopy {
+    fn new(source: PathBuf, copy: PathBuf) -> std::io::Result<Self> {
+        let original = fs::read(&source)?;
+        crate::write_private(&copy, &original)?;
+        Ok(Self {
+            source,
+            copy,
+            original,
+        })
+    }
+}
+
+impl Drop for AuthCopy {
+    fn drop(&mut self) {
+        let Ok(current) = fs::read(&self.copy) else {
+            return;
+        };
+        if current != self.original
+            && fs::read(&self.source).is_ok_and(|source| source == self.original)
+            && let Err(error) = fs::write(&self.source, current)
+        {
+            tracing::warn!(%error, "could not save Codex's refreshed login");
+        }
+    }
 }
 
 fn catalog(raw: &str, model: &str) -> Option<Value> {

@@ -100,7 +100,7 @@ pub async fn root(db: &Database, process_id: &str) -> AppResult<PathBuf> {
             "Integrated agent session not found",
         ));
     };
-    let root = tokio::fs::canonicalize(&cwd)
+    let root = patterm_platform::fs::canonicalize_async(&cwd)
         .await
         .map_err(|_| AppError::refused("Agent working directory is unavailable"))?;
     let metadata = tokio::fs::metadata(&root)
@@ -483,9 +483,10 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
     if relative.is_empty() || relative.starts_with("..") || Path::new(&relative).is_absolute() {
         return Err(outside());
     }
-    let real = tokio::fs::canonicalize(lexical_resolve(root, Path::new(&relative)))
-        .await
-        .map_err(|_| AppError::refused(format!("File reference not found: {relative}")))?;
+    let real =
+        patterm_platform::fs::canonicalize_async(&lexical_resolve(root, Path::new(&relative)))
+            .await
+            .map_err(|_| AppError::refused(format!("File reference not found: {relative}")))?;
     let inside = relative_path(root, &real);
     if inside.starts_with("..") || Path::new(&inside).is_absolute() {
         return Err(outside());
@@ -565,7 +566,9 @@ fn relative_path(from: &Path, to: &Path) -> String {
     let common = from
         .iter()
         .zip(&to)
-        .take_while(|(left, right)| left == right)
+        .take_while(|(left, right)| {
+            patterm_platform::path::same_part(left.as_os_str(), right.as_os_str())
+        })
         .count();
     let mut parts: Vec<String> = vec!["..".to_owned(); from.len() - common];
     parts.extend(

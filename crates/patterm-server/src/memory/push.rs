@@ -176,7 +176,7 @@ async fn push_caller(
 }
 
 /// Whether Patterm can keep memory current in this harness's Integrated
-/// conversations. Claude's hook runs in a POSIX shell.
+/// conversations.
 pub fn supported(harness: Option<&str>) -> bool {
-    matches!(harness, Some("opencode" | "codex")) || (harness == Some("claude") && cfg!(unix))
+    matches!(harness, Some("opencode" | "codex" | "claude"))
 }

@@ -7,11 +7,28 @@ use super::*;
 /// later prompt never repeats it.
 pub fn memory_hook_settings(hook: &std::path::Path) -> Value {
     let path = hook.to_string_lossy();
-    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
-    let command = format!(
-        "cat >/dev/null; f={quoted}; if mv \"$f\" \"$f.$$\" 2>/dev/null; then cat \"$f.$$\"; rm -f \"$f.$$\"; fi"
-    );
-    json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command }] }] } })
+    let command = if cfg!(windows) {
+        // Claude's own shell there is Git Bash, which may not be installed.
+        let quoted = format!("'{}'", path.replace('\'', "''"));
+        json!({
+            "type": "command",
+            "shell": "powershell",
+            "command": format!(
+                "$f={quoted}; $t=\"$f.$PID\"; try {{ [IO.File]::Move($f, $t) }} catch {{ exit 0 }}; \
+                 [Console]::OutputEncoding=New-Object Text.UTF8Encoding $false; \
+                 [Console]::Out.Write([IO.File]::ReadAllText($t)); [IO.File]::Delete($t)"
+            ),
+        })
+    } else {
+        let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+        json!({
+            "type": "command",
+            "command": format!(
+                "cat >/dev/null; f={quoted}; if mv \"$f\" \"$f.$$\" 2>/dev/null; then cat \"$f.$$\"; rm -f \"$f.$$\"; fi"
+            ),
+        })
+    };
+    json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [command] }] } })
 }
 
 /// Writes `settings` (owner-only) as the launch's `--settings` file:

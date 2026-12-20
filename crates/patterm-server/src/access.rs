@@ -441,7 +441,6 @@ fn version_of(encoded: &str) -> String {
 
 fn write_atomically(file: &Path, state: &Stored) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = file.parent() {
         crate::runtime_lock::create_private_dir(parent)?;
     }
@@ -449,15 +448,12 @@ fn write_atomically(file: &Path, state: &Stored) -> std::io::Result<()> {
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     let written = (|| {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut out = patterm_platform::fs::create_new_private(&temporary)?;
         let mut json = serde_json::to_vec_pretty(state)?;
         json.push(b'\n');
         out.write_all(&json)?;
         out.sync_all()?;
+        drop(out);
         std::fs::rename(&temporary, file)
     })();
     if written.is_err() {

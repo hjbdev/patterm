@@ -4,8 +4,6 @@
 //! or returned. Also writes secrets into dotenv files (`secret_write`).
 
 use std::collections::HashMap;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +15,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::Notify;
+
+use patterm_platform::process::error_name as error_code;
 
 use super::fail;
 use crate::error::AppResult;
@@ -142,10 +142,8 @@ impl Drop for Slot<'_> {
 async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
     // The owner's login-shell environment, as a terminal has it.
     let base = crate::shell_environment::resolved().await;
-    let mut command = tokio::process::Command::new("sh");
+    let mut command = patterm_platform::command::script(&input.command);
     command
-        .arg("-c")
-        .arg(&input.command)
         .current_dir(&input.cwd)
         .env_clear()
         // The command must not reach Patterm as the agent.
@@ -153,20 +151,18 @@ async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
         .envs(input.env.iter().map(|entry| (&entry.name, &entry.value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own process group, so the shell's children end with it.
-        .process_group(0);
+        .stderr(Stdio::piped());
+    // Its own process group, so the shell's children end with it, and
+    // anything the command left running in the background, which holds the
+    // secrets too, ends with the run.
     // The error names only its code: some quote the environment.
-    let mut child = command.spawn().map_err(|error| {
-        fail(format!(
-            "Could not start the command ({})",
-            error_code(&error)
-        ))
-    })?;
-    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
-    // Anything the command left running in the background holds the secrets
-    // too, so its group ends with the run.
-    let _group = crate::util::GroupGuard(group);
+    let (mut child, group) =
+        patterm_platform::process::spawn_group(&mut command).map_err(|error| {
+            fail(format!(
+                "Could not start the command ({})",
+                error_code(&error)
+            ))
+        })?;
     let masks = mask_set(
         input
             .env
@@ -210,22 +206,22 @@ async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
             () = &mut deadline, if !aborted => {
                 timed_out = true;
                 aborted = true;
-                crate::util::kill_pgid(group);
+                group.kill();
                 (out, err) = (None, None);
             }
             () = abort.notified(), if !aborted => {
                 aborted = true;
-                crate::util::kill_pgid(group);
+                group.kill();
                 (out, err) = (None, None);
             }
         }
     };
-    crate::util::kill_pgid(group);
+    group.kill();
     let (stdout, stdout_dropped) = stdout.end();
     let (stderr, stderr_dropped) = stderr.end();
     Ok(RunResult {
         exit_code: status.code(),
-        signal: status.signal().map(signal_name),
+        signal: patterm_platform::process::signal_name(status),
         timed_out,
         stdout,
         stderr,
@@ -241,19 +237,6 @@ async fn read_some<R: tokio::io::AsyncRead + Unpin>(
         Ok(0) | Err(_) => None,
         Ok(bytes) => Some(bytes),
     }
-}
-
-fn signal_name(number: i32) -> String {
-    nix::sys::signal::Signal::try_from(number)
-        .map_or_else(|_| number.to_string(), |signal| signal.as_str().to_owned())
-}
-
-/// An error's code as Node names it, such as `ENOENT`.
-fn error_code(error: &std::io::Error) -> String {
-    error.raw_os_error().map_or_else(
-        || "invalid input".to_owned(),
-        |code| format!("{:?}", nix::errno::Errno::from_raw(code)),
-    )
 }
 
 /// Raw and common encodings of each value, longest first: the value, its
@@ -430,7 +413,7 @@ pub async fn write(file: &Path, entries: &[(String, String)]) -> AppResult<Writt
             lines
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+        Err(error) if patterm_platform::fs::is_symlink_refusal(&error) => {
             return Err(symlink_refusal(file));
         }
         Err(error) => return Err(io_failure(file, &error)),
@@ -493,9 +476,7 @@ async fn read_no_follow(file: &Path) -> std::io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read as _;
         let mut bytes = Vec::new();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+        patterm_platform::fs::no_follow(std::fs::OpenOptions::new().read(true))
             .open(file)?
             .read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -513,16 +494,13 @@ async fn read_no_follow(file: &Path) -> std::io::Result<Vec<u8>> {
 /// guards later opens only.
 fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     use std::io::Write as _;
-    use std::os::unix::fs::MetadataExt as _;
     let open = |create: bool| {
         let mut options = std::fs::OpenOptions::new();
-        options
-            .write(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        options.read(true).write(true);
         if create {
-            options.create_new(true).mode(0o600);
+            patterm_platform::fs::private(options.create_new(true));
         }
-        options.open(target)
+        patterm_platform::fs::no_follow(&mut options).open(target)
     };
     let opened = match open(false) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => match open(true) {
@@ -534,28 +512,31 @@ fn write_in_place(target: &Path, text: &[u8]) -> std::io::Result<Placed> {
     };
     let mut out = match opened {
         Ok(out) => out,
-        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => return Ok(Placed::Symlink),
-        Err(error) if error.raw_os_error() == Some(nix::libc::EISDIR) => {
+        Err(error) if patterm_platform::fs::is_symlink_refusal(&error) => {
+            return Ok(Placed::Symlink);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
             return Ok(Placed::NotAFile);
         }
         Err(error) => return Err(error),
     };
     let meta = out.metadata()?;
+    // Windows opens the link itself.
+    if meta.file_type().is_symlink() {
+        return Ok(Placed::Symlink);
+    }
     if !meta.is_file() {
         return Ok(Placed::NotAFile);
     }
-    if meta.uid() != nix::unistd::geteuid().as_raw() {
+    if !patterm_platform::fs::is_owned(&out)? {
         return Ok(Placed::NotOurs);
     }
     // Another name for the same file would get the secret too, and Git
     // checked only this one.
-    if meta.nlink() > 1 {
+    if patterm_platform::fs::identity(&out)?.1 > 1 {
         return Ok(Placed::Linked);
     }
-    // fchmod on the handle, which also makes a new file's mode exact
-    // whatever the umask.
-    out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    if out.metadata()?.mode() & 0o7777 != 0o600 {
+    if !patterm_platform::fs::make_private(&out)? {
         return Ok(Placed::Mode);
     }
     out.set_len(0)?;
