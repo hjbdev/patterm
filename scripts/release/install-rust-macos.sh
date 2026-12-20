@@ -75,7 +75,10 @@ setting() {
   [[ -f "$SETTINGS" ]] || return 0
   sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$SETTINGS" | tail -n 1 | sed 's/\\\(.\)/\1/g'
 }
-build_version() { sed -n 's/^version=//p' "$1/BUILD" 2>/dev/null | head -n 1; }
+build_version() {
+  [[ -f "$1/BUILD" ]] || return 0
+  sed -n 's/^version=//p' "$1/BUILD" | head -n 1
+}
 service() { "$CURRENT/target/release/patterm-service" "$1"; }
 set_current() {
   ln -sfn "$1" "$PATTERM_HOME/current.new"
@@ -133,7 +136,11 @@ version_lt() {
 
 # Whether a process runs from the directory or names it, such as an agent's
 # MCP helper the previous server started.
-in_use() { ps -axww -o comm= -o command= | grep -qF "$1/"; }
+in_use() {
+  local running
+  running="$(ps -axww -o comm= -o command=)"
+  [[ "$running" == *"$1/"* ]]
+}
 
 # Checks the package with the verifier and key of the release in $1.
 verify() {
