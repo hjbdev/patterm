@@ -33,8 +33,8 @@ const selected = process.argv[2] ?? 'check:all';
 if (!scripts[selected]) throw new Error(`Missing check script: ${selected}`);
 collect(scripts[selected]);
 // The notices are the same on every platform, and checking them downloads every
-// platform's crates. Linux CI does it once.
-if (process.platform === 'win32') preparation.delete('pnpm run notices:check');
+// platform's crates. Linux CI does it once, so Windows CI need not.
+if (process.env.CI && process.platform === 'win32') preparation.delete('pnpm run notices:check');
 if (!files.size) throw new Error(`No smoke test files found in ${selected}`);
 try {
   if (preparation.size) execSync([...preparation].join(' && '), { stdio: 'inherit' });
