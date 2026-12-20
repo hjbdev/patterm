@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.11] - 2026-12-20
+
 ### Changed
 
 - Agents use less context: shorter launch instructions and tool notes, compact JSON results, and `help` lists that give names and one-line descriptions until you search or ask about one tool.

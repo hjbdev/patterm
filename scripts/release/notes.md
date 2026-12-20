@@ -1,56 +1,39 @@
-## Patterm 0.9.0-beta.10
+## Patterm 0.9.0-beta.11
 
-This prerelease is mostly about Rune staying usable when things go wrong, and
-conversations that are easier to read. Update the server and every Rune client
-together, including paired hosts.
+This small prerelease removes saved memory and cuts how much context Patterm
+adds to every agent. Update the server and every Rune client together, including
+paired hosts.
 
-**Before you update:** semantic history search is gone. The first start deletes
-its downloaded model and search index, and older versions can't open the history
-database afterwards. Your conversations stay. Keep a matching backup if you
-might go back.
+**Before you update:** agents, bots and voice calls can no longer read or save
+memory notes. Notes you already have stay in the database, but nothing reads
+them. Copy any you still need into your project's own files, and delete any
+routine that reviews memory, since its tools are gone.
 
-### Conversations
+Updating from beta.9 or earlier also deletes the semantic history search index,
+and older versions can't open the history database afterwards. Your
+conversations stay. Keep a matching backup if you might go back.
 
-- Opening a conversation keeps what you last saw in place and loads newer
-  messages in below it.
-- Patterm's own tools show by name, such as "Spawn Agent, 2 Message Agent".
-- Messages from other agents are hidden. Turn them back on in **Settings →
-  Conversations → Agent messages**.
-- Timer and digest callbacks look like the muted tool summary.
-- Pinch to zoom images on a phone.
+### Less context
 
-### Connections
+- Agents start with shorter instructions, and only agents with a parent are told
+  to report to one.
+- Tool descriptions are shorter and say when to use each tool.
+- Tool results are compact JSON, and `help` lists names with one-line
+  descriptions until you ask about one tool.
+- `execute` lists each tool a successful program used once, instead of every
+  call.
 
-- Rune stays interactive while it reconnects, and reconnects much sooner after
-  a drop or a network change.
-- Your own terminal or agent no longer asks you to take control after a drop.
-- A slow or stalled paired host no longer holds up everything else, and is tried
-  again about every 10 seconds.
-- The installed service keeps retrying when it can't start, instead of staying
-  down after five failures.
-
-### Also new
-
-- Automations has its own page in Rune, with run history and a simpler form.
-- The command palette searches what was said in every conversation, and History
-  searches linked hosts too.
-- Terminal programs that use the mouse now get clicks and drags, and links in
-  terminals open.
-- Answer an agent's request for a key or login in Rune.
-- Agents that finish with a worktree now delete its folder. Patterm refuses if
-  work would be lost, and the branch always stays.
-
-The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.10/CHANGELOG.md)
-lists every fix.
+The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.11/CHANGELOG.md)
+lists every change.
 
 ### Android
 
-`patterm-0.9.0-beta.10-android-arm64.apk` is signed with the same release key as
-beta.4 to beta.9, so it installs over any of them and keeps your data. If you still
+`patterm-0.9.0-beta.11-android-arm64.apk` is signed with the same release key as
+beta.4 to beta.10, so it installs over any of them and keeps your data. If you still
 have a development build (version code 15 or earlier), uninstall it first. That
 clears the saved server, sign-in, previews and settings on the device, and
 doesn't affect your server. See
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.10/ui/android/README.md).
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.11/ui/android/README.md).
 
 ### Install
 
@@ -61,7 +44,7 @@ changing versions. Run the command from a terminal outside Patterm, such as an
 SSH session, because it restarts Patterm's service.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.10/install.sh | bash -s -- --version 0.9.0-beta.10 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.11/install.sh | bash -s -- --version 0.9.0-beta.11 --update
 ```
 
 To try Rune in the browser, open `/experimental/` on the same origin. Return to
@@ -77,5 +60,5 @@ The Linux app still lacks voice calls and an unread badge on its icon.
 Terminal search in Rune covers visible cells. Use Vue for full
 scrollback search, video playback, HTML figures and one-off launch overrides.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.10/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.11/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
