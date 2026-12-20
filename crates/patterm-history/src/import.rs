@@ -981,11 +981,9 @@ fn sync_dir(directory: &Path) -> Result<()> {
     } else {
         directory
     };
-    std::fs::File::open(directory)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| {
-            Error::Verification(format!("could not sync {}: {error}", directory.display()))
-        })
+    patterm_platform::fs::sync(directory).map_err(|error| {
+        Error::Verification(format!("could not sync {}: {error}", directory.display()))
+    })
 }
 
 fn publish_database(staging: &Path, target: &Path) -> Result<()> {
@@ -1003,9 +1001,7 @@ fn publish_database(staging: &Path, target: &Path) -> Result<()> {
             std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
         }
     }
-    std::fs::File::open(staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| failed("sync", error))?;
+    patterm_platform::fs::sync(staging).map_err(|error| failed("sync", error))?;
     refuse_existing(target)?;
     std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
     std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;

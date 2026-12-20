@@ -213,14 +213,18 @@ pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
-/// Flushes a file's contents to the disk.
+/// Flushes a file's contents, or a directory's entries, to the disk.
 pub fn sync(path: &Path) -> io::Result<()> {
-    // Windows only syncs a file opened for writing.
-    OpenOptions::new()
-        .read(true)
-        .write(cfg!(windows))
-        .open(path)?
-        .sync_all()
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Windows only flushes what is open for writing, and opens a directory
+    // only when asked to.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        options.write(true),
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+    );
+    options.open(path)?.sync_all()
 }
 
 /// Removes a directory whose programs have just ended. Windows keeps their
@@ -492,6 +496,15 @@ mod tests {
         assert!(is_owned(&file).unwrap());
         // Creating it again leaves it alone.
         create_private_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn files_and_directories_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, "x").unwrap();
+        sync(&path).unwrap();
+        sync(root.path()).unwrap();
     }
 
     #[test]

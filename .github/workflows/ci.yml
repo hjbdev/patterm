@@ -167,11 +167,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'patterm'
-          $bin = Join-Path $root 'target\release'
-          New-Item -ItemType Directory -Force $bin, "$root\dist\renderer" | Out-Null
-          Set-Content "$root\dist\renderer\index.html" '<html><body>ok</body></html>'
+          $data = Join-Path $env:RUNNER_TEMP 'patterm-data'
+          $version = Join-Path $root 'versions\ci'
+          $bin = Join-Path $version 'target\release'
+          New-Item -ItemType Directory -Force $bin, "$version\dist\renderer" | Out-Null
+          Set-Content "$version\dist\renderer\index.html" '<html><body>ok</body></html>'
           Copy-Item target\debug\patterm-*.exe $bin
-          & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $root --data-dir "$root\data" --port 18797
+          & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $version --data-dir $data --port 18797
           if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
           $service = "$bin\patterm-service.exe"
           function Wait-Health {
@@ -193,7 +195,7 @@ jobs:
             if (Get-Process patterm-server -ErrorAction SilentlyContinue) { throw 'the server outlived its service' }
             if (Compare-Object $hosts (Get-Hosts)) { throw 'the hosts did not outlive the server' }
           } finally {
-            Get-Content "$root\data\logs\server.log" -ErrorAction SilentlyContinue
+            Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
             Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
           }
 
