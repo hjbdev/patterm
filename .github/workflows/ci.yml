@@ -251,7 +251,14 @@ jobs:
       - name: Package three releases under a key made here
         if: ${{ !cancelled() }}
         run: |
-          brew install minisign
+          # Homebrew has no build of it for Intel Macs.
+          tools="$RUNNER_TEMP/minisign"
+          curl --fail --silent --show-error --location --retry 3 --create-dirs --output "$tools/minisign.zip" \
+            https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-macos.zip
+          echo "ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6  $tools/minisign.zip" | shasum -a 256 -c -
+          unzip -q "$tools/minisign.zip" minisign -d "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+          PATH="$tools:$PATH"
           # Ed25519, like the release key. minisign 2 would make another kind.
           minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
           mkdir -p dist/renderer
