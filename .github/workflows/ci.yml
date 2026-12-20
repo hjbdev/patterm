@@ -177,7 +177,10 @@ jobs:
           if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
           $service = "$bin\patterm-service.exe"
           function Wait-Health {
-            Invoke-WebRequest http://127.0.0.1:18797/health -UseBasicParsing -MaximumRetryCount 30 -RetryIntervalSec 1 | Out-Null
+            foreach ($attempt in 1..30) {
+              try { return Invoke-WebRequest http://127.0.0.1:18797/health -TimeoutSec 2 | Out-Null } catch { Start-Sleep 1 }
+            }
+            throw 'the server did not answer'
           }
           function Get-Hosts { (Get-Process patterm-host).Id | Sort-Object }
           try {
