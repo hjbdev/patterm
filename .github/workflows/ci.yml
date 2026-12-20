@@ -175,7 +175,14 @@ jobs:
           Copy-Item target\debug\patterm-*.exe $bin
           & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $version --data-dir $data --port 18797
           if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
-          $service = "$bin\patterm-service.exe"
+          # It has no console, so PowerShell only waits for it when told to. -Wait
+          # would also wait for the service that `start` leaves running.
+          function Invoke-Service($command) {
+            $process = Start-Process "$bin\patterm-service.exe" $command -PassThru
+            [void]$process.Handle
+            $process.WaitForExit()
+            if ($process.ExitCode) { throw "$command exited with $($process.ExitCode)" }
+          }
           function Wait-Health {
             foreach ($attempt in 1..30) {
               try { return Invoke-WebRequest http://127.0.0.1:18797/health -TimeoutSec 2 | Out-Null } catch { Start-Sleep 1 }
@@ -184,8 +191,7 @@ jobs:
           }
           function Get-Hosts { (Get-Process patterm-host).Id | Sort-Object }
           try {
-            & $service start
-            if ($LASTEXITCODE) { throw "start exited with $LASTEXITCODE" }
+            Invoke-Service start
             Wait-Health
             # The terminal host. The harness host starts with the first agent.
             $hosts = Get-Hosts
@@ -193,11 +199,8 @@ jobs:
             Stop-Process -Name patterm-server -Force
             Start-Sleep 2
             Wait-Health
-            & $service stop
-            if ($LASTEXITCODE) { throw "stop exited with $LASTEXITCODE" }
-            # Windows lists a process that ended for as long as anyone holds a handle to it.
-            $left = @(Get-Process patterm-server -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited })
-            if ($left) { throw "the server outlived its service: $($left.Id)" }
+            Invoke-Service stop
+            if (Get-Process patterm-server -ErrorAction SilentlyContinue) { throw 'the server outlived its service' }
             if (Compare-Object $hosts (Get-Hosts)) { throw 'the hosts did not outlive the server' }
           } finally {
             Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
