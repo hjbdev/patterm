@@ -38,7 +38,7 @@ pub fn register(registry: &mut Registry) {
         .usage(&[
             "target_process_id is a process ID, \"parent\" for your parent agent, \"assistant\" for the user's global assistant, or host:process for an agent on a paired host, as list_processes shows it.",
             "Messages to the assistant or a bot are limited to 8 KB and a few per minute. One to another host waits while that host is offline.",
-            "status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
+            "For another host, status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message. On this host, delivery appears only when the message is queued or uncertain.",
             "Message a running child only with new task information or to cancel at the user's request, never to check on it or hurry it.",
             "Send follow-ups and re-reviews to the child that reported instead of spawning a replacement, then wait with timer_fire_when_reported_any. Only reports made after your message count.",
         ])
@@ -54,7 +54,7 @@ pub fn register(registry: &mut Registry) {
         .usage(&[
             "Call it once per delegated request, when it is done, blocked or failed, or has no findings, and again after each follow-up.",
             "Include the URLs of any PRs or issues you opened.",
-            "Without a parent it fails and changes nothing. Reply to the user in your conversation instead, and use notify_user if you need their attention.",
+            "If the user opened you or you were spawned detached, it fails and changes nothing. Reply to the user in your conversation instead, and use notify_user if you need their attention. Routine and automation runs report with it too.",
         ])
         // The report is a timeline event, which no client view shows; report
         // timers announce their own firing.
