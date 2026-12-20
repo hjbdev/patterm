@@ -52,7 +52,7 @@ runs:
       id: key
       shell: bash
       env:
-        PREFIX: rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml', 'crates/patterm-mcp-shim/Cargo.toml', 'crates/patterm-protocol/Cargo.toml') }}-
+        PREFIX: rust-v4-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml', 'crates/patterm-mcp-shim/Cargo.toml', 'crates/patterm-protocol/Cargo.toml') }}-
         SOURCES: ${{ hashFiles('crates/patterm-terminal/src/**', 'crates/patterm-terminal/tests/**', 'crates/patterm-terminal/vendor/**', 'crates/patterm-mcp-shim/src/**', 'crates/patterm-mcp-shim/tests/**', 'crates/patterm-protocol/src/**') }}
       run: |
         echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
