@@ -260,7 +260,7 @@ jobs:
             out="$RUNNER_TEMP/releases/$version"
             node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile debug
             node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
-            minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json"
+            minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
           done
       - name: Install and update
         if: ${{ !cancelled() }}
@@ -274,6 +274,7 @@ jobs:
           install() {
             PATTERM_RELEASE_URL="file://$RUNNER_TEMP/releases/$1" /bin/bash "$RUNNER_TEMP/releases/$1/install-rust-macos.sh" --home "$home" "${@:2}"
           }
+          set -x
           install 0.0.1
           healthy
           test -x ~/Applications/Patterm.app/Contents/MacOS/patterm-ui
