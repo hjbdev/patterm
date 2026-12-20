@@ -252,7 +252,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           brew install minisign
-          minisign -G -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
+          # Ed25519, like the release key. minisign 2 would make another kind.
+          minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
           mkdir -p dist/renderer
           echo '<html><body>ok</body></html>' > dist/renderer/index.html
           for version in 0.0.1 0.0.2 0.0.3; do
