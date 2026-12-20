@@ -1,0 +1,30 @@
+name: Warm release caches
+
+# Builds the release packages when a dependency changes on main, so that the
+# next tag compiles only Patterm's own crates. It publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - ui/Cargo.lock
+      - ui/Cargo.toml
+      - .github/actions/cache-release/**
+      - .github/workflows/build-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.server_url == 'https://github.com'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      version: 0.0.1-beta.1
+      android: true
