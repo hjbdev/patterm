@@ -18,21 +18,19 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "session_rename",
             "session",
-            "Rename your own agent session to describe your current work. Discards renames after a user sets the title.",
+            "Rename your own session to describe your current work. Once the user has named it, this changes nothing and returns {renamed:false,reason:\"user_override\"}.",
         )
-        .usage(&["Requires authenticated agent identity. Returns {renamed:false,reason:\"user_override\"} when the user has renamed this session. The override persists across application restarts."])
         .changes(&[])
         .handle(rename);
     registry
         .tool(
             "status_set",
             "session",
-            "Pin a status label on your own agent session, such as \"Waiting for review\" while a review loop runs, or clear it with label null. Shown beside your name to the user and in list_processes.",
+            "Pin a status label on your own session to say why you are waiting, such as \"Waiting for review\", or clear it with label null. It shows beside your name to the user and in list_processes.",
         )
         .usage(&[
-            "Idle detection still reports whether you are working; the label says why you are waiting. Set it when you start waiting on something, and clear it when that is over or the label no longer fits.",
-            "Only configured labels can be set; an unknown name fails and lists them. The user configures labels in Settings; create one with status_label_create only when the user explicitly asks.",
-            "Your label clears when the user sends you a message, and is not shown once you exit.",
+            "Clear it when the wait is over or the label no longer fits. It clears by itself when the user sends you a message.",
+            "Only configured labels can be set; an unknown name fails and lists them. Create one with status_label_create only when the user explicitly asks.",
         ])
         .handle(async |call: Call, args: StatusSet| {
             let Some(process_id) = call.caller.process_id.as_deref() else {

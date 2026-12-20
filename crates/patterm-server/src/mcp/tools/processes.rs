@@ -19,23 +19,24 @@ use crate::time::now_iso;
 
 pub fn register(registry: &mut Registry) {
     registry
-        .tool("spawn_process", "cli.process", "Spawn a terminal or command process.")
+        .tool(
+            "spawn_process",
+            "cli.process",
+            "Start a terminal or command process. It is your child and closes when you do.",
+        )
         .usage(&[
-            "Processes are children of the calling agent: they nest under it and close when it closes.",
-            "Pass detached: true to open the process as a regular tab that outlives the calling agent.",
-            "Only spawn detached processes when the user has specifically asked for one; never detach on your own initiative.",
+            "Pass detached: true only when the user asked for it: the process becomes a regular tab that outlives you.",
         ])
         .handle(spawn);
     registry
         .tool(
             "list_processes",
             "cli.process",
-            "List visible processes. Use this before messaging or reading another process.",
+            "List visible processes: agents first, then others, each newest first. Use it before messaging or reading another process.",
         )
         .usage(&[
-            "Lists running processes by default. Pass status all to include exited and closed ones, such as agents to resume.",
-            "Agents come first, then other processes, each newest first. At most limit rows (default 100) are returned; omitted counts the rest.",
-            "Agents on paired hosts whose project is linked with yours follow, addressed as host:process with a host field. Read them with the usual read tools and message them with send_message; you cannot control them. unavailable_hosts lists linked hosts that did not answer.",
+            "Lists only running ones by default. Pass status all to include exited and closed ones, such as agents to resume. omitted counts the rows past limit (default 100).",
+            "Agents on paired hosts whose project is linked with yours follow, addressed as host:process. You can read and message them, but not control them. unavailable_hosts lists linked hosts that did not answer.",
         ])
         .reads()
         .handle(list);
@@ -51,12 +52,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "get_process_output",
             "cli.process",
-            "Read a process once: the rendered terminal viewport, or the end of an Integrated agent conversation as text.",
+            "Read the end of a process's output once: the terminal viewport, or an Integrated agent's conversation as text.",
         )
         .usage(&[
-            "A point-in-time read of the end of the output, not a durable transcript or final-answer transport. To read what an agent said, use get_conversation_output.",
-            "Integrated agents return their recent conversation as [user], [assistant], [tool], and [notice] lines with mode conversation; max_lines and max_bytes (default 16000) keep the end.",
-            "Do not loop get_process_output while waiting; use report timers for delegated agents and idle timers only for quietness/readiness checks.",
+            "To read what an agent said, use get_conversation_output.",
+            "Integrated agents return [user], [assistant], [tool] and [notice] lines with mode conversation; max_lines and max_bytes (default 16000) keep the end.",
+            "Do not loop it while waiting; use report timers for delegated agents and idle timers only for quietness or readiness checks.",
         ])
         .reads()
         .handle(output);
@@ -109,7 +110,9 @@ pub fn register(registry: &mut Registry) {
         });
     registry
         .tool("close_process", "cli.process", "Close a process entry.")
-        .usage(&["Keep a reported child such as a reviewer open while its review loop may still need follow-ups; close it once the work is settled."])
+        .usage(&[
+            "Keep a reported child, such as a reviewer, open while it may still need follow-ups; close it once the work is settled.",
+        ])
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
             let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;

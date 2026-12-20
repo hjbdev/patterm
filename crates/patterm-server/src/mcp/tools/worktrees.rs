@@ -13,14 +13,14 @@ use crate::session_worktrees;
 use crate::timeline::{Actor, ActorKind};
 use crate::worktrees;
 
-const AGENT_LINK_NOTE: &str = "An agent's result includes attached: true once the worktree is linked to its session, or attached: false with a warning, for example when the session already links 10 worktrees. The worktree is kept either way.";
+const AGENT_LINK_NOTE: &str = "For an agent, attached says whether the worktree was linked to its session; if not, warning says why, such as the session already linking 10 worktrees. The worktree is kept either way.";
 
 pub fn register(registry: &mut Registry) {
     registry
         .tool(
             "worktree_create",
             "worktree",
-            "Create a project-owned git worktree with a branch derived from its name. When an agent calls it, the worktree is also linked to the agent's session.",
+            "Create a git worktree in a project, with a branch derived from its name. An agent's new worktree is also linked to its session.",
         )
         .usage(&[AGENT_LINK_NOTE])
         .handle(create);
@@ -28,7 +28,7 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "worktree_link",
             "worktree",
-            "Register an existing git worktree directory with a project. A directory the project already registers returns that registration. When an agent calls it, the worktree is also linked to the agent's session.",
+            "Register an existing git worktree directory with a project, or return its registration if it has one. An agent's worktree is also linked to its session.",
         )
         .usage(&[AGENT_LINK_NOTE])
         .handle(link);
@@ -52,13 +52,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "diff_current",
             "diff",
-            "Summarise the changes in a worktree without patch text. By default this is everything on its branch since it split from the default branch: committed, staged, unstaged, and untracked files. scope \"uncommitted\" compares with HEAD instead.",
+            "Summarise a worktree's changes without patch text. By default this is everything on its branch since it split from the default branch: committed, staged, unstaged, and untracked files. scope \"uncommitted\" compares with HEAD instead.",
         )
         .usage(&[
             "Agents may omit worktree_id to use their session's own worktree, else the first worktree linked to it. Owner requests require worktree_id.",
-            "The split point is the merge base with the default branch (origin/HEAD's branch, else main, else master), using whichever of the local or origin branch is nearer HEAD. base.ref is \"HEAD\" when no default branch exists, and null before the first commit.",
-            "Each file has status, additions, deletions, and binary, untracked, docs, and tests flags; files are sorted by path. Up to 500 untracked files are listed, and truncated is true when there are more.",
-            "Read one file's old and new contents with diff_file.",
+            "The split point is the merge base with the default branch (origin/HEAD's branch, else main, else master), local or origin, whichever is nearer HEAD. base.ref is \"HEAD\" when no default branch exists, and null before the first commit.",
+            "Up to 500 untracked files are listed; truncated is true when there are more. Read one file's contents with diff_file.",
         ])
         .reads()
         .handle(diff_current);
