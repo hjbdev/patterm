@@ -13,6 +13,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - shell: python3 {0}
+        run: |
+          import ctypes, os, plistlib, signal, subprocess, time
+          lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+          def ids(pid):
+              out = (ctypes.c_uint64 * 5)()
+              n = lib.proc_pidinfo(ctypes.c_int(pid), 20, ctypes.c_uint64(0), out, 40)
+              return n, list(out), ctypes.get_errno()
+          def sh(*a):
+              r = subprocess.run(a, capture_output=True, text=True); return r.returncode, r.stdout + r.stderr
+          domain = f'gui/{os.getuid()}'
+          print('self', os.getpid(), ids(os.getpid()), 'launchd', ids(1))
+          for kind in ['Interactive', 'Standard']:
+              label = 'cloud.bayliss.probe.' + kind
+              plist, out = f'/tmp/{label}.plist', f'/tmp/{label}.pid'
+              plistlib.dump({'Label': label, 'RunAtLoad': True, 'ProcessType': kind, 'ProgramArguments': ['/bin/bash', '-c',
+                  f"set -m; (trap '' TERM HUP; exec sleep 60) & echo $! > {out}; wait"]}, open(plist, 'wb'))
+              print(kind, 'bootstrap', sh('launchctl', 'bootstrap', domain, plist)); time.sleep(1)
+              child = int(open(out).read())
+              text = sh('launchctl', 'print', f'{domain}/{label}')[1]; print(text)
+              main = int([l for l in text.splitlines() if l.startswith('\tpid = ')][0].split()[-1])
+              print('main', main, ids(main), 'child', child, ids(child))
+              os.kill(main, signal.SIGKILL); time.sleep(1)
+              print('after the crash', sh('launchctl', 'print', f'{domain}/{label}')[1])
+              print('child', child, ids(child), sh('ps', '-o', 'pid,ppid,pgid,stat,command', '-p', str(child)))
+              print('bootout', sh('launchctl', 'bootout', f'{domain}/{label}')); time.sleep(1)
+              print('child', ids(child), sh('ps', '-p', str(child)))
+
   check:
     # Gitea Actions also runs .github/workflows; its mirror must not.
     if: github.server_url == 'https://github.com'
