@@ -58,6 +58,12 @@ mod login {
 
     use crate::harnesses::run::{self, Run};
 
+    /// macOS terminals open login shells, so PATH is often set only for those.
+    const ARGUMENTS: [&str; 2] = if cfg!(target_os = "macos") {
+        ["-ilc", "env -0"]
+    } else {
+        ["-ic", "env -0"]
+    };
     const TIMEOUT: Duration = Duration::from_secs(4);
     const OUTPUT_LIMIT: usize = 1024 * 1024;
 
@@ -67,7 +73,7 @@ mod login {
         let shell = patterm_platform::command::default_shell(environment);
         let output = run::capture(Run {
             executable: shell.as_ref(),
-            args: &["-ic", "env -0"],
+            args: &ARGUMENTS,
             environment,
             cwd: None,
             timeout: TIMEOUT,

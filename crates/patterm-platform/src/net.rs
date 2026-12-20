@@ -14,13 +14,34 @@ pub enum Owner {
     Other(String),
 }
 
+#[cfg(unix)]
+impl Owner {
+    fn from_uid(uid: u32) -> Self {
+        match uid {
+            uid if uid == nix::unistd::getuid().as_raw() => Self::Current,
+            0 => Self::System,
+            uid => Self::Other(format!("uid {uid}")),
+        }
+    }
+}
+
 /// The owner of the client end of a local TCP connection, or `None` when the
 /// system doesn't list it.
 pub async fn connection_owner(client: SocketAddr, server: SocketAddr) -> Option<Owner> {
     let client = (canonical(client.ip()), client.port());
     let server = (canonical(server.ip()), server.port());
-    #[cfg(unix)]
-    return proc::connection_owner(client, server).await;
+    #[cfg(target_os = "macos")]
+    return tokio::task::spawn_blocking(move || {
+        crate::macos::net::connection_owner(client, server)
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(Owner::from_uid);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return proc::connection_owner(client, server)
+        .await
+        .map(Owner::from_uid);
     #[cfg(windows)]
     tokio::task::spawn_blocking(move || crate::windows::net::connection_owner(client, server))
         .await
@@ -61,13 +82,13 @@ pub fn canonical(address: IpAddr) -> IpAddr {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod proc {
     use super::*;
 
     /// The uid in the `/proc` row whose local end is the client's and whose
     /// remote end is the server's.
-    pub async fn connection_owner(client: (IpAddr, u16), server: (IpAddr, u16)) -> Option<Owner> {
+    pub async fn connection_owner(client: (IpAddr, u16), server: (IpAddr, u16)) -> Option<u32> {
         for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
             let table = tokio::fs::read_to_string(file).await.unwrap_or_default();
             for line in table.lines().skip(1) {
@@ -76,12 +97,7 @@ mod proc {
                     && endpoint(fields[1]) == Some(client)
                     && endpoint(fields[2]) == Some(server)
                 {
-                    let uid: u32 = fields[7].parse().ok()?;
-                    return Some(match uid {
-                        uid if uid == nix::unistd::getuid().as_raw() => Owner::Current,
-                        0 => Owner::System,
-                        uid => Owner::Other(format!("uid {uid}")),
-                    });
+                    return fields[7].parse().ok();
                 }
             }
         }

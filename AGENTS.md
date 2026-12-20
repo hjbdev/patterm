@@ -192,11 +192,12 @@ everything running; only an explicit Quit stops all managed hosts, including
 older generations. Reboot still requires explicit native resume, except for
 bots: Patterm resumes each bot's conversation when it starts.
 
-The Rust server runs on Linux and Windows with the same behaviour. Everything
-both need from the system goes in `crates/patterm-platform`; other crates call it
-and don't branch on the platform. Where the two work in different ways, such as
-starting hosts, use one module per platform with the same functions, as
-`hosts/units.rs` does. See "Windows: the Rust server" in `docs/development.md`.
+The Rust server runs on Linux, macOS and Windows with the same behaviour.
+Everything it needs from the system goes in `crates/patterm-platform`; other
+crates call it and don't branch on the platform. Where the systems work in
+different ways, such as starting hosts, use one module per platform with the same
+functions, as `hosts/units.rs` does. See "macOS and Windows: the Rust server" in
+`docs/development.md`.
 
 Bind the server to loopback and validate Host/Origin. Tailscale access must be
 restricted to the owner. Browser requests use the owner identity; do not accept

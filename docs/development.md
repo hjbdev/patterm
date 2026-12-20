@@ -154,33 +154,52 @@ and `build:sidecar:release`:
 node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar target/release/patterm-terminal-core.exe --out release
 ```
 
-## Windows: the Rust server
+## macOS and Windows: the Rust server
 
-The Rust server has its own Windows package, `patterm-<version>-windows-x64.zip` on the Rust releases,
-and installer, `install-rust.ps1`. It behaves as on Linux; only how the system is
+The Rust releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip`
+and `-windows-x64.zip`, with the installers `install-rust-macos.sh` and
+`install-rust.ps1`. The server behaves as on Linux; only how the system is
 asked differs:
 
-| Linux | Windows |
-| --- | --- |
-| systemd user service | `patterm-service.exe`, started at sign-in from the user's `Run` key |
-| Host units (`systemd-run`) | Named job objects, outside the service's own job |
-| SIGTERM | The service closes the server's stdin; a unit's stop event |
-| Unix sockets, mode 0600 | Named pipes only this user can open |
-| File modes 0600 and 0700 | Access lists naming this user, SYSTEM and Administrators |
-| `~/.local/share/patterm-server` | `%LOCALAPPDATA%\patterm-server` |
-| Login shell's environment | The user's variables in the registry |
-| The journal | `logs\server.log` in the data directory, `host.log` beside each host |
+| Linux | macOS | Windows |
+| --- | --- | --- |
+| systemd user service | `patterm-service`, a launchd agent started at sign-in | `patterm-service.exe`, started at sign-in from the user's `Run` key |
+| Host units (`systemd-run`) | launchd jobs of their own | Named job objects, outside the service's own job |
+| A unit's control group | The job's coalition | The job object |
+| SIGTERM | SIGTERM | The service closes the server's stdin; a unit's stop event |
+| Unix sockets, mode 0600 | The same | Named pipes only this user can open |
+| File modes 0600 and 0700 | The same | Access lists naming this user, SYSTEM and Administrators |
+| `~/.local/share/patterm-server` | The same: a socket's path has to stay under 104 bytes | `%LOCALAPPDATA%\patterm-server` |
+| Shell's environment | Login shell's environment | The user's variables in the registry |
+| `/proc` | `libproc` and `sysctl` | The Win32 equivalents |
+| The journal | `logs/server.log` in the data directory, `host.log` beside each host | The same |
 
 `crates/patterm-platform` holds these. Code elsewhere calls it and does not
 branch on the platform. The exceptions are a module with one implementation per
-platform (`hosts/units.rs`, `updates/installer.rs`) and facts about an agent
-CLI, which stay beside that CLI's code.
+platform (`hosts/units.rs`, `updates/installer.rs`, `patterm-service`) and facts
+about an agent CLI, which stay beside that CLI's code.
 
-Check the Windows build from Linux with the MinGW toolchain installed:
+On macOS the service needs someone signed in to the desktop, since agent CLIs
+keep their logins in that session's keychain. If a host crashes, what its
+terminals had detached keeps running. The releases are ad-hoc signed, so macOS
+may ask again after an update before agents can read Desktop, Documents or
+Downloads. Neither installer takes over the data of the earlier Electron app,
+which keeps working beside it. To uninstall on macOS, choose **Quit** in Patterm,
+then:
 
 ```sh
-rustup target add x86_64-pc-windows-gnu
-cargo check --workspace --target x86_64-pc-windows-gnu
+~/.local/share/patterm/current/target/release/patterm-service stop
+rm ~/Library/LaunchAgents/cloud.bayliss.patterm.*.plist ~/.local/bin/patterm
+rm -r ~/.local/share/patterm ~/Applications/Patterm.app
+```
+
+Check either build from Linux with zig as the C compiler
+(`pip install ziglang cargo-zigbuild`):
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+cargo-zigbuild clippy --workspace --target aarch64-apple-darwin
+cargo-zigbuild clippy --workspace --target x86_64-pc-windows-gnu
 ```
 
 ## Bot guidance
