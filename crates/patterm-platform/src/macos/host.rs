@@ -35,8 +35,6 @@ pub struct Unit(String);
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Job {
     pid: Option<i32>,
-    /// Known after the main process has ended, too.
-    coalition: Option<Coalition>,
     runs: u32,
 }
 
@@ -111,9 +109,8 @@ impl Unit {
                     format!("{} is already running", self.0),
                 ));
             }
-            // launchd remembers a job that ended. One that crashed may have
-            // left processes.
-            self.stop(LEFTOVERS)?;
+            // launchd remembers a job that ended.
+            self.unload(Duration::from_secs(5))?;
         }
         let path = file
             .to_str()
@@ -166,13 +163,14 @@ impl Unit {
         let Some(job) = self.job()? else {
             return Ok(());
         };
+        let coalition = job.pid.and_then(|pid| processes::coalition(pid).ok());
         let deadline = Instant::now() + grace;
-        if let Some(coalition) = job.coalition {
+        if let Some(coalition) = coalition {
             // launchd asks the main process itself.
             coalition.signal(Signal::SIGTERM, job.pid);
         }
         let unloaded = self.unload(grace);
-        if let Some(coalition) = job.coalition {
+        if let Some(coalition) = coalition {
             while !coalition.is_empty() && Instant::now() < deadline {
                 std::thread::sleep(POLL);
             }
@@ -300,12 +298,6 @@ fn parse(text: &str) -> Job {
         runs: value("runs")
             .and_then(|runs| runs.parse().ok())
             .unwrap_or(0),
-        coalition: text
-            .split_once("\n\tresource coalition = {")
-            .and_then(|(_, block)| block.split_once("\n\t}"))
-            .and_then(|(block, _)| block.split_once("\n\t\tID = "))
-            .and_then(|(_, id)| id.lines().next()?.parse().ok())
-            .map(Coalition),
     }
 }
 
@@ -342,12 +334,11 @@ mod tests {
 
     #[test]
     fn a_job_is_read_from_its_own_lines() {
-        let text = "gui/501/x = {\n\tstate = running\n\n\truns = 2\n\tpid = 4711\n\tresource coalition = {\n\t\tID = 99\n\t\tpid = 1\n\t}\n\tjetsam coalition = {\n\t\tID = 100\n\t}\n}\n";
+        let text = "gui/501/x = {\n\tstate = running\n\n\truns = 2\n\tpid = 4711\n\tresource coalition = {\n\t\tpid = 1\n\t}\n}\n";
         assert_eq!(
             parse(text),
             Job {
                 pid: Some(4711),
-                coalition: Some(Coalition(99)),
                 runs: 2
             }
         );
@@ -380,20 +371,18 @@ mod tests {
             unit.start(&mut command, Some(&log)).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let started = || loop {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
             if let Ok(pid) = std::fs::read_to_string(&file)
                 .unwrap_or_default()
                 .trim()
                 .parse()
             {
-                let _ = std::fs::remove_file(&file);
                 break pid;
             }
             assert!(Instant::now() < deadline, "the unit wrote no PID");
             std::thread::sleep(POLL);
         };
-        let pid: i32 = started();
         assert!(alive(pid));
         unit.stop(Duration::from_secs(1)).unwrap();
         assert!(!unit.is_active().unwrap());
@@ -405,23 +394,5 @@ mod tests {
             std::thread::sleep(POLL);
         }
         unit.stop(Duration::from_secs(1)).unwrap();
-
-        // The same for what it left when it crashed.
-        unit.start(&mut command, Some(&log)).unwrap();
-        let pid = started();
-        let main = unit.job().unwrap().unwrap().pid.unwrap();
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(main), Signal::SIGKILL).unwrap();
-        while unit.is_active().unwrap() {
-            std::thread::sleep(POLL);
-        }
-        assert!(alive(pid));
-        unit.stop(Duration::from_secs(1)).unwrap();
-        while alive(pid) {
-            assert!(
-                Instant::now() < deadline,
-                "a detached process outlived its crashed unit"
-            );
-            std::thread::sleep(POLL);
-        }
     }
 }

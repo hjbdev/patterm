@@ -180,11 +180,13 @@ platform (`hosts/units.rs`, `updates/installer.rs`, `patterm-service`) and facts
 about an agent CLI, which stay beside that CLI's code.
 
 On macOS the service needs someone signed in to the desktop, since agent CLIs
-keep their logins in that session's keychain. The releases are ad-hoc signed, so macOS
-may ask again after an update before agents can read Desktop, Documents or
+keep their logins in that session's keychain. If a host is killed outright, what
+had detached from its terminals keeps running: launchd doesn't reliably say
+which processes a dead job left. The releases are ad-hoc signed, so macOS may
+ask again after an update before agents can read Desktop, Documents or
 Downloads. Neither installer takes over the data of the earlier Electron app,
-which keeps working beside it. To uninstall on macOS, choose **Quit** in Patterm,
-then:
+which keeps working beside it. To uninstall on macOS, choose **Quit** in
+Patterm, then:
 
 ```sh
 ~/.local/share/patterm/current/target/release/patterm-service stop

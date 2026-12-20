@@ -3,9 +3,9 @@
 //! server, and stopping it ends everything it started.
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use platform::{clear, is_active, start, stop_all};
+pub use platform::{is_active, start, stop_all};
 #[cfg(not(any(windows, target_os = "macos")))]
-pub use systemd::{clear, is_active, start, stop_all};
+pub use systemd::{is_active, start, stop_all};
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod systemd {
@@ -60,11 +60,6 @@ mod systemd {
             Some(3 | 4) => Ok(false),
             _ => Err(failure("systemctl is-active", &output)),
         }
-    }
-
-    /// systemd has already ended all of a unit that stopped.
-    pub async fn clear(_unit: &str) -> Result<(), HostError> {
-        Ok(())
     }
 
     pub async fn stop_all(supervisor: &Supervisor) -> Result<(), HostError> {
@@ -152,12 +147,6 @@ mod platform {
 
     pub async fn is_active(unit: &str) -> Result<bool, HostError> {
         Ok(Unit::new(unit).is_active()?)
-    }
-
-    /// Ends what a unit that crashed left running.
-    pub async fn clear(unit: &str) -> Result<(), HostError> {
-        let unit = Unit::new(unit);
-        blocking(move || Ok(unit.stop(GRACE)?)).await
     }
 
     pub async fn stop_all(supervisor: &Supervisor) -> Result<(), HostError> {
