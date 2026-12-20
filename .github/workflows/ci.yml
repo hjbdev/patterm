@@ -236,13 +236,20 @@ jobs:
           variant: macos-rust
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --no-fail-fast
-      - run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+        env:
+          # The default is behind a symlink, and too long for test sockets.
+          TMPDIR: /private/tmp
+      # Also after a failed test: a real install says more than one.
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
       - name: Build the native Rune desktop app
+        if: ${{ !cancelled() }}
         run: |
           rustup update stable --no-self-update
           cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
           ui/target/debug/patterm-ui --version # Loads, and opens no window.
       - name: Package three releases under a key made here
+        if: ${{ !cancelled() }}
         run: |
           brew install minisign
           minisign -G -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
@@ -255,6 +262,7 @@ jobs:
             minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json"
           done
       - name: Install and update
+        if: ${{ !cancelled() }}
         run: |
           export PATTERM_PORT=18797 PATTERM_DATA_DIR="$RUNNER_TEMP/patterm-data"
           home="$(cd "$RUNNER_TEMP" && pwd -P)/patterm"

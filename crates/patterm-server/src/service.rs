@@ -777,17 +777,17 @@ mod tests {
         .expect("the files are written");
         assert_eq!(written.unit, output.join("patterm.service"));
         assert_eq!(written.config, output.join("patterm.env"));
-        for path in [&written.unit, &written.config] {
-            assert_eq!(
-                std::fs::metadata(path).expect("the file").mode() & 0o777,
-                0o600
+        let mode = |path: &Path| std::fs::metadata(path).expect("the file").mode() & 0o777;
+        assert_eq!(mode(&written.config), 0o600);
+        assert_eq!(written.unit.exists(), SYSTEMD);
+        if SYSTEMD {
+            assert_eq!(mode(&written.unit), 0o600);
+            assert!(
+                std::fs::read_to_string(&written.unit)
+                    .expect("the unit")
+                    .contains("Restart=on-failure")
             );
         }
-        assert!(
-            std::fs::read_to_string(&written.unit)
-                .expect("the unit")
-                .contains("Restart=on-failure")
-        );
     }
 
     #[test]
