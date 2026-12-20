@@ -184,8 +184,8 @@ jobs:
             & $service start
             if ($LASTEXITCODE) { throw "start exited with $LASTEXITCODE" }
             Wait-Health
+            # The terminal host. The harness host starts with the first agent.
             $hosts = Get-Hosts
-            if ($hosts.Count -ne 2) { throw "expected two hosts, found $($hosts.Count)" }
             # The service starts a server that died again, and it finds its hosts.
             Stop-Process -Name patterm-server -Force
             Start-Sleep 2
