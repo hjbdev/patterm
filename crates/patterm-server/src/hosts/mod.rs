@@ -251,6 +251,7 @@ impl Supervisor {
 
     /// Forgets a generation whose unit has stopped.
     pub async fn remove(&self, generation: &Generation) -> Result<(), HostError> {
+        units::clear(&self.unit(generation)).await?;
         Ok(patterm_platform::fs::remove_dir_all(&generation.dir).await?)
     }
 

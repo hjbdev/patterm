@@ -22,7 +22,7 @@ REPO="@PATTERM_REPO@"
 PUBLIC_KEY="@MINISIGN_PUBLIC_KEY@"
 PATTERM_HOME="${PATTERM_HOME:-$HOME/.local/share/patterm}"
 BIN_DIR="$HOME/.local/bin"
-APP="${PATTERM_MAC_APPLICATIONS_DIR:-$HOME/Applications}/Patterm.app"
+APP="$HOME/Applications/Patterm.app"
 VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 HEALTH_TIMEOUT=600
 
@@ -92,7 +92,9 @@ cleanup() {
   set +e
   if (( status != 0 )) && ! $STARTED; then
     # Nothing of the new version ran yet, so the previous one comes back.
-    if $SWITCHED && [[ -n "$PREVIOUS" ]]; then set_current "$PREVIOUS"; fi
+    if $SWITCHED; then
+      if [[ -n "$PREVIOUS" ]]; then set_current "$PREVIOUS"; else rm -f "$CURRENT"; fi
+    fi
     if [[ -n "$TEMP" && -f "$TEMP/previous.env" ]]; then cp -p "$TEMP/previous.env" "$SETTINGS"; fi
     if $STOPPED; then service start; fi
   fi

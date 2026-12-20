@@ -24,7 +24,7 @@ struct CoalitionInfo {
 
 /// One launchd job's processes. IDs are never used again before a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Coalition(u64);
+pub struct Coalition(pub u64);
 
 pub fn own_coalition() -> io::Result<Coalition> {
     // SAFETY: getpid can't fail.
