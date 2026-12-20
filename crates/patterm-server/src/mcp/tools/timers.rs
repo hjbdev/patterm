@@ -9,10 +9,11 @@ use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry};
 use crate::timers::{OutputState, OutputWait, ReportWatch, Timers, WaitOptions};
 
-const IDLE_NOTES_END: [&str; 3] = [
-    "Prefer idle detection callbacks over elapsed timer polling for quietness/readiness; max_wait_seconds is a rescue timeout, not a progress check.",
-    "Substantive LLM work, including adversarial reviews, can be quiet for 20+ minutes. Do not use tiny 5-30 second fallbacks; omit max_wait_seconds or use a true rescue value such as 1200+ seconds.",
-    "After setting the timer, wait for the callback; do not loop get_process_output while waiting.",
+/// What the two idle timers share.
+const IDLE_NOTES: &[&str] = &[
+    "For delegated agents, prefer timer_fire_when_reported_any/all.",
+    "After setting it, wait for the callback; do not loop get_process_output.",
+    "Agents can be quiet for 20+ minutes. max_wait_seconds is a rescue timeout, not a progress check: omit it or use 1200+ seconds.",
 ];
 /// What the two report timers share.
 const REPORT_NOTES: &[&str] = &[
@@ -26,29 +27,17 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "timer_fire_when_idle_any",
             "cli.timer",
-            "Fire when any watched process becomes terminal-idle; use for readiness, quietness, or first-result-wins checks.",
+            "Fire when any watched process goes quiet or stops running. Use it for readiness, quietness, or first-result-wins checks.",
         )
-        .usage(&[
-            "Use when work can continue as soon as one watched process becomes terminal-quiet or stops running, such as readiness checks or first-result-wins tasks.",
-            "For delegated sub-agent completion, prefer timer_fire_when_reported_any/all.",
-            IDLE_NOTES_END[0],
-            IDLE_NOTES_END[1],
-            IDLE_NOTES_END[2],
-        ])
+        .usage(IDLE_NOTES)
         .handle(async |call: Call, args: Watch| idle(call, args, TimerKind::IdleAny).await);
     registry
         .tool(
             "timer_fire_when_idle_all",
             "cli.timer",
-            "Fire when all watched processes become terminal-idle; use for quietness checks, not delegated-agent completion.",
+            "Fire when every watched process has gone quiet or stopped running. Use it for quietness checks.",
         )
-        .usage(&[
-            "Use when work should resume after every watched process becomes terminal-quiet or stops running.",
-            "For delegated sub-agent completion, prefer timer_fire_when_reported_all.",
-            IDLE_NOTES_END[0],
-            IDLE_NOTES_END[1],
-            IDLE_NOTES_END[2],
-        ])
+        .usage(IDLE_NOTES)
         .handle(async |call: Call, args: Watch| idle(call, args, TimerKind::IdleAll).await);
     registry
         .tool(
@@ -99,12 +88,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "wait_for_pattern",
             "cli.process",
-            "Watch a process for literal text without blocking. Returns at once: matched or exited when that is already true, otherwise watching with a timer_id. Patterm then messages you once, when the text appears, the process ends without it, or timeout_seconds passes.",
+            "Watch a process for literal text without blocking. Returns matched or exited at once when that is already true, otherwise watching with a timer_id. You then get one message when the text appears, the process ends without it, or timeout_seconds passes.",
         )
         .usage(&[
-            "This tool never waits. When it returns watching, end your turn; the callback arrives as a new message. Do not poll get_process_output meanwhile.",
-            "Output the process printed before the call counts, scrollback included, so a pattern already printed returns matched straight away.",
-            "Use it for readiness (\"ready on port\") and for completion of long commands. Cancel a watch with timer_cancel; timer_list shows pending watches.",
+            "When it returns watching, end your turn. Do not poll get_process_output meanwhile.",
+            "Text the process printed before the call counts, scrollback included.",
+            "Use it for readiness (\"ready on port\") and for long commands finishing. timer_list shows pending watches; timer_cancel ends one.",
         ])
         .reads()
         .handle(wait_for_pattern);

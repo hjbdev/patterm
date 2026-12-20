@@ -17,14 +17,14 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "spawn_agent",
             "cli.process",
-            "Spawn a new Patterm-managed sub-agent, optionally with a configured model preset, or resume an imported conversation by conversation_id.",
+            "Start another agent in Patterm, or resume an imported conversation by conversation_id.",
         )
         .usage(&[
             "Pass agent (claude, codex, opencode, or agy), a preset, or a conversation_id. harness_list, harness_presets and harness_models show what is available.",
-            "Spawn only for work explicitly delegated within your current task, never to replace a host-native subagent. The new agent is your child: it reports to you, and closing you closes it.",
-            "Before spawning, check list_processes for a running child that already worked on this, such as a reviewer that reported, and send_message it the follow-up instead.",
+            "Spawn only for work explicitly delegated within your current task, never to replace a host-native subagent. The agent is your child: it reports to you and closes when you do.",
+            "First check list_processes for a running child that already worked on this, such as a reviewer that reported, and send_message it the follow-up instead.",
             "Children join the caller's project, and their worktree must belong to it. Only the assistant, bots and workspace routines pass project_id.",
-            "A user message token such as [patterm_preset:<name>], [patterm_preset:<harness>/<name>], or [patterm_harness:<agent>] asks you to spawn with that preset or agent.",
+            "A user message token [patterm_preset:<name>], [patterm_preset:<harness>/<name>] or [patterm_harness:<agent>] asks you to spawn with that preset or agent.",
             "service_tier (Codex only) overrides the preset speed, such as priority for Fast or default for Standard.",
             "A conversation_id comes from search_conversation_history; its provider, worktree, cwd and model are kept.",
             "Pass detached: true only when the user asked for it. A detached agent is a top-level tab that outlives you, cannot report to you, and cannot be waited for with report timers.",

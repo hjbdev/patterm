@@ -33,14 +33,14 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "send_message",
             "cli.coordination",
-            "Send a terminal message to another visible process, to the global assistant, or to a bot that works in your project.",
+            "Send a message to another visible process, the user's global assistant, or a bot that works in your project.",
         )
         .usage(&[
             "target_process_id is a process ID, \"parent\" for your parent agent, \"assistant\" for the user's global assistant, or host:process for an agent on a paired host, as list_processes shows it.",
             "Messages to the assistant or a bot are limited to 8 KB and a few per minute. One to another host waits while that host is offline.",
-            "status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
+            "For another host, status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message. On this host, delivery appears only when the message is queued or uncertain.",
             "Message a running child only with new task information or to cancel at the user's request, never to check on it or hurry it.",
-            "A child that reported stays available: send it follow-ups and re-reviews instead of spawning a replacement, then wait with timer_fire_when_reported_any. Only reports made after your message count.",
+            "Send follow-ups and re-reviews to the child that reported instead of spawning a replacement, then wait with timer_fire_when_reported_any. Only reports made after your message count.",
         ])
         .changes(&[])
         .handle(send_message);
@@ -49,13 +49,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "report_to_parent",
             "cli.coordination",
-            "Report a child agent final result to its parent agent and persist the completion signal.",
+            "Send your result to your parent agent and mark the delegated work as reported.",
         )
         .usage(&[
-            "Child agents should call this once per delegated request when done, blocked, failed, or when they have no findings. If the parent sends a follow-up, report again when that is done.",
-            "Include URLs of any PRs or issues you opened so the parent can attach them to its todos.",
-            "Parents should wait for child completion with timer_fire_when_reported_any/all instead of treating terminal idle as completion.",
-            "Agents without a parent, such as user-opened or detached agents, cannot report; the call fails without side effects. Reply to the user in your conversation instead, and use notify_user if you need their attention.",
+            "Call it once per delegated request, when it is done, blocked or failed, or has no findings, and again after each follow-up.",
+            "Include the URLs of any PRs or issues you opened.",
+            "If the user opened you or you were spawned detached, it fails and changes nothing. Reply to the user in your conversation instead, and use notify_user if you need their attention. Routine and automation runs report with it too.",
         ])
         // The report is a timeline event, which no client view shows; report
         // timers announce their own firing.
@@ -66,12 +65,11 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "stay_quiet",
             "cli.coordination",
-            "End this turn without a reply of your own. It only stops your own turn from raising a \"turn finished\" notice. It never hides, dismisses or delays anything else: other agents' notifications, permission prompts, questions and failures stay open and reach the user as before. Call this when an incoming notification digest, helper report, agent message, timer callback, or routine report needs no extra update from you.",
+            "End your turn without a reply or a \"turn finished\" notice. Use it when an incoming report, message, digest or timer needs no update from you. Other agents' notifications, questions and failures still reach the user.",
         )
         .changes(&[])
         .usage(&[
-            "Call this only on unsolicited wakeups (digests, reports, agent messages, timer callbacks, routine reports) that need no user-facing update, then end your turn without prose.",
-            "Never use this to ignore a direct message from the user or to suppress important failures or decisions.",
+            "Use it only on wakeups the user didn't send, then end your turn without prose. Never use it to ignore a direct message from the user or to suppress important failures or decisions.",
         ])
         .idempotent()
         .open_world(false)
@@ -85,9 +83,9 @@ pub fn register(registry: &mut Registry) {
             "Send a message to the user in Patterm's bot chat UI.",
         )
         .usage(&[
-            "Only bots and the global assistant can call this. Your regular assistant text stays in your private work session and is not shown in the main chat view.",
-            "Call this once you have something worth telling the user, or call stay_quiet on background wakeups when no user update is needed.",
-            "Do not use this to answer Discord messages when discord_reply was requested for that turn.",
+            "Only bots and the global assistant can call this. Your ordinary reply text stays in your work session; the main chat view doesn't show it.",
+            "On background wakeups with nothing to tell the user, call stay_quiet instead.",
+            "Do not use it to answer Discord messages when discord_reply was requested for that turn.",
         ])
         .open_world(false)
         .unavailable(not_bot_caller)
