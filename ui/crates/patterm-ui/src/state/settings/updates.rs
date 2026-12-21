@@ -204,8 +204,7 @@ pub fn confirmation_detail(confirm: &UpdateConfirm, state: Option<&UpdateState>)
     if confirm.pin.host.is_some() || !crate::state::ui_build::can_restart() {
         return detail.to_owned();
     }
-    let window =
-        "Then this window restarts on the new version, or asks first if it holds an unsent draft.";
+    let window = "Once it’s back, this window offers to restart on the new version.";
     if detail.is_empty() {
         window.to_owned()
     } else {
@@ -634,10 +633,7 @@ impl AppState {
                     self.settings.updates.loaded = true;
                     self.settings.updates.error = None;
                 }
-                let confirm = self.settings.updates.confirm.take();
-                if confirm.is_some_and(|confirm| confirm.pin.host.is_none()) {
-                    self.ui_build_update_applied();
-                }
+                self.settings.updates.confirm = None;
             }
             _ => {}
         }
