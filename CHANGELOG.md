@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Updating from Settings › About updates the window too, not just the server. The window you updated from restarts (or reloads, in a browser) on the new version once the server is back. Other windows and tabs say the new version is installed and offer to restart.
+- Updating from Settings › About updates the window too, not just the server. Once the server is back, the window you updated from restarts (or reloads, in a browser) on the new version, unless it holds an unsent draft. Other windows and tabs say the new version is installed and offer to restart.
 
 ## [0.9.0-beta.11] - 2026-12-20
 

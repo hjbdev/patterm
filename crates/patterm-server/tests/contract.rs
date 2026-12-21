@@ -2850,7 +2850,7 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         assert_eq!(
             state["restartDetail"],
             json!(
-                "The server restarts to install the update. Agents and commands keep running, and this window restarts on the new version."
+                "The server restarts to install the update. Agents and commands keep running, and browsers reconnect."
             )
         );
 

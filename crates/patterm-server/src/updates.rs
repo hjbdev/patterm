@@ -40,7 +40,7 @@ const ANNOUNCED_VERSIONS: usize = 20;
 /// A release package is far smaller than this; the bound also keeps a hostile
 /// response from filling memory before it is verified.
 const MAX_PACKAGE_BYTES: usize = 1 << 30;
-const RESTART_DETAIL: &str = "The server restarts to install the update. Agents and commands keep running, and this window restarts on the new version.";
+const RESTART_DETAIL: &str = "The server restarts to install the update. Agents and commands keep running, and browsers reconnect.";
 
 impl Setting for UpdateSettings {
     const KEY: &'static str = "updates.v1";

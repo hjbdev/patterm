@@ -5,7 +5,7 @@
 //! window that asked for the update reloads (web) or restarts (desktop) itself, and any other
 //! window offers to.
 
-use patterm_protocol::updates::UpdateState;
+use patterm_protocol::updates::{UpdateState, UpdateStatus};
 use serde_json::Value;
 
 use super::{AppState, ConnState};
@@ -69,23 +69,36 @@ impl AppState {
         if seq.parse().ok() != Some(self.ui_build.read) || !ok || self.conn != ConnState::Live {
             return;
         }
-        // A copy built from source has no version, and nothing to compare.
-        let Some(running) = result
-            .and_then(|value| serde_json::from_value::<UpdateState>(value).ok())
-            .and_then(|state| state.current_version)
+        let Some(state) =
+            result.and_then(|value| serde_json::from_value::<UpdateState>(value).ok())
         else {
             return;
         };
+        // A copy built from source has no version, and nothing to compare.
+        let Some(running) = state.current_version else {
+            return;
+        };
+        let unsent = self.holds_unsent_work();
         let build = &mut self.ui_build;
         match &build.loaded {
             None => build.loaded = Some(running),
             Some(loaded) if *loaded != running => {
-                build.restart |= build.applied_here;
+                // Restarting would lose what's typed here, so such a window only offers it.
+                build.restart |= build.applied_here && !unsent;
                 build.installed = Some(running);
             }
+            // A reconnect while the update installs, before the server restarts.
+            Some(_) if state.status == UpdateStatus::Installing => {}
             // The server restarted on the same release: an update that rolled back.
             Some(_) => build.applied_here = false,
         }
+    }
+
+    /// A draft or attachment not yet sent, which a restart would discard.
+    fn holds_unsent_work(&self) -> bool {
+        !self.composer.text.is_empty()
+            || !self.conversation.attachments.is_empty()
+            || !self.drafts.is_empty()
     }
 
     /// The Restart or Reload button beside "Patterm … is installed".
@@ -119,13 +132,17 @@ mod tests {
     use super::*;
 
     fn read(s: &mut AppState, version: Option<&str>) {
+        read_status(s, version, "idle");
+    }
+
+    fn read_status(s: &mut AppState, version: Option<&str>, status: &str) {
         s.ui_build.read += 1;
         let seq = s.ui_build.read.to_string();
         let state = serde_json::json!({
             "supported": version.is_some(),
             "currentVersion": version,
             "settings": { "autoCheck": true, "channel": "stable" },
-            "status": "idle",
+            "status": status,
             "canApply": false,
             "requiresQuit": false,
             "restartDetail": "",
@@ -159,8 +176,22 @@ mod tests {
         read(&mut s, Some("1.0.0"));
         assert!(!s.ui_build.applied_here && !s.ui_build.restart);
         s.ui_build.applied_here = true;
+        read_status(&mut s, Some("1.0.0"), "installing");
+        assert!(s.ui_build.applied_here, "a reconnect mid-install keeps the restart");
         read(&mut s, Some("1.1.0"));
         assert!(s.ui_build.restart);
+    }
+
+    #[test]
+    fn a_window_holding_an_unsent_draft_asks_before_restarting() {
+        let mut s = AppState::live();
+        s.conn = ConnState::Live;
+        read(&mut s, Some("1.0.0"));
+        s.ui_build.applied_here = true;
+        s.composer = rune::TextEdit::new("half a thought");
+        read(&mut s, Some("1.1.0"));
+        assert!(!s.ui_build.restart);
+        assert_eq!(s.ui_build.installed.as_deref(), Some("1.1.0"));
     }
 
     #[test]
