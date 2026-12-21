@@ -74,7 +74,7 @@ impl UpdatesUiState {
                 can_apply: true,
                 apply_unavailable: None,
                 requires_quit: false,
-                restart_detail: "The server restarts to install the update. Agents and commands keep running, and browsers reconnect.".into(),
+                restart_detail: "The server restarts to install the update. Agents and commands keep running, and this window restarts on the new version.".into(),
             }),
             loaded: true,
             loading: false,
@@ -617,7 +617,10 @@ impl AppState {
                     self.settings.updates.loaded = true;
                     self.settings.updates.error = None;
                 }
-                self.settings.updates.confirm = None;
+                let confirm = self.settings.updates.confirm.take();
+                if confirm.is_some_and(|confirm| confirm.pin.host.is_none()) {
+                    self.ui_build_update_applied();
+                }
             }
             _ => {}
         }

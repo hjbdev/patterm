@@ -125,6 +125,43 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
     };
 
+    if let Some(version) = s.ui_build.installed.as_deref().filter(|_| !waiting) {
+        // The server runs a newer release than this window; offer it without interrupting.
+        let c = ds::c();
+        let label = format!("Patterm {version} is installed.");
+        let action = if cfg!(target_arch = "wasm32") {
+            "Reload"
+        } else {
+            "Restart"
+        };
+        layer.push(
+            row()
+                .key("ui-build-installed")
+                .role("status")
+                .pin(
+                    None,
+                    Some(cx.safe_area()[0] + if phone { 48.0 } else { 12.0 }),
+                    Some(cx.safe_area()[1] + 16.0),
+                    None,
+                )
+                .radius(r::FULL)
+                .fill(c.popover)
+                .border(1.0, c.border)
+                .pl(12.0)
+                .pr(4.0)
+                .py(4.0)
+                .center_y()
+                .gap(8.0)
+                .child(text(label).font(ty::compact()).color(c.primary))
+                .child(components::forms::xs_secondary_button(
+                    action,
+                    false,
+                    AppState::ui_build_restart,
+                    kit,
+                )),
+        );
+    }
+
     if s.show_waiting_notice() {
         // A connection notice is never a modal. Keep navigation, scrolling,
         // text selection and draft editing on the existing workspace.

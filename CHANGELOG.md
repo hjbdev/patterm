@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Patterm’s Rust server runs on Windows 10 (1809 or later) and 11, and does there what it does on Linux: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust.ps1`. It has only been tested in CI and under Wine so far, so treat it as experimental.
 - Patterm’s Rust server runs on macOS, on Apple silicon and Intel, with the same behaviour: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust-macos.sh`, which also adds Rune to your Applications. It has only been tested in CI so far, so treat it as experimental.
 
+### Fixed
+
+- Updating from Settings › About updates the window too, not just the server. The window you updated from restarts (or reloads, in a browser) on the new version once the server is back. Other windows and tabs say the new version is installed and offer to restart.
+
 ## [0.9.0-beta.11] - 2026-12-20
 
 ### Changed
