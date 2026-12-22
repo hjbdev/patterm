@@ -2426,6 +2426,21 @@ mod tests {
     }
 
     #[test]
+    fn dictated_words_survive_browser_back() {
+        let mut rt = phone(DeliveryStatus::Idle);
+        let [x, y, w, h] = composer_field(&rt).target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        dictate(&mut rt, "fix the login");
+        assert!(rt.state.composer.is_composing());
+        rt.update(|s, _| s.handle_browser_popstate());
+        settle(&mut rt);
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        assert_eq!(rt.state.composer.text, "fix the login");
+    }
+
+    #[test]
     fn dictated_words_start_a_new_conversation() {
         let mut state = AppState::demo();
         state.tab = Tab::NewConversation;
@@ -2438,6 +2453,27 @@ mod tests {
         assert!(element(&rt, "hero-send").focusable, "Send lights up while dictating");
         tap(&mut rt, "hero-send", 2.0);
         assert_eq!(rt.state.sessions[0].title, "fix the login");
+    }
+
+    #[test]
+    fn words_dictated_while_an_agent_starts_are_kept() {
+        let mut state = AppState::demo();
+        state.tab = Tab::NewConversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.shell.launch_prompt = rune::TextEdit::new("fix the login");
+        let project = state.selected_project_id.clone().unwrap();
+        state.shell.launch_origin = Some((project, "fix the login".into(), vec![]));
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        tap(&mut rt, "hero-input", 1.0);
+        dictate(&mut rt, "and add a test");
+        assert!(rt.state.shell.launch_prompt.is_composing());
+        rt.update(|s, _| {
+            s.launcher_on_launch_reply(true, Some(&serde_json::json!({"session_id":"new"})));
+        });
+        settle(&mut rt);
+        assert!(rt.state.shell.launch_prompt.text.contains("and add a test"));
+        assert_eq!(rt.state.tab, Tab::NewConversation);
     }
 
     #[test]

@@ -3670,6 +3670,7 @@ impl AppState {
             }
             return;
         }
+        self.shell.launch_prompt.finish_composition();
         if self.shell.launch_prompt.text != sent {
             return;
         }
