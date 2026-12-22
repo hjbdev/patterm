@@ -1,8 +1,8 @@
 name: Release Rust
 
-# Builds and signs the Linux and Windows Rust release on demand. It deliberately
+# Builds and signs the Linux, macOS and Windows Rust release on demand. It deliberately
 # has no tag trigger yet: the TypeScript release still publishes every package
-# until cutover, and macOS stays on its last TypeScript release.
+# until cutover.
 # Nothing here creates a GitHub release; the signed artifacts are uploaded for
 # the cutover runbook to publish.
 on:
@@ -47,6 +47,52 @@ jobs:
     with:
       version: ${{ inputs.version }}
 
+  build-macos:
+    if: github.server_url == 'https://github.com'
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # Intel macOS has no standalone pnpm v11 binary; install Node first.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Install the pinned pnpm version through npm
+        run: npm install --global "$(node -p "require('./package.json').packageManager")"
+      - uses: ./.github/actions/cache-rust
+      - run: pnpm install --frozen-lockfile
+      - name: Build the renderer
+        run: pnpm run build:renderer
+      - name: Build the Rust release binaries
+        run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+      - name: Build the native Rune desktop app
+        run: |
+          rustup update stable --no-self-update
+          cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+          ui/target/release/patterm-ui --version # Loads, and opens no window.
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/release/package-macos-rust.mjs --version "$VERSION" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   build-windows:
     if: github.server_url == 'https://github.com'
     needs: check
@@ -85,7 +131,7 @@ jobs:
 
   manifest:
     if: github.server_url == 'https://github.com' && inputs.sign
-    needs: [build, build-windows]
+    needs: [build, build-macos, build-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -122,6 +168,7 @@ jobs:
           path: |
             release/patterm-*
             release/install-rust.sh
+            release/install-rust-macos.sh
             release/install-rust.ps1
             release/manifest.json
             release/manifest.json.minisig

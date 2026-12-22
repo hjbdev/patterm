@@ -1,6 +1,6 @@
 //! `patterm-host <role> --socket PATH --host-id GENERATION`: one supervised
 //! host. The server runs each role of each build generation as its own
-//! systemd unit, so restarting the server leaves PTYs and agents running.
+//! unit, so restarting the server leaves PTYs and agents running.
 //!
 //! Every role speaks the same wire format on its socket: JSON-line requests
 //! `{id, method, params}` in, length-prefixed frames out (`u32` little-endian
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     load_environment()?;
     // The terminal role has no shutdown of its own: its terminals end with
     // the unit.
-    unit.join().context("joining the host's unit")?;
+    let _unit = unit.join().context("joining the host's unit")?;
     match role.as_str() {
         "terminal" => {
             patterm_terminal::adopt_descendants()?;

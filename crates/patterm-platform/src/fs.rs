@@ -1,6 +1,6 @@
 //! Files and directories only this user can reach, and file identity.
 //!
-//! Linux uses modes. Windows uses a protected access list naming this user,
+//! Linux and macOS use modes. Windows uses a protected access list naming this user,
 //! SYSTEM and Administrators, who can read any file anyway, as root can.
 
 use std::fs::{File, Metadata, OpenOptions};
@@ -179,7 +179,17 @@ pub use std::os::windows::io::AsHandle as AsFile;
 /// nothing done to the path after opening can change it. Fails for a file
 /// deleted since.
 pub fn opened_path(file: &impl AsFile) -> io::Result<PathBuf> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let mut real = PathBuf::new();
+        nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_GETPATH(&mut real))?;
+        // It still names a deleted file.
+        if nix::sys::stat::fstat(file)?.st_nlink == 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(real)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::fd::AsRawFd as _;
         let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_fd().as_raw_fd()))?;
@@ -245,7 +255,7 @@ pub async fn remove_dir_all(directory: &Path) -> io::Result<()> {
 /// Whether paths start at a drive, so nothing lies above a drive's root.
 pub const HAS_DRIVES: bool = cfg!(windows);
 
-/// The root of each drive, such as `C:\\`. None on Linux.
+/// The root of each drive, such as `C:\\`. None elsewhere.
 pub fn drives() -> Vec<String> {
     if !HAS_DRIVES {
         return Vec::new();

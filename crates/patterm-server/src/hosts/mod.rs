@@ -1,6 +1,6 @@
 //! `patterm-host` processes: one per role and build generation, each a
-//! transient systemd user unit, or a job object on Windows, so restarting the server never stops a PTY or
-//! an agent.
+//! unit of its own (see `units`), so restarting the server never stops a PTY
+//! or an agent.
 //!
 //! A generation is the build ID of the `patterm-host` binary beside the
 //! server: the first 12 hex digits of its SHA-256. Its directory,

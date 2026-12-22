@@ -1,13 +1,13 @@
 //! The unit each host runs as: a transient systemd user unit on Linux, a
-//! named job object on Windows. Either way it outlives the server, and
-//! stopping it ends everything it started.
+//! launchd job on macOS, a named job object on Windows. It outlives the
+//! server, and stopping it ends everything it started.
 
-#[cfg(unix)]
+#[cfg(any(windows, target_os = "macos"))]
+pub use platform::{is_active, start, stop_all};
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use systemd::{is_active, start, stop_all};
-#[cfg(windows)]
-pub use windows::{is_active, start, stop_all};
 
-#[cfg(unix)]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod systemd {
     use std::path::Path;
     use std::process::Output;
@@ -99,10 +99,10 @@ mod systemd {
     }
 }
 
-#[cfg(windows)]
-mod windows {
-    use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+#[cfg(any(windows, target_os = "macos"))]
+mod platform {
+    use std::path::Path;
+    use std::process::Command;
     use std::time::Duration;
 
     use patterm_platform::host::{UNIT_VARIABLE, Unit};
@@ -122,8 +122,9 @@ mod windows {
         let environment = environment.to_owned();
         blocking(move || {
             // What the journal holds on Linux: the host's own messages.
-            let log = std::fs::File::create(generation.dir.join("host.log"))?;
-            // The terminal role takes the pipe's own name.
+            let log = generation.dir.join("host.log");
+            std::fs::File::create(&log)?;
+            // The terminal role takes a Windows pipe's own name.
             let socket = match generation.role {
                 Role::Terminal => patterm_platform::ipc::endpoint(&generation.socket())?,
                 Role::Harness => generation.socket(),
@@ -136,13 +137,10 @@ mod windows {
                 .args(["--host-id", &generation.id])
                 .current_dir(&generation.dir)
                 .env("PATTERM_HOST_ENV_FILE", environment)
-                .env(UNIT_VARIABLE, &name)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log);
+                .env(UNIT_VARIABLE, &name);
             Unit::new(&name)
-                .start(&mut command)
-                .map_err(|error| failure(&error, &generation.dir.join("host.log")))
+                .start(&mut command, Some(&log))
+                .map_err(|error| failure(&error, &log))
         })
         .await
     }
@@ -181,7 +179,7 @@ mod windows {
         HostError::Setup(error.to_string())
     }
 
-    fn failure(error: &std::io::Error, log: &PathBuf) -> HostError {
+    fn failure(error: &std::io::Error, log: &Path) -> HostError {
         let text = std::fs::read_to_string(log).unwrap_or_default();
         HostError::Setup(format!(
             "patterm-host failed to start ({error}): {}; see {}",

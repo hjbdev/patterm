@@ -1,6 +1,6 @@
 //! Local sockets between this user's processes, named by a path.
 //!
-//! Linux listens on the path. Windows maps it to a named pipe that only this
+//! Linux and macOS listen on the path. Windows maps it to a named pipe that only this
 //! user can open, whose name carries a secret kept beside the path, so no
 //! other account can guess it and listen first. `patterm-mcp` and the
 //! TypeScript server derive the same name.
@@ -22,8 +22,8 @@ pub fn endpoint(path: &Path) -> io::Result<PathBuf> {
     windows::pipe_name(path).map(PathBuf::from)
 }
 
-/// Whether a socket can be named by `path`. Linux allows 107 bytes, kept to
-/// 103 for other Unixes. Windows' pipe names don't grow with the path.
+/// Whether a socket can be named by `path`. Linux allows 107 bytes and
+/// macOS 103, which is kept to on both. Windows' pipe names don't grow with the path.
 pub fn fits(path: &Path) -> bool {
     cfg!(windows) || path.as_os_str().len() <= 103
 }

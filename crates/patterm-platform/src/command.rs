@@ -33,16 +33,21 @@ pub fn file_name(program: &str) -> String {
     format!("{program}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// `name` as this process would run it. A Windows installer doesn't always
-/// add its program to PATH, so there `folder` in Program Files is tried too.
+/// `name` as this process would run it. Installers on macOS and Windows don't
+/// always add their program to PATH, so there the application called `folder`
+/// is tried too.
 pub fn installed(name: &str, folder: &str) -> PathBuf {
     let unchanged = PathBuf::from(name);
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return unchanged;
     }
     let environment = std::env::vars().collect();
     find(name, &environment)
         .or_else(|| {
+            if cfg!(target_os = "macos") {
+                let bundle = format!("/Applications/{folder}.app/Contents/MacOS/{folder}");
+                return Some(PathBuf::from(bundle)).filter(|program| program.is_file());
+            }
             let programs = environment::value(&environment, "ProgramFiles")?;
             let program = Path::new(programs).join(folder).join(file_name(name));
             program.is_file().then_some(program)
@@ -166,7 +171,7 @@ fn target_name(script: &str) -> Option<PathBuf> {
     })
 }
 
-/// The shell for terminals and typed commands: `$SHELL` on Linux; PowerShell
+/// The shell for terminals and typed commands: `$SHELL` on Linux and macOS; PowerShell
 /// 7, else Windows PowerShell, on Windows.
 pub fn default_shell(environment: &HashMap<String, String>) -> String {
     if !cfg!(windows) {
