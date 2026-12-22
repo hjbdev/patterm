@@ -8,8 +8,8 @@ use patterm_protocol::conversation::{Message, MessageKind, Role, Tool};
 use patterm_protocol::tool_family::{ToolFamily, opencode_bridge_tool};
 use serde_json::{Map, Value};
 
-use super::patterm_tools;
 use super::types::{AttachmentKind, ChatAttachment, ChatRow, RowSender};
+use super::{patterm_tool_view, patterm_tools};
 
 pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     let sender = if m.role == Role::User && m.kind == MessageKind::Text {
@@ -640,8 +640,12 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
             row.tool_target = if name == "execute" {
                 parsed_output(&output, &state).and_then(|reply| patterm_tools::executed(&reply))
             } else {
-                patterm_tools::target(&call.args)
+                let reply = parsed_output(&output, &state);
+                patterm_tools::target(&call.args, reply.as_ref())
             };
+            row.tool_args.extend(patterm_tools::recipient(&call.args));
+            let reply = (status == Status::Completed).then(|| reply_text(&output, &state));
+            row.tool_view = Some(patterm_tool_view::sections(name, &call.args, reply.as_deref()));
         }
     }
 }
@@ -1443,28 +1447,30 @@ fn tool_error(state: &Value, failed: bool, output: &str) -> Option<String> {
     }
 }
 
-/// The tool's output as JSON, unwrapping MCP `content[].text` (`parseToolOutput`).
-fn parsed_output(output: &str, state: &Value) -> Option<Value> {
-    let raw = if output.trim().is_empty() {
+/// The tool's output as text, without Antigravity's times and unwrapping MCP
+/// `content[].text`.
+fn reply_text(output: &str, state: &Value) -> String {
+    let mut text = if output.trim().is_empty() {
         state.get("output").and_then(Value::as_str).unwrap_or("")
     } else {
         output
     };
-    let mut text = raw;
     for header in ["Created At:", "Completed At:"] {
         if text.starts_with(header) {
             text = text.split_once('\n').map(|(_, r)| r).unwrap_or("");
         }
     }
-    let parsed: Value = serde_json::from_str(text.trim()).ok()?;
-    if let Some(content) = parsed.get("content").and_then(Value::as_array) {
-        let joined: Vec<&str> =
-            content.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect();
-        if !joined.is_empty() {
-            return serde_json::from_str(joined.join("\n").trim()).ok();
-        }
-    }
-    Some(parsed)
+    let content = serde_json::from_str::<Value>(text.trim()).ok().and_then(|reply| {
+        let content = reply.get("content")?.as_array()?;
+        let parts: Vec<&str> = content.iter().filter_map(|c| c.get("text")?.as_str()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    });
+    content.unwrap_or_else(|| text.to_owned())
+}
+
+/// The tool's output as JSON (`parseToolOutput`).
+fn parsed_output(output: &str, state: &Value) -> Option<Value> {
+    serde_json::from_str(reply_text(output, state).trim()).ok()
 }
 
 /// Memory off, or no changes since the agent's revision (`isQuietMemoryRead`).

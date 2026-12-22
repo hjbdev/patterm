@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Patterm’s Rust server runs on Windows 10 (1809 or later) and 11, and does there what it does on Linux: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust.ps1`. It has only been tested in CI and under Wine so far, so treat it as experimental.
 
+### Fixed
+
+- Opening a call to one of Patterm’s own tools in Rune shows the message, prompt or report it carried, who it went to by name, and a readable reply, instead of only the raw reply such as `"ok"`.
+
 ## [0.9.0-beta.11] - 2026-12-20
 
 ### Changed
