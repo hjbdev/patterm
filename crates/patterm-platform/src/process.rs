@@ -1,6 +1,6 @@
 //! Child processes, and how much of what they start ends with them.
 //!
-//! Linux gives a child its own process group. Windows puts it in a job
+//! Linux and macOS give a child its own process group. Windows puts it in a job
 //! object before its first instruction runs, so no grandchild escapes, not
 //! even one that detaches.
 
@@ -220,7 +220,9 @@ pub struct Working {
 
 /// Every process whose working directory this user may see. Blocks.
 pub fn working_directories() -> io::Result<Vec<Working>> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    return crate::macos::processes::working_directories();
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Ok(std::fs::read_dir("/proc")?
             .flatten()

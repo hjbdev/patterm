@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use job::{start, watch};
-#[cfg(unix)]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use systemd::{start, watch};
 
 use super::{ReleaseInstall, StagedRelease};
@@ -66,11 +66,18 @@ const LINUX: Installer = Installer {
     plan: systemd_plan,
 };
 
+const MACOS: Installer = Installer {
+    script: "install-release.sh",
+    by_hand: "install-rust-macos.sh --update",
+    service: "Patterm service",
+    plan: macos_plan,
+};
+
 const WINDOWS: Installer = Installer {
     script: "install-release.ps1",
     by_hand: "install-rust.ps1 -Update",
     service: "Patterm service",
-    plan: job_plan,
+    plan: windows_plan,
 };
 
 impl Installer {
@@ -82,6 +89,7 @@ impl Installer {
     ) -> Result<(&'static Self, PathBuf, PathBuf), String> {
         let installer = match install.platform {
             "linux" => &LINUX,
+            "macos" => &MACOS,
             "windows" => &WINDOWS,
             _ => return Err("Update this server with its installer.".to_owned()),
         };
@@ -197,8 +205,67 @@ fn systemd_plan(request: &Request<'_>) -> InstallerPlan {
     }
 }
 
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn macos_plan(request: &Request<'_>) -> InstallerPlan {
+    let staged = request.staged;
+    job_plan(
+        request,
+        "patterm-service",
+        &[
+            "/bin/bash",
+            &text(&request.installer),
+            "--update",
+            "--home",
+            &text(&request.home),
+            "--version",
+            &staged.version,
+            "--sha256",
+            &staged.sha256,
+            "--package",
+            &text(&staged.package),
+            "--manifest",
+            &text(&staged.manifest),
+            "--signature",
+            &text(&staged.signature),
+        ],
+    )
+}
+
+fn windows_plan(request: &Request<'_>) -> InstallerPlan {
+    let staged = request.staged;
+    job_plan(
+        request,
+        "patterm-service.exe",
+        &[
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &text(&request.installer),
+            "-Update",
+            "-InstallRoot",
+            &text(&request.home),
+            "-Version",
+            &staged.version,
+            "-Sha256",
+            &staged.sha256,
+            "-Package",
+            &text(&staged.package),
+            "-Manifest",
+            &text(&staged.manifest),
+            "-Signature",
+            &text(&staged.signature),
+        ],
+    )
+}
+
 /// `patterm-service job` is the unit, and leaves its result in a file.
-fn job_plan(request: &Request<'_>) -> InstallerPlan {
+fn job_plan(request: &Request<'_>, service: &str, program: &[&str]) -> InstallerPlan {
     let Request {
         install,
         staged,
@@ -207,7 +274,6 @@ fn job_plan(request: &Request<'_>) -> InstallerPlan {
         installer,
         ..
     } = request;
-    let text = |path: &Path| path.to_string_lossy().into_owned();
     // Outside the staging directory, which the installer removes.
     let logs = staged
         .package
@@ -216,40 +282,16 @@ fn job_plan(request: &Request<'_>) -> InstallerPlan {
         .unwrap_or(home)
         .join("logs");
     let log = text(&logs.join("update.log"));
+    let result = text(&logs.join(format!("{unit}.result")));
     let args = [
-        "job",
-        "--unit",
-        unit,
-        "--log",
-        &log,
-        "--result",
-        &text(&logs.join(format!("{unit}.result"))),
-        "--",
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &text(installer),
-        "-Update",
-        "-InstallRoot",
-        &text(home),
-        "-Version",
-        &staged.version,
-        "-Sha256",
-        &staged.sha256,
-        "-Package",
-        &text(&staged.package),
-        "-Manifest",
-        &text(&staged.manifest),
-        "-Signature",
-        &text(&staged.signature),
+        "job", "--unit", unit, "--log", &log, "--result", &result, "--",
     ]
-    .map(str::to_owned)
-    .to_vec();
+    .iter()
+    .chain(program)
+    .map(|argument| (*argument).to_owned())
+    .collect();
     InstallerPlan {
-        command: text(&install.root.join("target/release/patterm-service.exe")),
+        command: text(&install.root.join("target/release").join(service)),
         args,
         log,
         unit: (*unit).to_owned(),
@@ -257,7 +299,7 @@ fn job_plan(request: &Request<'_>) -> InstallerPlan {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod job {
     use std::path::Path;
 
@@ -271,12 +313,8 @@ mod job {
                 patterm_platform::fs::create_private_dir(logs)?;
             }
             let mut command = std::process::Command::new(&plan.command);
-            command
-                .args(&plan.args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            patterm_platform::host::Unit::new(&plan.unit).start(&mut command)
+            command.args(&plan.args);
+            patterm_platform::host::Unit::new(&plan.unit).start(&mut command, None)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -305,7 +343,7 @@ mod job {
     }
 }
 
-#[cfg(unix)]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod systemd {
     use super::{InstallerPlan, WATCH_INTERVAL, Watched};
 

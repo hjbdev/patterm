@@ -1,21 +1,21 @@
-//! What runs this process and how it's told to stop: systemd on Linux;
-//! `patterm-service` and [units](crate::host) on Windows.
+//! What runs this process and how it's told to stop: systemd on Linux,
+//! launchd on macOS, `patterm-service` on Windows.
 
 use std::io;
 
 /// Set when a supervisor runs the server.
-pub const SERVICE_VARIABLE: &str = if cfg!(windows) {
-    "PATTERM_SERVICE"
-} else {
+pub const SERVICE_VARIABLE: &str = if SYSTEMD {
     "INVOCATION_ID"
+} else {
+    "PATTERM_SERVICE"
 };
 
 /// Whether systemd runs services here.
-pub const SYSTEMD: bool = cfg!(unix);
+pub const SYSTEMD: bool = cfg!(not(any(windows, target_os = "macos")));
 
 /// Variables that describe the server's own unit. A child inheriting them
 /// would take them for its own.
-pub const UNIT_VARIABLES: [&str; 8] = [
+pub const UNIT_VARIABLES: [&str; 9] = [
     SERVICE_VARIABLE,
     "JOURNAL_STREAM",
     "LISTEN_FDNAMES",
@@ -24,29 +24,39 @@ pub const UNIT_VARIABLES: [&str; 8] = [
     "MANAGERPID",
     "NOTIFY_SOCKET",
     "SYSTEMD_EXEC_PID",
+    "XPC_SERVICE_NAME",
 ];
 
-/// The unit this process was started as. systemd has already placed it in
-/// one; on Windows it has to [`join`](Self::join).
+/// The unit this process was started as, which it has to
+/// [`join`](Self::join). systemd has already done that on Linux.
 #[derive(Debug)]
 pub struct Assigned {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     unit: Option<String>,
 }
 
 /// Reads the unit from the environment, so call it before replacing that.
 pub fn assigned() -> Assigned {
     Assigned {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         unit: std::env::var(crate::host::UNIT_VARIABLE).ok(),
     }
+}
+
+/// Keep this until the process is done: what its unit started and left
+/// running ends with it.
+#[derive(Debug)]
+#[must_use]
+pub struct Joined {
+    #[cfg(target_os = "macos")]
+    _membership: Option<crate::host::Membership>,
 }
 
 impl Assigned {
     /// Puts this process, and all it starts from now on, in its unit.
     /// Stopping the unit is then like SIGTERM: [`stop_requested`] resolves,
     /// and a process not waiting on that ends at once.
-    pub fn join(self) -> io::Result<()> {
+    pub fn join(self) -> io::Result<Joined> {
         #[cfg(windows)]
         if let Some(name) = self.unit {
             let membership = crate::host::Unit::new(name).join()?;
@@ -64,7 +74,13 @@ impl Assigned {
                 }
             });
         }
-        Ok(())
+        Ok(Joined {
+            #[cfg(target_os = "macos")]
+            _membership: self
+                .unit
+                .map(|name| crate::host::Unit::new(name).join())
+                .transpose()?,
+        })
     }
 }
 
@@ -78,7 +94,7 @@ mod unit_stop {
     pub static ASKED: Notify = Notify::const_new();
 }
 
-/// Waits until this process is asked to stop: SIGTERM or Ctrl+C on Linux. On
+/// Waits until this process is asked to stop: SIGTERM or Ctrl+C. On
 /// Windows, which has no SIGTERM, its [unit](Assigned::join) being stopped,
 /// the service closing its stdin, a closed console, sign-out or shutdown.
 pub async fn stop_requested() -> io::Result<()> {

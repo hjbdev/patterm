@@ -1,15 +1,17 @@
 //! Background processes that outlive the one that started them, which Linux
-//! leaves to systemd.
+//! leaves to systemd and macOS to launchd.
 //!
 //! A [`Unit`] is named like a systemd unit. Its process joins a job object of
 //! that name, so any process of this user can tell whether the unit runs and
 //! end everything in it, and it all ends if the main process dies. A named
 //! event asks it to stop first, as SIGTERM would.
 
+use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 use std::os::windows::process::CommandExt as _;
-use std::process::{Child, Command};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -79,9 +81,21 @@ impl Unit {
     }
 
     /// Starts `command` as this unit, free of this process's own job and
-    /// console. Its process must call [`join`](Self::join). Blocks until it
-    /// has, or it exits.
-    pub fn start(&self, command: &mut Command) -> io::Result<()> {
+    /// console, writing its output to `log`. Its process must call
+    /// [`join`](Self::join). Blocks until it has, or it exits.
+    pub fn start(&self, command: &mut Command, log: Option<&Path>) -> io::Result<()> {
+        let output = || match log {
+            Some(log) => OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .map(Stdio::from),
+            None => Ok(Stdio::null()),
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(output()?)
+            .stderr(output()?);
         // A hidden console rather than none: console programs it starts then
         // share it instead of each opening a window.
         let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
@@ -247,7 +261,7 @@ mod tests {
         if stubborn {
             command.env(STUBBORN, "1");
         }
-        unit.start(&mut command)
+        unit.start(&mut command, None)
     }
 
     #[test]

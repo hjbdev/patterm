@@ -51,7 +51,7 @@ pub fn home<'a>(
 
 /// The variables a program this user starts now would get, where the system
 /// keeps them apart from any running process: an installer that added itself
-/// to PATH shows up at once. Linux leaves them to the login shell.
+/// to PATH shows up at once. Linux and macOS leave them to the login shell.
 #[cfg(windows)]
 pub fn login() -> std::io::Result<HashMap<String, String>> {
     crate::windows::environment::login()
@@ -69,11 +69,14 @@ pub fn data_home() -> Option<PathBuf> {
 
 /// This machine's name, or nothing when it can't be read.
 pub fn host_name() -> String {
-    let name = if cfg!(windows) {
-        std::env::var("COMPUTERNAME").unwrap_or_default()
-    } else {
-        std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()
-    };
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let name = nix::unistd::gethostname()
+        .map(|name| name.to_string_lossy().trim_end_matches(".local").to_owned())
+        .unwrap_or_default();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     name.trim().to_owned()
 }
 

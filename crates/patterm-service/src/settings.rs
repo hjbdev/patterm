@@ -2,8 +2,8 @@
 //! writes, with `\` before `\`, `"`, `$` and a backtick.
 
 #![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the Windows service reads it")
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, reason = "systemd reads it on Linux")
 )]
 
 /// The variables a settings file holds. Comments and lines that aren't

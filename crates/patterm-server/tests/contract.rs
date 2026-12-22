@@ -2724,8 +2724,20 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         platform: "macos",
         ..install.clone()
     };
+    let plan = updates::installer_plan(&mac, &staged, true, &env, "u").expect("a plan");
     assert_eq!(
-        updates::installer_plan(&mac, &staged, true, &env, "u").map(|_| ()),
+        plan.command,
+        root.join("target/release/patterm-service")
+            .display()
+            .to_string()
+    );
+    assert_eq!(plan.args[..3], ["job", "--unit", "u"]);
+    let other = updates::ReleaseInstall {
+        platform: "freebsd",
+        ..install.clone()
+    };
+    assert_eq!(
+        updates::installer_plan(&other, &staged, true, &env, "u").map(|_| ()),
         Err("Update this server with its installer.".into())
     );
 

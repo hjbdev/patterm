@@ -234,6 +234,121 @@ jobs:
             Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
           }
 
+  check-macos-rust:
+    # The Rust server on macOS, and its release installed and updated.
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure git for tests that commit
+        run: |
+          git config --global user.name 'Patterm CI'
+          git config --global user.email 'ci@invalid'
+          git config --global init.defaultBranch main
+      - uses: ./.github/actions/cache-rust
+        with:
+          variant: macos-rust
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+        env:
+          # The default is behind a symlink, and too long for test sockets.
+          TMPDIR: /private/tmp
+      # Also after a failed test: a real install says more than one.
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+      - name: Build the native Rune desktop app
+        if: ${{ !cancelled() }}
+        run: |
+          rustup update stable --no-self-update
+          cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+          ui/target/debug/patterm-ui --version # Loads, and opens no window.
+      - name: Package three releases under a key made here
+        if: ${{ !cancelled() }}
+        run: |
+          # Homebrew has no build of it for Intel Macs.
+          tools="$RUNNER_TEMP/minisign"
+          curl --fail --silent --show-error --location --retry 3 --create-dirs --output "$tools/minisign.zip" \
+            https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-macos.zip
+          echo "ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6  $tools/minisign.zip" | shasum -a 256 -c -
+          unzip -q "$tools/minisign.zip" minisign -d "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+          PATH="$tools:$PATH"
+          # Ed25519, like the release key. minisign 2 would make another kind.
+          minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
+          mkdir -p dist/renderer
+          echo '<html><body>ok</body></html>' > dist/renderer/index.html
+          for version in 0.0.1 0.0.2 0.0.3; do
+            out="$RUNNER_TEMP/releases/$version"
+            node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile debug
+            node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
+            minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
+          done
+      - name: Install and update
+        if: ${{ !cancelled() }}
+        run: |
+          export PATTERM_PORT=18797 PATTERM_DATA_DIR="$RUNNER_TEMP/patterm-data"
+          home="$(cd "$RUNNER_TEMP" && pwd -P)/patterm"
+          service="$home/current/target/release/patterm-service"
+          healthy() { curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:18797/health >/dev/null; }
+          hosts() { pgrep -x patterm-host | sort; }
+          trap 'tail -n 60 "$PATTERM_DATA_DIR/logs/"*.log || true; launchctl list | grep -i patterm || true' EXIT
+          install() {
+            PATTERM_RELEASE_URL="file://$RUNNER_TEMP/releases/$1" /bin/bash "$RUNNER_TEMP/releases/$1/install-rust-macos.sh" --home "$home" "${@:2}"
+          }
+          set -x
+          install 0.0.1
+          healthy
+          test -x ~/Applications/Patterm.app/Contents/MacOS/patterm-ui
+          test "$(~/.local/bin/patterm --version)" = 0.0.1
+          # The terminal host. The harness host starts with the first agent.
+          before="$(hosts)"
+          test -n "$before"
+          # launchd starts a server that died again, and it finds its hosts.
+          server="$(pgrep -x patterm-server)"
+          kill -9 "$server"
+          sleep 7
+          healthy
+          test "$(pgrep -x patterm-server)" != "$server"
+          if install 0.0.2; then echo 'it replaced a running service without --update'; exit 1; fi
+          echo 'KEPT="yes"' >> "$home/patterm.env"
+          install 0.0.2 --update
+          healthy
+          test "$(readlink "$home/current")" = versions/0.0.2
+          grep -qx 'KEPT="yes"' "$home/patterm.env"
+          # As the server starts an update: a job of its own.
+          release="$RUNNER_TEMP/releases/0.0.3"
+          zip="$release/patterm-0.0.3-macos-${{ matrix.arch }}.zip"
+          sha="$(cut -d' ' -f1 "$zip.sha256")"
+          result="$RUNNER_TEMP/update.result"
+          python3 - "$RUNNER_TEMP/update.plist" "$service" job --unit patterm-update-ci --log "$RUNNER_TEMP/update.log" --result "$result" -- \
+            /bin/bash "$home/versions/0.0.2/scripts/install-release.sh" --update --home "$home" --version 0.0.3 --sha256 "$sha" \
+            --package "$zip" --manifest "$release/manifest.json" --signature "$release/manifest.json.minisig" <<'PY'
+          import plistlib, sys
+          plistlib.dump({'Label': 'patterm-update-ci', 'ProgramArguments': sys.argv[2:], 'RunAtLoad': True}, open(sys.argv[1], 'wb'))
+          PY
+          launchctl bootstrap "gui/$(id -u)" "$RUNNER_TEMP/update.plist"
+          for attempt in $(seq 60); do test -f "$result" && break; sleep 1; done
+          cat "$RUNNER_TEMP/update.log"
+          test "$(cat "$result")" = 0
+          test "$(readlink "$home/current")" = versions/0.0.3
+          test "$(hosts)" = "$before"
+          "$service" stop
+          if pgrep -x patterm-server; then echo 'the server outlived its service'; exit 1; fi
+          test "$(hosts)" = "$before"
+
   build-windows:
     needs: changes
     if: needs.changes.outputs.core == 'true'
