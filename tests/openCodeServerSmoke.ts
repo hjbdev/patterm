@@ -61,7 +61,9 @@ const [, , api, method, route, , json] = process.argv;
 if (api === 'service' && method === 'restart') { if (process.env.RESTARTED) fs.appendFileSync(process.env.RESTARTED, 'r'); process.exit(0); }
 if (api !== 'api') process.exit(2);
 const body = json ? JSON.parse(json) : undefined;
-const rows = fs.existsSync(process.env.RECORD) ? fs.readFileSync(process.env.RECORD, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse) : [];
+// Calls run at once, so the last line may still be half written by another.
+const recorded = fs.existsSync(process.env.RECORD) ? fs.readFileSync(process.env.RECORD, 'utf8') : '';
+const rows = recorded.slice(0, recorded.lastIndexOf('\\n') + 1).split('\\n').filter(Boolean).map((line) => JSON.parse(line));
 if (process.env.REJECT_PROMPT && method === 'POST' && route.endsWith('/prompt')) { console.log('HTTP 400 Bad Request'); process.exit(1); }
 if (process.env.REJECT_COMPACT && method === 'POST' && route.endsWith('/compact')) { console.log('HTTP ' + process.env.REJECT_COMPACT); process.exit(1); }
 if (process.env.FAIL_BRIDGE && method === 'PUT' && route.startsWith('/api/experimental/mcp/patterm_')) { console.log('HTTP 500 Internal Server Error'); process.exit(1); }
