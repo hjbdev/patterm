@@ -49,7 +49,11 @@ function load({ connection = undefined, runtime = 'browser', touch = false, pref
   return { prefetch: exports, previews, calls, contextReads, projects, document, storage };
 }
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+// The queue runs on zero-delay timers, which fire in the order they were set. Waiting
+// for turns rather than a fixed time holds however slow the machine is.
+const settle = async () => {
+  for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+};
 const session = (id) => ({ id, processId: `process_${id}`, exitedAt: null });
 const project = (id, sessions) => ({ project: { id }, projectSessions: sessions, processes: [], worktrees: [], timers: [] });
 
