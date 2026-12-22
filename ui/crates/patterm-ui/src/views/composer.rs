@@ -2472,8 +2472,11 @@ mod tests {
             s.launcher_on_launch_reply(true, Some(&serde_json::json!({"session_id":"new"})));
         });
         settle(&mut rt);
-        assert!(rt.state.shell.launch_prompt.text.contains("and add a test"));
         assert_eq!(rt.state.tab, Tab::NewConversation);
+        rt.ime(Ime::Commit("and add a test".into()));
+        settle(&mut rt);
+        let kept = rt.state.shell.launch_prompt.text.matches("and add a test").count();
+        assert_eq!(kept, 1, "the keyboard's own commit lands once");
     }
 
     #[test]
