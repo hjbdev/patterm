@@ -472,6 +472,8 @@ pub struct ChatRow {
     /// Extra arguments for the meta strip, such as `lines 1-40`.
     pub tool_args: Vec<String>,
     pub tool_server: Option<String>,
+    /// What an opened call to one of Patterm's own tools shows.
+    pub tool_view: Option<Vec<super::patterm_tool_view::ToolSection>>,
     /// Nested subagent steps, when known up front.
     pub tool_steps: usize,
     pub is_notify_user: bool,
@@ -522,6 +524,7 @@ impl Default for ChatRow {
             tool_duration_ms: None,
             tool_args: Vec::new(),
             tool_server: None,
+            tool_view: None,
             tool_steps: 0,
             is_notify_user: false,
             notify_urgent: false,

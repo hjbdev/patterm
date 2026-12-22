@@ -23,6 +23,7 @@ use crate::ds::{self, icons, r};
 use crate::motion;
 use crate::state::conversation::send_unconfirmed;
 use crate::state::images::{MediaItem, MediaStatus};
+use crate::state::patterm_tool_view::ToolSection;
 use crate::state::types::{AttachmentKind, ChatAttachment, RowSender};
 use crate::state::{AppState, ChatRow};
 use crate::views::message_text::{self, with_code_copy};
@@ -1053,13 +1054,19 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
     let title = tool_title(m);
     let steps = m.tool_steps.max(children.len());
     let expandable = !children.is_empty()
-        || m.tool_command.is_some()
-        || !m.text.trim().is_empty()
-        || m.tool_patch.is_some()
-        || m.tool_error.is_some()
-        || m.tool_plan.is_some()
-        || m.tool_args_json.is_some();
+        || match &m.tool_view {
+            Some(view) if !m.tool_failed => !view.is_empty(),
+            _ => {
+                m.tool_command.is_some()
+                    || !m.text.trim().is_empty()
+                    || m.tool_patch.is_some()
+                    || m.tool_error.is_some()
+                    || m.tool_plan.is_some()
+                    || m.tool_args_json.is_some()
+            }
+        };
     let (target, tooltip) = display_target(m);
+    let target = named(&target, ctx);
     let duration = (!m.tool_running)
         .then(|| {
             m.tool_duration_ms
@@ -1163,10 +1170,16 @@ fn render_tool_row(m: &ChatRow, children: &[Node<'_, '_>], breakout: bool, ctx: 
                 .single_line(),
         );
     }
-    for (i, arg) in m.tool_args.iter().enumerate() {
+    // A phone has no room beside the message for who it went to; the opened row says.
+    let args = if ctx.mobile && m.tool_view.is_some() {
+        &[][..]
+    } else {
+        &m.tool_args[..]
+    };
+    for (i, arg) in args.iter().enumerate() {
         has_meta = true;
         meta = meta.child(
-            text(tool_summary(arg))
+            text(named(&tool_summary(arg), ctx))
                 .key(format!("{p}tool-arg-{}-{i}", m.id))
                 .font(tool_meta())
                 .color(c.text_muted)
@@ -1430,7 +1443,15 @@ fn render_nested_node(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
 fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let c = ds::c();
     let p = ctx.hooks.key_prefix;
-    let has_output = !m.text.trim().is_empty();
+    // Patterm's own tools show what was said and what came back; a failure keeps its output.
+    let view = m.tool_view.as_deref().filter(|view| !view.is_empty());
+    // Its whole reply is one press away, unless it was only an acknowledgement.
+    let reply_key = format!("{p}full-{}", m.id);
+    let reply = m.text.trim().trim_matches('"');
+    let summed_up = view.is_some() && !m.tool_failed && !matches!(reply, "" | "ok");
+    let full_reply = summed_up && ctx.expanded.contains(&reply_key);
+    let has_output =
+        !m.text.trim().is_empty() && (m.tool_view.is_none() || m.tool_failed || full_reply);
     let has_plan = m.tool_plan.is_some();
     let has_patch = m.tool_patch.is_some();
     let show_args = m.tool_command.is_none()
@@ -1438,8 +1459,10 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
         && !has_patch
         && !has_plan
         && children.is_empty()
+        && view.is_none()
         && m.tool_args_json.is_some();
     let has_block = m.tool_command.is_some()
+        || view.is_some()
         || m.tool_error.is_some()
         || has_plan
         || has_patch
@@ -1492,6 +1515,9 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
     }
 
     let mut sections: Vec<El> = Vec::new();
+    for (i, part) in view.into_iter().flatten().enumerate() {
+        sections.push(patterm_section(&format!("{p}tool-view-{}-{i}", m.id), part, ctx));
+    }
     if let Some(cmd) = &m.tool_command {
         sections.push(
             section(format!("{p}tool-cmd-{}", m.id))
@@ -1659,6 +1685,17 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
         ));
         sections.push(out);
     }
+    if summed_up {
+        let btn_key = format!("{p}full-btn-{}", m.id);
+        let label = if full_reply {
+            "Hide full reply"
+        } else {
+            "Show full reply"
+        };
+        sections.push(section(format!("{p}tool-full-{}", m.id)).px(4.0).py(2.0).child(
+            toggle_press(text_action(btn_key.clone(), label), ctx, reply_key, btn_key),
+        ));
+    }
     if show_args {
         let args = m.tool_args_json.clone().unwrap_or_default();
         sections.push(
@@ -1701,6 +1738,106 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
         });
     }
     detail.child(block)
+}
+
+/// `value` with each process ID it mentions replaced by that process's name.
+fn named(value: &str, ctx: &Ctx<'_>) -> String {
+    match ctx.hooks.media {
+        Some((state, _)) => state.mention_display(value).text,
+        None => value.to_owned(),
+    }
+}
+
+/// One part of a call to a Patterm tool (`PattermToolDetail.vue`).
+fn patterm_section(key: &str, part: &ToolSection, ctx: &Ctx<'_>) -> El {
+    let c = ds::c();
+    let caption = |label: &str| text(label.to_owned()).font(tool_meta()).color(c.text_muted);
+    let body = |label: &Option<String>| {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .max_h(384.0)
+            .scroll(ScrollSpec::default())
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .children(label.as_deref().map(caption))
+    };
+    let base = section(key.to_owned()).items_start();
+    match part {
+        ToolSection::Fields(fields) => {
+            base.child(body(&None).children(fields.iter().map(|(label, value)| {
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(12.0)
+                    .items_start()
+                    .child(caption(label).w(112.0).wrap().pt(1.5))
+                    .child(
+                        text(named(value, ctx))
+                            .font(tool_text())
+                            .color(c.tool_target)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    )
+            })))
+        }
+        ToolSection::Prose { label, text } => {
+            let style = ctx.md_style.clone().body_font(tool_text()).paragraph_margin(6.0, 6.0);
+            let state = ctx.hooks.media.map(|(state, _)| state);
+            base.child(
+                body(label).child(
+                    with_mentions(message_text::markdown(text, ctx.mobile), text, state)
+                        .selectable(true)
+                        .wrap_anywhere(true)
+                        .render(&style),
+                ),
+            )
+            .child(copy_action(format!("{key}-copy"), text.clone(), "Copy text", ctx))
+        }
+        ToolSection::Code { label, text } => base
+            .child(
+                body(label).child(
+                    rune::text(text.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .font(tool_mono())
+                        .color(c.tool_target)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+            )
+            .child(copy_action(format!("{key}-copy"), text.clone(), "Copy output", ctx)),
+        ToolSection::List { label, items, more } => base.child(
+            body(label)
+                .children(items.iter().map(|item| {
+                    let line = |value: &str, color| {
+                        text(tool_summary(&named(value, ctx))).color(color).min_w(0.0).truncate()
+                    };
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(line(&item.title, c.primary).font(tool_text()).grow(1.0))
+                                .children(item.meta.as_deref().map(caption)),
+                        )
+                        .children(
+                            item.detail
+                                .as_deref()
+                                .map(|detail| line(detail, c.text_muted).font(tool_meta())),
+                        )
+                }))
+                .children((*more > 0).then(|| caption(&format!("{more} more not shown")))),
+        ),
+        ToolSection::Notice(notice) => base.child(body(&None).child(caption(notice))),
+    }
 }
 
 fn section(key: String) -> El {
@@ -3939,6 +4076,61 @@ mod tests {
         assert!(top(&rt, "grp-t1").is_some());
         assert!(top(&rt, "reason-hdr-r1").is_some());
         assert!(top(&rt, "hdr-grp-r1").is_none());
+    }
+
+    #[test]
+    fn an_acknowledged_message_opens_to_its_text_and_names_its_agent() {
+        use patterm_protocol::conversation::{Message, Tool};
+        let mut call = Tool::new("mcp__patterm__send_message");
+        call.input = Some(serde_json::json!({
+            "target_process_id": "process_7", "message": "Change of plan\n\nStop the badge work."
+        }));
+        call.state = Some(serde_json::json!({ "status": "completed" }));
+        let message = Message {
+            tool: Some(call),
+            ..Message::new("m1", Role::Assistant, MessageKind::Tool, "\"ok\"")
+        };
+        let mut state = AppState::demo();
+        state.sessions[1].process_id = "process_7".into();
+        let name = state.sessions[1].title.clone();
+        state.messages = vec![crate::state::chat_row::from_message(message, false)];
+        state.expanded_rows.extend(["grp-m1".to_owned(), "m1".to_owned()]);
+        let mut rt = Runtime::new(state, test_view, (1024.0, 4000.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let shows = |wanted: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(wanted)))
+        };
+        assert!(shows("Stop the badge work."));
+        assert!(shows(&format!("to {name}")));
+        assert!(!shows("process_7"));
+        assert!(!shows("\"ok\""));
+    }
+
+    #[test]
+    fn a_summed_up_reply_can_be_read_in_full() {
+        use patterm_protocol::conversation::{Message, Tool};
+        let mut call = Tool::new("mcp__patterm__get_project_status");
+        call.input = Some(serde_json::json!({}));
+        call.state = Some(serde_json::json!({ "status": "completed" }));
+        let reply = r#"{"current_process_id":"process_90","processes":[{"name":"Review"}]}"#;
+        let message = Message {
+            tool: Some(call),
+            ..Message::new("s1", Role::Assistant, MessageKind::Tool, reply)
+        };
+        let mut rt = runtime(vec![crate::state::chat_row::from_message(message, false)]);
+        rt.state.expanded_rows.extend(["grp-s1".to_owned(), "s1".to_owned()]);
+        settle(&mut rt);
+        let shows = |rt: &Runtime<AppState>, wanted: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(wanted)))
+        };
+        assert!(shows(&rt, "Show full reply") && !shows(&rt, "process_90"));
+        rt.state.toggle_row_expanded("full-s1");
+        settle(&mut rt);
+        assert!(shows(&rt, "Hide full reply") && shows(&rt, "process_90"));
     }
 
     #[test]

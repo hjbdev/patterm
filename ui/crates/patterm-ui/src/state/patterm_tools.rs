@@ -68,7 +68,11 @@ const TARGET_KEYS: &[&str] = &[
     "command",
     "text",
     "url",
-    "process_id",
+    "branch",
+    "file_path",
+    "path",
+    "tool",
+    "harness",
 ];
 
 /// `spawn_agent` as "Spawn Agent", `todo_create` as "Create Todo", `todo_list` as
@@ -93,12 +97,23 @@ pub fn title(tool: &str) -> String {
     words.iter().map(|word| capitalised(word)).collect::<Vec<_>>().join(" ")
 }
 
-/// The first line of the argument that says what the call is about.
-pub fn target(args: &Map<String, Value>) -> Option<String> {
-    TARGET_KEYS.iter().find_map(|key| {
-        let line = args.get(*key)?.as_str()?.lines().map(str::trim).find(|l| !l.is_empty())?;
+/// The first line of the argument that says what the call is about, or else what its reply
+/// calls the thing it was given by ID.
+pub fn target(args: &Map<String, Value>, reply: Option<&Value>) -> Option<String> {
+    let line = |value: Option<&Value>| {
+        let line = value?.as_str()?.lines().map(str::trim).find(|l| !l.is_empty())?;
         Some(line.to_owned())
-    })
+    };
+    TARGET_KEYS
+        .iter()
+        .find_map(|key| line(args.get(*key)))
+        .or_else(|| ["title", "name"].iter().find_map(|key| line(reply?.get(*key))))
+        .or_else(|| line(args.get("process_id")))
+}
+
+/// Who a message went to, for the end of its row.
+pub fn recipient(args: &Map<String, Value>) -> Option<String> {
+    Some(format!("to {}", args.get("target_process_id")?.as_str()?))
 }
 
 /// The tools a code-mode `execute` ran, from the calls its reply lists.
