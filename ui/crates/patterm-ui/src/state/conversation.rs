@@ -71,7 +71,8 @@ pub(super) fn saved_tail(mut rows: Vec<ChatRow>) -> Vec<ChatRow> {
             .iter()
             .filter_map(|s| s.as_ref())
             .map(String::len)
-            .sum::<usize>();
+            .sum::<usize>()
+            + row.tool_view.iter().flatten().map(|section| section.bytes()).sum::<usize>();
         let Some(left) = budget.checked_sub(bytes) else {
             break;
         };
