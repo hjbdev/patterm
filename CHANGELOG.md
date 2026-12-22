@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Opening a call to one of Patterm’s own tools in Rune shows the message, prompt or report it carried, who it went to by name, and a readable reply, instead of only the raw reply such as `"ok"`.
+- Updating from Settings › About no longer leaves your windows on the old version. Once the server is back, each window and browser tab says the new version is installed and offers to restart (or reload) on it.
 
 ## [0.9.0-beta.11] - 2026-12-20
 

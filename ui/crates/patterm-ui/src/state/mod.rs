@@ -36,6 +36,7 @@ pub mod telemetry;
 pub mod terminal;
 pub mod typefaces;
 pub mod types;
+pub mod ui_build;
 pub mod usage;
 pub mod uuid;
 mod video_notes;
@@ -238,6 +239,7 @@ pub struct AppState {
     pub nav: palette::NavUiState,
     pub settings: settings::SettingsUiState,
     pub routines: routines::RoutinesUiState,
+    pub ui_build: ui_build::UiBuild,
     pub usage: usage::UsageUiState,
     /// Opt-in client usage telemetry for the local server (`state::telemetry`).
     pub(crate) usage_telemetry: telemetry::UsageTelemetryState,
@@ -448,6 +450,7 @@ impl AppState {
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
             routines: routines::RoutinesUiState::live(),
+            ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::live(),
             usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
@@ -758,6 +761,7 @@ impl AppState {
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
+            ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::demo(),
             usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
@@ -947,6 +951,7 @@ impl AppState {
         changed |= self.settings_left_behind();
         changed |= self.follow_session_context();
         self.settings_updates_poll(now, tx);
+        self.ui_build_poll(tx);
         changed |= self.settings_usage_poll(now, tx);
         changed |= self.access_poll(tx);
         changed |= self.mcp_poll(now, tx);
@@ -1613,6 +1618,7 @@ impl AppState {
                 self.figures.reset();
                 self.request_workbench_sync(false);
                 self.settings_on_connected();
+                self.ui_build_on_connected();
                 self.ensure_mention_host_data();
                 self.bots_on_connected();
                 self.routines.loaded = false;
@@ -1843,6 +1849,10 @@ impl AppState {
                 }
                 if id.starts_with("mention_presets:") {
                     self.on_mention_presets_reply(&id, ok, result, error);
+                    return;
+                }
+                if let Some(seq) = id.strip_prefix(ui_build::READ_ID) {
+                    self.ui_build_on_reply(seq, ok, result);
                     return;
                 }
                 if id.starts_with("settings:") {

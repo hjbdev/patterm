@@ -44,6 +44,57 @@ pub(crate) fn print_info() -> bool {
     true
 }
 
+/// Whether the server runs on this machine, so an update it installs is this app's too.
+pub(crate) fn server_is_local() -> bool {
+    let url = Url::parse(&server_url());
+    let host = url.as_ref().ok().and_then(Url::host_str).unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Restarts the window from the release now installed. A release runs from
+/// `<home>/versions/<version>`, and the installer points `<home>/current` at the new one, so
+/// this binary's own path under `current` is the updated window. Linux reports the resolved
+/// path, so Rune's own relaunch would start this release again; macOS starts the app bundle the
+/// installer replaced, which Rune's relaunch already does.
+pub(crate) fn restart(tx: &mut Tx) {
+    let Some(updated) = updated_exe() else {
+        tx.relaunch();
+        return;
+    };
+    // `RUNE_RELAUNCH_AFTER` is how `Tx::relaunch` tells the new process to wait for this one to
+    // exit before it claims the single window.
+    let started = std::process::Command::new(&updated)
+        .args(std::env::args_os().skip(1))
+        .env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match started {
+        Ok(_) => tx.quit(),
+        Err(why) => {
+            eprintln!("patterm-ui: couldn't start {}: {why}", updated.display());
+            tx.relaunch();
+        }
+    }
+}
+
+/// This binary in the release `<home>/current` points at, when that isn't this one.
+fn updated_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let release = exe.ancestors().nth(3)?;
+    let versions = release.parent()?;
+    if versions.file_name()? != "versions" {
+        return None;
+    }
+    let updated = versions.parent()?.join("current").join(exe.strip_prefix(release).ok()?);
+    (updated.canonicalize().ok()? != exe).then_some(updated)
+}
+
 /// An installed binary sits three levels below its release's BUILD file.
 fn installed_version() -> Option<String> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;

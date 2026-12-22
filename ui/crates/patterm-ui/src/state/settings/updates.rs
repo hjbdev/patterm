@@ -196,6 +196,22 @@ pub fn version_text(state: Option<&UpdateState>, remote: bool) -> String {
     }
 }
 
+/// The confirmation's description: what the server says happens to it, and, for an update to
+/// this window's own server, what happens to the window.
+#[must_use]
+pub fn confirmation_detail(confirm: &UpdateConfirm, state: Option<&UpdateState>) -> String {
+    let detail = state.map(|state| state.restart_detail.as_str()).unwrap_or_default();
+    if confirm.pin.host.is_some() || !crate::state::ui_build::can_restart() {
+        return detail.to_owned();
+    }
+    let window = "Once it’s back, this window offers to restart on the new version.";
+    if detail.is_empty() {
+        window.to_owned()
+    } else {
+        format!("{detail} {window}")
+    }
+}
+
 #[must_use]
 pub fn confirmation_stale(confirm: &UpdateConfirm, state: Option<&UpdateState>) -> bool {
     let Some(latest) = state.and_then(|state| state.latest.as_ref()) else {

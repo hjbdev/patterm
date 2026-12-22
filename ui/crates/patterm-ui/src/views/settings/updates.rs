@@ -11,7 +11,8 @@ use crate::ds::{self, ty};
 use crate::state::AppState;
 use crate::state::routines::now_secs;
 use crate::state::settings::updates::{
-    can_apply_here, confirmation_message, confirmation_stale, update_status_line,
+    can_apply_here, confirmation_detail, confirmation_message, confirmation_stale,
+    update_status_line,
 };
 
 /// The Updates rows, placed with the version in About's Version section.
@@ -132,9 +133,7 @@ pub(super) fn mount_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
     };
     let state = s.settings.updates.state.as_ref();
     let stale = confirmation_stale(confirm, state);
-    let description = state
-        .map(|state| state.restart_detail.clone())
-        .filter(|detail| !detail.is_empty());
+    let description = Some(confirmation_detail(confirm, state)).filter(|detail| !detail.is_empty());
     let mut body = col().key("settings-update-dialog").w_full().gap(12.0);
     if stale {
         body = body.child(
