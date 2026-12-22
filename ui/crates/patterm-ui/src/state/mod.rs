@@ -1222,6 +1222,7 @@ impl AppState {
         if self.selected_project_id.as_deref() != Some(project_id) {
             self.invalidate_attachment_picker();
             if let Some(previous) = &self.selected_project_id {
+                self.shell.launch_prompt.finish_composition();
                 self.shell
                     .launch_drafts
                     .insert(previous.clone(), std::mem::take(&mut self.shell.launch_prompt));

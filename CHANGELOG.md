@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Words dictated with a phone keyboard in Rune can be sent straight away, and are kept when you leave the conversation. Send used to stay disabled until the keyboard committed them.
 - Updating from Settings › About no longer leaves your windows on the old version. Once the server is back, each window and browser tab says the new version is installed and offers to restart (or reload) on it.
 
 ## [0.9.0-beta.11] - 2026-12-20

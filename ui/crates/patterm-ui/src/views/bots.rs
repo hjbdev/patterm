@@ -1658,7 +1658,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
     let c = ds::c();
     let draft = &s.bots.composer;
     let can_send = live
-        && (!draft.text.trim().is_empty() || !s.composer_files().is_empty())
+        && (crate::state::conversation::has_words(draft) || !s.composer_files().is_empty())
         && s.attachments_block_send().is_none();
     let observing = live && s.bot_observing();
     let can_attach = live && !observing;
@@ -2639,6 +2639,19 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn dictated_words_send_to_a_bot_on_the_first_tap() {
+        let mut rt = bots_rt();
+        rt.update(|s, _| s.bots.composer = rune::TextEdit::new(""));
+        click(&mut rt, "bot-composer-input");
+        rt.ime(rune::Ime::Preedit("fix the login".into(), None, vec![]));
+        settle(&mut rt);
+        click(&mut rt, "bot-send-btn");
+        let mut messages = rt.state.bots.conversations.values().flatten();
+        assert!(messages.any(|m| m.message.text == "fix the login"));
+        assert!(rt.state.bots.composer.text.is_empty());
     }
 
     #[test]
