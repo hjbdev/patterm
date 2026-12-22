@@ -308,6 +308,31 @@ struct CachedProbe {
 }
 
 fn summary_environment(env: &HashMap<String, String>) -> HashMap<String, String> {
+    /// What Windows programs need to start, find the user's profile and run
+    /// scripts.
+    const WINDOWS: &[&str] = &[
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "ComSpec",
+        "PATHEXT",
+        "USERNAME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "PROCESSOR_ARCHITECTURE",
+    ];
     // Preserve native login locations and omit provider overrides and API keys.
     let names = [
         "HOME",
@@ -326,8 +351,12 @@ fn summary_environment(env: &HashMap<String, String>) -> HashMap<String, String>
         "CLAUDE_CODE_OAUTH_TOKEN",
     ];
     let mut result: HashMap<_, _> = names
-        .into_iter()
-        .filter_map(|name| env.get(name).map(|value| (name.to_owned(), value.clone())))
+        .iter()
+        .chain(if cfg!(windows) { WINDOWS } else { &[] })
+        .filter_map(|name| {
+            patterm_platform::environment::value(env, name)
+                .map(|value| ((*name).to_owned(), value.to_owned()))
+        })
         .collect();
     result.insert(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),

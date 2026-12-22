@@ -173,12 +173,21 @@ impl CodexNative {
     pub fn read(codex_home: &Path, cwd: Option<&Path>) -> Self {
         let mut native = Self::default();
         let mut seen = BTreeSet::new();
-        let system = Path::new("/etc/codex");
-        let mut files = vec![
-            system.join("config.toml"),
-            system.join("managed_config.toml"),
-            codex_home.join("config.toml"),
-        ];
+        let mut files = if cfg!(windows) {
+            let data = std::env::var_os("ProgramData")
+                .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+            vec![
+                data.join("OpenAI").join("Codex").join("config.toml"),
+                codex_home.join("managed_config.toml"),
+            ]
+        } else {
+            let system = Path::new("/etc/codex");
+            vec![
+                system.join("config.toml"),
+                system.join("managed_config.toml"),
+            ]
+        };
+        files.push(codex_home.join("config.toml"));
         if let Some(cwd) = cwd {
             let mut project: Vec<PathBuf> = cwd
                 .ancestors()

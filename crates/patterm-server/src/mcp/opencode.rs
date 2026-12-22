@@ -68,18 +68,15 @@ pub fn is_bridge(config: &ServerConfig, token: Option<&Value>) -> bool {
 fn saved_token(data_dir: &Path) -> Option<String> {
     let path = data_dir.join("opencode-bridge-token");
     let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NOFOLLOW);
-    let mut file = options.open(&path).ok()?;
+    let mut file = patterm_platform::fs::no_follow(options.read(true))
+        .open(&path)
+        .ok()?;
     let metadata = file.metadata().ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if metadata.mode() & 0o077 != 0 || metadata.uid() != nix::unistd::geteuid().as_raw() {
-            tracing::warn!("the OpenCode bridge token is not an owner-only file");
-            return None;
-        }
+    let private = patterm_platform::fs::is_private(&file).ok()?
+        && patterm_platform::fs::is_owned(&file).ok()?;
+    if !private {
+        tracing::warn!("the OpenCode bridge token is not an owner-only file");
+        return None;
     }
     if !metadata.is_file() {
         return None;

@@ -31,15 +31,22 @@ pub struct ClaudeTaskLocation {
 }
 
 /// The directory Claude keeps task output under: it appends `claude-<uid>`
-/// to `CLAUDE_CODE_TMPDIR`, or to `/tmp`.
-#[cfg(unix)]
+/// to `CLAUDE_CODE_TMPDIR`, or to `/tmp`. Windows has no uid, and there it
+/// appends `claude` to that, or to the user's temporary directory.
 pub fn task_root(tmpdir: Option<&Path>) -> PathBuf {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let tmpdir = tmpdir.filter(|path| !path.as_os_str().is_empty());
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        tmpdir
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .join(format!("claude-{uid}"))
+    }
+    #[cfg(not(unix))]
     tmpdir
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join(format!("claude-{uid}"))
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .join("claude")
 }
 
 /// What to read, decided from the files on disk.
@@ -172,21 +179,36 @@ fn task_file(
     if let Some(path) = output_file.map(Path::new)
         && path.is_absolute()
         && path.file_name().is_some_and(|file| file == name.as_str())
-        && let Ok(real) = std::fs::canonicalize(path)
+        && let Ok(real) = patterm_platform::fs::canonicalize(path)
+        && !stands_in_for_transcript(&real)
     {
         return Some(real);
     }
     // A dangling link falls through to the transcript directory.
-    if let Some(output) = session_file(&location.task_root, &location.session, &["tasks", &name])
-        && let Ok(real) = std::fs::canonicalize(output)
+    let output = session_file(&location.task_root, &location.session, &["tasks", &name])
+        .and_then(|output| patterm_platform::fs::canonicalize(&output).ok());
+    if let Some(real) = output
+        .as_ref()
+        .filter(|real| !stands_in_for_transcript(real))
     {
-        return Some(real);
+        return Some(real.clone());
     }
     session_file(
         &projects(location),
         &location.session,
         &["subagents", &format!("agent-{task_id}.jsonl")],
     )
+    .or(output)
+}
+
+/// Where Windows lets Claude make no symlink, an agent's `.output` is an
+/// empty file instead of a link to its transcript.
+fn stands_in_for_transcript(file: &Path) -> bool {
+    cfg!(windows)
+        && file
+            .extension()
+            .is_none_or(|extension| extension != "jsonl")
+        && std::fs::metadata(file).is_ok_and(|metadata| metadata.len() == 0)
 }
 
 fn projects(location: &ClaudeTaskLocation) -> PathBuf {

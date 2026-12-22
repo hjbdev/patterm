@@ -22,7 +22,6 @@ pub mod presence;
 pub mod webpush;
 
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -364,11 +363,7 @@ impl Push {
                     public_key: public_key.clone(),
                     private_key: private_key.clone(),
                 })?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)?;
+                let mut file = patterm_platform::fs::create_new_private(&path)?;
                 file.write_all(&json)?;
                 file.sync_all()?;
                 Vapid::from_base64(&public_key, &private_key)

@@ -139,11 +139,7 @@ impl ImageStore {
     }
 
     fn store(&mut self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&self.directory)?;
+        patterm_platform::fs::create_private_dir(&self.directory)?;
         // A repeat keeps the existing copy fresh for retention.
         let refreshed = fs::File::options()
             .write(true)
@@ -152,9 +148,9 @@ impl ImageStore {
         if refreshed.is_err() {
             let mut options = fs::File::options();
             options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            options.open(path)?.write_all(bytes)?;
+            patterm_platform::fs::private(&mut options)
+                .open(path)?
+                .write_all(bytes)?;
         }
         if self.stored.is_multiple_of(PRUNE_EVERY) {
             self.prune(SystemTime::now());

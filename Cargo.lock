@@ -2639,6 +2639,7 @@ dependencies = [
  "jiff 1.1.0",
  "libc",
  "patterm-history",
+ "patterm-platform",
  "patterm-protocol",
  "percent-encoding",
  "regex",
@@ -2662,8 +2663,8 @@ dependencies = [
  "fancy-regex 0.16.2",
  "hex",
  "libsqlite3-sys",
- "nix 0.31.4",
  "notify",
+ "patterm-platform",
  "regex",
  "serde",
  "serde_json",
@@ -2686,6 +2687,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "patterm-harness",
+ "patterm-platform",
  "patterm-protocol",
  "patterm-terminal",
  "serde",
@@ -2737,6 +2739,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "patterm-platform"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "nix 0.31.4",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "patterm-protocol"
 version = "0.1.0"
 dependencies = [
@@ -2768,7 +2783,6 @@ dependencies = [
  "md-5",
  "memchr",
  "minisign-verify",
- "nix 0.31.4",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -2778,6 +2792,7 @@ dependencies = [
  "patterm-harness",
  "patterm-history",
  "patterm-mcp-client",
+ "patterm-platform",
  "patterm-protocol",
  "percent-encoding",
  "psychoscript",
@@ -2810,6 +2825,14 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "patterm-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "patterm-platform",
 ]
 
 [[package]]

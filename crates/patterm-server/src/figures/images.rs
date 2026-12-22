@@ -52,11 +52,7 @@ impl FigureImages {
     }
 
     async fn store(&self, sha256: &str, extension: &str, bytes: &[u8]) -> std::io::Result<()> {
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
-            .await?;
+        patterm_platform::fs::create_private_dir_async(&self.directory).await?;
         let filename = self.directory.join(format!("{sha256}.{extension}"));
         // A repeat keeps the existing copy fresh for retention.
         if super::touch(&filename).await.is_err() {
@@ -64,12 +60,7 @@ impl FigureImages {
                 .directory
                 .join(format!(".{}.part", uuid::Uuid::new_v4()));
             let written = async {
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)
-                    .await?;
+                let mut file = patterm_platform::fs::create_new_private_async(&temporary).await?;
                 file.write_all(bytes).await?;
                 file.flush().await?;
                 tokio::fs::rename(&temporary, &filename).await

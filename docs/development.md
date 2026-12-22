@@ -154,6 +154,35 @@ and `build:sidecar:release`:
 node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar target/release/patterm-terminal-core.exe --out release
 ```
 
+## Windows: the Rust server
+
+The Rust server has its own Windows package, `patterm-<version>-windows-x64.zip` on the Rust releases,
+and installer, `install-rust.ps1`. It behaves as on Linux; only how the system is
+asked differs:
+
+| Linux | Windows |
+| --- | --- |
+| systemd user service | `patterm-service.exe`, started at sign-in from the user's `Run` key |
+| Host units (`systemd-run`) | Named job objects, outside the service's own job |
+| SIGTERM | The service closes the server's stdin; a unit's stop event |
+| Unix sockets, mode 0600 | Named pipes only this user can open |
+| File modes 0600 and 0700 | Access lists naming this user, SYSTEM and Administrators |
+| `~/.local/share/patterm-server` | `%LOCALAPPDATA%\patterm-server` |
+| Login shell's environment | The user's variables in the registry |
+| The journal | `logs\server.log` in the data directory, `host.log` beside each host |
+
+`crates/patterm-platform` holds these. Code elsewhere calls it and does not
+branch on the platform. The exceptions are a module with one implementation per
+platform (`hosts/units.rs`, `updates/installer.rs`) and facts about an agent
+CLI, which stay beside that CLI's code.
+
+Check the Windows build from Linux with the MinGW toolchain installed:
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo check --workspace --target x86_64-pc-windows-gnu
+```
+
 ## Bot guidance
 
 `AgentContextService` supplies a shared delegation default to every bot,

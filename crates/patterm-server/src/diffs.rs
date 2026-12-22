@@ -8,7 +8,6 @@
 //! until what they depend on changes.
 
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -529,7 +528,10 @@ async fn repo_head(cwd: &Path) -> AppResult<(PathBuf, Option<String>, Option<Str
         if let [toplevel, head, abbrev, ..] = lines[..] {
             let root = Some(toplevel.trim()).filter(|root| !root.is_empty());
             return Ok((
-                root.map_or_else(|| cwd.to_path_buf(), PathBuf::from),
+                root.map_or_else(
+                    || cwd.to_path_buf(),
+                    |root| PathBuf::from(patterm_platform::path::stored(root)),
+                ),
                 Some(head.trim().to_owned()).filter(|head| !head.is_empty()),
                 Some(abbrev.trim().to_owned())
                     .filter(|abbrev| !abbrev.is_empty() && abbrev != "HEAD"),
@@ -546,7 +548,7 @@ async fn repo_head(cwd: &Path) -> AppResult<(PathBuf, Option<String>, Option<Str
         if toplevel.is_empty() {
             cwd.to_path_buf()
         } else {
-            PathBuf::from(toplevel)
+            PathBuf::from(patterm_platform::path::stored(toplevel))
         },
         None,
         branch
@@ -900,12 +902,12 @@ fn relative_path(path: &str) -> AppResult<&str> {
 /// Resolves the parent directory, so a symlinked directory can't lead out
 /// of the worktree. The last component is never followed.
 async fn contained_path(root: &Path, path: &str) -> AppResult<Option<PathBuf>> {
-    let real_root = tokio::fs::canonicalize(root).await?;
+    let real_root = patterm_platform::fs::canonicalize_async(&root).await?;
     let joined = real_root.join(path);
     let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
         return Ok(None);
     };
-    let parent = match tokio::fs::canonicalize(parent).await {
+    let parent = match patterm_platform::fs::canonicalize_async(&parent).await {
         Ok(parent) => parent,
         Err(error)
             if matches!(
@@ -925,15 +927,15 @@ async fn contained_path(root: &Path, path: &str) -> AppResult<Option<PathBuf>> {
     Ok(Some(parent.join(name)))
 }
 
-/// Up to `length` bytes. `O_NOFOLLOW` refuses a symlink swapped in after
-/// the caller's check, and `O_NONBLOCK` keeps a swapped-in FIFO from
-/// blocking.
+/// Up to `length` bytes. Refuses a symlink or a FIFO swapped in after the
+/// caller's check, and never blocks on one.
 async fn read_prefix(path: &Path, length: usize) -> std::io::Result<Vec<u8>> {
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
-        .open(path)
-        .await?;
+    let mut options = std::fs::OpenOptions::new();
+    patterm_platform::fs::no_follow(options.read(true));
+    let file = tokio::fs::OpenOptions::from(options).open(path).await?;
+    if !file.metadata().await?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut bytes = Vec::with_capacity(length.min(MAX_TEXT_BYTES + 1));
     file.take(length as u64).read_to_end(&mut bytes).await?;
     Ok(bytes)
@@ -944,7 +946,8 @@ fn file_version(metadata: Option<&std::fs::Metadata>) -> String {
     metadata.map_or_else(
         || "missing".to_owned(),
         |metadata| {
-            let millis = metadata.mtime() * 1000 + metadata.mtime_nsec() / 1_000_000;
+            let (seconds, nanos) = patterm_platform::fs::modified(metadata);
+            let millis = seconds * 1000 + nanos / 1_000_000;
             format!("{}:{millis}", metadata.len())
         },
     )
@@ -969,24 +972,19 @@ async fn ref_fingerprint(common_dir: &Path, remote_default: Option<&str>) -> Str
         candidates.push(format!("refs/heads/{name}"));
         candidates.push(format!("refs/remotes/origin/{name}"));
     }
-    let mut parts = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        parts.push(
-            match tokio::fs::metadata(common_dir.join(candidate)).await {
-                Ok(metadata) => format!(
-                    "{}:{}:{}.{}:{}.{}",
-                    metadata.ino(),
-                    metadata.len(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec()
-                ),
-                Err(_) => "-".to_owned(),
-            },
-        );
-    }
-    parts.join("|")
+    let common_dir = common_dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        candidates
+            .iter()
+            .map(|candidate| {
+                patterm_platform::fs::path_stamp(&common_dir.join(candidate))
+                    .map_or_else(|_| "-".to_owned(), |stamp| format!("{stamp:?}"))
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Git treats content as binary when its first 8000 bytes hold a NUL.

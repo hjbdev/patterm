@@ -20,8 +20,10 @@ pub fn home() -> AppResult<PathBuf> {
 pub fn expand_home(requested: &str, home: &Path) -> PathBuf {
     match requested.strip_prefix('~') {
         Some("") => home.to_path_buf(),
-        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(requested),
+        Some(rest) if rest.starts_with(std::path::is_separator) => {
+            home.join(rest.trim_start_matches(std::path::is_separator))
+        }
+        _ => PathBuf::from(patterm_platform::path::native(requested)),
     }
 }
 

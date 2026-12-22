@@ -10,6 +10,11 @@ use axum::http::Uri;
 
 const DEFAULT_PORT: u16 = 8787;
 
+/// The host program installed beside the server.
+pub fn host_binary() -> String {
+    patterm_platform::command::file_name("patterm-host")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("PATTERM_PORT must be between 1 and 65535")]
@@ -18,7 +23,7 @@ pub enum ConfigError {
     Origin,
     #[error("{0} must be valid UTF-8")]
     NotUnicode(&'static str),
-    #[error("set PATTERM_DATA_DIR or HOME")]
+    #[error("set PATTERM_DATA_DIR, or HOME (LOCALAPPDATA on Windows)")]
     NoDataDirectory,
     #[error("PATTERM_RENDERER_DIR is unset and the server's own path is unknown")]
     NoRendererDirectory(#[source] std::io::Error),
@@ -68,7 +73,7 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// The installed service's data directory, the default.
     fn default_data_dir() -> Option<PathBuf> {
-        std::env::home_dir().map(|home| home.join(".local/share/patterm-server"))
+        patterm_platform::environment::data_home().map(|data| data.join("patterm-server"))
     }
 
     /// The data directory: `PATTERM_DATA_DIR`, else the default.
@@ -113,12 +118,12 @@ impl ServerConfig {
             listen: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             host_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
-                .with_file_name("patterm-host"),
+                .with_file_name(host_binary()),
             mcp_binary: std::env::current_exe()
                 .map_err(ConfigError::NoHostBinary)?
-                .with_file_name("patterm-mcp"),
+                .with_file_name(patterm_platform::command::file_name("patterm-mcp")),
             origin_from_env,
-            supervised: var("INVOCATION_ID")?.is_some(),
+            supervised: var(patterm_platform::supervision::SERVICE_VARIABLE)?.is_some(),
             app_root,
             browser_idle_retire: var("PATTERM_BROWSER_IDLE_MS")?
                 .and_then(|ms| ms.parse::<u64>().ok())

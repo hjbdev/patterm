@@ -342,7 +342,7 @@ impl Registry {
         let dir = self
             .root
             .join(self.directories.fetch_add(1, Ordering::SeqCst).to_string());
-        private_directory(&dir).map_err(|error| {
+        patterm_platform::fs::create_private_dir(&dir).map_err(|error| {
             StartRefusal::message(format!("could not prepare the session: {error}"))
         })?;
         let harness = start.launch.harness();
@@ -637,14 +637,6 @@ fn is_session_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-fn private_directory(dir: &std::path::Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

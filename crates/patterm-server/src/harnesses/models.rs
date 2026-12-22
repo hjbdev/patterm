@@ -360,11 +360,11 @@ async fn initialize_claude(
     executable: &Path,
     environment: &HashMap<String, String>,
 ) -> Option<Value> {
-    let mut command = tokio::process::Command::new(executable);
+    let mut command = patterm_platform::command::command(executable, environment);
     if let Some(home) = std::env::home_dir() {
         command.current_dir(home);
     }
-    let mut child = command
+    command
         .args([
             "-p",
             "--verbose",
@@ -375,14 +375,11 @@ async fn initialize_claude(
             "--no-session-persistence",
             "--strict-mcp-config",
         ])
-        .env_clear()
-        .envs(environment)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    let (mut child, _group) = patterm_platform::process::spawn_group(&mut command).ok()?;
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let request = json!({

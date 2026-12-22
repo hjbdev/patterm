@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
+use patterm_platform::supervision;
 
 mod harness;
 
@@ -25,7 +26,12 @@ fn main() -> Result<()> {
     if socket_flag != "--socket" || id_flag != "--host-id" {
         bail!(USAGE);
     }
+    // Read first: the environment file replaces every variable.
+    let unit = supervision::assigned();
     load_environment()?;
+    // The terminal role has no shutdown of its own: its terminals end with
+    // the unit.
+    unit.join().context("joining the host's unit")?;
     match role.as_str() {
         "terminal" => {
             patterm_terminal::adopt_descendants()?;

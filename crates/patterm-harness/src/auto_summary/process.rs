@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::Command;
 
 use super::SummaryError;
 
@@ -23,10 +21,12 @@ impl<'a> Cli<'a> {
         // Discovery can record a relative PATH entry, which would resolve
         // against the private directory rather than the service one.
         let executable = std::path::absolute(executable).map_err(|_| SummaryError::Start)?;
+        // Owner-only on Linux as created; Windows needs telling.
         let directory = tempfile::Builder::new()
             .prefix("patterm-summary-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
+            .map_err(|_| SummaryError::Directory)?;
+        patterm_platform::fs::restrict_dir(directory.path())
             .map_err(|_| SummaryError::Directory)?;
         Ok(Self {
             executable,
@@ -41,28 +41,16 @@ impl<'a> Cli<'a> {
         input: &str,
         limit: usize,
     ) -> Result<String, SummaryError> {
-        let mut command = Command::new(&self.executable);
+        let mut command = patterm_platform::command::command(&self.executable, self.environment);
         command
             .args(args)
             .current_dir(self.directory.path())
-            .env_clear()
-            .envs(self.environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // SAFETY: setsid is async-signal-safe after fork. It gives the child
-        // a process group of its own and detaches it from the controlling TTY.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().map_err(|_| SummaryError::Start)?;
-        let mut group = ProcessGroup(child.id().map(|pid| pid as libc::pid_t));
+        let (mut child, group) = patterm_platform::process::spawn_session(&mut command)
+            .map_err(|_| SummaryError::Start)?;
         let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -106,7 +94,7 @@ impl<'a> Cli<'a> {
             }
         };
         let status = child.wait().await.map_err(|_| SummaryError::Io)?;
-        group.0 = None;
+        group.leave();
         if !status.success() {
             return Err(SummaryError::Exit);
         }
@@ -114,23 +102,9 @@ impl<'a> Cli<'a> {
     }
 }
 
-struct ProcessGroup(Option<libc::pid_t>);
-
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            // SAFETY: the negative PID addresses the child's own process
-            // group, created by setsid before exec.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-    }
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "contract fixtures must succeed")]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[tokio::test]
@@ -157,6 +131,8 @@ mod tests {
     #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn dropping_the_run_kills_descendants_after_the_leader_exits() {
+        use std::time::Duration;
+
         let environment = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
         let cli = Cli::new(Path::new("/bin/sh"), &environment).unwrap();
         let marker = cli.directory.path().join("child-pid");

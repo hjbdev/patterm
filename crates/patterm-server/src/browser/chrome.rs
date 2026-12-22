@@ -359,7 +359,7 @@ impl ChromeInstaller {
             .await
             .map_err(|error| error.to_string())?;
         let executable = chrome_executable(target, platform);
-        if !is_executable(&executable) {
+        if !patterm_platform::fs::is_executable(&executable) {
             return Err(format!("{} is not executable", executable.display()));
         }
         // A torn marker fails to parse and reads as not installed.
@@ -395,12 +395,6 @@ impl ChromeInstaller {
     }
 }
 
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
 /// Google's storage reports `x-goog-hash: crc32c=…, md5=…`, sometimes as
 /// separate headers.
 fn google_md5(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -426,10 +420,9 @@ fn google_md5(headers: &axum::http::HeaderMap) -> Option<String> {
 /// are checked as they are read and made last, so no file is written
 /// through one.
 pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
     let text = |error: &dyn std::fmt::Display| error.to_string();
     std::fs::create_dir_all(destination).map_err(|error| text(&error))?;
-    let root = std::fs::canonicalize(destination).map_err(|error| text(&error))?;
+    let root = patterm_platform::fs::canonicalize(destination).map_err(|error| text(&error))?;
     let file = std::fs::File::open(archive).map_err(|error| text(&error))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|error| text(&error))?;
     let mut links = Vec::new();
@@ -464,19 +457,19 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
             0 => 0o644,
             bits => bits,
         };
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(permissions))
-            .map_err(|error| text(&error))?;
+        patterm_platform::fs::set_mode(&target, permissions).map_err(|error| text(&error))?;
     }
     for (name, target, link) in links {
         let parent = target
             .parent()
             .ok_or_else(|| format!("Archive link escapes its folder: {name}"))?;
         std::fs::create_dir_all(parent).map_err(|error| text(&error))?;
-        let real = std::fs::canonicalize(parent).map_err(|error| text(&error))?;
+        let real = patterm_platform::fs::canonicalize(parent).map_err(|error| text(&error))?;
         if !real.starts_with(&root) {
             return Err(format!("Archive link escapes its folder: {name}"));
         }
-        std::os::unix::fs::symlink(&link, &target).map_err(|error| text(&error))?;
+        // Only macOS builds hold links.
+        patterm_platform::fs::symlink(Path::new(&link), &target).map_err(|error| text(&error))?;
     }
     Ok(())
 }

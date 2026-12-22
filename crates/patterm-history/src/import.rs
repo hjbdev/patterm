@@ -929,17 +929,13 @@ fn lock(target: &Path) -> Result<std::fs::File> {
 }
 
 fn refuse_aliases(source: &Path, written: &[&Path]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let source_meta = std::fs::metadata(source).map_err(|error| {
+    let source_id = patterm_platform::fs::path_identity(source).map_err(|error| {
         Error::Verification(format!("could not read {}: {error}", source.display()))
     })?;
     for base in written {
         for suffix in DATABASE_SUFFIXES {
             let path = sidecar(base, suffix);
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.dev() == source_meta.dev()
-                && meta.ino() == source_meta.ino()
-            {
+            if patterm_platform::fs::path_identity(&path).is_ok_and(|id| id == source_id) {
                 return Err(Error::Verification(format!(
                     "the source is {}, which the import writes",
                     path.display()
@@ -985,11 +981,9 @@ fn sync_dir(directory: &Path) -> Result<()> {
     } else {
         directory
     };
-    std::fs::File::open(directory)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| {
-            Error::Verification(format!("could not sync {}: {error}", directory.display()))
-        })
+    patterm_platform::fs::sync(directory).map_err(|error| {
+        Error::Verification(format!("could not sync {}: {error}", directory.display()))
+    })
 }
 
 fn publish_database(staging: &Path, target: &Path) -> Result<()> {
@@ -1007,9 +1001,7 @@ fn publish_database(staging: &Path, target: &Path) -> Result<()> {
             std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
         }
     }
-    std::fs::File::open(staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| failed("sync", error))?;
+    patterm_platform::fs::sync(staging).map_err(|error| failed("sync", error))?;
     refuse_existing(target)?;
     std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
     std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;

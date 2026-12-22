@@ -1075,9 +1075,7 @@ async fn record_usage(
 fn registered_opencode(
     config: &crate::config::ServerConfig,
 ) -> Option<patterm_harness::opencode::OpenCodeDaemon> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let state_home = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

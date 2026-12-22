@@ -20,7 +20,6 @@ use psychoscript::{
     Resolved, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };
 use serde_json::{Map, Value, json};
-use tokio::process::Command;
 
 use crate::app::App;
 use crate::error::AppResult;
@@ -31,7 +30,6 @@ use crate::mcp::code_mode::{
 };
 use crate::mcp::permissions::{PATTERM_SERVER, Policies};
 use crate::mcp::{Call, Caller};
-use crate::util::GroupGuard;
 
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
@@ -498,23 +496,18 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
         }
     };
 
-    let mut command = Command::new("sh");
+    let mut command = patterm_platform::command::script(&cmd);
     command
-        .arg("-c")
-        .arg(&cmd)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        // Its own process group, so what the shell started ends with it, unless
-        // that moved to another group, as GNU `timeout` does.
-        .process_group(0);
+        .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
+    // Its own process group, so what the shell started ends with it, unless
+    // that moved to another group, as GNU `timeout` does.
+    let (mut child, group) = patterm_platform::process::spawn_group(&mut command)
         .map_err(|err| Failure::new("ShellError", format!("Failed to spawn shell: {err}")))?;
-    let mut group = GroupGuard(child.id().and_then(|pid| i32::try_from(pid).ok()));
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(Failure::new("ShellError", "The shell has no output").into());
     };
@@ -533,7 +526,7 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
     {
         Ok((stdout, stderr, status)) => {
             // A command it left in the background on purpose carries on.
-            group.0 = None;
+            group.leave();
             let status = status
                 .map_err(|err| Failure::new("ShellError", format!("Shell wait failed: {err}")))?;
             (status.code(), false, stdout, stderr)

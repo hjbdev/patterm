@@ -12,6 +12,7 @@ agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
 base64 = { workspace = true }
 # The history parsers read a subagent's transcript for the task drawer.
 patterm-history = { path = "../patterm-history", default-features = false }
+patterm-platform = { path = "../patterm-platform" }
 patterm-protocol = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true }
@@ -28,6 +29,7 @@ serde = { workspace = true }
 # client shows and that pretty-printed results are compared by.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -36,7 +38,6 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 libc = "0.2"
-tempfile = { workspace = true }
 # Codex app-server's WebSocket on a Unix socket.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 

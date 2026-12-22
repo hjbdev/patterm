@@ -4,7 +4,6 @@
 mod fence;
 pub mod logo;
 
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
@@ -59,10 +58,7 @@ impl From<Row> for Project {
 /// folder, so it moves only with the data directory.
 pub async fn ensure_personal_project(db: &Database, data_dir: &Path) -> AppResult<()> {
     let folder = data_dir.join("personal");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&folder)?;
+    patterm_platform::fs::create_private_dir(&folder)?;
     let now = crate::time::now_iso();
     sqlx::query(
         "insert into projects (id, name, path, kind, created_at, updated_at)
@@ -153,7 +149,7 @@ pub async fn create(app: &App, input: NewProject, actor: &Actor) -> AppResult<Cr
             )));
         }
     }
-    let path = utf8(&folder)?.to_owned();
+    let mut path = utf8(&folder)?.to_owned();
     let name = match input.name.trim() {
         "" => folder
             .file_name()
@@ -164,6 +160,16 @@ pub async fn create(app: &App, input: NewProject, actor: &Actor) -> AppResult<Cr
     };
 
     let mut tx = app.db.begin().await?;
+    // The same folder may be stored under another spelling.
+    let paths: Vec<String> = sqlx::query_scalar("select path from projects")
+        .fetch_all(&mut *tx)
+        .await?;
+    if let Some(stored) = paths
+        .into_iter()
+        .find(|stored| patterm_platform::path::same(stored, &path))
+    {
+        path = stored;
+    }
     let existing = sqlx::query_as::<_, Row>(
         "select id, name, path, logo, kind, snoozed_until from projects where path = ?",
     )
@@ -377,7 +383,10 @@ fn resolve(requested: &str) -> AppResult<PathBuf> {
             "path must be absolute or start with ~/: {requested}"
         )));
     }
-    Ok(paths::normalise(&expanded))
+    let folder = paths::normalise(&expanded);
+    Ok(PathBuf::from(patterm_platform::path::stored(utf8(
+        &folder,
+    )?)))
 }
 
 /// Creates the folder when it's missing. Its parent must exist, so a
@@ -401,7 +410,7 @@ fn create_directory(folder: &Path) -> AppResult<bool> {
 
 /// Compares real paths, so a symlink can't alias a hidden project's folder.
 async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResult<bool> {
-    let Ok(target) = std::fs::canonicalize(folder) else {
+    let Ok(target) = patterm_platform::fs::canonicalize(folder) else {
         return Ok(false);
     };
     let internal: Vec<String> =
@@ -410,7 +419,7 @@ async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResu
             .await?;
     Ok(internal
         .iter()
-        .any(|path| std::fs::canonicalize(path).is_ok_and(|real| real == target)))
+        .any(|path| patterm_platform::fs::canonicalize(path).is_ok_and(|real| real == target)))
 }
 
 fn unknown(project_id: &str) -> AppError {

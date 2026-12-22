@@ -65,7 +65,6 @@ pub async fn read(directory: &Path, sha256: &str) -> Option<TranscriptImage> {
 /// A Markdown image belongs to the agent's checkout. Verify the opened
 /// descriptor too, so swapping a directory for a symlink cannot escape it.
 pub async fn worktree_image(root: &Path, path: &str) -> Option<TranscriptImage> {
-    use std::os::fd::AsRawFd as _;
     use tokio::io::AsyncReadExt as _;
 
     if path.is_empty() || path.len() > 4096 || root.parent().is_none() {
@@ -79,19 +78,17 @@ pub async fn worktree_image(root: &Path, path: &str) -> Option<TranscriptImage> 
     {
         return None;
     }
-    let file = tokio::fs::canonicalize(file).await.ok()?;
+    let file = patterm_platform::fs::canonicalize_async(&file).await.ok()?;
     if !file.starts_with(root) {
         return None;
     }
-    let handle = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+    let mut options = std::fs::OpenOptions::new();
+    patterm_platform::fs::no_follow(options.read(true));
+    let handle = tokio::fs::OpenOptions::from(options)
         .open(&file)
         .await
         .ok()?;
-    let opened = tokio::fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
-        .await
-        .ok()?;
+    let opened = patterm_platform::fs::opened_path(&handle).ok()?;
     let meta = handle.metadata().await.ok()?;
     if opened != file || !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
         return None;

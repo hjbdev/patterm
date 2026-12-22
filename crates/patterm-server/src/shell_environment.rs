@@ -4,16 +4,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::OnceCell;
 
-use crate::harnesses::run::{self, Run};
-
 type Environment = Arc<HashMap<String, String>>;
-
-const TIMEOUT: Duration = Duration::from_secs(4);
-const OUTPUT_LIMIT: usize = 1024 * 1024;
 
 static RESOLVED: OnceCell<Environment> = OnceCell::const_new();
 
@@ -31,53 +25,89 @@ pub async fn fresh() -> Environment {
 
 async fn read() -> Environment {
     let mut environment = crate::hosts::child_environment();
-    let shell = environment
-        .get("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-    let output = run::capture(Run {
-        executable: shell.as_ref(),
-        args: &["-ic", "env -0"],
-        environment: &environment,
-        cwd: None,
-        timeout: TIMEOUT,
-        limit: OUTPUT_LIMIT,
-    })
-    .await;
-    match output {
-        Some(output) if output.code == Some(0) && !output.overflowed => {
-            environment.extend(parse_nul_environment(&output.stdout));
+    match login::variables(&environment).await {
+        Ok(variables) => {
+            for (name, value) in variables {
+                patterm_platform::environment::set(&mut environment, &name, value);
+            }
         }
-        _ => tracing::debug!(%shell, "the shell's environment could not be read"),
+        Err(error) => tracing::debug!(%error, "the user's environment could not be read"),
     }
     Arc::new(environment)
 }
 
-/// `env -0` output: `NAME=value` entries separated by NUL. Entries without
-/// a valid name are skipped.
-fn parse_nul_environment(output: &[u8]) -> HashMap<String, String> {
-    String::from_utf8_lossy(output)
-        .split('\0')
-        .filter_map(|entry| {
-            let (key, value) = entry.split_once('=')?;
-            let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            valid.then(|| (key.to_owned(), value.to_owned()))
-        })
-        .collect()
+/// Windows keeps the user's variables in the registry, not in a shell's
+/// start-up files.
+#[cfg(windows)]
+mod login {
+    use std::collections::HashMap;
+    use std::io;
+
+    pub async fn variables(_: &HashMap<String, String>) -> io::Result<HashMap<String, String>> {
+        tokio::task::spawn_blocking(patterm_platform::environment::login)
+            .await
+            .map_err(io::Error::other)?
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(unix)]
+mod login {
+    use std::collections::HashMap;
+    use std::io;
+    use std::time::Duration;
 
-    #[test]
-    fn reads_nul_separated_variables() {
-        let parsed = parse_nul_environment(b"PATH=/a:/b\0EMPTY=\0bad-key=1\0=x\0MULTI=one\ntwo\0");
-        assert_eq!(parsed.get("PATH").map(String::as_str), Some("/a:/b"));
-        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
-        assert_eq!(parsed.get("MULTI").map(String::as_str), Some("one\ntwo"));
-        assert_eq!(parsed.len(), 3);
+    use crate::harnesses::run::{self, Run};
+
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    pub async fn variables(
+        environment: &HashMap<String, String>,
+    ) -> io::Result<HashMap<String, String>> {
+        let shell = patterm_platform::command::default_shell(environment);
+        let output = run::capture(Run {
+            executable: shell.as_ref(),
+            args: &["-ic", "env -0"],
+            environment,
+            cwd: None,
+            timeout: TIMEOUT,
+            limit: OUTPUT_LIMIT,
+        })
+        .await;
+        match output {
+            Some(output) if output.code == Some(0) && !output.overflowed => {
+                Ok(parse_nul_environment(&output.stdout))
+            }
+            _ => Err(io::Error::other(format!("{shell} didn't print it"))),
+        }
+    }
+
+    /// `env -0` output: `NAME=value` entries separated by NUL. Entries without
+    /// a valid name are skipped.
+    fn parse_nul_environment(output: &[u8]) -> HashMap<String, String> {
+        String::from_utf8_lossy(output)
+            .split('\0')
+            .filter_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                valid.then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reads_nul_separated_variables() {
+            let parsed =
+                parse_nul_environment(b"PATH=/a:/b\0EMPTY=\0bad-key=1\0=x\0MULTI=one\ntwo\0");
+            assert_eq!(parsed.get("PATH").map(String::as_str), Some("/a:/b"));
+            assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+            assert_eq!(parsed.get("MULTI").map(String::as_str), Some("one\ntwo"));
+            assert_eq!(parsed.len(), 3);
+        }
     }
 }

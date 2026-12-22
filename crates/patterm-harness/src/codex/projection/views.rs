@@ -228,11 +228,13 @@ fn agent_status(status: &str) -> Option<TaskStatus> {
     })
 }
 
-/// Codex runs commands through a login shell; show the command itself.
+/// Codex runs commands through a login shell, or PowerShell on Windows; show
+/// the command itself.
 pub(super) fn shell_command(command: &str) -> String {
     let inner = ["/bin/sh -lc ", "/bin/bash -lc ", "/bin/zsh -lc "]
         .iter()
         .find_map(|shell| command.strip_prefix(shell))
+        .or_else(|| powershell_command(command))
         .and_then(|quoted| {
             let quote = quoted
                 .chars()
@@ -241,6 +243,16 @@ pub(super) fn shell_command(command: &str) -> String {
             quoted[1..].strip_suffix(quote)
         });
     non_empty(inner.unwrap_or(command), "Command")
+}
+
+/// What follows `"C:\...\pwsh.exe" -Command `.
+fn powershell_command(command: &str) -> Option<&str> {
+    let (shell, rest) = command.split_once(" -Command ")?;
+    let shell = shell.trim_matches(['"', '\'']).to_ascii_lowercase();
+    ["pwsh.exe", "powershell.exe"]
+        .iter()
+        .any(|name| shell.ends_with(name))
+        .then_some(rest)
 }
 
 pub(super) fn usage(usage: &CodexUsage) -> Option<Usage> {

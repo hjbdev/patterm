@@ -6,7 +6,6 @@
 //! served as bytes over `/api/figure-video/{sha256}` rather than as base64.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -100,17 +99,14 @@ impl FigureVideos {
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_VIDEO_BYTES {
             return None;
         }
-        let real = opened_path(&source).await?;
+        let real = patterm_platform::fs::opened_path(&source).ok()?;
         if !allowed(&real) {
             return None;
         }
         let key = format!(
-            "{}\0{}\0{}\0{}\0{}",
+            "{}\0{:?}",
             real.display(),
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000
+            patterm_platform::fs::stamp(&source.try_clone().await.ok()?.into_std().await).ok()?
         );
         let cached = self.cached(&key);
         if let Some(video) = cached {
@@ -126,10 +122,7 @@ impl FigureVideos {
             .await
             .ok()?;
         let mime = sniff(&header)?;
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
+        patterm_platform::fs::create_private_dir_async(&self.directory)
             .await
             .ok()?;
         // The copy is hashed as it is written, so the stored bytes are the
@@ -171,11 +164,7 @@ impl FigureVideos {
         mime: &'static str,
     ) -> Option<StoredVideo> {
         source.seek(std::io::SeekFrom::Start(0)).await.ok()?;
-        let mut target = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(temporary)
+        let mut target = patterm_platform::fs::create_new_private_async(temporary)
             .await
             .ok()?;
         let mut hash = Sha256::new();
@@ -298,15 +287,4 @@ impl FigureVideos {
 /// Renews a stored copy for retention, or says it is gone.
 async fn touch_ok(filename: &Path) -> bool {
     super::touch(filename).await.is_ok()
-}
-
-/// The real path of the file a descriptor holds. Linux names it in /proc,
-/// so nothing done to the path after opening can change the answer.
-async fn opened_path(file: &File) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd as _;
-    let real = tokio::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-        .await
-        .ok()?;
-    let deleted = real.to_string_lossy().ends_with(" (deleted)");
-    (real.is_absolute() && !deleted).then_some(real)
 }

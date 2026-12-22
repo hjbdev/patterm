@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use hyper::Method;
+pub(super) use patterm_platform::fs::Stamp;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -45,34 +46,9 @@ pub struct OpenCodeLaunch {
 }
 
 /// Identifies one build of a CLI executable, so its version is asked once.
-#[derive(PartialEq, Eq)]
-pub(super) struct Stamp {
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    // None for a command name resolved through PATH, which is not cached.
-    fn of(executable: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata = std::fs::metadata(executable).ok()?;
-            Some(Self {
-                inode: metadata.ino(),
-                size: metadata.size(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = executable;
-            None
-        }
-    }
+/// None for a command name resolved through PATH, which is not cached.
+fn stamp_of(executable: &Path) -> Option<Stamp> {
+    patterm_platform::fs::path_stamp(executable).ok()
 }
 
 struct Versions {
@@ -291,7 +267,7 @@ impl Shared {
     }
 
     async fn cli_version(&self, cli: &Cli) -> Result<Option<String>, OpenCodeError> {
-        let stamp = Stamp::of(&cli.executable);
+        let stamp = stamp_of(&cli.executable);
         if let Some(stamp) = &stamp
             && let Some((held, version)) = lock(&self.state).cli_versions.get(&cli.executable)
             && held == stamp

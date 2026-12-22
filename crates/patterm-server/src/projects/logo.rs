@@ -180,11 +180,7 @@ fn scan(root: &Path) -> Vec<LogoCandidate> {
         };
         offered.insert(kind);
         candidates.push(LogoCandidate {
-            path: file
-                .strip_prefix(root)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .into_owned(),
+            path: patterm_platform::path::slashed(file.strip_prefix(root).unwrap_or(&file)),
             data_url,
         });
     }
