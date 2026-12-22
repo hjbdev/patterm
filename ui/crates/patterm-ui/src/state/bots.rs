@@ -912,6 +912,7 @@ impl BotsState {
         if next == self.selected_bot_id {
             return;
         }
+        self.composer.finish_composition();
         if let Some(id) = self.selected_bot_id.take()
             && !self.composer.text.is_empty()
         {
@@ -1996,6 +1997,7 @@ impl AppState {
         if !self.can_change() {
             return;
         }
+        self.bots.composer.finish_composition();
         let raw = self.bots.composer.text.clone();
         let files = self.ready_files();
         if self.attachments_block_send().is_some() || (raw.trim().is_empty() && files.is_empty()) {

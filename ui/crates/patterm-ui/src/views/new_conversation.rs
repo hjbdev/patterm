@@ -498,7 +498,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         } else {
             harnesses[0]
         };
-        let can_send = !s.shell.launch_prompt.text.trim().is_empty()
+        let can_send = crate::state::conversation::has_words(&s.shell.launch_prompt)
             && !s.shell.launch_pending
             && s.attachments_block_send().is_none();
         let placeholder = format!("What should {} work on?", current.label());

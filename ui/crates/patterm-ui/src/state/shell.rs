@@ -1310,6 +1310,9 @@ impl AppState {
         let hero = palette_prompt.is_none()
             && self.tab == Tab::NewConversation
             && !self.shell.new_agent_open;
+        if palette_prompt.is_none() {
+            self.shell.launch_prompt.finish_composition();
+        }
         if hero {
             if self.shell.launch_prompt.text.trim().is_empty() {
                 return;
