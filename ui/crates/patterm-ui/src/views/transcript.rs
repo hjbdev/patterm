@@ -1445,7 +1445,13 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
     let p = ctx.hooks.key_prefix;
     // Patterm's own tools show what was said and what came back; a failure keeps its output.
     let view = m.tool_view.as_deref().filter(|view| !view.is_empty());
-    let has_output = !m.text.trim().is_empty() && (m.tool_view.is_none() || m.tool_failed);
+    // Its whole reply is one press away, unless it was only an acknowledgement.
+    let reply_key = format!("{p}full-{}", m.id);
+    let reply = m.text.trim().trim_matches('"');
+    let summed_up = view.is_some() && !m.tool_failed && !matches!(reply, "" | "ok");
+    let full_reply = summed_up && ctx.expanded.contains(&reply_key);
+    let has_output =
+        !m.text.trim().is_empty() && (m.tool_view.is_none() || m.tool_failed || full_reply);
     let has_plan = m.tool_plan.is_some();
     let has_patch = m.tool_patch.is_some();
     let show_args = m.tool_command.is_none()
@@ -1679,6 +1685,17 @@ fn render_tool_detail(m: &ChatRow, children: &[Node<'_, '_>], ctx: &Ctx<'_>) -> 
         ));
         sections.push(out);
     }
+    if summed_up {
+        let btn_key = format!("{p}full-btn-{}", m.id);
+        let label = if full_reply {
+            "Hide full reply"
+        } else {
+            "Show full reply"
+        };
+        sections.push(section(format!("{p}tool-full-{}", m.id)).px(4.0).py(2.0).child(
+            toggle_press(text_action(btn_key.clone(), label), ctx, reply_key, btn_key),
+        ));
+    }
     if show_args {
         let args = m.tool_args_json.clone().unwrap_or_default();
         sections.push(
@@ -1755,7 +1772,7 @@ fn patterm_section(key: &str, part: &ToolSection, ctx: &Ctx<'_>) -> El {
                     .min_w(0.0)
                     .gap(12.0)
                     .items_start()
-                    .child(caption(label).w(80.0).pt(1.5))
+                    .child(caption(label).w(112.0).wrap().pt(1.5))
                     .child(
                         text(named(value, ctx))
                             .font(tool_text())
@@ -4089,6 +4106,31 @@ mod tests {
         assert!(shows(&format!("to {name}")));
         assert!(!shows("process_7"));
         assert!(!shows("\"ok\""));
+    }
+
+    #[test]
+    fn a_summed_up_reply_can_be_read_in_full() {
+        use patterm_protocol::conversation::{Message, Tool};
+        let mut call = Tool::new("mcp__patterm__get_project_status");
+        call.input = Some(serde_json::json!({}));
+        call.state = Some(serde_json::json!({ "status": "completed" }));
+        let reply = r#"{"current_process_id":"process_90","processes":[{"name":"Review"}]}"#;
+        let message = Message {
+            tool: Some(call),
+            ..Message::new("s1", Role::Assistant, MessageKind::Tool, reply)
+        };
+        let mut rt = runtime(vec![crate::state::chat_row::from_message(message, false)]);
+        rt.state.expanded_rows.extend(["grp-s1".to_owned(), "s1".to_owned()]);
+        settle(&mut rt);
+        let shows = |rt: &Runtime<AppState>, wanted: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(wanted)))
+        };
+        assert!(shows(&rt, "Show full reply") && !shows(&rt, "process_90"));
+        rt.state.toggle_row_expanded("full-s1");
+        settle(&mut rt);
+        assert!(shows(&rt, "Hide full reply") && shows(&rt, "process_90"));
     }
 
     #[test]

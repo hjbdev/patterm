@@ -95,7 +95,7 @@ const CODE: &[&str] = &[
     "signature",
 ];
 /// Arguments that only steer the call.
-const HIDDEN_ARGUMENTS: &[&str] = &["actor_type", "project_id", "max_bytes", "max_lines"];
+const HIDDEN_ARGUMENTS: &[&str] = &["actor_type", "max_bytes", "max_lines"];
 /// Bookkeeping in replies that means nothing to a reader.
 const HIDDEN: &[&str] = &[
     "ok",
@@ -290,7 +290,14 @@ fn collect(
                 }
                 // A record the reply wraps, such as the worktree a call made.
                 None if sent.is_some() && inner.values().all(|v| !v.is_object()) => {
+                    let start = fields.len();
                     collect(tool, inner, sent, said, fields, blocks);
+                    // Whose status it is, when the reply has one of its own.
+                    for (name, _) in &mut fields[start..] {
+                        if key != "value" && !name.starts_with(&label) {
+                            *name = format!("{label} {}", name.to_lowercase());
+                        }
+                    }
                 }
                 None if inner.is_empty() => {}
                 None => {
@@ -512,6 +519,18 @@ mod tests {
                 Some(r#"{"closed":["process_7"]}"#),
             ),
             vec![ToolSection::Fields(vec![field("Process", "process_7")])]
+        );
+    }
+
+    #[test]
+    fn a_record_inside_a_reply_says_whose_fields_it_holds() {
+        let reply = r#"{"status":"exited","last_report":{"status":"completed"}}"#;
+        assert_eq!(
+            shown("get_conversation_output", json!({}), Some(reply)),
+            vec![ToolSection::Fields(vec![
+                field("Last report status", "completed"),
+                field("Status", "exited"),
+            ])]
         );
     }
 
