@@ -173,6 +173,7 @@ impl AppState {
         self.remember_transcript();
         self.unsubscribe_agent();
         if let Some(id) = self.selected_session_id.take() {
+            self.composer.finish_composition();
             let ui = &mut self.conversation;
             if !self.composer.text.is_empty()
                 || !ui.attachments.is_empty()
@@ -697,6 +698,12 @@ pub fn outgoing_text(edit: &TextEdit) -> String {
     }
     out.push_str(&edit.text[last..]);
     out.trim().to_owned()
+}
+
+/// Whether `edit` shows any words. Voice typing and other input methods hold theirs outside
+/// `text` until they commit them; `finish_composition` commits them before the text is read.
+pub fn has_words(edit: &TextEdit) -> bool {
+    !edit.text.trim().is_empty() || edit.preedit().is_some_and(|(text, _)| !text.trim().is_empty())
 }
 
 /// The `@` query `edit`'s caret sits in, lowercased, when there is one.
@@ -1726,7 +1733,7 @@ impl AppState {
     }
 
     fn has_draft(&self) -> bool {
-        !outgoing_text(&self.composer).is_empty() || !self.conversation.attachments.is_empty()
+        has_words(&self.composer) || !self.conversation.attachments.is_empty()
     }
 
     /// Vue `stoppable`: Stop replaces Send while the draft is empty or can't go yet.
@@ -1743,7 +1750,7 @@ impl AppState {
             return false;
         }
         if self.composing_goal() {
-            return !self.composer.text.trim().is_empty();
+            return has_words(&self.composer);
         }
         // `pending`: a send in flight or of unknown delivery, a restart or `/new` holds the next
         // send, so a repeated Enter cannot run anything twice. The uncertain card offers the
@@ -1765,6 +1772,7 @@ impl AppState {
         if !self.can_change() || !self.prompt_target_ready() || !self.can_send_message() {
             return;
         }
+        self.composer.finish_composition();
         if self.composing_goal() {
             self.submit_goal();
             return;
@@ -2277,6 +2285,7 @@ impl AppState {
         if self.goal_mode() {
             return;
         }
+        self.composer.finish_composition();
         self.conversation.goal_stash =
             Some(std::mem::replace(&mut self.composer, TextEdit::new("")));
         self.conversation.goal_mode = true;

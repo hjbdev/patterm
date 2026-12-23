@@ -1128,6 +1128,10 @@ impl AppState {
     }
 
     pub fn handle_browser_popstate(&mut self) {
+        // Back can unmount the editor before Rune commits the words being dictated into it.
+        self.composer.finish_composition();
+        self.bots.composer.finish_composition();
+        self.shell.launch_prompt.finish_composition();
         // Back on a phone closes the automation form, then the open automation, before it
         // leaves the page. The entry it used up is put back for the next one.
         if self.startup.phone.get() == Some(true)
@@ -1233,6 +1237,7 @@ impl AppState {
         if self.selected_project_id.as_deref() != Some(project_id) {
             self.invalidate_attachment_picker();
             if let Some(previous) = &self.selected_project_id {
+                self.shell.launch_prompt.finish_composition();
                 self.shell
                     .launch_drafts
                     .insert(previous.clone(), std::mem::take(&mut self.shell.launch_prompt));

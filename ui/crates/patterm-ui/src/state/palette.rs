@@ -3671,7 +3671,7 @@ impl AppState {
             }
             return;
         }
-        if self.shell.launch_prompt.text != sent {
+        if self.shell.launch_prompt.text != sent || self.shell.launch_prompt.is_composing() {
             return;
         }
         self.shell.launch_prompt = TextEdit::new("");

@@ -1530,12 +1530,7 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         // The TextArea's key is generated: focus it with a real press on its centre.
-        let field = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.label.as_deref() == Some("Message composer"))
-            .expect("composer field");
-        let [x, y, w, h] = field.target;
+        let [x, y, w, h] = composer_field(&rt).target;
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
         settle(&mut rt);
@@ -2194,12 +2189,7 @@ mod tests {
     fn phone_slash_and_mention_menus_are_passive_bottom_drawers() {
         let mut rt = phone(DeliveryStatus::Idle);
         // Focus the composer as a phone tap does.
-        let field = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.label.as_deref() == Some("Message composer"))
-            .expect("composer field");
-        let [x, y, w, h] = field.target;
+        let [x, y, w, h] = composer_field(&rt).target;
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
         settle(&mut rt);
@@ -2377,6 +2367,116 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.conversation_controlling());
         assert!(live(&rt, "conv-send-btn"));
+    }
+
+    /// Voice typing holds its words as a composition, outside the draft's text.
+    fn dictate(rt: &mut Runtime<AppState>, text: &str) {
+        rt.ime(Ime::Preedit(text.into(), Some((text.len(), text.len())), vec![]));
+        settle(rt);
+    }
+
+    fn composer_field(rt: &Runtime<AppState>) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Message composer"))
+            .expect("composer field")
+    }
+
+    fn tap(rt: &mut Runtime<AppState>, key: &str, at: f64) {
+        let [x, y, w, h] = element(rt, key).target;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.touch(at as u64, rune::TouchPhase::Started, x, y, at);
+        rt.touch(at as u64, rune::TouchPhase::Ended, x, y, at + 0.05);
+        settle(rt);
+    }
+
+    #[test]
+    fn dictated_words_send_on_the_first_tap() {
+        let mut rt = phone(DeliveryStatus::Idle);
+        let [x, y, w, h] = composer_field(&rt).target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        dictate(&mut rt, "fix the login");
+        assert!(rt.state.composer.text.is_empty() && rt.state.can_send_message());
+        tap(&mut rt, "conv-send-btn", 1.0);
+        assert!(!rt.state.composer.is_composing() && rt.state.composer.text.is_empty());
+        let sent = rt.state.messages.iter().filter(|m| m.text == "fix the login").count();
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn dictated_words_survive_leaving_the_thread() {
+        let mut rt = phone(DeliveryStatus::Idle);
+        let [x, y, w, h] = composer_field(&rt).target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        dictate(&mut rt, "fix the login");
+        assert!(rt.state.composer.text.is_empty() && rt.state.can_send_message());
+        let home = rt.state.selected_session_id.clone().unwrap();
+        let other = rt.state.sessions.iter().find(|s| s.id != home).unwrap().id.clone();
+        rt.update(move |s, _| s.select_session(&other));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "", "the words stay with their own thread");
+        rt.update(move |s, _| s.select_session(&home));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "fix the login");
+        assert!(rt.state.can_send_message());
+    }
+
+    #[test]
+    fn dictated_words_survive_browser_back() {
+        let mut rt = phone(DeliveryStatus::Idle);
+        let [x, y, w, h] = composer_field(&rt).target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        dictate(&mut rt, "fix the login");
+        assert!(rt.state.composer.is_composing());
+        rt.update(|s, _| s.handle_browser_popstate());
+        settle(&mut rt);
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        assert_eq!(rt.state.composer.text, "fix the login");
+    }
+
+    #[test]
+    fn dictated_words_start_a_new_conversation() {
+        let mut state = AppState::demo();
+        state.tab = Tab::NewConversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.shell.launch_prompt = rune::TextEdit::new("");
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        tap(&mut rt, "hero-input", 1.0);
+        dictate(&mut rt, "fix the login");
+        assert!(element(&rt, "hero-send").focusable, "Send lights up while dictating");
+        tap(&mut rt, "hero-send", 2.0);
+        assert_eq!(rt.state.sessions[0].title, "fix the login");
+    }
+
+    #[test]
+    fn words_dictated_while_an_agent_starts_are_kept() {
+        let mut state = AppState::demo();
+        state.tab = Tab::NewConversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.shell.launch_prompt = rune::TextEdit::new("fix the login");
+        let project = state.selected_project_id.clone().unwrap();
+        state.shell.launch_origin = Some((project, "fix the login".into(), vec![]));
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        tap(&mut rt, "hero-input", 1.0);
+        dictate(&mut rt, "and add a test");
+        assert!(rt.state.shell.launch_prompt.is_composing());
+        rt.update(|s, _| {
+            s.launcher_on_launch_reply(true, Some(&serde_json::json!({"session_id":"new"})));
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.tab, Tab::NewConversation);
+        rt.ime(Ime::Commit("and add a test".into()));
+        settle(&mut rt);
+        let kept = rt.state.shell.launch_prompt.text.matches("and add a test").count();
+        assert_eq!(kept, 1, "the keyboard's own commit lands once");
     }
 
     #[test]
