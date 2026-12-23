@@ -60,7 +60,7 @@ use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 
 use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
-use crate::terminal::TerminalGrid;
+use crate::terminal::{Terminal, TerminalFeeds, TerminalGrid};
 
 pub use self::bots::BotsState;
 use self::conversation::ConversationUiState;
@@ -273,7 +273,10 @@ pub struct AppState {
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
 
-    pub terminal_grid: TerminalGrid,
+    /// The selected terminal.
+    pub terminal: Terminal,
+    /// Where the network thread puts terminal output. It never comes through this state.
+    pub(crate) terminal_feeds: TerminalFeeds,
     pub terminal_controlling: bool,
     /// The server says this client doesn't have control. Unlike `!terminal_controlling`, this is
     /// false while that isn't known, such as during a reconnect.
@@ -478,7 +481,8 @@ impl AppState {
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
-            terminal_grid: TerminalGrid::empty(92, 26),
+            terminal: Terminal::new("", (92, 26)),
+            terminal_feeds: TerminalFeeds::default(),
             terminal_controlling: false,
             terminal_shared: false,
             terminal_control_seen: false,
@@ -791,7 +795,8 @@ impl AppState {
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
-            terminal_grid: TerminalGrid::sample_demo(),
+            terminal: TerminalGrid::sample_demo().into(),
+            terminal_feeds: TerminalFeeds::default(),
             terminal_controlling: true,
             terminal_shared: false,
             terminal_control_seen: false,
@@ -966,6 +971,7 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
+        changed |= self.follow_terminal_output();
         changed |= self.pins_poll(now, tx);
         changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
@@ -1269,7 +1275,7 @@ impl AppState {
         } else {
             self.release_terminal();
             self.selected_pty_id = None;
-            self.terminal_grid.clear_for_process("");
+            self.clear_terminal();
         }
         if let Some(wt_id) =
             self.worktrees.iter().find(|w| w.project_id == project_id).map(|w| w.id.clone())
@@ -1348,6 +1354,10 @@ impl AppState {
     fn bind_drawer_pty(&mut self, pty_id: &str) {
         self.bind_pty(pty_id);
         self.ensure_terminal_subscribed();
+    }
+
+    fn clear_terminal(&mut self) {
+        self.terminal = Terminal::new("", self.terminal.screen.size());
     }
 
     fn bind_pty(&mut self, pty_id: &str) {
@@ -1613,8 +1623,7 @@ impl AppState {
                 self.pending_reconnect_after_s = None;
                 self.reconnect_attempts = 0;
                 self.subscribed_agent_process = None;
-                self.subscribed_pty_process = None;
-                self.pinned_terminals_disconnected();
+                self.terminals_disconnected();
                 self.diff_loaded_for = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
@@ -1692,8 +1701,7 @@ impl AppState {
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
-                self.subscribed_pty_process = None;
-                self.pinned_terminals_disconnected();
+                self.terminals_disconnected();
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
                 self.workbench_failures = 0;
@@ -2186,7 +2194,8 @@ impl AppState {
                 }
                 _ => {}
             },
-            NetEvent::TerminalFrame(bytes) => self.terminal_frame(&bytes),
+            // `wire_live_network` puts these in `terminal_feeds` instead.
+            NetEvent::TerminalFrame(_) => {}
         }
     }
 
@@ -2242,7 +2251,8 @@ impl AppState {
         self.usage_telemetry.reset();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
-        self.terminal_grid.clear_for_process("");
+        self.clear_terminal();
+        self.terminal_feeds.close_all();
         self.pinned_terminals.clear();
         self.reset_pins();
         self.reset_diff();
@@ -2425,7 +2435,7 @@ impl AppState {
             } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some()
             {
                 self.release_terminal();
-                self.terminal_grid.clear_for_process("");
+                self.clear_terminal();
             }
         }
         if self.selected_worktree_id.as_ref().is_none_or(|id| {

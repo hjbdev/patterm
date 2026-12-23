@@ -2369,7 +2369,7 @@ mod verification {
             );
             assert!(s.selected_pty_id.is_none());
             assert!(s.subscribed_pty_process.is_none());
-            assert!(s.terminal_grid.process_id.is_empty());
+            assert!(s.terminal.screen.with(|grid| grid.process_id.is_empty()));
             assert!(!s.terminal_controlling);
         });
     }

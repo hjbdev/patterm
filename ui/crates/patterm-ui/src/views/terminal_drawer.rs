@@ -139,8 +139,8 @@ pub fn view(s: &AppState) -> El {
         .child(tabs)
         .children(active.map(|_| {
             drawer_btn("term-drawer-find", &icons::SEARCH, "Find in terminal", 14.0, |st| {
-                let open = !st.terminal_grid.ui.search.open;
-                st.terminal_grid.toggle_search(open);
+                let open = !st.terminal.ui.search.open;
+                st.terminal.toggle_search(open);
             })
         }))
         .children(active.filter(|_| s.pins_available()).map(|p| {
@@ -214,7 +214,7 @@ pub fn view(s: &AppState) -> El {
             }))
     };
 
-    let search_open = active.is_some() && s.terminal_grid.ui.search.open;
+    let search_open = active.is_some() && s.terminal.ui.search.open;
     let body = col()
         .key("term-drawer-body")
         .grow(1.0)

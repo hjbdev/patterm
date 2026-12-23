@@ -532,7 +532,7 @@ fn terminal(s: &AppState, k: &Kit, pty: &str) -> El {
     let look = s.terminal_look(Some(pty));
     let away = s.away_terminal_host(pty);
     let shared = away.is_none() && look.is_some_and(|look| look.shared);
-    let searching = look.is_some_and(|look| look.grid.ui.search.open);
+    let searching = look.is_some_and(|look| look.terminal.ui.search.open);
     col()
         .key("pin-terminal")
         .grow(1.0)

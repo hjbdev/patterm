@@ -852,7 +852,7 @@ impl AppState {
         // The selected terminal streams outside the pinned ones, so nothing else stops it.
         if let PinKind::Terminal(pty) = kind
             && self.selected_pty_id.as_ref() == Some(pty)
-            && self.terminal_grid_for_compositor().is_none()
+            && self.shown_selected_terminal().is_none()
         {
             self.release_terminal();
         }
@@ -1733,7 +1733,7 @@ mod tests {
         assert!(!rt.state.browser.is_open() && rect(&rt, "browser-peek").is_none());
     }
 
-    fn frame(pty: &str, ch: char) -> NetEvent {
+    fn frame(pty: &str, ch: char) -> Vec<u8> {
         let mut bytes = vec![3, 0, 0];
         for number in [1_u32, 1, u32::MAX] {
             bytes.extend(number.to_le_bytes());
@@ -1755,7 +1755,7 @@ mod tests {
         }
         // No links.
         bytes.extend(0_u16.to_le_bytes());
-        NetEvent::TerminalFrame(bytes)
+        bytes
     }
 
     #[test]
@@ -1802,11 +1802,11 @@ mod tests {
         assert_eq!(rt.state.drawer_pty(), Some("two"));
         let look = |rt: &Runtime<AppState>, pty: &str| {
             let look = rt.state.terminal_look(Some(pty)).unwrap();
-            (look.grid.cells[0].ch, look.shared)
+            (look.terminal.screen.with(|grid| grid.cells[0].ch), look.shared)
         };
         let tx = &mut Tx::default();
         for (pty, ch) in [("one", 'a'), ("two", 'b'), ("three", 'c')] {
-            rt.state.on_net_event(frame(pty, ch), tx);
+            assert!(rt.state.terminal_feeds.apply(&frame(pty, ch)));
         }
         for (pty, ch) in [("one", 'a'), ("two", 'b'), ("three", 'c')] {
             assert_eq!(look(&rt, pty), (ch, false), "{pty}");
@@ -1824,7 +1824,7 @@ mod tests {
         // Selecting a pinned terminal takes its screen along, and hiding one stops it.
         rt.state.select_pty("one");
         settle(&mut rt);
-        assert_eq!(rt.state.terminal_grid.cells[0].ch, 'a');
+        assert_eq!(rt.state.terminal.screen.with(|grid| grid.cells[0].ch), 'a');
         assert!(rt.state.terminal_controlling);
         assert_eq!(
             sent.lock().unwrap().iter().filter(|id| *id == "terminal_unsub:three").count(),

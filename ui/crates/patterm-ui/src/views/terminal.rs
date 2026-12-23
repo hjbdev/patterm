@@ -11,7 +11,7 @@ use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
 use crate::state::terminal::{MousePhase, terminal_tag};
 use crate::state::tiling::PinKind;
-use crate::terminal::{TERM_SLOT, TerminalGrid, cell_metrics_pt};
+use crate::terminal::{TERM_SLOT, Terminal, cell_metrics_pt};
 use crate::views::message_text;
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -83,7 +83,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         header = header.child(pty_chips);
     }
 
-    let search_open = s.terminal_grid.ui.search.open;
+    let search_open = s.terminal.ui.search.open;
     header = header.child(
         row()
             .key("term-find-btn")
@@ -112,7 +112,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     );
 
     header = header.child(spacer()).children((!mobile).then(|| {
-        text(format!("{}×{}", s.terminal_grid.cols, s.terminal_grid.rows))
+        let (cols, rows) = s.terminal.screen.size();
+        text(format!("{cols}×{rows}"))
             .font(ty::mono_xs())
             .color(c.text_muted)
             .single_line()
@@ -232,19 +233,19 @@ pub(super) fn away_notice(host: &str) -> El {
 
 /// The in-pane find bar (`FindBar`), matching the Vue pane's selection-preserving search.
 pub(crate) fn search_bar(s: &AppState, pty: Option<&str>, k: &Kit) -> El {
-    let grid = s.terminal_look(pty).map_or(&s.terminal_grid, |look| look.grid);
-    let search = &grid.ui.search;
+    let terminal = s.terminal_look(pty).map_or(&s.terminal, |look| look.terminal);
+    let search = &terminal.ui.search;
     let input = search_input(pty);
     let pty: Option<Rc<str>> = pty.map(Into::into);
     let edit = pty.clone();
     // Each handler finds the terminal again, since it may have been selected or pinned since.
-    let grid = move || {
+    let on = move || {
         let pty = pty.clone();
-        move |st: &mut AppState, f: &dyn Fn(&mut TerminalGrid)| {
-            f(st.terminal_grid_mut(pty.as_deref()));
+        move |st: &mut AppState, f: &dyn Fn(&mut Terminal)| {
+            f(st.terminal_mut(pty.as_deref()));
         }
     };
-    let (change, step, close, case) = (grid(), grid(), grid(), grid());
+    let (change, step, close, case) = (on(), on(), on(), on());
     let mut bar = FindBar::new(&search.edit)
         .appearance(FindBarAppearance::Inline)
         .width(None)
@@ -255,10 +256,10 @@ pub(crate) fn search_bar(s: &AppState, pty: Option<&str>, k: &Kit) -> El {
         .label("Find in terminal")
         .matches(search.active(), search.matches.len())
         .autofocus()
-        .on_edit(move |st: &mut AppState| &mut st.terminal_grid_mut(edit.as_deref()).ui.search.edit)
-        .on_change(move |st: &mut AppState, _| change(st, &|grid| grid.refresh_search()))
-        .on_step(move |st: &mut AppState, forward, _| step(st, &|grid| grid.step_search(forward)))
-        .on_close(move |st: &mut AppState, _| close(st, &|grid| grid.toggle_search(false)));
+        .on_edit(move |st: &mut AppState| &mut st.terminal_mut(edit.as_deref()).ui.search.edit)
+        .on_change(move |st: &mut AppState, _| change(st, &|t| t.refresh_search()))
+        .on_step(move |st: &mut AppState, forward, _| step(st, &|t| t.step_search(forward)))
+        .on_close(move |st: &mut AppState, _| close(st, &|t| t.toggle_search(false)));
 
     let case_sensitive = search.case_sensitive;
     bar = bar.option(
@@ -279,7 +280,7 @@ pub(crate) fn search_bar(s: &AppState, pty: Option<&str>, k: &Kit) -> El {
             })
             .hover_fill(ds::c().row_hover)
             .on_press(move |st: &mut AppState| {
-                case(st, &|grid| grid.set_search_case_sensitive(!case_sensitive));
+                case(st, &|t| t.set_search_case_sensitive(!case_sensitive));
             })
             .child(
                 text("Aa")
@@ -303,9 +304,9 @@ fn search_input(pty: Option<&str>) -> String {
 
 /// Opens or closes a terminal's find bar.
 pub(crate) fn toggle_search(st: &mut AppState, pty: Option<&str>, tx: &mut Tx) {
-    let grid = st.terminal_grid_mut(pty);
-    let open = !grid.ui.search.open;
-    grid.toggle_search(open);
+    let terminal = st.terminal_mut(pty);
+    let open = !terminal.ui.search.open;
+    terminal.toggle_search(open);
     if open {
         tx.focus(search_input(pty), false);
     }
@@ -345,15 +346,14 @@ pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -
 /// terminal selected; `pty` names it if it is a pinned one.
 fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Option<&str>) -> bool {
     let plain_shift = !ev.mods.alt && !ev.mods.ctrl && !ev.mods.logo;
-    if ev.key == Key::Escape && st.terminal_grid.ui.search.open && ev.mods == rune::Mods::default()
-    {
-        st.terminal_grid.toggle_search(false);
+    if ev.key == Key::Escape && st.terminal.ui.search.open && ev.mods == rune::Mods::default() {
+        st.terminal.toggle_search(false);
         tx.instant();
         return true;
     }
 
     if is_key(ev, 'f') && ev.mods.cmd && !ev.mods.alt {
-        st.terminal_grid.toggle_search(true);
+        st.terminal.toggle_search(true);
         tx.focus(search_input(pty), false);
         tx.instant();
         return true;
@@ -493,7 +493,7 @@ fn program_drag(st: &mut AppState, drag: &rune::Drag, tx: &mut Tx, mobile: bool)
             if !st.terminal_takes_mouse() || drag.touch() || drag.press_mods().shift {
                 return false;
             }
-            st.terminal_grid.clear_selection();
+            st.terminal.clear_selection();
             MousePhase::Down
         }
         _ if !st.terminal_mouse_held() => return false,
@@ -518,38 +518,38 @@ fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile:
             && !dragged
             && !drag.cancelled()
         {
-            st.terminal_grid.clear_selection();
+            st.terminal.clear_selection();
             message_text::open_link(st, &link, tx);
             return;
         }
     }
     let Some(point) = st.terminal_cell_at(drag.x, drag.y, mobile) else {
         if drag.phase == Phase::Up {
-            st.terminal_grid.collapse_empty_selection();
+            st.terminal.collapse_empty_selection();
         }
         return;
     };
     match drag.phase {
         Phase::Down => {
             let anchor = st.terminal_cell_at(drag.start_x, drag.start_y, mobile).unwrap_or(point);
-            st.terminal_grid.begin_selection(anchor.row, anchor.col);
+            st.terminal.begin_selection(anchor.row, anchor.col);
             if dragged && anchor != point {
-                st.terminal_grid.extend_selection(point.row, point.col);
+                st.terminal.extend_selection(point.row, point.col);
                 tx.instant();
             }
         }
         Phase::Move => {
             if dragged {
-                st.terminal_grid.extend_selection(point.row, point.col);
+                st.terminal.extend_selection(point.row, point.col);
                 tx.instant();
             }
         }
         Phase::Up => {
-            st.terminal_grid.extend_selection(point.row, point.col);
+            st.terminal.extend_selection(point.row, point.col);
             if let Some(text) = st.take_terminal_selection() {
                 tx.copy(text);
             } else {
-                st.terminal_grid.collapse_empty_selection();
+                st.terminal.collapse_empty_selection();
             }
             tx.instant();
         }

@@ -6,7 +6,7 @@ use rune::{Mods, PointerButton};
 use super::AppState;
 use super::types::{ConnState, Tab};
 use crate::net::NetCommand;
-use crate::terminal::{CellPoint, TerminalGrid, TerminalProvider};
+use crate::terminal::{CellPoint, Terminal, TerminalProvider};
 
 /// The open terminal's program and the mouse: what it asked to hear, and what it has heard.
 #[derive(Default)]
@@ -102,7 +102,7 @@ fn button_codes(button: PointerButton) -> (u8, u8) {
 /// A terminal pinned beside the conversation. The rest of this file works on the selected
 /// terminal, whose state is in `AppState`; [`AppState::on_terminal`] swaps a pinned one in.
 pub struct TerminalPane {
-    grid: TerminalGrid,
+    terminal: Terminal,
     controlling: bool,
     shared: bool,
     control_seen: bool,
@@ -114,12 +114,10 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
-    fn new(pty: &str, (cols, rows): (u16, u16)) -> Self {
-        let mut grid = TerminalGrid::empty(cols, rows);
-        grid.clear_for_process(pty);
+    fn new(pty: &str, size: (u16, u16)) -> Self {
         Self {
-            cols_rows: (cols, rows),
-            grid,
+            cols_rows: size,
+            terminal: Terminal::new(pty, size),
             controlling: false,
             shared: false,
             control_seen: false,
@@ -140,7 +138,7 @@ impl TerminalPane {
 /// What a view shows of one terminal.
 #[derive(Clone, Copy)]
 pub struct TerminalLook<'a> {
-    pub grid: &'a TerminalGrid,
+    pub terminal: &'a Terminal,
     pub shared: bool,
     /// The program hears the middle and secondary buttons.
     pub takes_mouse: bool,
@@ -149,13 +147,13 @@ pub struct TerminalLook<'a> {
 
 impl<'a> TerminalLook<'a> {
     fn new(
-        grid: &'a TerminalGrid,
+        terminal: &'a Terminal,
         controlling: bool,
         shared: bool,
         mouse: &'a TerminalMouse,
     ) -> Self {
         Self {
-            grid,
+            terminal,
             shared,
             takes_mouse: controlling && mouse.wanted(),
             hovered_link: mouse.hovered_link.as_deref(),
@@ -180,21 +178,21 @@ impl TerminalProvider for AppState {
         self.terminal_size(mobile)
     }
 
-    fn terminal_grid_tagged(&self, tag: f32) -> Option<&TerminalGrid> {
+    fn terminal_tagged(&self, tag: f32) -> Option<&Terminal> {
         if tag == 0.0 {
-            return self.terminal_grid_for_compositor();
+            return self.shown_selected_terminal();
         }
         let pty = self.shown_terminal_pins().find(|pty| terminal_tag(Some(pty)) == tag)?;
-        Some(self.terminal_look(Some(pty))?.grid)
+        Some(self.terminal_look(Some(pty))?.terminal)
     }
 }
 
 impl AppState {
-    /// The selected terminal's screen, while the Terminal page or the drawer shows it.
-    pub(super) fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
+    /// The selected terminal, while the Terminal page or the drawer shows it.
+    pub(super) fn shown_selected_terminal(&self) -> Option<&Terminal> {
         let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
         if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
-            Some(&self.terminal_grid)
+            Some(&self.terminal)
         } else {
             None
         }
@@ -202,7 +200,7 @@ impl AppState {
 
     fn swap_terminal(&mut self, pane: &mut TerminalPane) {
         use std::mem::swap;
-        swap(&mut self.terminal_grid, &mut pane.grid);
+        swap(&mut self.terminal, &mut pane.terminal);
         swap(&mut self.terminal_controlling, &mut pane.controlling);
         swap(&mut self.terminal_shared, &mut pane.shared);
         swap(&mut self.terminal_control_seen, &mut pane.control_seen);
@@ -286,25 +284,14 @@ impl AppState {
         }
     }
 
-    pub(super) fn terminal_frame(&mut self, bytes: &[u8]) {
-        if self.conn != ConnState::Live {
-            return;
+    /// Brings each open terminal's selection and search up to date with its output. Returns
+    /// whether a view shows something that changed.
+    pub(super) fn follow_terminal_output(&mut self) -> bool {
+        let mut changed = self.terminal.follow_output();
+        for pane in self.pinned_terminals.values_mut() {
+            changed |= pane.terminal.follow_output();
         }
-        let Some(pty) = crate::terminal::protocol::frame_process(bytes) else {
-            return;
-        };
-        let grid = if self.subscribed_pty_process.as_deref() == Some(pty)
-            && self.selected_pty_id.as_deref() == Some(pty)
-        {
-            &mut self.terminal_grid
-        } else if let Some(pane) = self.pinned_terminals.get_mut(pty)
-            && pane.subscribed.is_some()
-        {
-            &mut pane.grid
-        } else {
-            return;
-        };
-        let _ = grid.apply_bytes(bytes);
+        changed
     }
 
     /// Streams the pinned terminals on show, at the size of their tiles, and stops the rest.
@@ -340,7 +327,10 @@ impl AppState {
         }
     }
 
-    pub(super) fn pinned_terminals_disconnected(&mut self) {
+    /// No terminal is subscribed to once the socket has gone.
+    pub(super) fn terminals_disconnected(&mut self) {
+        self.terminal_feeds.close_all();
+        self.subscribed_pty_process = None;
         self.pinned_terminals.values_mut().for_each(TerminalPane::disconnected);
     }
 
@@ -355,28 +345,27 @@ impl AppState {
     pub fn terminal_look(&self, pty: Option<&str>) -> Option<TerminalLook<'_>> {
         match pty.filter(|pty| self.selected_pty_id.as_deref() != Some(*pty)) {
             None => Some(TerminalLook::new(
-                &self.terminal_grid,
+                &self.terminal,
                 self.terminal_controlling,
                 self.terminal_shared,
                 &self.terminal_mouse,
             )),
             Some(pty) => self.pinned_terminals.get(pty).map(|pane| {
-                TerminalLook::new(&pane.grid, pane.controlling, pane.shared, &pane.mouse)
+                TerminalLook::new(&pane.terminal, pane.controlling, pane.shared, &pane.mouse)
             }),
         }
     }
 
-    /// A terminal's screen, with its selection and search.
-    pub fn terminal_grid_mut(&mut self, pty: Option<&str>) -> &mut TerminalGrid {
+    pub fn terminal_mut(&mut self, pty: Option<&str>) -> &mut Terminal {
         match pty.filter(|pty| self.selected_pty_id.as_deref() != Some(*pty)) {
-            None => &mut self.terminal_grid,
+            None => &mut self.terminal,
             Some(pty) => {
                 let size = self.terminal_cols_rows;
                 &mut self
                     .pinned_terminals
                     .entry(pty.to_owned())
                     .or_insert_with(|| TerminalPane::new(pty, size))
-                    .grid
+                    .terminal
             }
         }
     }
@@ -400,7 +389,11 @@ impl AppState {
         self.terminal_controlling = false;
         self.terminal_shared = false;
         self.terminal_subscribe_seq = 0;
-        if let Some(previous) = self.subscribed_pty_process.take()
+        let previous = self.subscribed_pty_process.take();
+        if let Some(previous) = &previous {
+            self.terminal_feeds.close(previous);
+        }
+        if let Some(previous) = previous
             && let Some(net) = &self.net
             && self.conn == ConnState::Live
         {
@@ -467,11 +460,17 @@ impl AppState {
         }
         self.release_terminal();
         self.subscribed_pty_process = Some(pty_id.clone());
-        if self.terminal_grid.process_id == pty_id {
-            self.terminal_grid.expect_snapshot();
-        } else {
-            self.terminal_grid.clear_for_process(&pty_id);
+        let kept = self.terminal.screen.with(|grid| {
+            let same = grid.process_id == pty_id;
+            if same {
+                grid.expect_snapshot();
+            }
+            same
+        });
+        if !kept {
+            self.terminal = Terminal::new(&pty_id, self.terminal.screen.size());
         }
+        self.terminal_feeds.open(&pty_id, &self.terminal.screen);
         self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
         self.terminal_subscribe_seq = self.terminal_resize_seq;
         self.terminal_mouse = TerminalMouse::default();
@@ -605,10 +604,10 @@ impl AppState {
 
     /// The link a click on a cell opens. Shift keeps the press for selecting text, and a
     /// program with the mouse keeps plain clicks, though it never gets touch.
-    fn terminal_link_at(&self, at: Option<CellPoint>, mods: Mods, touch: bool) -> Option<&str> {
+    fn terminal_link_at(&self, at: Option<CellPoint>, mods: Mods, touch: bool) -> Option<String> {
         let programs = self.terminal_takes_mouse() && !touch && !mods.ctrl && !mods.cmd;
         at.filter(|_| !mods.shift && !programs)
-            .and_then(|at| self.terminal_grid.link_at(at))
+            .and_then(|at| self.terminal.screen.with(|grid| grid.link_at(at).map(str::to_owned)))
     }
 
     pub fn hovered_terminal_link(&self) -> Option<&str> {
@@ -618,16 +617,16 @@ impl AppState {
     /// True when the pointer has moved onto, off or between links.
     pub fn hover_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods) -> bool {
         let link = self.terminal_link_at(at, mods, false);
-        if link == self.hovered_terminal_link() {
+        if link == self.terminal_mouse.hovered_link {
             return false;
         }
-        self.terminal_mouse.hovered_link = link.map(str::to_owned);
+        self.terminal_mouse.hovered_link = link;
         true
     }
 
     /// Whether a press started on a link, which a click would open.
     pub fn press_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods, touch: bool) -> bool {
-        self.terminal_mouse.pressed_link = self.terminal_link_at(at, mods, touch).map(Into::into);
+        self.terminal_mouse.pressed_link = self.terminal_link_at(at, mods, touch);
         self.terminal_mouse.pressed_link.is_some()
     }
 
@@ -639,7 +638,7 @@ impl AppState {
         touch: bool,
     ) -> Option<String> {
         let link = self.terminal_mouse.pressed_link.take()?;
-        (self.terminal_link_at(Some(at), mods, touch) == Some(link.as_str())).then_some(link)
+        (self.terminal_link_at(Some(at), mods, touch).as_ref() == Some(&link)).then_some(link)
     }
 
     /// Whether the press under way went to the program.
@@ -736,8 +735,8 @@ impl AppState {
         }
         let col = col as u16;
         let row = row as u16;
-        (col < self.terminal_grid.cols && row < self.terminal_grid.rows)
-            .then(|| crate::terminal::CellPoint::new(row, col))
+        let (cols, rows) = self.terminal.screen.size();
+        (col < cols && row < rows).then(|| crate::terminal::CellPoint::new(row, col))
     }
 
     /// The cell nearest a canvas point, for a drag that has left the grid.
@@ -747,17 +746,15 @@ impl AppState {
             // A float cast saturates, so a point before the first cell is cell 0.
             ((at / size).floor() as u16).min(count.saturating_sub(1))
         };
-        CellPoint::new(
-            cell(y - 8.0, cell_h, self.terminal_grid.rows),
-            cell(x - 10.0, cell_w, self.terminal_grid.cols),
-        )
+        let (cols, rows) = self.terminal.screen.size();
+        CellPoint::new(cell(y - 8.0, cell_h, rows), cell(x - 10.0, cell_w, cols))
     }
 
     /// Copies the current selection and returns it, clearing the highlight like the Vue
     /// pane does after a successful copy.
     pub fn take_terminal_selection(&mut self) -> Option<String> {
-        let text = self.terminal_grid.selection_text()?;
-        self.terminal_grid.clear_selection();
+        let text = self.terminal.selection_text()?;
+        self.terminal.clear_selection();
         Some(text)
     }
 }
@@ -836,7 +833,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x + 60.0, y);
         rt.frame(0.1);
-        assert!(rt.state.terminal_grid.ui.selection.is_some());
+        assert!(rt.state.terminal.ui.selection.is_some());
         assert!(!rt.state.terminal_mouse_held());
         rt.pointer_up(x + 60.0, y);
         settle(&mut rt);
@@ -852,13 +849,13 @@ mod tests {
         assert!(!rt.state.terminal_takes_mouse());
         rt.update(|s, tx| s.on_net_event(mode("pty", true), tx));
         settle(&mut rt);
-        rt.state.terminal_grid.clear_selection();
+        rt.state.terminal.clear_selection();
 
         rt.pointer_down(x, y);
         rt.pointer_move(x + 60.0, y);
         rt.frame(0.2);
         assert_eq!(rt.state.terminal_mouse.held, Some(PointerButton::Primary));
-        assert!(rt.state.terminal_grid.ui.selection.is_none());
+        assert!(rt.state.terminal.ui.selection.is_none());
         rt.pointer_up(x + 60.0, y);
         rt.frame(0.3);
         assert!(!rt.state.terminal_mouse_held());
@@ -885,9 +882,11 @@ mod tests {
         settle(&mut rt);
         let (x, y) = canvas(&rt);
         let link = |rt: &mut Runtime<AppState>, url: &str| {
-            for cell in &mut rt.state.terminal_grid.cells {
-                cell.hyperlink = Some(url.into());
-            }
+            rt.state.terminal.screen.with(|grid| {
+                for cell in &mut grid.cells {
+                    cell.hyperlink = Some(url.into());
+                }
+            });
         };
         let hold = |rt: &mut Runtime<AppState>, mods| {
             rt.physical_input(rune::PhysicalInput::Modifiers(mods));
@@ -909,7 +908,7 @@ mod tests {
         assert_eq!(click(&mut rt, 0.0), (false, vec![]));
         link(&mut rt, docs);
         assert_eq!(click(&mut rt, 0.0), opened());
-        assert!(rt.state.terminal_grid.ui.selection.is_none());
+        assert!(rt.state.terminal.ui.selection.is_none());
         assert_eq!(click(&mut rt, 60.0), (true, vec![]));
 
         // Output that arrives during the press can't swap the link.

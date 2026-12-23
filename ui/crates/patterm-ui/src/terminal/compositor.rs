@@ -8,11 +8,11 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::wgpu;
 
-use super::TerminalProvider;
 use super::protocol::{
     FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_LEADING_WIDE_SPACER, FLAG_UNDERLINE,
-    FLAG_WIDE_SPACER, TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
+    FLAG_WIDE_SPACER, TermCursorShape, dim_rgb, rgb_to_srgb_vec4,
 };
+use super::{Terminal, TerminalProvider, TerminalScreen};
 use crate::comet::{COMET_SLOT, CometPainter};
 use crate::fonts::terminal_faces;
 
@@ -356,7 +356,6 @@ fn instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
 /// What a pane's cells were built from. While it holds, they're drawn again as they are.
 #[derive(Clone, PartialEq)]
 struct PaneKey {
-    process_id: String,
     grid_gen: u64,
     ui_rev: u64,
     slot_rect: [i32; 4],
@@ -370,6 +369,7 @@ struct PaneKey {
 struct Pane {
     /// The tag of the slot it fills.
     tag: f32,
+    screen: TerminalScreen,
     key: Option<PaneKey>,
     instance_count: u32,
     gpu: PaneGpu,
@@ -477,7 +477,7 @@ impl TerminalCompositor {
         device_key: DeviceKey,
         format: wgpu::TextureFormat,
         tag: f32,
-        grid: &TerminalGrid,
+        terminal: &Terminal,
         font_pt: f32,
         slot_rect: [f32; 4],
         scale: f32,
@@ -487,6 +487,7 @@ impl TerminalCompositor {
         let at = self.panes.iter().position(|pane| pane.tag == tag).unwrap_or_else(|| {
             self.panes.push(Pane {
                 tag,
+                screen: terminal.screen.clone(),
                 key: None,
                 instance_count: 0,
                 gpu: gpu.pane(device),
@@ -494,12 +495,16 @@ impl TerminalCompositor {
             self.panes.len() - 1
         });
         let pane = &mut self.panes[at];
+        if !pane.screen.is(&terminal.screen) {
+            pane.screen = terminal.screen.clone();
+            pane.key = None;
+        }
         let font_px = (font_pt * scale).max(8.0);
         gpu.atlas.set_font(queue, font_px);
+        let grid = terminal.screen.lock();
         let key = PaneKey {
-            process_id: grid.process_id.clone(),
             grid_gen: grid.generation,
-            ui_rev: grid.ui.revision(),
+            ui_rev: terminal.ui.revision(),
             slot_rect: slot_rect.map(|at| at.round() as i32),
             scale: (scale * 100.0).round() as u32,
             font_pt,
@@ -551,14 +556,14 @@ impl TerminalCompositor {
 
                 // In-view search marks come first; a mouse selection paints over them, and
                 // a block cursor over both, so each stays legible.
-                if let Some(active) = grid.search_hit(r, c) {
+                if let Some(active) = terminal.ui.search_hit(r, c) {
                     bg_rgb = blend_rgb(
                         bg_rgb,
                         if active { 0xfacc15 } else { 0x854d0e },
                         if active { 0.55 } else { 0.30 },
                     );
                 }
-                if grid.ui.selection.is_some_and(|selection| selection.contains(r, c)) {
+                if terminal.ui.selection.is_some_and(|selection| selection.contains(r, c)) {
                     bg_rgb = blend_rgb(bg_rgb, 0x3b82f6, 0.45);
                 }
 
@@ -696,14 +701,14 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         for _ in 0..2 {
             let resets = self.gpu.as_ref().map(|gpu| gpu.atlas.resets);
             for &(tag, rect, scale) in &slots {
-                match f.rt.state.terminal_grid_tagged(tag) {
-                    Some(grid) => self.prepare_terminal(
+                match f.rt.state.terminal_tagged(tag) {
+                    Some(terminal) => self.prepare_terminal(
                         device,
                         queue,
                         device_key,
                         f.format,
                         tag,
-                        grid,
+                        terminal,
                         f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
                         rect,
                         scale,
@@ -739,7 +744,12 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
     }
 
     fn animating(&self) -> bool {
-        self.comet.shown()
+        // A frame of output only wakes the window, which draws for the wake only while this is
+        // true: until every terminal on show has been drawn as it stands.
+        let behind = |pane: &Pane| {
+            pane.key.as_ref().is_some_and(|key| key.grid_gen != pane.screen.generation())
+        };
+        self.comet.shown() || self.panes.iter().any(behind)
     }
 
     fn draws_own(&self) -> bool {

@@ -64,7 +64,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
             h: 884.0,
         });
         s.pin(PinKind::Terminal("pty_1".into()));
-        *s.terminal_grid_mut(Some("pty_2")) = crate::terminal::TerminalGrid::sample_demo();
+        *s.terminal_mut(Some("pty_2")) = crate::terminal::TerminalGrid::sample_demo().into();
         s.pin(PinKind::Terminal("pty_2".into()));
         s.pin(PinKind::Scratchpads);
         s.pin_as_tab(PinKind::Todos);
@@ -596,9 +596,17 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
     let event_handle = handle.clone();
     handle.update(move |st, _tx| {
         let h = event_handle.clone();
+        let feeds = st.terminal_feeds.clone();
         let net = NetClient::connect(
             url,
             std::sync::Arc::new(move |ev| {
+                // Terminal output goes to its screen, and the compositor draws that.
+                if let crate::net::NetEvent::TerminalFrame(bytes) = &ev {
+                    if feeds.apply(bytes) {
+                        h.wake();
+                    }
+                    return;
+                }
                 h.update(move |st, tx| {
                     // Agent lists slide only when a workbench sync reorders them. Other
                     // events (streamed text, frames, replies) never compute the order.
