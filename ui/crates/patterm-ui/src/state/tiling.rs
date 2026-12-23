@@ -574,7 +574,7 @@ pub struct Workspace {
 struct Saved {
     columns: Vec<Column>,
     width: f32,
-    /// Unix milliseconds, to drop the layouts left alone longest.
+    /// Unix seconds, to drop the layouts left alone longest.
     at: i64,
 }
 
@@ -1405,7 +1405,7 @@ impl AppState {
             let layout = Saved {
                 columns: pins.columns.clone(),
                 width: pins.width,
-                at: jiff::Timestamp::now().as_millisecond(),
+                at: super::routines::now_secs(),
             };
             saved.insert(session, layout);
         }
