@@ -2003,8 +2003,8 @@ impl AppState {
                         | "create_project"
                         | "close_process"
                         | "spawn_terminal"
-                        | "spawn_pinned_terminal"
                 ) || id.starts_with("close_process:")
+                    || id.starts_with("spawn_pinned_terminal:")
                     || id.starts_with("project_")
                     || id.starts_with("notifications:")
                     || id.starts_with("notification_read:")
@@ -2413,11 +2413,13 @@ impl AppState {
             let replacement = self
                 .processes
                 .iter()
-                .find(|p| {
+                .filter(|p| {
                     Some(&p.project_id) == self.selected_project_id.as_ref()
                         && !p.pty_process_id.is_empty()
                 })
-                .map(|p| p.pty_process_id.clone());
+                .map(|p| p.pty_process_id.clone())
+                // A terminal in a tile stays there while there's another to select.
+                .min_by_key(|pty| self.pin_shown(&tiling::PinKind::Terminal(pty.clone())));
             if let Some(pty_id) = replacement {
                 self.bind_pty(&pty_id);
             } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some()

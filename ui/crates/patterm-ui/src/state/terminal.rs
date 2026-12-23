@@ -235,7 +235,7 @@ impl AppState {
 
     /// Selects a terminal, taking its state from its tile if it has one. The one selected
     /// before keeps its subscription only while a tile shows it. The drawer and the Terminal
-    /// page keep their size between terminals, so the new one takes it.
+    /// page keep their size between terminals, so the new one takes it unless a tile shows it.
     pub(super) fn swap_selected_terminal(&mut self, pty: &str) {
         let (pane_size, size) = (self.terminal_pane, self.terminal_cols_rows);
         let next = self.pinned_terminals.remove(pty);
@@ -252,6 +252,9 @@ impl AppState {
             self.pinned_terminals.insert(previous, pane);
         }
         self.selected_pty_id = Some(pty.to_owned());
+        if self.shown_terminal_pins().any(|pin| pin == pty) {
+            return;
+        }
         self.terminal_pane = pane_size;
         if self.terminal_cols_rows != size {
             self.terminal_cols_rows = size;

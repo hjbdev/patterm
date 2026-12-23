@@ -600,8 +600,9 @@ pub struct Pins {
     hover_after: f64,
     /// The browser was opened for its tile, so it closes with it instead of becoming a sheet.
     browser_open: bool,
-    /// A new terminal that goes to a tile once the workbench lists it.
-    pub(super) pending_terminal: Option<String>,
+    /// New terminals that go to a tile once the workbench lists them, each with the agent it
+    /// was opened beside.
+    pub(super) pending_terminals: Vec<(String, String)>,
     saved: Option<BTreeMap<String, Saved>>,
 }
 
@@ -848,6 +849,13 @@ impl AppState {
         remove_tab(&mut self.pins.columns, &id, kind);
         self.pins.settle_focus(beside);
         self.save_pins();
+        // The selected terminal streams outside the pinned ones, so nothing else stops it.
+        if let PinKind::Terminal(pty) = kind
+            && self.selected_pty_id.as_ref() == Some(pty)
+            && self.terminal_grid_for_compositor().is_none()
+        {
+            self.release_terminal();
+        }
     }
 
     pub fn toggle_pin_maximised(&mut self, tile: &str) {
@@ -1268,18 +1276,17 @@ impl AppState {
     }
 
     fn pin_pending_terminal(&mut self) -> bool {
-        let Some(pending) = &self.pins.pending_terminal else {
+        let listed =
+            self.pins.pending_terminals.iter().enumerate().find_map(|(at, (session, id))| {
+                let process =
+                    self.processes.iter().find(|p| p.id == *id || p.pty_process_id == *id)?;
+                (self.selected_session_id.as_ref() == Some(session))
+                    .then(|| (at, process.pty_process_id.clone()))
+            });
+        let Some((at, pty)) = listed else {
             return false;
         };
-        let Some(pty) = self
-            .processes
-            .iter()
-            .find(|p| p.id == *pending || p.pty_process_id == *pending)
-            .map(|p| p.pty_process_id.clone())
-        else {
-            return false;
-        };
-        self.pins.pending_terminal = None;
+        self.pins.pending_terminals.remove(at);
         self.show_terminal(pty);
         true
     }
@@ -1296,7 +1303,10 @@ impl AppState {
     /// Opens a shell in the active project and pins it.
     pub fn spawn_pinned_terminal(&mut self) {
         self.close_context_popover();
-        if let Some(pty) = self.spawn_terminal("spawn_pinned_terminal") {
+        let Some(session) = &self.selected_session_id else {
+            return;
+        };
+        if let Some(pty) = self.spawn_terminal(&format!("spawn_pinned_terminal:{session}")) {
             self.show_terminal(pty);
         }
     }
@@ -1822,8 +1832,42 @@ mod tests {
         );
         assert!(!sent.lock().unwrap().contains(&"terminal_unsub:one".to_owned()));
 
-        // A terminal that closes takes its tile with it.
+        // Choosing a pinned terminal for the drawer points at its tile, which keeps its size.
         rt.state.open_tab(Tab::Conversation);
+        rt.state.select_drawer_pty("two");
+        settle(&mut rt);
+        let size = |s: &mut AppState, pty| s.on_terminal(Some(pty), |s| s.terminal_cols_rows);
+        let (tile, drawer) = (size(&mut rt.state, "one"), size(&mut rt.state, "two"));
+        assert_ne!(tile, drawer);
+        rt.state.select_drawer_pty("one");
+        settle(&mut rt);
+        assert_eq!(rt.state.drawer_pty(), Some("two"));
+        assert_eq!(size(&mut rt.state, "one"), tile);
+        assert_eq!(size(&mut rt.state, "two"), drawer);
+        // So does one selected because the drawer's own closed.
+        let two = rt.state.processes.remove(1);
+        rt.state.bind_pty("one");
+        assert_eq!(rt.state.terminal_cols_rows, tile);
+        rt.state.processes.insert(1, two);
+        settle(&mut rt);
+
+        // The selected terminal stops with its tile when nothing else shows it.
+        rt.state.shell.terminal_drawer_open = false;
+        rt.state.bind_pty("one");
+        settle(&mut rt);
+        assert_eq!(rt.state.subscribed_pty_process.as_deref(), Some("one"));
+        rt.state.unpin(&pin("one"));
+        assert_eq!(rt.state.subscribed_pty_process, None);
+
+        // A new terminal waits for the agent it was opened beside.
+        let here = rt.state.selected_session_id.clone().unwrap();
+        let elsewhere = ("elsewhere".to_owned(), "two".to_owned());
+        rt.state.pins.pending_terminals = vec![elsewhere.clone(), (here, "one".into())];
+        settle(&mut rt);
+        assert_eq!(rt.state.pins.pending_terminals, [elsewhere]);
+        assert!(rt.state.pins.holds(&pin("one")) && !rt.state.pins.holds(&pin("two")));
+
+        // A terminal that closes takes its tile with it.
         rt.state.processes.retain(|p| p.pty_process_id != "three");
         settle(&mut rt);
         assert_eq!(kinds(&rt.state), [[vec![pin("one")]]]);

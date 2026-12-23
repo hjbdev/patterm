@@ -27,6 +27,7 @@ use patterm_protocol::automations::AutomationRunRecord;
 use super::hosts::{self, HostScope};
 use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
+use super::tiling::PinKind;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
 use crate::activity::AgentActivity;
@@ -4107,8 +4108,14 @@ impl AppState {
         }
     }
 
-    /// Switch the drawer's terminal without leaving the current page.
+    /// Switch the drawer's terminal without leaving the current page, or point at the tile
+    /// that shows it.
     pub fn select_drawer_pty(&mut self, pty_id: &str) {
+        let pin = PinKind::Terminal(pty_id.to_owned());
+        if self.pin_shown(&pin) {
+            self.locate_pin(&pin);
+            return;
+        }
         self.shell.terminal_drawer_open = true;
         self.bind_drawer_pty(pty_id);
     }
@@ -4494,7 +4501,7 @@ impl AppState {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     if id == "spawn_pinned_terminal" {
-                        self.pins.pending_terminal = pty;
+                        self.pins.pending_terminals.extend(pty.map(|pty| (tag.to_owned(), pty)));
                     } else {
                         self.shell.pending_drawer_process = pty;
                     }

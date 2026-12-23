@@ -67,12 +67,7 @@ pub fn view(s: &AppState) -> El {
                 })
                 .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
-                    let pin = PinKind::Terminal(pty.clone());
-                    if st.pin_shown(&pin) {
-                        st.locate_pin(&pin);
-                    } else {
-                        st.select_drawer_pty(&pty);
-                    }
+                    st.select_drawer_pty(&pty);
                 })
                 .child(components::status_dot(p.activity))
                 .child(
