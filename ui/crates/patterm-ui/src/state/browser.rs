@@ -24,6 +24,7 @@ use rune::{Image, ImageLimits, TextEdit};
 use rune_kit::SelectState;
 use serde_json::{Value, json};
 
+use super::tiling::PinKind;
 use super::{AppState, ConnState, Tab, url_encode_component};
 use crate::net::NetCommand;
 
@@ -377,9 +378,17 @@ impl AppState {
             .flatten()
     }
 
-    /// Open the peek on the selected agent's browser, optionally on `url`
-    /// (a server's page, from the user's own click).
+    /// Open the selected agent's browser, optionally on `url` (a server's page, from the
+    /// user's own click): in a tile beside the conversation where there is room, else as a
+    /// sheet over it.
     pub fn open_browser_peek(&mut self, url: Option<String>) {
+        if self.pins_available() && self.browser_owner().is_some() {
+            self.pin(PinKind::Browser);
+        }
+        self.start_browser(url);
+    }
+
+    pub(super) fn start_browser(&mut self, url: Option<String>) {
         let Some(owner) = self.browser_owner() else {
             return;
         };

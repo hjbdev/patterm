@@ -14,6 +14,7 @@ use crate::ds::{self, icons, r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
+use crate::state::tiling::PinKind;
 use crate::state::{AppState, SessionEntry};
 use crate::views::composer;
 use crate::views::context_sidebar as ctx;
@@ -577,11 +578,19 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
                     rows: Vec<El>|
      -> El {
         let is_open = open(which);
+        let kind = PinKind::of_popover(which).filter(|_| !mobile);
+        // A pinned list's chip points at its tile.
+        let tiled = kind.clone().filter(|kind| s.pins_tiled() && s.pins.holds(kind));
+        let pin = pin || tiled.is_some();
         let mut trigger =
-            context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
-                st.toggle_context_popover(which)
+            context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| match &tiled {
+                Some(kind) => st.locate_pin(kind),
+                None => st.toggle_context_popover(which),
             })
             .key(format!("conv-chip-{}", which.title().to_lowercase()));
+        if let Some(kind) = kind {
+            trigger = super::tiling::draggable(s, trigger, kind);
+        }
         if mobile {
             // `CHIP` `max-sm:h-8 max-sm:rounded-lg max-sm:px-3`.
             trigger = trigger.h(32.0).radius(r::LG).px(12.0);
@@ -594,6 +603,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
             k,
             mobile,
             s.sheet_bottom_inset(),
+            s.pins_tiled(),
             layer,
         )
     };
@@ -601,14 +611,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     // First, so a phone's scrolling strip shows it while the agent waits for one.
     let secrets = s.secrets.secrets();
     if !secrets.is_empty() && s.secrets_owner() == Some(sess.process_id.as_str()) {
-        let mut rows: Vec<El> = secrets
-            .iter()
-            .map(|secret| super::secrets::secret_row(secret, "ctx-pop-secret", true, mobile))
-            .collect();
-        rows.push(separator("ctx-pop-secret-sep"));
-        rows.push(add_row("ctx-pop-secret-add", "Add a secret", mobile, |st| {
-            st.open_secret_form(None);
-        }));
+        let rows = secret_rows(s, mobile);
         let label = match s.secrets.requested() {
             0 => counted(secrets.len(), "secret", "secrets"),
             1 => "Secret needed".to_owned(),
@@ -683,11 +686,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         .filter(|t| t.status != TodoStatus::Completed)
         .count();
     if open_todos > 0 {
-        let rows = ctx_state
-            .session_todos
-            .iter()
-            .map(|t| ctx::todo_row(t, "ctx-pop-todo", true, mobile))
-            .collect();
+        let rows = todo_rows(s, mobile);
         strip = strip.child(chip(
             ContextPopover::Todos,
             &icons::LIST_TODO,
@@ -698,11 +697,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     }
 
     if !ctx_state.session_scratchpads.is_empty() {
-        let rows = ctx_state
-            .session_scratchpads
-            .iter()
-            .map(|p| ctx::scratchpad_row(p, "ctx-pop-pad", true, mobile))
-            .collect();
+        let rows = scratchpad_rows(s, mobile);
         strip = strip.child(chip(
             ContextPopover::Scratchpads,
             &icons::NOTEBOOK_PEN,
@@ -722,6 +717,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         k,
         mobile,
         s.sheet_bottom_inset(),
+        false,
         layer,
     ));
     if !mobile {
@@ -864,6 +860,44 @@ fn add_row(key: &str, label: &str, mobile: bool, on_press: impl Fn(&mut AppState
         })
         .child(icon(&icons::PLUS, 14.0).color(c.text_muted))
         .child(row_label(label.to_owned(), c.text_muted))
+}
+
+fn secret_rows(s: &AppState, mobile: bool) -> Vec<El> {
+    let secrets = s.secrets.secrets().iter();
+    let mut rows: Vec<El> = secrets
+        .map(|secret| super::secrets::secret_row(secret, "ctx-pop-secret", true, mobile))
+        .collect();
+    rows.push(separator("ctx-pop-secret-sep"));
+    rows.push(add_row("ctx-pop-secret-add", "Add a secret", mobile, |st| {
+        st.open_secret_form(None);
+    }));
+    rows
+}
+
+fn todo_rows(s: &AppState, mobile: bool) -> Vec<El> {
+    let todos = s.context.session_todos.iter();
+    todos.map(|t| ctx::todo_row(t, "ctx-pop-todo", true, mobile)).collect()
+}
+
+fn scratchpad_rows(s: &AppState, mobile: bool) -> Vec<El> {
+    let pads = s.context.session_scratchpads.iter();
+    pads.map(|p| ctx::scratchpad_row(p, "ctx-pop-pad", true, mobile)).collect()
+}
+
+/// A pinned list's rows: the same as in its chip's popover.
+pub(super) fn pinned_rows(s: &AppState, sess: &SessionEntry, kind: &PinKind) -> Vec<El> {
+    match kind {
+        PinKind::Worktrees => worktree_rows(s, false),
+        PinKind::Links => link_rows(s, false),
+        PinKind::Servers => server_rows(&s.family_servers(&sess.id), false),
+        PinKind::Agents => agent_rows(sess, &s.family_agents(&sess.id), false),
+        PinKind::Todos => todo_rows(s, false),
+        PinKind::Scratchpads => scratchpad_rows(s, false),
+        PinKind::Secrets if s.secrets_owner() == Some(sess.process_id.as_str()) => {
+            secret_rows(s, false)
+        }
+        PinKind::Secrets | PinKind::Browser | PinKind::Terminal(_) => Vec::new(),
+    }
 }
 
 fn worktree_rows(s: &AppState, mobile: bool) -> Vec<El> {
@@ -1054,6 +1088,14 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                     .child(row_label("Secret".to_owned(), c.primary)),
             );
         }
+        if !mobile && s.pins_available() {
+            rows.push(
+                list_row("ctx-add-terminal".into(), "Terminal".into(), mobile)
+                    .on_press(|st: &mut AppState, _: &mut rune::Tx| st.spawn_pinned_terminal())
+                    .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(c.text_muted))
+                    .child(row_label("Terminal".to_owned(), c.primary)),
+            );
+        }
         // The agent's browser, before it has one too: the peek opens on its address bar,
         // and Chrome starts only for a page the user opens there.
         if s.browser_openable() {
@@ -1184,10 +1226,10 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     rows
 }
 
-/// `ContextPinBar.vue`: the list's name, then Pin and (for lists with a page) Tab
+/// `ContextPinBar.vue`: the list's name, then Pin, Tab (while a tile can take it) and Page
 /// (`h-9`, `border-b white/6%`). Full-bleed: the popover has no body padding, so the bar's
 /// hairline runs edge to edge (`-mx-1.5 -mt-1.5` in `ContextPinBar.vue:4`).
-fn pin_bar(which: ContextPopover) -> El {
+fn pin_bar(which: ContextPopover, tab: bool) -> El {
     let c = ds::c();
     let title = which.title();
     let action = |key: &str, glyph: &'static Icon, label: &str| {
@@ -1226,11 +1268,15 @@ fn pin_bar(which: ContextPopover) -> El {
         )
         .child(
             action("ctx-pin", &icons::PIN, "Pin")
-                .on_press(|st: &mut AppState| st.pin_context_popover()),
+                .on_press(move |st: &mut AppState| st.pin_context_popover(which)),
         )
-        .children(which.page().map(|_| {
+        .children(tab.then(|| {
             action("ctx-tab", &icons::PANEL_TOP, "Tab")
                 .on_press(move |st: &mut AppState| st.tab_context_popover(which))
+        }))
+        .children(which.page().map(|_| {
+            action("ctx-page", &icons::ARROW_UP_RIGHT, "Page")
+                .on_press(move |st: &mut AppState| st.page_context_popover(which))
         }))
 }
 
@@ -1244,6 +1290,7 @@ fn context_popover(
     k: &Kit,
     mobile: bool,
     bottom_pad: f32,
+    tab: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let c = ds::c();
@@ -1287,7 +1334,7 @@ fn context_popover(
             .w_full()
             .min_h(0.0)
             .shrink()
-            .children(pinned_list.then(|| pin_bar(which)))
+            .children(pinned_list.then(|| pin_bar(which, tab)))
             .child(
                 col()
                     .w_full()
@@ -2010,7 +2057,8 @@ mod tests {
             (app, process)
         };
         let (app, process) = seeded();
-        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        // Too narrow for a tile, so it opens as a sheet.
+        let mut rt = Runtime::new(app, crate::views::view, (900.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         assert!(
             find(&rt, "conv-chip-browser").is_some(),
@@ -2036,7 +2084,7 @@ mod tests {
             assert!(find(&rt, key).is_some(), "{key}");
         }
         let panel = find(&rt, "browser-peek-panel").unwrap().target;
-        assert!(panel[0] + panel[2] <= 1280.5 && panel[2] <= 896.5, "{panel:?}");
+        assert!(panel[0] + panel[2] <= 900.5 && panel[2] <= 765.5, "{panel:?}");
 
         tap(&mut rt, "browser-help-done");
         assert!(!rt.state.browser.finishing, "nothing is sent without a live socket");

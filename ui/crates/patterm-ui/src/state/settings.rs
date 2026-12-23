@@ -4391,7 +4391,6 @@ mod tests {
         let resized = s.terminal_resize_seq;
         s.select_pty("pty_a");
         assert!(s.terminal_subscribe_seq > resized);
-        use crate::terminal::TerminalProvider;
         // A drop keeps the screen, and doesn't claim control was lost.
         s.terminal_grid.cells[0].ch = 'A';
         s.set_terminal_control(false);

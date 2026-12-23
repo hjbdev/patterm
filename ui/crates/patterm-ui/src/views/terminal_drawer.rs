@@ -2,13 +2,13 @@
 //! a `h-9` tab strip of the project's processes with `+`, pop-out and hide actions, over the
 //! GPU terminal surface.
 
-use rune::{Color, El, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, TextStyle, col, icon, row, text};
 
 use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::palette::command_port;
-use crate::terminal::TERM_SLOT;
+use crate::state::tiling::PinKind;
 
 /// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
 pub const DRAWER_H: f32 = 280.0;
@@ -16,7 +16,7 @@ pub const DRAWER_H: f32 = 280.0;
 pub fn view(s: &AppState) -> El {
     let c = ds::c();
     let procs = s.project_processes();
-    let active_pty = s.selected_pty_id.as_deref();
+    let active_pty = s.drawer_pty();
     let active = procs.iter().find(|p| active_pty == Some(p.pty_process_id.as_str())).copied();
 
     let tabs = row()
@@ -36,7 +36,8 @@ pub fn view(s: &AppState) -> El {
                 .as_deref()
                 .and_then(|owner| s.sessions.iter().find(|x| x.process_id == owner))
                 .map(|x| x.title.clone());
-            row()
+            let kind = PinKind::Terminal(p.pty_process_id.clone());
+            let tab = row()
                 .key(format!("term-drawer-tab-{}", p.id))
                 .hover_group()
                 .role("tab")
@@ -66,7 +67,12 @@ pub fn view(s: &AppState) -> El {
                 })
                 .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
-                    st.select_drawer_pty(&pty);
+                    let pin = PinKind::Terminal(pty.clone());
+                    if st.pin_shown(&pin) {
+                        st.locate_pin(&pin);
+                    } else {
+                        st.select_drawer_pty(&pty);
+                    }
                 })
                 .child(components::status_dot(p.activity))
                 .child(
@@ -114,7 +120,8 @@ pub fn view(s: &AppState) -> El {
                             st.ask_close_process(&close_id);
                         })
                         .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
-                )
+                );
+            super::tiling::draggable(s, tab, kind)
         }))
         .child(drawer_btn(
             "term-drawer-new",
@@ -141,6 +148,16 @@ pub fn view(s: &AppState) -> El {
                 st.terminal_grid.toggle_search(open);
             })
         }))
+        .children(active.filter(|_| s.pins_available()).map(|p| {
+            let kind = PinKind::Terminal(p.pty_process_id.clone());
+            drawer_btn(
+                "term-drawer-pin",
+                &icons::PIN,
+                "Pin beside the conversation",
+                14.0,
+                move |st| st.pin(kind.clone()),
+            )
+        }))
         .children(active.map(|_| {
             drawer_btn(
                 "term-drawer-popout",
@@ -158,26 +175,9 @@ pub fn view(s: &AppState) -> El {
             |st| st.shell.terminal_drawer_open = false,
         ));
 
-    let away = s.missing_terminal_host();
+    let away = active_pty.and_then(|pty| s.away_terminal_host(pty));
     let body_inner = if active.is_some() || away.is_some() {
-        let canvas = el()
-            .key("term-drawer-canvas")
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .focusable(true)
-            .focus_on_press()
-            .role("region")
-            .label("Interactive terminal surface")
-            .effect(TERM_SLOT)
-            .effect_fallback(c.surface)
-            .on_layout(move |st: &mut AppState, rect| {
-                st.fit_terminal(rect[2], rect[3], false);
-            })
-            .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-                super::terminal::handle_terminal_key(st, ev, tx, false)
-            });
-        super::terminal::pointer(s, canvas, false)
+        super::terminal::canvas(s, "term-drawer-canvas", None, false)
     } else {
         col()
             .key("term-drawer-empty")
@@ -219,14 +219,16 @@ pub fn view(s: &AppState) -> El {
             }))
     };
 
-    let search_open = s.terminal_grid.ui.search.open;
+    let search_open = active.is_some() && s.terminal_grid.ui.search.open;
     let body = col()
         .key("term-drawer-body")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .children(away.map(super::terminal::away_notice))
-        .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
+        .children(
+            search_open.then(|| super::terminal::search_bar(s, None, crate::ds::patterm_kit())),
+        )
         .child(body_inner);
     #[cfg(target_os = "android")]
     let body = body.children(

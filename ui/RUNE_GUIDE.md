@@ -27,6 +27,7 @@ ui/crates/patterm-ui/src/
     conversation.rs — Conversation fetch/subscribe, `patterm:agent:send` (UUID v4), streaming events
     diff.rs       — Worktree diff fetch/mode/scope state
     terminal.rs   — PTY subscription, resize, control claim, input
+    tiling.rs     — Panels pinned beside a conversation: layout, drags, keys, saving. Code in `terminal.rs` acts on the selected terminal; reach a pinned one with `AppState::on_terminal`
   views/          — Feature views (`mod.rs`, `sidebar.rs`, `conversation.rs`, `terminal.rs`, `diff.rs`, `figure.rs`, `sign_in.rs`)
   net/            — Native (`tokio-tungstenite`/`reqwest`) & Web (`web-sys` WebSocket/fetch) transport
   terminal/       — v3 binary damage decoder, `fontdue` atlas, WebGPU/WebGL2 `TerminalCompositor`

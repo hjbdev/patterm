@@ -32,6 +32,7 @@ pub mod terminal;
 pub mod terminal_drawer;
 #[cfg(target_os = "android")]
 mod terminal_touch;
+mod tiling;
 pub mod transcript;
 pub mod usage;
 
@@ -250,7 +251,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         return rune_kit::root(root, layer);
     }
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
-    rune_kit::root(root.on_key_preview(palette::handle_key), layer)
+    // So do the keys that move between pinned panels, which come first.
+    let keys = |st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+        st.pins_key(ev, tx) || palette::handle_key(st, ev, tx)
+    };
+    rune_kit::root(root.on_key_preview(keys), layer)
 }
 
 /// Keep a full-window layout inside the host's safe area, with the software keyboard's overlap
@@ -278,6 +283,19 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let window_w = cx.window_size().0;
+    tiling::measure(s, cx);
+    let mut workspace = row()
+        .key("desktop-main-wrap")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .py(8.0)
+        .pr(8.0)
+        .child(workspace_card(s, k, cx, false, layer).h_full());
+    if s.pins_tiled() {
+        workspace = workspace.child(tiling::zone_gutter(s)).child(tiling::zone(s, k, cx, layer));
+    }
     let mut root = row()
         .key("root-desktop")
         .w_full()
@@ -286,17 +304,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
         .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, window_w, layer)))
-        .child(
-            col()
-                .key("desktop-main-wrap")
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .h_full()
-                .py(8.0)
-                .pr(8.0)
-                .child(workspace_card(s, k, cx, false, layer)),
-        )
+        .child(workspace)
         .child(context_sidebar::view(s, k, cx))
         .children((!s.shell.sidebar_collapsed).then(|| sidebar::resize_handle(s, window_w)));
     if s.shell.notification_tray_open {
@@ -392,6 +400,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
                 .fill(c.surface)
                 .child(content),
             CardEdge::Top,
+            c.border_shell,
         ));
     if s.shell.notification_tray_open {
         root = root.child(notifications::desktop_panel(s));
@@ -735,7 +744,19 @@ pub(crate) fn workspace_card(
         )
         .children(drawer.then(|| terminal_drawer::view(s)));
     // The phone uses the same rounded outline as Projects, with only a top hairline.
-    card_chrome(card, if mobile { CardEdge::Top } else { CardEdge::All })
+    if mobile {
+        return card_chrome(card, CardEdge::Top, c.border_shell);
+    }
+    let tiled = s.pins_tiled();
+    let card = card_chrome(card, CardEdge::All, tiling::edge(tiled && s.pins.focus.is_none()));
+    if !tiled {
+        return card;
+    }
+    card.on_hover_change(|st: &mut AppState, inside: bool, tx: &mut rune::Tx| {
+        if !(inside && st.hover_pin(None, tx.clock())) {
+            tx.live_only();
+        }
+    })
 }
 
 /// Which sides of the workspace card carry its `border_shell` hairline.
@@ -748,17 +769,16 @@ enum CardEdge {
 /// The workspace card's rounded clip (`overflow-hidden rounded-xl`) and its hairline. The
 /// hairline is its own pinned, pointer-free overlay, drawn after the card's content, so a
 /// filled page (a conversation, the terminal canvas) can never paint over the card's edge.
-fn card_chrome(card: El, edge: CardEdge) -> El {
+fn card_chrome(card: El, edge: CardEdge, colour: Color) -> El {
     let radii = [r::XL; 4];
-    let c = ds::c();
     let hairline = el()
         .key("workspace-card-border")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .corners(radii)
         .a11y_hidden();
     let hairline = match edge {
-        CardEdge::All => hairline.border(1.0, c.border_shell),
-        CardEdge::Top => hairline.border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell),
+        CardEdge::All => hairline.border(1.0, colour),
+        CardEdge::Top => hairline.border_sides([1.0, 0.0, 0.0, 0.0], colour),
     };
     card.corners(radii).clip_corners(radii).child(hairline)
 }

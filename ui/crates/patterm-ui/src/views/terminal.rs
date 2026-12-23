@@ -1,5 +1,7 @@
 //! Live GPU-composited terminal view backed by `TERM_SLOT` and v3 binary PTY frames.
 
+use std::rc::Rc;
+
 use rune::{Cursor, El, Key, KeyEvent, Phase, PointerButton, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 
@@ -7,8 +9,9 @@ use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
-use crate::state::terminal::MousePhase;
-use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::state::terminal::{MousePhase, terminal_tag};
+use crate::state::tiling::PinKind;
+use crate::terminal::{TERM_SLOT, TerminalGrid, cell_metrics_pt};
 use crate::views::message_text;
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -100,14 +103,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             })
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
-            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                let open = !st.terminal_grid.ui.search.open;
-                st.terminal_grid.toggle_search(open);
-                if open {
-                    tx.focus("term-search-input", false);
-                }
-                tx.instant();
-            })
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| toggle_search(st, None, tx))
             .child(icon(&icons::SEARCH, 14.0).color(if search_open {
                 c.primary
             } else {
@@ -145,50 +141,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 
     // Vue browser-only shared terminal banner (Penpot Page 05).
     let away = s.missing_terminal_host();
-    let shared_banner = (s.terminal_shared && away.is_none()).then(|| {
-        row()
-            .key("term-shared-banner")
-            .w_full()
-            .px(14.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .fill(c.muted.alpha(0.40))
-            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
-            .child(
-                text("View only. Take control to type here.")
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(forms::xs_secondary_button(
-                "Take control",
-                false,
-                |st: &mut AppState| st.claim_terminal_control(),
-                k,
-            ))
-    });
-
-    let canvas = el()
-        .key("term-canvas")
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .focusable(true)
-        .focus_on_press()
-        .role("region")
-        .label("Interactive terminal surface")
-        .effect(TERM_SLOT)
-        .effect_fallback(c.surface)
-        .on_layout(move |st: &mut AppState, rect| {
-            st.fit_terminal(rect[2], rect[3], mobile);
-        })
-        .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-            handle_terminal_key(st, ev, tx, mobile)
-        });
-    let canvas = pointer(s, canvas, mobile);
+    let shared_banner = (s.terminal_shared && away.is_none()).then(|| shared_banner(None, k));
 
     let canvas_frame = col()
         .key("term-frame")
@@ -202,7 +155,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .min_h(0.0)
         .w_full()
         .fill(c.surface)
-        .child(canvas);
+        .child(canvas(s, "term-canvas", None, mobile));
 
     let pane = col()
         .key("term-pane")
@@ -216,7 +169,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .children(super::browser::phone_server_card(s, mobile))
         .children(away.map(away_notice))
         .children(shared_banner)
-        .children(search_open.then(|| search_bar(s, k)))
+        .children(search_open.then(|| search_bar(s, None, k)))
         .child(canvas_frame);
     #[cfg(target_os = "android")]
     let pane = pane.children(
@@ -224,6 +177,38 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             .then(|| super::terminal_touch::bar(s, k)),
     );
     pane
+}
+
+/// Offers control of a terminal that another client controls. The terminal is the selected one,
+/// or a pinned one by its PTY.
+pub(super) fn shared_banner(pty: Option<&str>, k: &Kit) -> El {
+    let c = ds::c();
+    let pty = pty.map(str::to_owned);
+    row()
+        .key("term-shared-banner")
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.muted.alpha(0.40))
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
+        .child(
+            text("View only. Take control to type here.")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(forms::xs_secondary_button(
+            "Take control",
+            false,
+            move |st: &mut AppState| {
+                st.on_terminal(pty.as_deref(), AppState::claim_terminal_control);
+            },
+            k,
+        ))
 }
 
 /// Says the terminal's paired host is away, over the last screen it sent.
@@ -246,22 +231,34 @@ pub(super) fn away_notice(host: &str) -> El {
 }
 
 /// The in-pane find bar (`FindBar`), matching the Vue pane's selection-preserving search.
-pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
-    let search = &s.terminal_grid.ui.search;
+pub(crate) fn search_bar(s: &AppState, pty: Option<&str>, k: &Kit) -> El {
+    let grid = s.terminal_look(pty).map_or(&s.terminal_grid, |look| look.grid);
+    let search = &grid.ui.search;
+    let input = search_input(pty);
+    let pty: Option<Rc<str>> = pty.map(Into::into);
+    let edit = pty.clone();
+    // Each handler finds the terminal again, since it may have been selected or pinned since.
+    let grid = move || {
+        let pty = pty.clone();
+        move |st: &mut AppState, f: &dyn Fn(&mut TerminalGrid)| {
+            f(st.terminal_grid_mut(pty.as_deref()));
+        }
+    };
+    let (change, step, close, case) = (grid(), grid(), grid(), grid());
     let mut bar = FindBar::new(&search.edit)
         .appearance(FindBarAppearance::Inline)
         .width(None)
         .control_size(ControlSize::Small)
-        .input_key("term-search-input")
+        .input_key(input)
         .placeholder("Find in terminal")
         .input_label("Find in terminal")
         .label("Find in terminal")
         .matches(search.active(), search.matches.len())
         .autofocus()
-        .on_edit(|st: &mut AppState| &mut st.terminal_grid.ui.search.edit)
-        .on_change(|st: &mut AppState, _| st.terminal_grid.refresh_search())
-        .on_step(|st: &mut AppState, forward, _| st.terminal_grid.step_search(forward))
-        .on_close(|st: &mut AppState, _| st.terminal_grid.toggle_search(false));
+        .on_edit(move |st: &mut AppState| &mut st.terminal_grid_mut(edit.as_deref()).ui.search.edit)
+        .on_change(move |st: &mut AppState, _| change(st, &|grid| grid.refresh_search()))
+        .on_step(move |st: &mut AppState, forward, _| step(st, &|grid| grid.step_search(forward)))
+        .on_close(move |st: &mut AppState, _| close(st, &|grid| grid.toggle_search(false)));
 
     let case_sensitive = search.case_sensitive;
     bar = bar.option(
@@ -282,8 +279,7 @@ pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
             })
             .hover_fill(ds::c().row_hover)
             .on_press(move |st: &mut AppState| {
-                let next = !st.terminal_grid.ui.search.case_sensitive;
-                st.terminal_grid.set_search_case_sensitive(next);
+                case(st, &|grid| grid.set_search_case_sensitive(!case_sensitive));
             })
             .child(
                 text("Aa")
@@ -300,14 +296,54 @@ pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
     bar.build(k).key("term-search")
 }
 
-/// Canvas keyboard: copy, paste, find, then the VT encoder. Shared with the drawer. The
-/// find bar's own field handles Enter/Shift+Enter/Escape while it has focus.
-pub(crate) fn handle_terminal_key(
-    st: &mut AppState,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-    _mobile: bool,
-) -> bool {
+/// The key of a terminal's find field.
+fn search_input(pty: Option<&str>) -> String {
+    pty.map_or("term-search-input".into(), |pty| format!("term-search-input-{pty}"))
+}
+
+/// Opens or closes a terminal's find bar.
+pub(crate) fn toggle_search(st: &mut AppState, pty: Option<&str>, tx: &mut Tx) {
+    let grid = st.terminal_grid_mut(pty);
+    let open = !grid.ui.search.open;
+    grid.toggle_search(open);
+    if open {
+        tx.focus(search_input(pty), false);
+    }
+    tx.instant();
+}
+
+/// The GPU surface of the selected terminal, or of a pinned one by its PTY, with its keyboard
+/// and pointer.
+pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -> El {
+    let target: Option<Rc<str>> = pty.map(Into::into);
+    let (laid_out, typed) = (target.clone(), target.clone());
+    let canvas = el()
+        .key(key.to_owned())
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .focusable(true)
+        .focus_on_press()
+        .role("region")
+        .label("Interactive terminal surface")
+        .effect(TERM_SLOT)
+        .effect_data([terminal_tag(pty), 0.0, 0.0, 0.0])
+        .effect_fallback(ds::c().surface)
+        .on_layout(move |st: &mut AppState, rect| {
+            st.on_terminal(laid_out.as_deref(), |st| st.fit_terminal(rect[2], rect[3], mobile));
+        })
+        .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            st.on_terminal(typed.as_deref(), |st| {
+                handle_terminal_key(st, ev, tx, typed.as_deref())
+            })
+        });
+    pointer(s, canvas, target, mobile)
+}
+
+/// Canvas keyboard: copy, paste, find, then the VT encoder. The
+/// find bar's own field handles Enter/Shift+Enter/Escape while it has focus. `st` has the
+/// terminal selected; `pty` names it if it is a pinned one.
+fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Option<&str>) -> bool {
     let plain_shift = !ev.mods.alt && !ev.mods.ctrl && !ev.mods.logo;
     if ev.key == Key::Escape && st.terminal_grid.ui.search.open && ev.mods == rune::Mods::default()
     {
@@ -318,7 +354,7 @@ pub(crate) fn handle_terminal_key(
 
     if is_key(ev, 'f') && ev.mods.cmd && !ev.mods.alt {
         st.terminal_grid.toggle_search(true);
-        tx.focus("term-search-input", false);
+        tx.focus(search_input(pty), false);
         tx.instant();
         return true;
     }
@@ -355,27 +391,35 @@ pub(crate) fn handle_terminal_key(
             return true;
         }
         let subscription = st.terminal_subscribe_seq;
-        let pty = st.selected_pty_id.clone();
+        let selected = st.selected_pty_id.clone();
+        let pinned = pty.map(str::to_owned);
         tx.read_clipboard(move |st: &mut AppState, content, tx| {
-            if !st.terminal_controlling
-                || st.terminal_subscribe_seq != subscription
-                || st.selected_pty_id != pty
-                || !(st.tab == crate::state::Tab::Terminal || st.shell.terminal_drawer_open)
-                || st.has_blocking_modal()
-            {
+            let shown = match &pinned {
+                Some(pty) => st.pin_shown(&PinKind::Terminal(pty.clone())),
+                None => st.tab == crate::state::Tab::Terminal || st.shell.terminal_drawer_open,
+            };
+            if !shown || st.has_blocking_modal() {
                 return;
             }
-            let text = content.text();
-            if st.mcp_intercept_callback_paste(text) {
+            st.on_terminal(pinned.as_deref(), |st| {
+                if !st.terminal_controlling
+                    || st.terminal_subscribe_seq != subscription
+                    || st.selected_pty_id != selected
+                {
+                    return;
+                }
+                let text = content.text();
+                if st.mcp_intercept_callback_paste(text) {
+                    tx.instant();
+                    return;
+                }
+                if !text.is_empty() {
+                    st.send_terminal_paste(text);
+                } else {
+                    st.send_terminal_bytes("\u{16}");
+                }
                 tx.instant();
-                return;
-            }
-            if !text.is_empty() {
-                st.send_terminal_paste(text);
-            } else {
-                st.send_terminal_bytes("\u{16}");
-            }
-            tx.instant();
+            });
         });
         return true;
     }
@@ -396,40 +440,46 @@ fn is_key(ev: &KeyEvent, ch: char) -> bool {
     }
 }
 
-/// The canvas's pointer and wheel. Shared with the drawer. A program that asked for the mouse
+/// The canvas's pointer and wheel. A program that asked for the mouse
 /// gets it, unless Shift is down when the press starts, which keeps it for selecting text, or
 /// Ctrl or Cmd is down on a link, which opens it. Touch always selects or opens a link.
-pub(super) fn pointer(s: &AppState, canvas: El, mobile: bool) -> El {
+fn pointer(s: &AppState, canvas: El, pty: Option<Rc<str>>, mobile: bool) -> El {
+    let look = s.terminal_look(pty.as_deref());
+    let (dragged, scrolled) = (pty.clone(), pty.clone());
     let mut canvas = canvas
         .on_drag(move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-            let primary = tx.button() == PointerButton::Primary;
-            let on_link = drag.phase == Phase::Down && primary && {
-                let at = st.terminal_cell_at(drag.start_x, drag.start_y, mobile);
-                st.press_terminal_link(at, drag.press_mods(), drag.touch())
-            };
-            if (on_link || !program_drag(st, drag, tx, mobile)) && primary {
-                selection_drag(st, drag, tx, mobile);
-            }
+            st.on_terminal(dragged.as_deref(), |st| {
+                let primary = tx.button() == PointerButton::Primary;
+                let on_link = drag.phase == Phase::Down && primary && {
+                    let at = st.terminal_cell_at(drag.start_x, drag.start_y, mobile);
+                    st.press_terminal_link(at, drag.press_mods(), drag.touch())
+                };
+                if (on_link || !program_drag(st, drag, tx, mobile)) && primary {
+                    selection_drag(st, drag, tx, mobile);
+                }
+            });
         })
         .on_wheel(move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-            wheel_scroll(st, &ev, mobile)
+            st.on_terminal(scrolled.as_deref(), |st| wheel_scroll(st, &ev, mobile))
         })
         .on_pointer_move_local(move |st: &mut AppState, ev: rune::PointerEvent, tx: &mut Tx| {
-            let free = !ev.pressing && !ev.touch();
-            let at = st.terminal_cell_at(ev.x, ev.y, mobile);
-            if !free || !st.hover_terminal_link(at, tx.mods()) {
-                tx.live_only();
-            }
-            if free && st.terminal_takes_hover() && !tx.mods().shift {
-                let at = st.nearest_terminal_cell(ev.x, ev.y, mobile);
-                st.send_terminal_mouse(MousePhase::Move, PointerButton::Primary, at, tx.mods());
-            }
+            st.on_terminal(pty.as_deref(), |st| {
+                let free = !ev.pressing && !ev.touch();
+                let at = st.terminal_cell_at(ev.x, ev.y, mobile);
+                if !free || !st.hover_terminal_link(at, tx.mods()) {
+                    tx.live_only();
+                }
+                if free && st.terminal_takes_hover() && !tx.mods().shift {
+                    let at = st.nearest_terminal_cell(ev.x, ev.y, mobile);
+                    st.send_terminal_mouse(MousePhase::Move, PointerButton::Primary, at, tx.mods());
+                }
+            });
         });
-    if let Some(link) = s.hovered_terminal_link() {
+    if let Some(link) = look.and_then(|look| look.hovered_link) {
         canvas = canvas.cursor(Cursor::Pointer).help(link);
     }
     // Otherwise the other buttons keep doing what they do elsewhere.
-    if s.terminal_takes_mouse() {
+    if look.is_some_and(|look| look.takes_mouse) {
         canvas = canvas.pointer_buttons([PointerButton::Middle, PointerButton::Secondary]);
     }
     canvas

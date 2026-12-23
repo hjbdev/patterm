@@ -472,6 +472,13 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The process a frame is for, without reading the rest of it.
+pub fn frame_process(payload: &[u8]) -> Option<&str> {
+    // Version, kind, frame, epoch and resize numbers, then the name and its length.
+    let (len, rest) = payload.get(15..)?.split_first_chunk::<2>()?;
+    std::str::from_utf8(rest.get(..usize::from(u16::from_le_bytes(*len)))?).ok()
+}
+
 pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
     let mut r = Reader::new(payload);
     let version = r.u16()?;

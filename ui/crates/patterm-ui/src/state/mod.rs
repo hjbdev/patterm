@@ -34,6 +34,7 @@ pub mod sidebar_width;
 pub mod task_drawer;
 pub mod telemetry;
 pub mod terminal;
+pub mod tiling;
 pub mod typefaces;
 pub mod types;
 pub mod ui_build;
@@ -285,6 +286,10 @@ pub struct AppState {
     pub terminal_cols_rows: (u16, u16),
     /// The terminal pane last laid out: its width and height in points, and whether it is a phone's.
     terminal_pane: Option<(f32, f32, bool)>,
+    /// The terminals pinned beside the conversation, by PTY, but for the selected one.
+    pinned_terminals: HashMap<String, terminal::TerminalPane>,
+    /// Panels pinned beside the conversation (`state::tiling`).
+    pub pins: tiling::Pins,
 
     pub diff_state: DiffState,
     pub diff_scope: DiffScope,
@@ -483,6 +488,8 @@ impl AppState {
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             terminal_pane: None,
+            pinned_terminals: HashMap::new(),
+            pins: tiling::Pins::default(),
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -794,6 +801,8 @@ impl AppState {
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             terminal_pane: None,
+            pinned_terminals: HashMap::new(),
+            pins: tiling::Pins::default(),
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -957,6 +966,7 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
+        changed |= self.pins_poll(now, tx);
         changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
@@ -1337,10 +1347,8 @@ impl AppState {
 
     fn bind_pty(&mut self, pty_id: &str) {
         let changed = self.selected_pty_id.as_deref() != Some(pty_id);
-        self.selected_pty_id = Some(pty_id.to_owned());
         if changed {
-            self.release_terminal();
-            self.terminal_grid.clear_for_process(pty_id);
+            self.swap_selected_terminal(pty_id);
         }
         if self.tab == Tab::Terminal {
             self.ensure_terminal_subscribed();
@@ -1601,6 +1609,7 @@ impl AppState {
                 self.reconnect_attempts = 0;
                 self.subscribed_agent_process = None;
                 self.subscribed_pty_process = None;
+                self.pinned_terminals_disconnected();
                 self.diff_loaded_for = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
@@ -1679,6 +1688,7 @@ impl AppState {
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
                 self.subscribed_pty_process = None;
+                self.pinned_terminals_disconnected();
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
                 self.workbench_failures = 0;
@@ -1743,9 +1753,7 @@ impl AppState {
                     return;
                 }
                 if let Some(seq) = id.strip_prefix("term_move:") {
-                    if seq.parse().ok() == Some(self.terminal_subscribe_seq) {
-                        self.terminal_move_settled();
-                    }
+                    self.on_terminal_reply(seq, Self::terminal_move_settled);
                     return;
                 }
                 if let Some(token) = id.strip_prefix("interaction:") {
@@ -1990,6 +1998,7 @@ impl AppState {
                         | "create_project"
                         | "close_process"
                         | "spawn_terminal"
+                        | "spawn_pinned_terminal"
                 ) || id.starts_with("close_process:")
                     || id.starts_with("project_")
                     || id.starts_with("notifications:")
@@ -2077,17 +2086,19 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
-                } else if let Some(seq) = id.strip_prefix("term_status:")
-                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                {
-                    self.terminal_mouse.answered(serde_json::from_value(val["mouse"].clone()).ok());
+                } else if let Some(seq) = id.strip_prefix("term_status:") {
+                    let mouse = serde_json::from_value(val["mouse"].clone()).ok();
+                    self.on_terminal_reply(seq, |s| s.terminal_mouse.answered(mouse));
                 } else if let Some(seq) = id.strip_prefix("__term_sub:")
-                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                    && !self.terminal_control_seen
                     && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
-                    && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
                 {
-                    self.set_terminal_control(sub.ok && sub.controlling);
+                    self.on_terminal_reply(seq, |s| {
+                        if !s.terminal_control_seen
+                            && s.subscribed_pty_process.as_ref() == Some(&sub.process_id)
+                        {
+                            s.set_terminal_control(sub.ok && sub.controlling);
+                        }
+                    });
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -2116,10 +2127,10 @@ impl AppState {
                 }
                 "terminal-control" => {
                     if let Ok(ctrl) = serde_json::from_value::<ControlChange>(payload) {
-                        if self.selected_pty_id.as_deref() == Some(&ctrl.process_id) {
-                            self.terminal_control_seen = true;
-                            self.set_terminal_control(ctrl.controlling);
-                        }
+                        self.on_open_terminal(&ctrl.process_id, |s| {
+                            s.terminal_control_seen = true;
+                            s.set_terminal_control(ctrl.controlling);
+                        });
                         if self.active_agent_process_id() == Some(&ctrl.process_id) {
                             self.conversation.control_seen = true;
                             self.conversation.observing = !ctrl.controlling;
@@ -2131,6 +2142,10 @@ impl AppState {
                     if let Ok(mode) = serde_json::from_value::<TerminalMouseMode>(payload.clone()) {
                         if self.subscribed_pty_process.as_ref() == Some(&mode.process_id) {
                             self.terminal_mouse.changed(mode.mouse);
+                        } else if self.pinned_terminals.contains_key(&mode.process_id) {
+                            self.on_terminal(Some(&mode.process_id), |s| {
+                                s.terminal_mouse.changed(mode.mouse);
+                            });
                         }
                     } else if let Ok(failed) =
                         serde_json::from_value::<TerminalStreamFailed>(payload)
@@ -2166,14 +2181,7 @@ impl AppState {
                 }
                 _ => {}
             },
-            NetEvent::TerminalFrame(bytes) => {
-                if self.conn == ConnState::Live
-                    && self.subscribed_pty_process.is_some()
-                    && self.subscribed_pty_process == self.selected_pty_id
-                {
-                    let _ = self.terminal_grid.apply_bytes(&bytes);
-                }
-            }
+            NetEvent::TerminalFrame(bytes) => self.terminal_frame(&bytes),
         }
     }
 
@@ -2230,6 +2238,8 @@ impl AppState {
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");
+        self.pinned_terminals.clear();
+        self.reset_pins();
         self.reset_diff();
         self.diff_review = diff::DiffReview::default();
     }

@@ -8,8 +8,9 @@ pub use compositor::{TERM_SLOT, TerminalCompositor, cell_metrics_pt};
 pub use protocol::{TermCell, TermCursor, TermCursorShape, TerminalGrid};
 pub use ui::{CellPoint, TermMatch, TermSelection, TerminalSearch, TerminalUiState};
 
-/// Supplies the active terminal grid for the GPU compositor without coupling `terminal` to `state`.
+/// Supplies the terminal grids on show for the GPU compositor without coupling `terminal` to `state`.
 pub trait TerminalProvider {
     fn terminal_font_pt(&self, mobile: bool) -> f32;
-    fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid>;
+    /// The grid a [`TERM_SLOT`] shows, by the tag its element put in its effect data.
+    fn terminal_grid_tagged(&self, tag: f32) -> Option<&TerminalGrid>;
 }

@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use super::context::ProjectPageKind;
 use super::harness_names::harness_label;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
+use super::tiling::PinKind;
 use super::types::{SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::activity::AgentActivity;
@@ -640,7 +641,7 @@ impl ContextPopover {
         }
     }
 
-    /// The project page a list opens as with `ContextPinBar` Tab.
+    /// The project page a list also has.
     pub fn page(self) -> Option<ProjectPageKind> {
         match self {
             Self::Worktrees => Some(ProjectPageKind::Worktrees),
@@ -4161,18 +4162,32 @@ impl AppState {
         self.context_bump();
     }
 
-    /// `ContextPinBar` Pin: keep the list beside the conversation.
-    pub fn pin_context_popover(&mut self) {
+    /// `ContextPinBar` Pin: keep the list beside the conversation, in a tile where there is
+    /// room for one, else in the Session context panel.
+    pub fn pin_context_popover(&mut self, which: ContextPopover) {
         self.close_context_popover();
-        self.context.sidebar_open = true;
+        if self.pins_available()
+            && let Some(kind) = PinKind::of_popover(which)
+        {
+            self.pin(kind);
+        } else {
+            self.context.sidebar_open = true;
+        }
         self.ensure_session_context_loaded();
         self.ensure_context_loaded();
     }
 
-    /// `ContextPinBar` Tab: open the list as its project page.
+    /// `ContextPinBar` Tab: add the list to the tile last used, as a tab.
     pub fn tab_context_popover(&mut self, which: ContextPopover) {
+        self.close_context_popover();
+        if let Some(kind) = PinKind::of_popover(which) {
+            self.pin_as_tab(kind);
+        }
+    }
+
+    /// Open the list as its project page.
+    pub fn page_context_popover(&mut self, which: ContextPopover) {
         let Some(page) = which.page() else {
-            self.pin_context_popover();
             return;
         };
         self.close_context_popover();
