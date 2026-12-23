@@ -98,10 +98,6 @@ pub struct TerminalGrid {
     pub cells: Vec<TermCell>,
     pub cursor: TermCursor,
     pub generation: u64,
-    pub frames_applied: u64,
-    /// Selection and search state; its revision invalidates the compositor independently
-    /// of frame damage.
-    pub ui: super::TerminalUiState,
 }
 
 impl TerminalGrid {
@@ -118,8 +114,6 @@ impl TerminalGrid {
             cells: vec![TermCell::default(); usize::from(cols) * usize::from(rows)],
             cursor: TermCursor::default(),
             generation: 1,
-            frames_applied: 0,
-            ui: super::TerminalUiState::default(),
         }
     }
 
@@ -129,14 +123,6 @@ impl TerminalGrid {
         } else {
             None
         }
-    }
-
-    pub fn clear_for_process(&mut self, process_id: &str) {
-        self.process_id = process_id.to_owned();
-        self.expect_snapshot();
-        self.cells.fill(TermCell::default());
-        self.ui = super::TerminalUiState::default();
-        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Keeps the screen as it is until a new subscription's first snapshot replaces it.
@@ -177,15 +163,10 @@ impl TerminalGrid {
         }
 
         if frame.is_snapshot || self.cols != frame.cols || self.rows != frame.rows {
-            let size_changed = self.cols != frame.cols || self.rows != frame.rows;
             self.cols = frame.cols;
             self.rows = frame.rows;
             self.cells =
                 vec![TermCell::default(); usize::from(frame.cols) * usize::from(frame.rows)];
-            if size_changed {
-                self.ui.selection = None;
-                self.ui.touch();
-            }
         }
 
         self.process_id = frame.process_id;
@@ -207,10 +188,6 @@ impl TerminalGrid {
         }
 
         self.generation = self.generation.wrapping_add(1);
-        self.frames_applied = self.frames_applied.wrapping_add(1);
-        if self.ui.search.open && !self.ui.search.query().is_empty() {
-            self.refresh_search();
-        }
         true
     }
 
@@ -472,6 +449,13 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The process a frame is for, without reading the rest of it.
+pub fn frame_process(payload: &[u8]) -> Option<&str> {
+    // Version, kind, frame, epoch and resize numbers, then the name and its length.
+    let (len, rest) = payload.get(15..)?.split_first_chunk::<2>()?;
+    std::str::from_utf8(rest.get(..usize::from(u16::from_le_bytes(*len)))?).ok()
+}
+
 pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
     let mut r = Reader::new(payload);
     let version = r.u16()?;
@@ -593,7 +577,7 @@ pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn encode_test_frame(
@@ -647,6 +631,12 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A 4×2 screen of one character.
+    pub(crate) fn snapshot(process_id: &str, frame_seq: u32, ch: char) -> Vec<u8> {
+        let cell = [(0, 0, vec![(ch, 0, 0, 256, 0, 257)])];
+        encode_test_frame(3, 0, frame_seq, 1, 1, process_id, 4, 2, &cell, &[])
     }
 
     #[test]
@@ -749,7 +739,7 @@ mod tests {
     #[test]
     fn adversarial_late_snapshot_cannot_replace_the_selected_terminal() {
         let mut grid = TerminalGrid::empty(4, 2);
-        grid.clear_for_process("pty_2");
+        grid.process_id = "pty_2".into();
         let old = encode_test_frame(3, 0, 10, 1, 2, "pty_1", 4, 2, &[], &[]);
         assert!(!grid.apply_bytes(&old).unwrap());
         assert_eq!(grid.process_id, "pty_2");

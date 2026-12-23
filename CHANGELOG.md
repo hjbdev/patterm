@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Patterm’s Rust server runs on Windows 10 (1809 or later) and 11, and does there what it does on Linux: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust.ps1`. It has only been tested in CI and under Wine so far, so treat it as experimental.
 - Patterm’s Rust server runs on macOS, on Apple silicon and Intel, with the same behaviour: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust-macos.sh`, which also adds Rune to your Applications. It has only been tested in CI so far, so treat it as experimental.
+- Rune tiles panels beside a conversation, as the web client does: todos, scratchpads, worktrees, links, servers, subagents, secrets and the browser, and now terminals too, several at once. Pin one from its chip, the terminal drawer or `+`, or drag it into place. Drag tiles to rearrange or group them as tabs and drag the gaps to resize. Alt with H, J, K, L or an arrow moves between them; add Shift to move a tile or Ctrl to resize it. Alt+F is full screen, Alt+G groups and Alt+Q unpins. Each agent keeps its layout on this device.
 
 ### Fixed
 

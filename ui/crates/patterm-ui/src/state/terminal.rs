@@ -6,7 +6,7 @@ use rune::{Mods, PointerButton};
 use super::AppState;
 use super::types::{ConnState, Tab};
 use crate::net::NetCommand;
-use crate::terminal::{CellPoint, TerminalGrid, TerminalProvider};
+use crate::terminal::{CellPoint, Terminal, TerminalProvider};
 
 /// The open terminal's program and the mouse: what it asked to hear, and what it has heard.
 #[derive(Default)]
@@ -37,6 +37,10 @@ pub enum MousePhase {
 }
 
 impl TerminalMouse {
+    fn wanted(&self) -> bool {
+        self.reporting.click || self.reporting.drag || self.reporting.motion
+    }
+
     pub(super) fn changed(&mut self, reporting: MouseReporting) {
         self.reporting = reporting;
         self.asking = false;
@@ -95,28 +99,301 @@ fn button_codes(button: PointerButton) -> (u8, u8) {
     }
 }
 
+/// A terminal pinned beside the conversation. The rest of this file works on the selected
+/// terminal, whose state is in `AppState`; [`AppState::on_terminal`] swaps a pinned one in.
+pub struct TerminalPane {
+    terminal: Terminal,
+    controlling: bool,
+    shared: bool,
+    control_seen: bool,
+    mouse: TerminalMouse,
+    subscribe_seq: u32,
+    cols_rows: (u16, u16),
+    size: Option<(f32, f32, bool)>,
+    subscribed: Option<String>,
+}
+
+impl TerminalPane {
+    fn new(pty: &str, size: (u16, u16)) -> Self {
+        Self {
+            cols_rows: size,
+            terminal: Terminal::new(pty, size),
+            controlling: false,
+            shared: false,
+            control_seen: false,
+            mouse: TerminalMouse::default(),
+            subscribe_seq: 0,
+            size: None,
+            subscribed: None,
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.controlling = false;
+        self.shared = false;
+        self.subscribed = None;
+    }
+}
+
+/// What a view shows of one terminal.
+#[derive(Clone, Copy)]
+pub struct TerminalLook<'a> {
+    pub terminal: &'a Terminal,
+    pub shared: bool,
+    /// The program hears the middle and secondary buttons.
+    pub takes_mouse: bool,
+    pub hovered_link: Option<&'a str>,
+}
+
+impl<'a> TerminalLook<'a> {
+    fn new(
+        terminal: &'a Terminal,
+        controlling: bool,
+        shared: bool,
+        mouse: &'a TerminalMouse,
+    ) -> Self {
+        Self {
+            terminal,
+            shared,
+            takes_mouse: controlling && mouse.wanted(),
+            hovered_link: mouse.hovered_link.as_deref(),
+        }
+    }
+}
+
+/// Which terminal an element's compositor slot shows, as a number that survives the trip
+/// through [`rune::El::effect_data`]. The selected one is 0.
+pub fn terminal_tag(pty: Option<&str>) -> f32 {
+    // FNV-1a. An f32 holds every integer up to 2^24.
+    let hash = |pty: &str| {
+        pty.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        })
+    };
+    pty.map_or(0.0, |pty| (hash(pty) % 0x00ff_ffff + 1) as f32)
+}
+
 impl TerminalProvider for AppState {
     fn terminal_font_pt(&self, mobile: bool) -> f32 {
         self.terminal_size(mobile)
     }
 
-    fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
-        let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
-        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
-            Some(&self.terminal_grid)
-        } else {
-            None
+    fn terminal_tagged(&self, tag: f32) -> Option<&Terminal> {
+        if tag == 0.0 {
+            return self.shown_selected_terminal();
         }
+        let pty = self.shown_terminal_pins().find(|pty| terminal_tag(Some(pty)) == tag)?;
+        Some(self.terminal_look(Some(pty))?.terminal)
     }
 }
 
 impl AppState {
+    /// The selected terminal, while the Terminal page or the drawer shows it.
+    pub(super) fn shown_selected_terminal(&self) -> Option<&Terminal> {
+        let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
+        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
+            Some(&self.terminal)
+        } else {
+            None
+        }
+    }
+
+    fn swap_terminal(&mut self, pane: &mut TerminalPane) {
+        use std::mem::swap;
+        swap(&mut self.terminal, &mut pane.terminal);
+        swap(&mut self.terminal_controlling, &mut pane.controlling);
+        swap(&mut self.terminal_shared, &mut pane.shared);
+        swap(&mut self.terminal_control_seen, &mut pane.control_seen);
+        swap(&mut self.terminal_mouse, &mut pane.mouse);
+        swap(&mut self.terminal_subscribe_seq, &mut pane.subscribe_seq);
+        swap(&mut self.terminal_cols_rows, &mut pane.cols_rows);
+        swap(&mut self.terminal_pane, &mut pane.size);
+        swap(&mut self.subscribed_pty_process, &mut pane.subscribed);
+    }
+
+    /// Runs `f` with a pinned terminal in place of the selected one, or as things are for the
+    /// selected terminal itself (`None`, or its own PTY).
+    pub fn on_terminal<R>(&mut self, pty: Option<&str>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(pty) = pty.filter(|pty| self.selected_pty_id.as_deref() != Some(*pty)) else {
+            return f(self);
+        };
+        let size = self.terminal_cols_rows;
+        let mut pane = self
+            .pinned_terminals
+            .remove(pty)
+            .unwrap_or_else(|| TerminalPane::new(pty, size));
+        let selected = self.selected_pty_id.replace(pty.to_owned());
+        self.swap_terminal(&mut pane);
+        let result = f(self);
+        self.swap_terminal(&mut pane);
+        self.selected_pty_id = selected;
+        self.pinned_terminals.insert(pty.to_owned(), pane);
+        result
+    }
+
+    /// Selects a terminal, taking its state from its tile if it has one. The one selected
+    /// before keeps its subscription only while a tile shows it. The drawer and the Terminal
+    /// page keep their size between terminals, so the new one takes it unless a tile shows it.
+    pub(super) fn swap_selected_terminal(&mut self, pty: &str) {
+        let (pane_size, size) = (self.terminal_pane, self.terminal_cols_rows);
+        let next = self.pinned_terminals.remove(pty);
+        let mut pane = next.unwrap_or_else(|| TerminalPane::new(pty, size));
+        let previous = self.selected_pty_id.take();
+        let tiled = previous
+            .as_deref()
+            .is_some_and(|previous| self.shown_terminal_pins().any(|pin| pin == previous));
+        if !tiled {
+            self.release_terminal();
+        }
+        self.swap_terminal(&mut pane);
+        if let Some(previous) = previous.filter(|_| tiled) {
+            self.pinned_terminals.insert(previous, pane);
+        }
+        self.selected_pty_id = Some(pty.to_owned());
+        if self.shown_terminal_pins().any(|pin| pin == pty) {
+            return;
+        }
+        self.terminal_pane = pane_size;
+        if self.terminal_cols_rows != size {
+            self.terminal_cols_rows = size;
+            self.resize_controlled_terminal();
+        }
+    }
+
+    /// Runs `f` on the terminal whose current subscription a reply belongs to.
+    pub(super) fn on_terminal_reply(&mut self, seq: &str, f: impl FnOnce(&mut Self)) {
+        let Some(seq) = seq.parse::<u32>().ok().filter(|seq| *seq != 0) else {
+            return;
+        };
+        if self.terminal_subscribe_seq == seq {
+            f(self);
+        } else if let Some(pty) = self
+            .pinned_terminals
+            .iter()
+            .find(|(_, pane)| pane.subscribe_seq == seq)
+            .map(|(pty, _)| pty.clone())
+        {
+            self.on_terminal(Some(&pty), f);
+        }
+    }
+
+    /// Runs `f` on a terminal that is open here, selected or pinned.
+    pub(super) fn on_open_terminal(&mut self, pty: &str, f: impl FnOnce(&mut Self)) {
+        if self.selected_pty_id.as_deref() == Some(pty) || self.pinned_terminals.contains_key(pty) {
+            self.on_terminal(Some(pty), f);
+        }
+    }
+
+    /// Brings each open terminal's selection and search up to date with its output. Returns
+    /// whether a view shows something that changed.
+    pub(super) fn follow_terminal_output(&mut self) -> bool {
+        let mut changed = self.terminal.follow_output();
+        for pane in self.pinned_terminals.values_mut() {
+            changed |= pane.terminal.follow_output();
+        }
+        changed
+    }
+
+    /// Streams the pinned terminals on show, at the size of their tiles, and stops the rest.
+    /// The drawer shows another terminal than its own once that one is in a tile.
+    pub(super) fn sync_pinned_terminals(&mut self) {
+        let shown: Vec<String> = self.shown_terminal_pins().map(str::to_owned).collect();
+        let hidden: Vec<String> = self
+            .pinned_terminals
+            .keys()
+            .filter(|pty| !shown.contains(pty))
+            .cloned()
+            .collect();
+        for pty in hidden {
+            self.on_terminal(Some(&pty), Self::release_terminal);
+            self.pinned_terminals.remove(&pty);
+        }
+        if self.shell.terminal_drawer_open
+            && self.selected_pty_id.as_ref().is_some_and(|pty| shown.contains(pty))
+            && let Some(other) = self
+                .project_processes()
+                .iter()
+                .map(|p| p.pty_process_id.clone())
+                .find(|pty| !shown.contains(pty))
+        {
+            self.bind_drawer_pty(&other);
+        }
+        for pty in shown {
+            self.on_terminal(Some(&pty), |s| {
+                if s.terminal_pane.is_some() {
+                    s.ensure_terminal_subscribed();
+                }
+            });
+        }
+    }
+
+    /// No terminal is subscribed to once the socket has gone.
+    pub(super) fn terminals_disconnected(&mut self) {
+        self.terminal_feeds.close_all();
+        self.subscribed_pty_process = None;
+        self.pinned_terminals.values_mut().for_each(TerminalPane::disconnected);
+    }
+
+    pub(super) fn refit_terminals(&mut self) {
+        self.refit_terminal();
+        for pty in self.pinned_terminals.keys().cloned().collect::<Vec<_>>() {
+            self.on_terminal(Some(&pty), Self::refit_terminal);
+        }
+    }
+
+    /// What to show of a terminal, or `None` for a pinned one not laid out yet.
+    pub fn terminal_look(&self, pty: Option<&str>) -> Option<TerminalLook<'_>> {
+        match pty.filter(|pty| self.selected_pty_id.as_deref() != Some(*pty)) {
+            None => Some(TerminalLook::new(
+                &self.terminal,
+                self.terminal_controlling,
+                self.terminal_shared,
+                &self.terminal_mouse,
+            )),
+            Some(pty) => self.pinned_terminals.get(pty).map(|pane| {
+                TerminalLook::new(&pane.terminal, pane.controlling, pane.shared, &pane.mouse)
+            }),
+        }
+    }
+
+    pub fn terminal_mut(&mut self, pty: Option<&str>) -> &mut Terminal {
+        match pty.filter(|pty| self.selected_pty_id.as_deref() != Some(*pty)) {
+            None => &mut self.terminal,
+            Some(pty) => {
+                let size = self.terminal_cols_rows;
+                &mut self
+                    .pinned_terminals
+                    .entry(pty.to_owned())
+                    .or_insert_with(|| TerminalPane::new(pty, size))
+                    .terminal
+            }
+        }
+    }
+
+    /// The drawer's terminal: the selected one, unless a tile shows it.
+    pub fn drawer_pty(&self) -> Option<&str> {
+        let pty = self.selected_pty_id.as_deref()?;
+        (!self.shown_terminal_pins().any(|pin| pin == pty)).then_some(pty)
+    }
+
+    /// The paired host a terminal runs on, while it's away. Its records went with it, which
+    /// doesn't mean the terminal closed, so the terminal stays open until it returns.
+    pub fn away_terminal_host<'a>(&self, pty: &'a str) -> Option<&'a str> {
+        let (host, _) = pty.split_once(':')?;
+        let listed = self.processes.iter().any(|p| p.pty_process_id == pty);
+        (!listed && !self.peers.contains_key(host)).then_some(host)
+    }
+
     pub(super) fn release_terminal(&mut self) {
         self.terminal_control_seen = false;
         self.terminal_controlling = false;
         self.terminal_shared = false;
         self.terminal_subscribe_seq = 0;
-        if let Some(previous) = self.subscribed_pty_process.take()
+        let previous = self.subscribed_pty_process.take();
+        if let Some(previous) = &previous {
+            self.terminal_feeds.close(previous);
+        }
+        if let Some(previous) = previous
             && let Some(net) = &self.net
             && self.conn == ConnState::Live
         {
@@ -128,13 +405,9 @@ impl AppState {
         }
     }
 
-    /// The paired host the open terminal runs on, while it's away. Its records went with it,
-    /// which doesn't mean the terminal closed, so the terminal stays open until it returns.
+    /// The paired host the selected terminal runs on, while it's away.
     pub fn missing_terminal_host(&self) -> Option<&str> {
-        let pty_id = self.selected_pty_id.as_deref()?;
-        let (host, _) = pty_id.split_once(':')?;
-        let listed = self.processes.iter().any(|p| p.pty_process_id == pty_id);
-        (!listed && !self.peers.contains_key(host)).then_some(host)
+        self.away_terminal_host(self.selected_pty_id.as_deref()?)
     }
 
     /// Whether the open conversation, or the open terminal and its project, belong to a paired
@@ -187,11 +460,17 @@ impl AppState {
         }
         self.release_terminal();
         self.subscribed_pty_process = Some(pty_id.clone());
-        if self.terminal_grid.process_id == pty_id {
-            self.terminal_grid.expect_snapshot();
-        } else {
-            self.terminal_grid.clear_for_process(&pty_id);
+        let kept = self.terminal.screen.with(|grid| {
+            let same = grid.process_id == pty_id;
+            if same {
+                grid.expect_snapshot();
+            }
+            same
+        });
+        if !kept {
+            self.terminal = Terminal::new(&pty_id, self.terminal.screen.size());
         }
+        self.terminal_feeds.open(&pty_id, &self.terminal.screen);
         self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
         self.terminal_subscribe_seq = self.terminal_resize_seq;
         self.terminal_mouse = TerminalMouse::default();
@@ -315,8 +594,7 @@ impl AppState {
 
     /// Whether mouse events go to the terminal's program rather than selecting text.
     pub fn terminal_takes_mouse(&self) -> bool {
-        let wants = self.terminal_mouse.reporting;
-        self.terminal_controlling && (wants.click || wants.drag || wants.motion)
+        self.terminal_controlling && self.terminal_mouse.wanted()
     }
 
     /// Whether the program also wants to hear the mouse move with no button down.
@@ -326,10 +604,10 @@ impl AppState {
 
     /// The link a click on a cell opens. Shift keeps the press for selecting text, and a
     /// program with the mouse keeps plain clicks, though it never gets touch.
-    fn terminal_link_at(&self, at: Option<CellPoint>, mods: Mods, touch: bool) -> Option<&str> {
+    fn terminal_link_at(&self, at: Option<CellPoint>, mods: Mods, touch: bool) -> Option<String> {
         let programs = self.terminal_takes_mouse() && !touch && !mods.ctrl && !mods.cmd;
         at.filter(|_| !mods.shift && !programs)
-            .and_then(|at| self.terminal_grid.link_at(at))
+            .and_then(|at| self.terminal.screen.with(|grid| grid.link_at(at).map(str::to_owned)))
     }
 
     pub fn hovered_terminal_link(&self) -> Option<&str> {
@@ -339,16 +617,16 @@ impl AppState {
     /// True when the pointer has moved onto, off or between links.
     pub fn hover_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods) -> bool {
         let link = self.terminal_link_at(at, mods, false);
-        if link == self.hovered_terminal_link() {
+        if link == self.terminal_mouse.hovered_link {
             return false;
         }
-        self.terminal_mouse.hovered_link = link.map(str::to_owned);
+        self.terminal_mouse.hovered_link = link;
         true
     }
 
     /// Whether a press started on a link, which a click would open.
     pub fn press_terminal_link(&mut self, at: Option<CellPoint>, mods: Mods, touch: bool) -> bool {
-        self.terminal_mouse.pressed_link = self.terminal_link_at(at, mods, touch).map(Into::into);
+        self.terminal_mouse.pressed_link = self.terminal_link_at(at, mods, touch);
         self.terminal_mouse.pressed_link.is_some()
     }
 
@@ -360,7 +638,7 @@ impl AppState {
         touch: bool,
     ) -> Option<String> {
         let link = self.terminal_mouse.pressed_link.take()?;
-        (self.terminal_link_at(Some(at), mods, touch) == Some(link.as_str())).then_some(link)
+        (self.terminal_link_at(Some(at), mods, touch).as_ref() == Some(&link)).then_some(link)
     }
 
     /// Whether the press under way went to the program.
@@ -457,8 +735,8 @@ impl AppState {
         }
         let col = col as u16;
         let row = row as u16;
-        (col < self.terminal_grid.cols && row < self.terminal_grid.rows)
-            .then(|| crate::terminal::CellPoint::new(row, col))
+        let (cols, rows) = self.terminal.screen.size();
+        (col < cols && row < rows).then(|| crate::terminal::CellPoint::new(row, col))
     }
 
     /// The cell nearest a canvas point, for a drag that has left the grid.
@@ -468,17 +746,15 @@ impl AppState {
             // A float cast saturates, so a point before the first cell is cell 0.
             ((at / size).floor() as u16).min(count.saturating_sub(1))
         };
-        CellPoint::new(
-            cell(y - 8.0, cell_h, self.terminal_grid.rows),
-            cell(x - 10.0, cell_w, self.terminal_grid.cols),
-        )
+        let (cols, rows) = self.terminal.screen.size();
+        CellPoint::new(cell(y - 8.0, cell_h, rows), cell(x - 10.0, cell_w, cols))
     }
 
     /// Copies the current selection and returns it, clearing the highlight like the Vue
     /// pane does after a successful copy.
     pub fn take_terminal_selection(&mut self) -> Option<String> {
-        let text = self.terminal_grid.selection_text()?;
-        self.terminal_grid.clear_selection();
+        let text = self.terminal.selection_text()?;
+        self.terminal.clear_selection();
         Some(text)
     }
 }
@@ -557,7 +833,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x + 60.0, y);
         rt.frame(0.1);
-        assert!(rt.state.terminal_grid.ui.selection.is_some());
+        assert!(rt.state.terminal.ui.selection.is_some());
         assert!(!rt.state.terminal_mouse_held());
         rt.pointer_up(x + 60.0, y);
         settle(&mut rt);
@@ -573,13 +849,13 @@ mod tests {
         assert!(!rt.state.terminal_takes_mouse());
         rt.update(|s, tx| s.on_net_event(mode("pty", true), tx));
         settle(&mut rt);
-        rt.state.terminal_grid.clear_selection();
+        rt.state.terminal.clear_selection();
 
         rt.pointer_down(x, y);
         rt.pointer_move(x + 60.0, y);
         rt.frame(0.2);
         assert_eq!(rt.state.terminal_mouse.held, Some(PointerButton::Primary));
-        assert!(rt.state.terminal_grid.ui.selection.is_none());
+        assert!(rt.state.terminal.ui.selection.is_none());
         rt.pointer_up(x + 60.0, y);
         rt.frame(0.3);
         assert!(!rt.state.terminal_mouse_held());
@@ -606,9 +882,11 @@ mod tests {
         settle(&mut rt);
         let (x, y) = canvas(&rt);
         let link = |rt: &mut Runtime<AppState>, url: &str| {
-            for cell in &mut rt.state.terminal_grid.cells {
-                cell.hyperlink = Some(url.into());
-            }
+            rt.state.terminal.screen.with(|grid| {
+                for cell in &mut grid.cells {
+                    cell.hyperlink = Some(url.into());
+                }
+            });
         };
         let hold = |rt: &mut Runtime<AppState>, mods| {
             rt.physical_input(rune::PhysicalInput::Modifiers(mods));
@@ -630,7 +908,7 @@ mod tests {
         assert_eq!(click(&mut rt, 0.0), (false, vec![]));
         link(&mut rt, docs);
         assert_eq!(click(&mut rt, 0.0), opened());
-        assert!(rt.state.terminal_grid.ui.selection.is_none());
+        assert!(rt.state.terminal.ui.selection.is_none());
         assert_eq!(click(&mut rt, 60.0), (true, vec![]));
 
         // Output that arrives during the press can't swap the link.

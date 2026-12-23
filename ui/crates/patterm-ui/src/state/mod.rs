@@ -34,6 +34,7 @@ pub mod sidebar_width;
 pub mod task_drawer;
 pub mod telemetry;
 pub mod terminal;
+pub mod tiling;
 pub mod typefaces;
 pub mod types;
 pub mod ui_build;
@@ -59,7 +60,7 @@ use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 
 use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
-use crate::terminal::TerminalGrid;
+use crate::terminal::{Terminal, TerminalFeeds, TerminalGrid};
 
 pub use self::bots::BotsState;
 use self::conversation::ConversationUiState;
@@ -272,7 +273,10 @@ pub struct AppState {
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
 
-    pub terminal_grid: TerminalGrid,
+    /// The selected terminal.
+    pub terminal: Terminal,
+    /// Where the network thread puts terminal output. It never comes through this state.
+    pub(crate) terminal_feeds: TerminalFeeds,
     pub terminal_controlling: bool,
     /// The server says this client doesn't have control. Unlike `!terminal_controlling`, this is
     /// false while that isn't known, such as during a reconnect.
@@ -285,6 +289,10 @@ pub struct AppState {
     pub terminal_cols_rows: (u16, u16),
     /// The terminal pane last laid out: its width and height in points, and whether it is a phone's.
     terminal_pane: Option<(f32, f32, bool)>,
+    /// The terminals pinned beside the conversation, by PTY, but for the selected one.
+    pinned_terminals: HashMap<String, terminal::TerminalPane>,
+    /// Panels pinned beside the conversation (`state::tiling`).
+    pub pins: tiling::Pins,
 
     pub diff_state: DiffState,
     pub diff_scope: DiffScope,
@@ -473,7 +481,8 @@ impl AppState {
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
-            terminal_grid: TerminalGrid::empty(92, 26),
+            terminal: Terminal::new("", (92, 26)),
+            terminal_feeds: TerminalFeeds::default(),
             terminal_controlling: false,
             terminal_shared: false,
             terminal_control_seen: false,
@@ -483,6 +492,8 @@ impl AppState {
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             terminal_pane: None,
+            pinned_terminals: HashMap::new(),
+            pins: tiling::Pins::default(),
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -784,7 +795,8 @@ impl AppState {
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
-            terminal_grid: TerminalGrid::sample_demo(),
+            terminal: TerminalGrid::sample_demo().into(),
+            terminal_feeds: TerminalFeeds::default(),
             terminal_controlling: true,
             terminal_shared: false,
             terminal_control_seen: false,
@@ -794,6 +806,8 @@ impl AppState {
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             terminal_pane: None,
+            pinned_terminals: HashMap::new(),
+            pins: tiling::Pins::default(),
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -957,6 +971,8 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
+        changed |= self.follow_terminal_output();
+        changed |= self.pins_poll(now, tx);
         changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
@@ -1259,7 +1275,7 @@ impl AppState {
         } else {
             self.release_terminal();
             self.selected_pty_id = None;
-            self.terminal_grid.clear_for_process("");
+            self.clear_terminal();
         }
         if let Some(wt_id) =
             self.worktrees.iter().find(|w| w.project_id == project_id).map(|w| w.id.clone())
@@ -1340,12 +1356,14 @@ impl AppState {
         self.ensure_terminal_subscribed();
     }
 
+    fn clear_terminal(&mut self) {
+        self.terminal = Terminal::new("", self.terminal.screen.size());
+    }
+
     fn bind_pty(&mut self, pty_id: &str) {
         let changed = self.selected_pty_id.as_deref() != Some(pty_id);
-        self.selected_pty_id = Some(pty_id.to_owned());
         if changed {
-            self.release_terminal();
-            self.terminal_grid.clear_for_process(pty_id);
+            self.swap_selected_terminal(pty_id);
         }
         if self.tab == Tab::Terminal {
             self.ensure_terminal_subscribed();
@@ -1605,7 +1623,7 @@ impl AppState {
                 self.pending_reconnect_after_s = None;
                 self.reconnect_attempts = 0;
                 self.subscribed_agent_process = None;
-                self.subscribed_pty_process = None;
+                self.terminals_disconnected();
                 self.diff_loaded_for = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
@@ -1683,7 +1701,7 @@ impl AppState {
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
-                self.subscribed_pty_process = None;
+                self.terminals_disconnected();
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
                 self.workbench_failures = 0;
@@ -1748,9 +1766,7 @@ impl AppState {
                     return;
                 }
                 if let Some(seq) = id.strip_prefix("term_move:") {
-                    if seq.parse().ok() == Some(self.terminal_subscribe_seq) {
-                        self.terminal_move_settled();
-                    }
+                    self.on_terminal_reply(seq, Self::terminal_move_settled);
                     return;
                 }
                 if let Some(token) = id.strip_prefix("interaction:") {
@@ -1996,6 +2012,7 @@ impl AppState {
                         | "close_process"
                         | "spawn_terminal"
                 ) || id.starts_with("close_process:")
+                    || id.starts_with("spawn_pinned_terminal:")
                     || id.starts_with("project_")
                     || id.starts_with("notifications:")
                     || id.starts_with("notification_read:")
@@ -2082,17 +2099,19 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
-                } else if let Some(seq) = id.strip_prefix("term_status:")
-                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                {
-                    self.terminal_mouse.answered(serde_json::from_value(val["mouse"].clone()).ok());
+                } else if let Some(seq) = id.strip_prefix("term_status:") {
+                    let mouse = serde_json::from_value(val["mouse"].clone()).ok();
+                    self.on_terminal_reply(seq, |s| s.terminal_mouse.answered(mouse));
                 } else if let Some(seq) = id.strip_prefix("__term_sub:")
-                    && seq.parse().ok() == Some(self.terminal_subscribe_seq)
-                    && !self.terminal_control_seen
                     && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
-                    && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
                 {
-                    self.set_terminal_control(sub.ok && sub.controlling);
+                    self.on_terminal_reply(seq, |s| {
+                        if !s.terminal_control_seen
+                            && s.subscribed_pty_process.as_ref() == Some(&sub.process_id)
+                        {
+                            s.set_terminal_control(sub.ok && sub.controlling);
+                        }
+                    });
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -2121,10 +2140,10 @@ impl AppState {
                 }
                 "terminal-control" => {
                     if let Ok(ctrl) = serde_json::from_value::<ControlChange>(payload) {
-                        if self.selected_pty_id.as_deref() == Some(&ctrl.process_id) {
-                            self.terminal_control_seen = true;
-                            self.set_terminal_control(ctrl.controlling);
-                        }
+                        self.on_open_terminal(&ctrl.process_id, |s| {
+                            s.terminal_control_seen = true;
+                            s.set_terminal_control(ctrl.controlling);
+                        });
                         if self.active_agent_process_id() == Some(&ctrl.process_id) {
                             self.conversation.control_seen = true;
                             self.conversation.observing = !ctrl.controlling;
@@ -2136,6 +2155,10 @@ impl AppState {
                     if let Ok(mode) = serde_json::from_value::<TerminalMouseMode>(payload.clone()) {
                         if self.subscribed_pty_process.as_ref() == Some(&mode.process_id) {
                             self.terminal_mouse.changed(mode.mouse);
+                        } else if self.pinned_terminals.contains_key(&mode.process_id) {
+                            self.on_terminal(Some(&mode.process_id), |s| {
+                                s.terminal_mouse.changed(mode.mouse);
+                            });
                         }
                     } else if let Ok(failed) =
                         serde_json::from_value::<TerminalStreamFailed>(payload)
@@ -2171,14 +2194,8 @@ impl AppState {
                 }
                 _ => {}
             },
-            NetEvent::TerminalFrame(bytes) => {
-                if self.conn == ConnState::Live
-                    && self.subscribed_pty_process.is_some()
-                    && self.subscribed_pty_process == self.selected_pty_id
-                {
-                    let _ = self.terminal_grid.apply_bytes(&bytes);
-                }
-            }
+            // `wire_live_network` puts these in `terminal_feeds` instead.
+            NetEvent::TerminalFrame(_) => {}
         }
     }
 
@@ -2234,7 +2251,10 @@ impl AppState {
         self.usage_telemetry.reset();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
-        self.terminal_grid.clear_for_process("");
+        self.clear_terminal();
+        self.terminal_feeds.close_all();
+        self.pinned_terminals.clear();
+        self.reset_pins();
         self.reset_diff();
         self.diff_review = diff::DiffReview::default();
     }
@@ -2403,17 +2423,19 @@ impl AppState {
             let replacement = self
                 .processes
                 .iter()
-                .find(|p| {
+                .filter(|p| {
                     Some(&p.project_id) == self.selected_project_id.as_ref()
                         && !p.pty_process_id.is_empty()
                 })
-                .map(|p| p.pty_process_id.clone());
+                .map(|p| p.pty_process_id.clone())
+                // A terminal in a tile stays there while there's another to select.
+                .min_by_key(|pty| self.pin_shown(&tiling::PinKind::Terminal(pty.clone())));
             if let Some(pty_id) = replacement {
                 self.bind_pty(&pty_id);
             } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some()
             {
                 self.release_terminal();
-                self.terminal_grid.clear_for_process("");
+                self.clear_terminal();
             }
         }
         if self.selected_worktree_id.as_ref().is_none_or(|id| {

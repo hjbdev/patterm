@@ -331,7 +331,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         && !overlay_open(s)
         && !s.conversation.drawer.open
         && s.conversation.task_open.is_none()
-        && !s.terminal_grid.ui.search.open
+        && !s.terminal.ui.search.open
         && layer.is_empty()
         && s.active_mention_query().is_none()
         && s.active_slash_query().is_none();
@@ -452,9 +452,9 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.task_drawer_back();
         return true;
     }
-    if s.tab == Tab::Terminal && s.terminal_grid.ui.search.open {
+    if s.tab == Tab::Terminal && s.terminal.ui.search.open {
         tx.instant();
-        s.terminal_grid.toggle_search(false);
+        s.terminal.toggle_search(false);
         return true;
     }
     if s.tab == Tab::Bots && s.bots.work_log_open {
