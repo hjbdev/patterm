@@ -16,7 +16,8 @@ path = "src/main.rs"
 patterm-sync = { path = "../patterm-sync" }
 base64 = "0.22.1"
 pulldown-cmark = { version = "0.13", default-features = false }
-jiff = "=1.1.0"
+# `js` gives the browser client a clock and a local time zone; without it, reading the time panics there.
+jiff = { version = "=1.1.0", features = ["js"] }
 rune = { workspace = true, features = ["accessibility", "jpeg", "png", "svg", "woff2"] }
 rune-highlights = { workspace = true }
 rune-kit = { workspace = true }
