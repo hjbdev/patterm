@@ -133,6 +133,14 @@ jobs:
             rust-test-v1-${{ matrix.workspace }}-${{ env.RUST_VERSION }}-
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
+      # Only releases build the APK, so catch code that can't compile for it here.
+      - name: Lint the Android app
+        if: matrix.workspace == 'ui'
+        run: |
+          rustup target add aarch64-linux-android
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang" AR_aarch64_linux_android="$bin/llvm-ar"
+          cargo clippy --locked --lib --target aarch64-linux-android -- -D warnings
       - name: Test
         run: cargo test --locked --no-fail-fast
       # Releases build it optimised, for x64 and arm64.
