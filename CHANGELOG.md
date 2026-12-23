@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Showing a pairing code in Settings › Hosts no longer crashes Rune in the browser. Times for delivered notifications there now use your time zone instead of UTC.
 - Words dictated with a phone keyboard in Rune can be sent straight away, and are kept when you leave the conversation. Send used to stay disabled until the keyboard committed them.
 - Opening a call to one of Patterm’s own tools in Rune shows the message, prompt or report it carried, who it went to by name, and a readable reply, instead of only the raw reply such as `"ok"`.
 - Updating from Settings › About no longer leaves your windows on the old version. Once the server is back, each window and browser tab says the new version is installed and offers to restart (or reload) on it.
