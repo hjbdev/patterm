@@ -1,5 +1,5 @@
-//! Terminal interaction state that belongs to the grid: cell selection, in-view search,
-//! and the revision used to invalidate the GPU compositor when either changes.
+//! What the person does with a terminal's screen: cell selection, in-view search, and the
+//! revision used to invalidate the GPU compositor when either changes.
 //!
 //! The v3 binary protocol only carries the viewport the host is showing, so both features
 //! are viewport-scoped. Scrolling (`patterm:terminal:wheel`) makes earlier lines part of
@@ -7,6 +7,7 @@
 
 use rune::TextEdit;
 
+use super::Terminal;
 use super::protocol::{
     FLAG_HIDDEN, FLAG_LEADING_WIDE_SPACER, FLAG_WIDE, FLAG_WIDE_SPACER, TerminalGrid,
 };
@@ -70,7 +71,7 @@ impl TermMatch {
     }
 }
 
-/// Search bar state (`FindBar`), kept beside the grid so no extra `AppState` field is needed.
+/// Search bar state (`FindBar`).
 #[derive(Clone, Debug)]
 pub struct TerminalSearch {
     pub open: bool,
@@ -103,7 +104,7 @@ impl TerminalSearch {
     }
 }
 
-/// Interaction state carried with the grid and invalidated through `revision`.
+/// Interaction state, invalidated through `revision`.
 #[derive(Clone, Debug)]
 pub struct TerminalUiState {
     pub selection: Option<TermSelection>,
@@ -137,6 +138,17 @@ impl TerminalUiState {
     pub fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
+
+    /// Whether the cell is inside a search hit, and whether it is the active hit.
+    pub fn search_hit(&self, row: u16, col: u16) -> Option<bool> {
+        if !self.search.open || self.search.matches.is_empty() {
+            return None;
+        }
+        // Compositing calls this for every cell. Hits are ordered and disjoint.
+        let hits = &self.search.matches;
+        let index = hits.partition_point(|hit| (hit.row, hit.col) <= (row, col)).checked_sub(1)?;
+        hits[index].contains(row, col).then_some(index == self.search.current)
+    }
 }
 
 fn is_spacer(flags: u16) -> bool {
@@ -153,10 +165,13 @@ impl TerminalGrid {
         (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
             .then_some(link)
     }
+}
 
+impl Terminal {
     /// Starts a new selection at the pressed cell, replacing any earlier one.
     pub fn begin_selection(&mut self, row: u16, col: u16) {
-        if row >= self.rows || col >= self.cols {
+        let (cols, rows) = self.screen.size();
+        if row >= rows || col >= cols {
             return;
         }
         let point = CellPoint::new(row, col);
@@ -169,8 +184,9 @@ impl TerminalGrid {
 
     /// Extends the active selection to the cell under the pointer.
     pub fn extend_selection(&mut self, row: u16, col: u16) {
-        let row = row.min(self.rows.saturating_sub(1));
-        let col = col.min(self.cols.saturating_sub(1));
+        let (cols, rows) = self.screen.size();
+        let row = row.min(rows.saturating_sub(1));
+        let col = col.min(cols.saturating_sub(1));
         let Some(selection) = self.ui.selection.as_mut() else {
             return;
         };
@@ -189,28 +205,30 @@ impl TerminalGrid {
             return None;
         }
         let (start, end) = selection.normalized();
-        let mut lines = Vec::with_capacity(usize::from(end.row - start.row) + 1);
-        for row in start.row..=end.row {
-            let from = if row == start.row { start.col } else { 0 };
-            let to = if row == end.row {
-                end.col
-            } else {
-                self.cols.saturating_sub(1)
-            };
-            let mut line = String::new();
-            for col in from..=to {
-                let Some(cell) = self.cell(col.min(self.cols.saturating_sub(1)), row) else {
-                    continue;
+        self.screen.with(|grid| {
+            let mut lines = Vec::with_capacity(usize::from(end.row - start.row) + 1);
+            for row in start.row..=end.row {
+                let from = if row == start.row { start.col } else { 0 };
+                let to = if row == end.row {
+                    end.col
+                } else {
+                    grid.cols.saturating_sub(1)
                 };
-                if is_spacer(cell.flags) {
-                    continue;
+                let mut line = String::new();
+                for col in from..=to {
+                    let Some(cell) = grid.cell(col.min(grid.cols.saturating_sub(1)), row) else {
+                        continue;
+                    };
+                    if is_spacer(cell.flags) {
+                        continue;
+                    }
+                    line.push(cell.ch);
                 }
-                line.push(cell.ch);
+                let trimmed = line.trim_end_matches(' ');
+                lines.push(trimmed.to_owned());
             }
-            let trimmed = line.trim_end_matches(' ');
-            lines.push(trimmed.to_owned());
-        }
-        Some(lines.join("\n"))
+            Some(lines.join("\n"))
+        })
     }
 
     pub fn clear_selection(&mut self) {
@@ -227,7 +245,8 @@ impl TerminalGrid {
         }
     }
 
-    /// Recomputes the search hits from the current viewport. Safe to call after every frame.
+    /// Recomputes the search hits from the current viewport. [`Terminal::follow_output`] calls it
+    /// after new output.
     pub fn refresh_search(&mut self) {
         let query = self.ui.search.query().to_owned();
         let case_sensitive = self.ui.search.case_sensitive;
@@ -244,46 +263,50 @@ impl TerminalGrid {
         } else {
             query.chars().flat_map(char::to_lowercase).collect()
         };
-        let mut matches = Vec::new();
-        // Keep the source cell for every folded character. A single cell can
-        // expand to multiple characters or occupy two columns.
-        let mut chars = Vec::with_capacity(usize::from(self.cols));
-        let mut columns = Vec::with_capacity(usize::from(self.cols));
-        for row in 0..self.rows {
-            chars.clear();
-            columns.clear();
-            for col in 0..self.cols {
-                let Some(cell) = self.cell(col, row) else {
-                    continue;
-                };
-                if is_spacer(cell.flags) {
-                    continue;
+        let matches = self.screen.with(|grid| {
+            let mut matches = Vec::new();
+            // Keep the source cell for every folded character. A single cell can
+            // expand to multiple characters or occupy two columns.
+            let mut chars = Vec::with_capacity(usize::from(grid.cols));
+            let mut columns = Vec::with_capacity(usize::from(grid.cols));
+            for row in 0..grid.rows {
+                chars.clear();
+                columns.clear();
+                for col in 0..grid.cols {
+                    let Some(cell) = grid.cell(col, row) else {
+                        continue;
+                    };
+                    if is_spacer(cell.flags) {
+                        continue;
+                    }
+                    if case_sensitive {
+                        chars.push(cell.ch);
+                    } else {
+                        chars.extend(cell.ch.to_lowercase());
+                    }
+                    columns.resize(chars.len(), col);
                 }
-                if case_sensitive {
-                    chars.push(cell.ch);
-                } else {
-                    chars.extend(cell.ch.to_lowercase());
+                let mut at = 0;
+                while at + needle.len() <= chars.len() {
+                    if chars[at..at + needle.len()] == needle[..] {
+                        let col = columns[at];
+                        let last = columns[at + needle.len() - 1];
+                        let wide =
+                            grid.cell(last, row).is_some_and(|cell| cell.flags & FLAG_WIDE != 0);
+                        let end = last.saturating_add(if wide { 2 } else { 1 }).min(grid.cols);
+                        matches.push(TermMatch {
+                            row,
+                            col,
+                            len: end - col,
+                        });
+                        at += needle.len();
+                    } else {
+                        at += 1;
+                    }
                 }
-                columns.resize(chars.len(), col);
             }
-            let mut at = 0;
-            while at + needle.len() <= chars.len() {
-                if chars[at..at + needle.len()] == needle[..] {
-                    let col = columns[at];
-                    let last = columns[at + needle.len() - 1];
-                    let wide = self.cell(last, row).is_some_and(|cell| cell.flags & FLAG_WIDE != 0);
-                    let end = last.saturating_add(if wide { 2 } else { 1 }).min(self.cols);
-                    matches.push(TermMatch {
-                        row,
-                        col,
-                        len: end - col,
-                    });
-                    at += needle.len();
-                } else {
-                    at += 1;
-                }
-            }
-        }
+            matches
+        });
         if self.ui.search.matches == matches {
             return;
         }
@@ -323,22 +346,11 @@ impl TerminalGrid {
         self.ui.search.case_sensitive = case_sensitive;
         self.refresh_search();
     }
-
-    /// Whether the cell is inside a search hit, and whether it is the active hit.
-    pub fn search_hit(&self, row: u16, col: u16) -> Option<bool> {
-        if !self.ui.search.open || self.ui.search.matches.is_empty() {
-            return None;
-        }
-        // Compositing calls this for every cell. Hits are ordered and disjoint.
-        let hits = &self.ui.search.matches;
-        let index = hits.partition_point(|hit| (hit.row, hit.col) <= (row, col)).checked_sub(1)?;
-        hits[index].contains(row, col).then_some(index == self.ui.search.current)
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::terminal::protocol::TerminalGrid;
+    use crate::terminal::{Terminal, TerminalGrid};
 
     fn put(grid: &mut TerminalGrid, row: u16, col: u16, text: &str) {
         let cols = grid.cols;
@@ -357,10 +369,11 @@ mod tests {
         let mut grid = TerminalGrid::empty(12, 3);
         put(&mut grid, 0, 0, "hello   ");
         put(&mut grid, 1, 0, "world   ");
-        grid.begin_selection(0, 1);
-        assert_eq!(grid.selection_text(), None, "a click is not a selection");
-        grid.extend_selection(1, 2);
-        assert_eq!(grid.selection_text().as_deref(), Some("ello\nwor"));
+        let mut terminal = Terminal::from(grid);
+        terminal.begin_selection(0, 1);
+        assert_eq!(terminal.selection_text(), None, "a click is not a selection");
+        terminal.extend_selection(1, 2);
+        assert_eq!(terminal.selection_text().as_deref(), Some("ello\nwor"));
     }
 
     #[test]
@@ -368,9 +381,10 @@ mod tests {
         let mut grid = TerminalGrid::empty(8, 2);
         put(&mut grid, 0, 0, "abcdef");
         put(&mut grid, 1, 0, "ghijkl");
-        grid.begin_selection(1, 2);
-        grid.extend_selection(0, 3);
-        assert_eq!(grid.selection_text().as_deref(), Some("def\nghi"));
+        let mut terminal = Terminal::from(grid);
+        terminal.begin_selection(1, 2);
+        terminal.extend_selection(0, 3);
+        assert_eq!(terminal.selection_text().as_deref(), Some("def\nghi"));
     }
 
     #[test]
@@ -378,48 +392,52 @@ mod tests {
         let mut grid = TerminalGrid::empty(20, 2);
         put(&mut grid, 0, 0, "vite dev vite");
         put(&mut grid, 1, 0, "VITE upper");
-        grid.ui.search.open = true;
-        grid.ui.search.edit.text = "vite".into();
-        grid.refresh_search();
-        let hits: Vec<_> = grid.ui.search.matches.iter().map(|hit| (hit.row, hit.col)).collect();
+        let mut terminal = Terminal::from(grid);
+        terminal.ui.search.open = true;
+        terminal.ui.search.edit.text = "vite".into();
+        terminal.refresh_search();
+        let hits: Vec<_> =
+            terminal.ui.search.matches.iter().map(|hit| (hit.row, hit.col)).collect();
         assert_eq!(hits, vec![(0, 0), (0, 9), (1, 0)]);
-        assert_eq!(grid.search_hit(0, 0), Some(true));
-        grid.step_search(true);
-        assert_eq!(grid.search_hit(0, 9), Some(true));
-        grid.step_search(true);
-        grid.step_search(true);
-        assert_eq!(grid.search_hit(0, 0), Some(true), "wraps to the first hit");
+        assert_eq!(terminal.ui.search_hit(0, 0), Some(true));
+        terminal.step_search(true);
+        assert_eq!(terminal.ui.search_hit(0, 9), Some(true));
+        terminal.step_search(true);
+        terminal.step_search(true);
+        assert_eq!(terminal.ui.search_hit(0, 0), Some(true), "wraps to the first hit");
     }
 
     #[test]
     fn search_maps_wide_and_case_expanded_characters_to_columns() {
         let mut grid = TerminalGrid::empty(8, 1);
-        assert!(grid.ui.search.active().is_none());
         put(&mut grid, 0, 0, "İ界 x");
         grid.cells[1].flags = super::FLAG_WIDE;
         grid.cells[2].flags = super::FLAG_WIDE_SPACER;
-        grid.ui.search.open = true;
-        grid.ui.search.edit.text = "界x".into();
-        grid.refresh_search();
+        let mut terminal = Terminal::from(grid);
+        assert!(terminal.ui.search.active().is_none());
+        terminal.ui.search.open = true;
+        terminal.ui.search.edit.text = "界x".into();
+        terminal.refresh_search();
         for col in 1..=3 {
-            assert_eq!(grid.search_hit(0, col), Some(true));
+            assert_eq!(terminal.ui.search_hit(0, col), Some(true));
         }
-        assert_eq!(grid.search_hit(0, 4), None);
-        grid.ui.search.edit.text = "İ".into();
-        grid.refresh_search();
-        assert_eq!(grid.search_hit(0, 0), Some(true));
-        assert_eq!(grid.search_hit(0, 1), None);
+        assert_eq!(terminal.ui.search_hit(0, 4), None);
+        terminal.ui.search.edit.text = "İ".into();
+        terminal.refresh_search();
+        assert_eq!(terminal.ui.search_hit(0, 0), Some(true));
+        assert_eq!(terminal.ui.search_hit(0, 1), None);
     }
 
     #[test]
     fn search_honours_match_case() {
         let mut grid = TerminalGrid::empty(20, 1);
         put(&mut grid, 0, 0, "Vite vite");
-        grid.ui.search.open = true;
-        grid.ui.search.edit.text = "vite".into();
-        grid.set_search_case_sensitive(true);
-        assert_eq!(grid.ui.search.matches.len(), 1);
-        grid.set_search_case_sensitive(false);
-        assert_eq!(grid.ui.search.matches.len(), 2);
+        let mut terminal = Terminal::from(grid);
+        terminal.ui.search.open = true;
+        terminal.ui.search.edit.text = "vite".into();
+        terminal.set_search_case_sensitive(true);
+        assert_eq!(terminal.ui.search.matches.len(), 1);
+        terminal.set_search_case_sensitive(false);
+        assert_eq!(terminal.ui.search.matches.len(), 2);
     }
 }

@@ -8,7 +8,7 @@ use crate::state::AppState;
 
 pub(super) fn bar(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let ui = &s.terminal_grid.ui;
+    let ui = &s.terminal.ui;
     let subscription = s.terminal_subscribe_seq;
     let mut field = TextInput::new(&ui.line)
         .label("Terminal input")
@@ -18,7 +18,7 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
         .on_input_paste(|st: &mut AppState, content, _| {
             st.mcp_intercept_callback_paste(content.text())
         })
-        .on_edit(|st: &mut AppState| &mut st.terminal_grid.ui.line)
+        .on_edit(|st: &mut AppState| &mut st.terminal.ui.line)
         .on_submit(move |st: &mut AppState, _| {
             if st.terminal_controlling && st.terminal_subscribe_seq == subscription {
                 send(st, "\r");
@@ -50,7 +50,7 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
                         st.send_terminal_scroll(8);
                     }
                     "mask" => {
-                        let ui = &mut st.terminal_grid.ui;
+                        let ui = &mut st.terminal.ui;
                         ui.mask_line = !ui.mask_line;
                     }
                     "\r" | "\t" | "" => send(st, action),
@@ -100,11 +100,11 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
 }
 
 fn send(st: &mut AppState, suffix: &str) {
-    let mut bytes = st.terminal_grid.ui.line.text.clone();
+    let mut bytes = st.terminal.ui.line.text.clone();
     if bytes.chars().any(char::is_control) {
         return;
     }
     bytes.push_str(suffix);
     st.send_terminal_bytes(&bytes);
-    st.terminal_grid.ui.line = TextEdit::new("");
+    st.terminal.ui.line = TextEdit::new("");
 }

@@ -54,6 +54,22 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.drawer_open = false;
         s.project_menu_open = false;
     }),
+    ("tiling", |s| {
+        use crate::state::tiling::{PinKind, Workspace};
+        // The first frame measures it again.
+        s.pins.area.set(Workspace {
+            x: 360.0,
+            y: 8.0,
+            w: 1232.0,
+            h: 884.0,
+        });
+        s.pin(PinKind::Terminal("pty_1".into()));
+        *s.terminal_mut(Some("pty_2")) = crate::terminal::TerminalGrid::sample_demo().into();
+        s.pin(PinKind::Terminal("pty_2".into()));
+        s.pin(PinKind::Scratchpads);
+        s.pin_as_tab(PinKind::Todos);
+        s.pins.flash = None;
+    }),
     ("terminal", |s| {
         s.tab = Tab::Terminal;
         s.mobile_screen = MobileScreen::Detail;
@@ -479,8 +495,8 @@ fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-/// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
-/// open) first, then Escape dismissal of shell overlays, then diff review keys.
+/// Window keys unhandled by the focused control: moving between pinned panels, and the palette
+/// (`Cmd+K`, and its keys while open), first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.waiting() && (!s.startup.ready || s.startup.licences) {
         if s.startup.licences && ev.key == Key::Escape {
@@ -494,7 +510,7 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // An unreachable server must not trap Android users on the retry screen.
         return !(cfg!(target_os = "android") && !s.startup.ready && ev.key == Key::Escape);
     }
-    if views::palette::handle_key(s, ev, tx) {
+    if s.pins_key(ev, tx) || views::palette::handle_key(s, ev, tx) {
         return true;
     }
     if ev.key == Key::Escape && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo {
@@ -580,9 +596,17 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
     let event_handle = handle.clone();
     handle.update(move |st, _tx| {
         let h = event_handle.clone();
+        let feeds = st.terminal_feeds.clone();
         let net = NetClient::connect(
             url,
             std::sync::Arc::new(move |ev| {
+                // Terminal output goes to its screen, and the compositor draws that.
+                if let crate::net::NetEvent::TerminalFrame(bytes) = &ev {
+                    if feeds.apply(bytes) {
+                        h.wake();
+                    }
+                    return;
+                }
                 h.update(move |st, tx| {
                     // Agent lists slide only when a workbench sync reorders them. Other
                     // events (streamed text, frames, replies) never compute the order.

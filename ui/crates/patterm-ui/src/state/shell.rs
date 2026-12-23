@@ -27,6 +27,7 @@ use patterm_protocol::automations::AutomationRunRecord;
 use super::hosts::{self, HostScope};
 use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
+use super::tiling::PinKind;
 use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
 use crate::activity::AgentActivity;
@@ -4107,30 +4108,45 @@ impl AppState {
         }
     }
 
-    /// Switch the drawer's terminal without leaving the current page.
+    /// Switch the drawer's terminal without leaving the current page, or point at the tile
+    /// that shows it.
     pub fn select_drawer_pty(&mut self, pty_id: &str) {
+        let pin = PinKind::Terminal(pty_id.to_owned());
+        if self.pin_shown(&pin) {
+            self.locate_pin(&pin);
+            return;
+        }
         self.shell.terminal_drawer_open = true;
         self.bind_drawer_pty(pty_id);
     }
 
     /// The drawer's `+`: open a shell in the active project (`spawnDrawerShell`).
     pub fn spawn_drawer_terminal(&mut self) {
-        if !self.can_change() {
+        if !self.can_change() || self.active_project().is_none() {
             return;
         }
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
-            return;
-        };
         self.shell.terminal_drawer_open = true;
+        if let Some(pty) = self.spawn_terminal("spawn_terminal") {
+            self.bind_drawer_pty(&pty);
+        }
+    }
+
+    /// Opens a shell in the active project. A live server answers the request later; a demo
+    /// has its PTY at once.
+    pub(super) fn spawn_terminal(&mut self, request: &str) -> Option<String> {
+        if !self.can_change() {
+            return None;
+        }
+        let project_id = self.active_project().map(|p| p.id.clone())?;
         if self.conn == ConnState::Live {
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpPost {
-                    id: "spawn_terminal".into(),
+                    id: request.into(),
                     path: "/api/processes".into(),
                     body: Some(json!({ "project_id": project_id })),
                 });
             }
-            return;
+            return None;
         }
         // Demo mode never touches the network: append a local shell.
         let short = super::uuid::new_v4();
@@ -4148,7 +4164,7 @@ impl AppState {
             worktree_id: None,
             host: None,
         });
-        self.bind_drawer_pty(&pty);
+        Some(pty)
     }
 
     /// Pop the drawer's terminal out to the full Terminal page.
@@ -4477,14 +4493,18 @@ impl AppState {
                 self.on_close_reply(tag, ok, error);
                 true
             }
-            "spawn_terminal" => {
+            "spawn_terminal" | "spawn_pinned_terminal" => {
                 if ok {
                     let pty = result
                         .as_ref()
                         .and_then(|v| v.get("process_id").or_else(|| v.get("processId")))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    self.shell.pending_drawer_process = pty;
+                    if id == "spawn_pinned_terminal" {
+                        self.pins.pending_terminals.extend(pty.map(|pty| (tag.to_owned(), pty)));
+                    } else {
+                        self.shell.pending_drawer_process = pty;
+                    }
                     self.request_workbench_sync(false);
                 } else {
                     self.action_failed(error, "Could not open a terminal.");

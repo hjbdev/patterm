@@ -8,11 +8,11 @@ use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::wgpu;
 
-use super::TerminalProvider;
 use super::protocol::{
     FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_LEADING_WIDE_SPACER, FLAG_UNDERLINE,
-    FLAG_WIDE_SPACER, TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
+    FLAG_WIDE_SPACER, TermCursorShape, dim_rgb, rgb_to_srgb_vec4,
 };
+use super::{Terminal, TerminalProvider, TerminalScreen};
 use crate::comet::{COMET_SLOT, CometPainter};
 use crate::fonts::terminal_faces;
 
@@ -92,6 +92,8 @@ struct GlyphAtlas {
     shelf_y: u32,
     shelf_h: u32,
     glyphs: HashMap<char, AtlasGlyph>,
+    /// How many times it has been emptied.
+    resets: u64,
 }
 
 impl GlyphAtlas {
@@ -120,6 +122,7 @@ impl GlyphAtlas {
             shelf_y: 1,
             shelf_h: 0,
             glyphs: HashMap::new(),
+            resets: 0,
         }
     }
 
@@ -129,6 +132,7 @@ impl GlyphAtlas {
         self.shelf_y = 1;
         self.shelf_h = 0;
         self.glyphs.clear();
+        self.resets += 1;
         let zeros = vec![0u8; (ATLAS_SIDE * ATLAS_SIDE) as usize];
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -151,13 +155,19 @@ impl GlyphAtlas {
         );
     }
 
-    fn get_or_insert(&mut self, queue: &wgpu::Queue, ch: char, font_px: f32) -> Option<AtlasGlyph> {
+    /// Empties the atlas for another font or size.
+    fn set_font(&mut self, queue: &wgpu::Queue, font_px: f32) {
         let key = font_px.round().max(6.0) as u32;
-        let faces = terminal_faces();
-        if self.font_px_key != key || self.face_epoch != faces.epoch {
-            self.face_epoch = faces.epoch;
+        let epoch = terminal_faces().epoch;
+        if self.font_px_key != key || self.face_epoch != epoch {
+            self.face_epoch = epoch;
             self.reset(queue, key);
         }
+    }
+
+    fn get_or_insert(&mut self, queue: &wgpu::Queue, ch: char) -> Option<AtlasGlyph> {
+        let key = self.font_px_key;
+        let faces = terminal_faces();
         if let Some(entry) = self.glyphs.get(&ch) {
             return Some(*entry);
         }
@@ -232,19 +242,60 @@ impl GlyphAtlas {
     }
 }
 
+/// One terminal's cells on the GPU. Each has its own uniforms, since every write in a frame
+/// lands before its first draw.
+struct PaneGpu {
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instance_buf: wgpu::Buffer,
+    instance_cap: usize,
+}
+
 struct GpuState {
     device_key: DeviceKey,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    uniform_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     atlas: GlyphAtlas,
-    instance_buf: wgpu::Buffer,
-    instance_cap: usize,
 }
 
 impl GpuState {
+    fn pane(&self, device: &wgpu::Device) -> PaneGpu {
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("patterm-term-uniforms"),
+            size: size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patterm-term-bind-group"),
+            layout: &self.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.atlas.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let instance_cap = 2048;
+        PaneGpu {
+            uniform_buf,
+            bind_group,
+            instance_buf: instance_buffer(device, instance_cap),
+            instance_cap,
+        }
+    }
+
     fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pipelines.contains_key(&format) {
             return;
@@ -293,19 +344,43 @@ impl GpuState {
     }
 }
 
+fn instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("patterm-term-instances"),
+        size: (cap * size_of::<CellInstance>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// What a pane's cells were built from. While it holds, they're drawn again as they are.
+#[derive(Clone, PartialEq)]
+struct PaneKey {
+    grid_gen: u64,
+    ui_rev: u64,
+    slot_rect: [i32; 4],
+    scale: u32,
+    font_pt: f32,
+    face_epoch: u64,
+    /// The atlas emptied since would leave the cells pointing at other glyphs.
+    atlas_resets: u64,
+}
+
+struct Pane {
+    /// The tag of the slot it fills.
+    tag: f32,
+    screen: TerminalScreen,
+    key: Option<PaneKey>,
+    instance_count: u32,
+    gpu: PaneGpu,
+}
+
 #[derive(Default)]
 pub struct TerminalCompositor {
     gpu: Option<GpuState>,
     instances_scratch: Vec<CellInstance>,
-    instance_count: u32,
-    drew_terminal: bool,
-    last_grid_gen: u64,
-    last_ui_rev: u64,
-    last_slot_rect: [i32; 4],
-    last_scale_key: u32,
-    last_font_pt: f32,
-    last_face_epoch: u64,
-    last_origin: [i32; 2],
+    /// The terminals drawn in the last frame.
+    panes: Vec<Pane>,
     comet: CometPainter,
 }
 
@@ -370,13 +445,6 @@ impl TerminalCompositor {
             immediate_size: 0,
         });
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("patterm-term-uniforms"),
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("patterm-term-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -388,47 +456,18 @@ impl TerminalCompositor {
 
         let atlas = GlyphAtlas::new(device);
 
-        let initial_cap = 2048usize;
-        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("patterm-term-instances"),
-            size: (initial_cap * size_of::<CellInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("patterm-term-bind-group"),
-            layout: &bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
         let mut gpu = GpuState {
             device_key,
             shader,
             pipeline_layout,
             pipelines: HashMap::new(),
-            uniform_buf,
-            bind_group,
+            bind_layout,
+            sampler,
             atlas,
-            instance_buf,
-            instance_cap: initial_cap,
         };
         gpu.ensure_pipeline(device, format);
         self.gpu = Some(gpu);
-        self.last_grid_gen = 0;
+        self.panes.clear();
     }
 
     fn prepare_terminal(
@@ -437,36 +476,45 @@ impl TerminalCompositor {
         queue: &wgpu::Queue,
         device_key: DeviceKey,
         format: wgpu::TextureFormat,
-        grid: &TerminalGrid,
+        tag: f32,
+        terminal: &Terminal,
         font_pt: f32,
         slot_rect: [f32; 4],
         scale: f32,
-        origin: [f32; 2],
     ) {
         self.ensure_gpu(device, device_key, format);
-        let scale_key = (scale * 100.0).round() as u32;
-        let rect_key = [
-            slot_rect[0].round() as i32,
-            slot_rect[1].round() as i32,
-            slot_rect[2].round() as i32,
-            slot_rect[3].round() as i32,
-        ];
-        let origin_key = [origin[0].round() as i32, origin[1].round() as i32];
-        let face_epoch = terminal_faces().epoch;
-
-        if self.last_grid_gen == grid.generation
-            && self.last_ui_rev == grid.ui.revision()
-            && self.last_slot_rect == rect_key
-            && self.last_scale_key == scale_key
-            && self.last_font_pt == font_pt
-            && self.last_face_epoch == face_epoch
-            && self.last_origin == origin_key
-        {
+        let gpu = self.gpu.as_mut().expect("gpu initialized");
+        let at = self.panes.iter().position(|pane| pane.tag == tag).unwrap_or_else(|| {
+            self.panes.push(Pane {
+                tag,
+                screen: terminal.screen.clone(),
+                key: None,
+                instance_count: 0,
+                gpu: gpu.pane(device),
+            });
+            self.panes.len() - 1
+        });
+        let pane = &mut self.panes[at];
+        if !pane.screen.is(&terminal.screen) {
+            pane.screen = terminal.screen.clone();
+            pane.key = None;
+        }
+        let font_px = (font_pt * scale).max(8.0);
+        gpu.atlas.set_font(queue, font_px);
+        let grid = terminal.screen.lock();
+        let key = PaneKey {
+            grid_gen: grid.generation,
+            ui_rev: terminal.ui.revision(),
+            slot_rect: slot_rect.map(|at| at.round() as i32),
+            scale: (scale * 100.0).round() as u32,
+            font_pt,
+            face_epoch: terminal_faces().epoch,
+            atlas_resets: gpu.atlas.resets,
+        };
+        if pane.key.as_ref() == Some(&key) {
             return;
         }
 
-        let gpu = self.gpu.as_mut().expect("gpu initialized");
-        let font_px = (font_pt * scale).max(8.0);
         let (cell_w_pt, cell_h_pt) = cell_metrics_pt(font_pt);
         let cell_w = (cell_w_pt * scale).max(2.0);
         let cell_h = (cell_h_pt * scale).max(4.0);
@@ -480,8 +528,8 @@ impl TerminalCompositor {
 
         let pad_x = (10.0 * scale).round();
         let pad_y = (8.0 * scale).round();
-        let base_x = (slot_rect[0] - origin[0]) + pad_x;
-        let base_y = (slot_rect[1] - origin[1]) + pad_y;
+        let base_x = slot_rect[0] + pad_x;
+        let base_y = slot_rect[1] + pad_y;
         let max_cols = ((slot_rect[2] - pad_x * 2.0) / cell_w).floor().max(1.0) as u16;
         let max_rows = ((slot_rect[3] - pad_y * 2.0) / cell_h).floor().max(1.0) as u16;
         let draw_cols = grid.cols.min(max_cols);
@@ -508,14 +556,14 @@ impl TerminalCompositor {
 
                 // In-view search marks come first; a mouse selection paints over them, and
                 // a block cursor over both, so each stays legible.
-                if let Some(active) = grid.search_hit(r, c) {
+                if let Some(active) = terminal.ui.search_hit(r, c) {
                     bg_rgb = blend_rgb(
                         bg_rgb,
                         if active { 0xfacc15 } else { 0x854d0e },
                         if active { 0.55 } else { 0.30 },
                     );
                 }
-                if grid.ui.selection.is_some_and(|selection| selection.contains(r, c)) {
+                if terminal.ui.selection.is_some_and(|selection| selection.contains(r, c)) {
                     bg_rgb = blend_rgb(bg_rgb, 0x3b82f6, 0.45);
                 }
 
@@ -547,7 +595,7 @@ impl TerminalCompositor {
 
                 let hidden = cell.flags & FLAG_HIDDEN != 0;
                 let glyph_info = if !hidden && cell.ch != ' ' && !cell.ch.is_control() {
-                    gpu.atlas.get_or_insert(queue, cell.ch, font_px)
+                    gpu.atlas.get_or_insert(queue, cell.ch)
                 } else {
                     None
                 };
@@ -582,27 +630,16 @@ impl TerminalCompositor {
         }
 
         let needed = self.instances_scratch.len();
-        self.instance_count = needed as u32;
-        if needed > gpu.instance_cap {
-            gpu.instance_cap = needed.next_power_of_two();
-            gpu.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("patterm-term-instances"),
-                size: (gpu.instance_cap * size_of::<CellInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        pane.instance_count = needed as u32;
+        if needed > pane.gpu.instance_cap {
+            pane.gpu.instance_cap = needed.next_power_of_two();
+            pane.gpu.instance_buf = instance_buffer(device, pane.gpu.instance_cap);
         }
         if needed > 0 {
-            queue.write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&self.instances_scratch));
+            let cells = bytemuck::cast_slice(&self.instances_scratch);
+            queue.write_buffer(&pane.gpu.instance_buf, 0, cells);
         }
-
-        self.last_grid_gen = grid.generation;
-        self.last_ui_rev = grid.ui.revision();
-        self.last_slot_rect = rect_key;
-        self.last_scale_key = scale_key;
-        self.last_font_pt = font_pt;
-        self.last_face_epoch = face_epoch;
-        self.last_origin = origin_key;
+        pane.key = Some(key);
     }
 
     fn draw_slot(
@@ -612,9 +649,10 @@ impl TerminalCompositor {
         pass: &mut wgpu::RenderPass<'_>,
         site: &EffectSite<'_>,
     ) {
-        if self.instance_count == 0 {
+        let pane = self.panes.iter().find(|pane| pane.tag == site.data[0]);
+        let Some(pane) = pane.filter(|pane| pane.instance_count > 0) else {
             return;
-        }
+        };
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -637,13 +675,13 @@ impl TerminalCompositor {
                 0.0,
             ],
         };
-        queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&pane.gpu.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         pass.set_scissor_rect(site.scissor[0], site.scissor[1], site.scissor[2], site.scissor[3]);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &gpu.bind_group, &[]);
-        pass.set_vertex_buffer(0, gpu.instance_buf.slice(..));
-        pass.draw(0..4, 0..self.instance_count);
+        pass.set_bind_group(0, &pane.gpu.bind_group, &[]);
+        pass.set_vertex_buffer(0, pane.gpu.instance_buf.slice(..));
+        pass.draw(0..4, 0..pane.instance_count);
     }
 }
 
@@ -652,28 +690,37 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         let device = f.device;
         let queue = f.queue;
         let device_key = f.device_key();
-        let slot_info = f.effect_slot(TERM_SLOT).map(|s| (s.rect, s.scale));
-
-        let mut active = false;
-        if let Some((rect, scale)) = slot_info
-            && let Some(grid) = f.rt.state.terminal_grid_for_compositor()
-            && rect[2] > 1.0
-            && rect[3] > 1.0
-        {
-            self.prepare_terminal(
-                device,
-                queue,
-                device_key,
-                f.format,
-                grid,
-                f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
-                rect,
-                scale,
-                [0.0, 0.0],
-            );
-            active = true;
+        let slots: Vec<_> = f
+            .effect_slots()
+            .filter(|s| s.mark == TERM_SLOT && s.rect[2] > 1.0 && s.rect[3] > 1.0)
+            .map(|s| (s.data[0], s.rect, s.scale))
+            .collect();
+        self.panes.retain(|pane| slots.iter().any(|(tag, ..)| *tag == pane.tag));
+        // A glyph that no longer fits empties the atlas under the panes built before it, so
+        // those are built again. Two passes settle it unless one frame needs more than fits.
+        for _ in 0..2 {
+            let resets = self.gpu.as_ref().map(|gpu| gpu.atlas.resets);
+            for &(tag, rect, scale) in &slots {
+                match f.rt.state.terminal_tagged(tag) {
+                    Some(terminal) => self.prepare_terminal(
+                        device,
+                        queue,
+                        device_key,
+                        f.format,
+                        tag,
+                        terminal,
+                        f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
+                        rect,
+                        scale,
+                    ),
+                    // On its way out, with nothing left to show.
+                    None => self.panes.retain(|pane| pane.tag != tag),
+                }
+            }
+            if self.gpu.as_ref().map(|gpu| gpu.atlas.resets) == resets {
+                break;
+            }
         }
-        self.drew_terminal = active;
         let comet = f.effect_slot(COMET_SLOT).is_some();
         let clock = f.paint_frame().clock();
         self.comet.begin(device, device_key, clock, comet);
@@ -682,7 +729,7 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         f.ui.set_fade_stops(f.rt.fade_stops());
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if active && site.mark == TERM_SLOT {
+            if site.mark == TERM_SLOT {
                 self.draw_slot(device, queue, pass, site);
             } else if site.mark == COMET_SLOT {
                 self.comet.draw(device, queue, pass, site);
@@ -692,19 +739,21 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
 
     fn release_gpu(&mut self) {
         self.gpu = None;
-        self.last_grid_gen = 0;
-        self.last_ui_rev = 0;
-        self.instance_count = 0;
-        self.drew_terminal = false;
+        self.panes.clear();
         self.comet.release_gpu();
     }
 
     fn animating(&self) -> bool {
-        self.comet.shown()
+        // A frame of output only wakes the window, which draws for the wake only while this is
+        // true: until every terminal on show has been drawn as it stands.
+        let behind = |pane: &Pane| {
+            pane.key.as_ref().is_some_and(|key| key.grid_gen != pane.screen.generation())
+        };
+        self.comet.shown() || self.panes.iter().any(behind)
     }
 
     fn draws_own(&self) -> bool {
-        self.drew_terminal || self.comet.shown()
+        !self.panes.is_empty() || self.comet.shown()
     }
 }
 

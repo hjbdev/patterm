@@ -2,7 +2,8 @@
 //! bar, the tab list, the agent's request for help with Done and Decline, and the
 //! streamed page. The user's pointer, wheel, keys and paste go to the page, so they
 //! can solve a CAPTCHA or sign in for the agent. On a phone the peek fills the screen;
-//! elsewhere it opens as a sheet on the right, as Vue does without room to pin it.
+//! elsewhere it opens in a tile beside the conversation (`views::tiling`), or as a sheet on
+//! the right without room for one.
 
 use patterm_protocol::browser::{BrowserInput, KeyEventType, MouseButton, MouseEventType};
 use rune::{Color, Cx, El, Icon, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, icon, row, text};
@@ -12,6 +13,7 @@ use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::browser::{placeholder, short_url};
+use crate::state::tiling::PinKind;
 use crate::views::message_text;
 
 /// The Browser chip in the context strip (`ContextHeader.vue`): shown once the selected
@@ -21,14 +23,17 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     if !state.running {
         return None;
     }
-    let open = s.browser.is_open();
+    let pinned = s.pins_tiled() && s.pins.holds(&PinKind::Browser);
+    let open = s.browser.is_open() && !pinned;
     let mut trigger = components::chips::context_chip_state(
         &icons::GLOBE,
         "Browser",
         open,
-        false,
-        |st: &mut AppState| {
-            if st.browser.is_open() {
+        pinned,
+        move |st: &mut AppState| {
+            if pinned {
+                st.locate_pin(&PinKind::Browser);
+            } else if st.browser.is_open() {
                 st.close_browser_peek();
             } else {
                 st.open_browser_peek(None);
@@ -49,7 +54,11 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
                 .label("needs you"),
         );
     }
-    Some(trigger)
+    Some(if mobile {
+        trigger
+    } else {
+        super::tiling::draggable(s, trigger, PinKind::Browser)
+    })
 }
 
 /// A server opened on a phone (`PhoneServerCard.vue`): its page, which opens in the
@@ -140,13 +149,48 @@ pub fn peek(
     if !s.browser.is_open() || s.browser.process != s.browser_owner() {
         return None;
     }
-    let c = ds::c();
+    // A tile shows it instead.
+    if s.pin_shown(&PinKind::Browser) {
+        return None;
+    }
     let (window_w, _) = cx.window_size();
     let width = if mobile {
         window_w
     } else {
         (window_w * 0.85).min(896.0)
     };
+    let panel = panel(s, k, mobile, true, layer)
+        .role("dialog")
+        .label("Peek: browser")
+        .w(width)
+        .h_full()
+        .border(1.0, ds::c().border);
+    Some(
+        crate::motion::apply_backdrop(row())
+            .key("browser-peek")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(if mobile { 0.0 } else { 0.5 }))
+            .focusable(true)
+            .autofocus()
+            .on_escape(|st: &mut AppState, tx| {
+                tx.animated();
+                st.close_browser_peek();
+            })
+            .child(el().key("browser-peek-scrim").grow(1.0).h_full().on_press(
+                |st: &mut AppState, tx: &mut Tx| {
+                    tx.animated();
+                    st.close_browser_peek();
+                },
+            ))
+            .child(panel),
+    )
+}
+
+/// The browser itself, for the peek and for a tile, which has its own way to close.
+pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &mut Vec<El>) -> El {
+    let c = ds::c();
     let browser = &s.browser;
     let state = browser.state.as_ref();
 
@@ -206,12 +250,14 @@ pub fn peek(
             },
         ));
     }
-    header = header.child(action("browser-close", &icons::CLOSE, "Close peek").on_press(
-        |st: &mut AppState, tx: &mut Tx| {
-            tx.animated();
-            st.close_browser_peek();
-        },
-    ));
+    if closes {
+        header = header.child(action("browser-close", &icons::CLOSE, "Close peek").on_press(
+            |st: &mut AppState, tx: &mut Tx| {
+                tx.animated();
+                st.close_browser_peek();
+            },
+        ));
+    }
 
     let help = state.and_then(|s| s.help.as_ref()).map(|help| {
         let decline = Button::new("Decline")
@@ -333,43 +379,16 @@ pub fn peek(
                 .child(text(line).font(ty::body()).color(c.text_muted).wrap())
         }));
 
-    let panel = col()
+    col()
         .key("browser-peek-panel")
-        .role("dialog")
-        .label("Peek: browser")
-        .w(width)
-        .h_full()
         .min_h(0.0)
         .fill(c.surface)
-        .border(1.0, c.border)
         .child(header)
         .children(help)
         .child(stage)
         .children(browser.error.as_ref().map(|error| {
             components::error_line(error.clone()).key("browser-error").px(16.0).py(8.0)
-        }));
-
-    Some(
-        crate::motion::apply_backdrop(row())
-            .key("browser-peek")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .fill(Color::BLACK.alpha(if mobile { 0.0 } else { 0.5 }))
-            .focusable(true)
-            .autofocus()
-            .on_escape(|st: &mut AppState, tx| {
-                tx.animated();
-                st.close_browser_peek();
-            })
-            .child(el().key("browser-peek-scrim").grow(1.0).h_full().on_press(
-                |st: &mut AppState, tx: &mut Tx| {
-                    tx.animated();
-                    st.close_browser_peek();
-                },
-            ))
-            .child(panel),
-    )
+        }))
 }
 
 fn action(key: &'static str, glyph: &'static Icon, label: &'static str) -> El {

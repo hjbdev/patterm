@@ -62,7 +62,7 @@ impl AppState {
                 tx.add_static_font(file);
             }
             self.typefaces.terminal = Some((saved.terminal_font.clone(), pick));
-            self.refit_terminal();
+            self.refit_terminals();
             changed = true;
         }
         changed
