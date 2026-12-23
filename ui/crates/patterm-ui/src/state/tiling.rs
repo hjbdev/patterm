@@ -1460,7 +1460,17 @@ export function savePins(value) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Android has no preferences folder, so its layouts last until the app closes.
+#[cfg(target_os = "android")]
+mod storage {
+    pub fn load() -> Option<String> {
+        None
+    }
+
+    pub fn save(_: &str) {}
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod storage {
     pub fn load() -> Option<String> {
         std::fs::read_to_string(super::super::preference_path("pinned-panels.json")?).ok()
