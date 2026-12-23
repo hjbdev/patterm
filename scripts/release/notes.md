@@ -1,9 +1,9 @@
-## Patterm 0.9.0-beta.12
+## Patterm 0.9.0-beta.13
 
 This prerelease brings tiling to Rune: keep terminals and panels open beside a
 conversation, several at once. It also fixes a crash when pairing hosts from the
 browser. Update the server and every Rune client together, including paired
-hosts.
+hosts. There is no beta.12: its Android build failed, so it was never published.
 
 Updating from beta.10 or earlier removes saved memory: agents, bots and voice
 calls can no longer read or save memory notes. Copy any you still need into your
@@ -22,7 +22,8 @@ conversations stay. Keep a matching backup if you might go back.
   resize.
 - Alt with H, J, K, L or an arrow moves between tiles. Add Shift to move a tile
   or Ctrl to resize it. Alt+F is full screen, Alt+G groups and Alt+Q unpins.
-- Each agent keeps its own layout on the device you set it up on.
+- Each agent keeps its own layout on the device you set it up on. The Android app
+  keeps them only until it closes.
 
 ### Fixes in Rune
 
@@ -39,17 +40,17 @@ The Rust server now runs on Windows and macOS, but it isn't in this prerelease's
 downloads yet. The Windows and macOS packages here still contain the TypeScript
 version.
 
-The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.12/CHANGELOG.md)
+The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/CHANGELOG.md)
 lists every change.
 
 ### Android
 
-`patterm-0.9.0-beta.12-android-arm64.apk` is signed with the same release key as
+`patterm-0.9.0-beta.13-android-arm64.apk` is signed with the same release key as
 beta.4 to beta.11, so it installs over any of them and keeps your data. If you still
 have a development build (version code 15 or earlier), uninstall it first. That
 clears the saved server, sign-in, previews and settings on the device, and
 doesn't affect your server. See
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.12/ui/android/README.md).
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/ui/android/README.md).
 
 ### Install
 
@@ -60,7 +61,7 @@ changing versions. Run the command from a terminal outside Patterm, such as an
 SSH session, because it restarts Patterm's service.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.12/install.sh | bash -s -- --version 0.9.0-beta.12 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.13/install.sh | bash -s -- --version 0.9.0-beta.13 --update
 ```
 
 To try Rune in the browser, open `/experimental/` on the same origin. Return to
@@ -76,5 +77,5 @@ The Linux app still lacks voice calls and an unread badge on its icon.
 Terminal search in Rune covers visible cells. Use Vue for full
 scrollback search, video playback, HTML figures and one-off launch overrides.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.12/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
