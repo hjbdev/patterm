@@ -255,6 +255,12 @@ pub static MESSAGE_SQUARE_PLUS: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/></g>"#,
 };
 
+pub static LIST_CHECKS: Icon = Icon {
+    name: "list-checks",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/></g>"#,
+};
+
 pub static ARROW_UP_RIGHT: Icon = Icon {
     name: "arrow-up-right",
     view: 24.0,

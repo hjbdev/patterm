@@ -16,12 +16,14 @@ use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
 use crate::state::context::ProjectPageKind;
-use crate::state::palette::DayGroup;
+use crate::state::onboarding::GetStartedPlacement;
+use crate::state::palette::ListGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{MobileSection, row_activity, session_attention, session_waiting};
 use crate::state::types::{native_task_activity, native_task_attention, native_task_working};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
+use crate::views::get_started::{get_started, pointed_at};
 use crate::views::notifications;
 use crate::views::project_logo::{self, ProjectAgentState};
 use patterm_protocol::projects::ProjectKind;
@@ -305,7 +307,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         match s.shell.mobile_section {
             MobileSection::Threads => threads_section(s, k, layer),
             MobileSection::Bots => bots_section(s, k, cx),
-            MobileSection::Projects => projects_section(s),
+            MobileSection::Projects => projects_section(s, k),
             MobileSection::Terminals => terminals_section(s),
             MobileSection::Diff => col()
                 .grow(1.0)
@@ -1402,19 +1404,19 @@ fn triage_row(only: bool, all: bool, waiting: usize) -> El {
         .child(needs_you_button(only, waiting))
 }
 
-/// `SidebarList.vue:77-104`: a day of All threads, `h-11` on a phone, `13.5px` semibold. Folded,
+/// `SidebarList.vue:77-104`: a heading in the list, `h-11` on a phone, `13.5px` semibold. Folded,
 /// it steps back to 30% (80% under the pointer) and shows who needs you, its projects' logos
-/// and its count. The first day's line also holds Needs you.
-fn day_row(
+/// and its count. The first line also holds Needs you.
+fn group_row(
     s: &AppState,
     scope: &[&SessionEntry],
-    day: DayGroup,
+    group: ListGroup,
     roots: &[&SessionEntry],
     first: bool,
     needs: Option<El>,
 ) -> El {
     let c = ds::c();
-    let open = !s.nav.sidebar.folded_days.contains(day.id());
+    let open = !s.nav.sidebar.folded_groups.contains(group.id());
     let waiting = roots
         .iter()
         .filter(|x| !x.is_snoozed() && AppState::family_waiting(scope, x))
@@ -1435,10 +1437,10 @@ fn day_row(
         }
     }
     let button = row()
-        .key(format!("m-day-{}", day.id()))
+        .key(format!("m-day-{}", group.id()))
         .hover_group()
         .role("button")
-        .label(format!("{}, {} agents", day.label(), roots.len()))
+        .label(format!("{}, {} agents", group.label(), roots.len()))
         .checked(open)
         .focusable(true)
         .grow(1.0)
@@ -1452,7 +1454,7 @@ fn day_row(
         .hover_fill(c.muted.alpha(0.50))
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
-            st.toggle_day(day);
+            st.toggle_list_group(group);
         })
         .child(fold(
             icon(&icons::CHEVRON_RIGHT, 14.0)
@@ -1465,7 +1467,7 @@ fn day_row(
                 .rotate_motion(motion::ACCORDION),
         ))
         .child(fold(
-            text(day.label())
+            text(group.label())
                 .font(ty::day_heading())
                 .color(c.primary.alpha(0.90))
                 .grow(1.0)
@@ -1496,7 +1498,7 @@ fn day_row(
                 .single_line(),
         ));
     row()
-        .key(format!("m-day-line-{}", day.id()))
+        .key(format!("m-day-line-{}", group.id()))
         .w_full()
         .mt(if first { 0.0 } else { 8.0 })
         .center_y()
@@ -1511,21 +1513,11 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     // Threads lists every project's agents; a project opened from Projects lists its own.
     let all = s.nav.sidebar.all_agents || s.active_project().is_none();
     let only = s.nav.sidebar.only_waiting;
-    let pid = s.active_project().map(|p| p.id.clone());
-    let hidden = s.closing_sessions();
-    let scope: Vec<&SessionEntry> = s
-        .sessions
-        .iter()
-        .filter(|sess| {
-            !hidden.contains(&sess.id)
-                && if all {
-                    !s.project_snoozed(&sess.project_id)
-                        && s.project_shown_in_threads(&sess.project_id)
-                } else {
-                    pid.as_deref() == Some(sess.project_id.as_str())
-                }
-        })
-        .collect();
+    let scope = if all {
+        s.threads_scope()
+    } else {
+        s.sidebar_scope()
+    };
     let waiting = AppState::family_roots(&scope)
         .into_iter()
         .filter(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root))
@@ -1551,12 +1543,15 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             st.open_mobile_section(MobileSection::Projects);
         })
     });
-    let new = phone_action(
-        "mobile-new-agent",
-        &icons::SQUARE_PEN,
-        "New conversation",
-        true,
-        |st| st.open_new_conversation(),
+    let new = pointed_at(
+        s,
+        phone_action(
+            "mobile-new-agent",
+            &icons::SQUARE_PEN,
+            "New conversation",
+            true,
+            |st| st.open_new_conversation(),
+        ),
     );
 
     let mut list = col()
@@ -1569,7 +1564,8 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child({
             let options = super::sidebar::view_options(s, k, layer, &title, "m");
             phone_list_header(s, &title, back, new, Some(options))
-        });
+        })
+        .children(phone_get_started(s, k, GetStartedPlacement::Phone));
 
     let mut rows = col()
         .key("m-thread-rows")
@@ -1581,9 +1577,8 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     if all {
         rows = rows.children(super::sidebar::snoozed_projects(s));
     }
-    // Grouped by day, the first day's line holds Needs you.
-    let by_day = sections.iter().any(|x| x.day.is_some());
-    if !by_day {
+    // Under headings, the first one's line holds Needs you.
+    if sections.first().is_none_or(|x| x.group.is_none()) {
         list = list.child(triage_row(only, all, waiting));
     }
     if sections.iter().all(|x| x.is_empty()) {
@@ -1605,22 +1600,22 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     } else {
         for (i, section) in sections.iter().enumerate() {
-            let Some(day) = section.day else {
+            let Some(group) = section.group else {
                 rows = rows.children(section.roots().map(|root| family_row(s, &scope, root, all)));
                 continue;
             };
-            let in_day: Vec<&SessionEntry> = section.roots().collect();
+            let roots: Vec<&SessionEntry> = section.roots().collect();
             let needs = (i == 0).then(|| needs_you_button(only, waiting));
-            rows = rows.child(day_row(s, &scope, day, &in_day, i == 0, needs));
-            if s.nav.sidebar.folded_days.contains(day.id()) {
+            rows = rows.child(group_row(s, &scope, group, &roots, i == 0, needs));
+            if s.nav.sidebar.folded_groups.contains(group.id()) {
                 continue;
             }
-            for group in &section.groups {
-                if let Some(pid) = group.project_id.as_deref() {
-                    rows = rows.child(project_subheading(s, day, pid, group.roots.len()));
+            for part in &section.groups {
+                if let Some(pid) = part.project_id.as_deref() {
+                    rows = rows.child(project_subheading(s, group, pid, part.roots.len()));
                 }
                 rows =
-                    rows.children(group.roots.iter().map(|root| family_row(s, &scope, root, true)));
+                    rows.children(part.roots.iter().map(|root| family_row(s, &scope, root, all)));
             }
         }
     }
@@ -1629,7 +1624,7 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// A project sub-heading inside a day (Then by project): compact logo and name.
-fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
+fn project_subheading(s: &AppState, day: ListGroup, project_id: &str, count: usize) -> El {
     let c = ds::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
     let name =
@@ -1809,8 +1804,12 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
         )
 }
 
+fn phone_get_started(s: &AppState, k: &Kit, placement: GetStartedPlacement) -> Option<El> {
+    get_started(s, k, placement).map(|card| row().w_full().px(8.0).pt(4.0).pb(8.0).child(card))
+}
+
 /// `ProjectsPage.vue` on a phone: the controls row, then every project.
-fn projects_section(s: &AppState) -> El {
+fn projects_section(s: &AppState, k: &Kit) -> El {
     let mut list = col()
         .key("mobile-projects-list")
         .w_full()
@@ -1838,7 +1837,9 @@ fn projects_section(s: &AppState) -> El {
     } else {
         rows = rows.children(s.projects.iter().map(|p| project_row(s, p)));
     }
-    list = list.child(rows);
+    list = list
+        .children(phone_get_started(s, k, GetStartedPlacement::Projects))
+        .child(rows);
     phone_card("mobile-projects", list)
 }
 
@@ -2093,7 +2094,20 @@ fn context_section(s: &AppState) -> El {
             15.0,
             0,
             |st| st.open_mobile_settings(),
-        ));
+        ))
+        .children(s.onboarding.dismissed().then(|| {
+            library_row(
+                "ctx-get-started",
+                &icons::LIST_CHECKS,
+                "Reopen Get started",
+                15.0,
+                0,
+                |st| {
+                    st.restore_get_started();
+                    st.open_mobile_section(MobileSection::Threads);
+                },
+            )
+        }));
 
     phone_card(
         "mobile-context",
@@ -3145,6 +3159,8 @@ mod tests {
             let mut rt = threads();
             rt.state.nav.sidebar.group_by_day = false;
             rt.state.nav.sidebar.sort_by_activity = true;
+            // Snoozed families stay last whatever their activity.
+            rt.state.sessions.iter_mut().for_each(|x| x.snooze = None);
             settle(&mut rt);
             let roots: Vec<String> = agent_list_order(&rt.state)
                 .desktop
