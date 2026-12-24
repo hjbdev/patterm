@@ -2069,8 +2069,11 @@ impl AppState {
                         _ => None,
                     };
                     if let Some(message_id) = id.strip_prefix("agent_queue:") {
-                        if error.as_deref().is_some_and(shell::delivery_unknown) {
-                            self.keep_unanswered_queued();
+                        // The server says only this of a fault, such as losing the agent's host.
+                        if error.as_deref().is_some_and(|error| {
+                            error == "Server Error" || shell::delivery_unknown(error)
+                        }) {
+                            self.keep_unanswered_queued(Some(message_id));
                         } else {
                             self.on_agent_queue_reply(message_id, false);
                         }
