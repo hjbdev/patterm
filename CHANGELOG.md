@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
+
 ## [0.9.0-beta.15] - 2026-12-24
 
 ### Added
@@ -20,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
 - Checking for updates with prereleases on works again on Linux. It failed once GitHub's list of releases passed 1 MB.
 - A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.
 
