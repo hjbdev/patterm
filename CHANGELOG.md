@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.15] - 2026-12-24
+
 ### Added
 
 - Mention agents from your other projects in Rune: `@` lists them below the current project’s, each with its project’s name. The agent you’re writing to can then read that conversation and message its agent, which can reply. It gets no other access to that project.
