@@ -218,6 +218,18 @@ EOF
   mv -fh "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
 }
 
+# The app opens port 8787 unless its own settings name another server. The Dock
+# doesn't pass it the shell's XDG_CONFIG_HOME, so both places it reads get one.
+point_app() {
+  local directory file
+  for directory in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/.config"; do
+    file="$directory/patterm-shell/config.json"
+    [[ ! -e "$file" ]] || continue
+    mkdir -p "$(dirname "$file")"
+    printf '{"server_url":"http://127.0.0.1:%s"}\n' "$PORT" > "$file"
+  done
+}
+
 wait_healthy() {
   local waited
   for (( waited = 0; waited < HEALTH_TIMEOUT; waited++ )); do
@@ -349,6 +361,7 @@ SWITCHED=true
 write_settings "$TARGET"
 set_current "versions/$VERSION"
 install_app
+if [[ -z "$PREVIOUS" && "$PORT" != 8787 ]]; then point_app; fi
 
 # A start can migrate the databases, so nothing switches back after it.
 STARTED=true

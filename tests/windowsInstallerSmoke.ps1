@@ -18,6 +18,8 @@ function Test-RustReleases {
     $service = Join-Path $current 'target\release\patterm-service.exe'
     $earlierData = Join-Path $env:LOCALAPPDATA 'patterm-desktop\app.db'
     $earlierApp = Join-Path $root 'versions\0.8.0\electron\Patterm.exe'
+    $appConfig = Join-Path $env:USERPROFILE '.config\patterm-shell\config.json'
+    $sessionConfig = Join-Path $fixture 'config\patterm-shell\config.json'
     $electron = $app = $listener = $null
     $env:PATTERM_RELEASE_URL = 'https://example.invalid'
     $env:PATTERM_PORT = $port
@@ -86,19 +88,32 @@ function Test-RustReleases {
         Assert (-not (Test-Path -LiteralPath $current)) 'A failed install stayed selected.'
         Assert ((Get-FileHash -LiteralPath $launcher).Hash -eq $launcherHash) 'A failed install changed the earlier command.'
         Assert ((Get-FileHash -LiteralPath $link).Hash -eq $linkHash) 'A failed install changed the earlier shortcut.'
+        Assert (-not (Test-Path -LiteralPath $appConfig)) 'A failed install left a server for the app.'
         Assert-EarlierKept
 
+        # Set in this session only, and someone's own choice of server is there.
+        $env:XDG_CONFIG_HOME = Join-Path $fixture 'config'
+        New-Item -ItemType Directory -Path (Split-Path $sessionConfig) | Out-Null
+        Set-Content -LiteralPath $sessionConfig -Value '{"server_url":"https://example.invalid"}'
         Install '0.0.1'
         Assert-Installed '0.0.1'
+        Assert ((Get-Content -LiteralPath $sessionConfig -Raw) -like '*example.invalid*') 'The install replaced a chosen server.'
+        # Latin-1 keeps every byte, so a byte order mark would show.
+        $written = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($appConfig))
+        Assert ($written -ceq "{`"server_url`":`"http://127.0.0.1:$port`"}`n") "The app's server is: $written"
         $shortcut = Get-Shortcut
         Assert ($shortcut.TargetPath -eq (Join-Path $current 'target\release\patterm-ui.exe')) "The shortcut opens $($shortcut.TargetPath)."
         Assert ($shortcut.WindowStyle -eq 1) 'The shortcut opens the app minimised.'
         $details = [Diagnostics.FileVersionInfo]::GetVersionInfo($shortcut.TargetPath)
         Assert ($details.ProductName -eq 'Patterm' -and $details.ProductVersion -eq '0.0.1') 'The app has no name or version.'
         if ($CheckApp) {
-            $env:PATTERM_SERVER_URL = "http://127.0.0.1:$port"
+            # As from the Start menu: only its settings name the port.
+            $env:XDG_CONFIG_HOME = $env:PATTERM_PORT = $null
             $app = Start-Process -FilePath $shortcut.TargetPath -PassThru
             Assert (-not $app.WaitForExit(15000)) "The app ended with $($app.ExitCode)."
+            $connections = @(Get-NetTCPConnection -OwningProcess $app.Id -RemotePort $port -State Established -ErrorAction SilentlyContinue)
+            Assert ($connections.Count -gt 0) "The app is not connected to port $port."
+            Write-Host "The app is connected to port $port."
             $app.Kill(); $app.WaitForExit()
         }
 

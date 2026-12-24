@@ -73,6 +73,11 @@ runs:
         wait "$other" || true
         PATTERM_DATA_DIR="$data" refused 'holds the data of an earlier' 0.0.1
         test ! -e "$home/current"
+        # Set in this shell only, and someone's own choice of server is there.
+        export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+        mkdir -p "$XDG_CONFIG_HOME/patterm-shell"
+        echo '{"server_url":"https://example.invalid"}' > "$XDG_CONFIG_HOME/patterm-shell/config.json"
+        test ! -e ~/.config/patterm-shell/config.json
         test -x "$app/Contents/MacOS/Patterm"
         install 0.0.1
         healthy
@@ -80,10 +85,14 @@ runs:
         test "$(cat "$data/app.db")" = 'the earlier data'
         test "$(ls "$data")" = app.db
         codesign --verify --deep --strict "$app"
+        grep -qF 'https://example.invalid' "$XDG_CONFIG_HOME/patterm-shell/config.json"
+        test "$(cat ~/.config/patterm-shell/config.json)" = '{"server_url":"http://127.0.0.1:18797"}'
         if [[ "$CHECK_APP" == true ]]; then
-          PATTERM_SERVER_URL=http://127.0.0.1:18797 "$app/Contents/MacOS/patterm-ui" &
+          # As from the Dock: only its settings name the port.
+          env -u XDG_CONFIG_HOME -u PATTERM_PORT "$app/Contents/MacOS/patterm-ui" &
           window=$!
           sleep 15
+          lsof -nP -a -p "$window" -iTCP:18797 -sTCP:ESTABLISHED
           kill "$window" # Fails if the app has ended.
           wait "$window" || true
         fi

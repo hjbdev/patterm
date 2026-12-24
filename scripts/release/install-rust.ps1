@@ -241,6 +241,20 @@ function Install-Launcher {
     }
 }
 
+# The app opens port 8787 unless its own settings name another server. The Start
+# menu doesn't pass it an XDG_CONFIG_HOME set only in this session, so both
+# places it reads get one.
+function Set-AppServer {
+    foreach ($directory in @($env:XDG_CONFIG_HOME, (Join-Path $env:USERPROFILE '.config'))) {
+        if (-not $directory) { continue }
+        $file = Join-Path $directory 'patterm-shell\config.json'
+        if (Test-Path -LiteralPath $file) { continue }
+        [void](New-Item -ItemType Directory -Path (Split-Path $file) -Force)
+        # Without a byte order mark, which the app would reject.
+        [IO.File]::WriteAllText($file, "{`"server_url`":`"http://127.0.0.1:$servicePort`"}`n", (New-Object Text.UTF8Encoding $false))
+    }
+}
+
 # The earlier, Electron-based Patterm, while it runs from this directory.
 function Get-EarlierProcess {
     $prefix = $InstallRoot + '\'
@@ -396,6 +410,7 @@ try {
     $command = '"' + (Join-Path $current 'target\release\patterm-service.exe') + '" run'
     if (-not (Test-Path -LiteralPath $runKey)) { [void](New-Item -Path $runKey -Force) }
     Set-ItemProperty -LiteralPath $runKey -Name 'Patterm' -Value $command
+    if (-not $previous -and $servicePort -ne '8787') { Set-AppServer }
 
     # A start can migrate the databases, so nothing switches back after it.
     $started = $true
