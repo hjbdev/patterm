@@ -324,6 +324,7 @@ impl Connection {
                     app: app.clone(),
                     client,
                     sockets: sockets.clone(),
+                    relayed: false,
                     membership,
                 };
                 // A paired host's process runs there (`relay`), in this lane.

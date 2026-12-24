@@ -50,6 +50,9 @@ pub struct Caller {
     pub app: App,
     pub client: ClientId,
     pub sockets: Sockets,
+    /// It came over a paired host's link, not from a browser here. The IDs
+    /// in its text may have been written for the other host.
+    pub relayed: bool,
     /// Dropped as soon as the membership change commits. Paired calls keep
     /// the guard until acknowledgement, including older-host fallback.
     pub(crate) membership: Option<tokio::sync::watch::Sender<()>>,

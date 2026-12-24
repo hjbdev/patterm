@@ -4,7 +4,9 @@
 //! Agents otherwise stay in their own project (`mcp::callers`). Only text
 //! the owner sent makes a grant: `agents::prompts` calls [`grant`] for
 //! prompts marked `from_owner` and for the owner's commands, never for what
-//! another agent, bot, timer, routine or tool wrote. Bots keep to the
+//! another agent, bot, timer, routine or tool wrote. Text a paired host
+//! relays makes none either: its process IDs may name that host's threads,
+//! and would open unrelated ones here. Bots keep to the
 //! projects their settings name, so they neither get grants nor are named
 //! by one.
 //!

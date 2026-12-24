@@ -96,9 +96,10 @@ pub struct Resolved {
     /// `send_chat_message`, `discord_reply`, or `stay_quiet`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_bot_nudge: bool,
-    /// The owner wrote it to an agent, so the threads of other projects it
+    /// The owner wrote it to an agent on this host, so the threads of other projects it
     /// names open to that agent (`crate::mentions`). Kept while the prompt
-    /// is held; never set for text from an agent, bot, timer or routine.
+    /// is held; never set for text from an agent, bot, timer or routine, or
+    /// relayed from a paired host, whose IDs may name its own threads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_owner: bool,
 }
@@ -702,12 +703,14 @@ impl Agents {
 
     /// A command that starts a turn: a native slash command or a goal, which
     /// only the owner sends, or a compaction. It waits its place behind prompts, and a busy agent or
-    /// an uncertain send is reported rather than retried.
+    /// an uncertain send is reported rather than retried. `opens_mentions`
+    /// is `Resolved::from_owner` for its text.
     pub async fn turn_command(
         &self,
         app: &App,
         process_id: &str,
         command: Command,
+        opens_mentions: bool,
     ) -> AppResult<serde_json::Value> {
         let session_id = self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
@@ -729,6 +732,7 @@ impl Agents {
         }
         let slash = matches!(&command, Command::Command { .. });
         let granted = match &command {
+            _ if !opens_mentions => Granted::default(),
             Command::Command { text, .. } => open_mentions(&app.db, process_id, text).await,
             Command::Goal {
                 objective: Some(objective),

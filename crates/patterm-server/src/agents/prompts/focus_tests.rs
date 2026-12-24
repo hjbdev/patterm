@@ -2079,7 +2079,7 @@ async fn message_thread(app: &App, identity: &str, process_id: &str) -> Result<V
 async fn owner_sends(app: &App, id: &str, text: &str) -> AppResult<AgentSent> {
     let request = json!({ "process_id": "process_1", "message_id": id, "text": text });
     app.agents
-        .send_input(app, serde_json::from_value(request).expect("request"))
+        .send_input(app, serde_json::from_value(request).expect("request"), true)
         .await
 }
 
@@ -2316,5 +2316,99 @@ async fn a_first_prompt_opens_threads_only_when_the_owner_wrote_it() {
         .await
         .expect("reach");
         assert_eq!(reached.is_some(), prompt_from_owner);
+    }
+}
+
+/// The same request opens a thread from here and not from a paired host,
+/// whose `process_2` is another thread.
+#[tokio::test]
+async fn a_paired_hosts_prompt_never_opens_a_thread_here() {
+    use tower::ServiceExt as _;
+    let (app, data, one, _two) = mention_app().await;
+    sqlx::query("update projects set path = ? where id = 'project_a'")
+        .bind(data.path().to_str())
+        .execute(app.db.write())
+        .await
+        .expect("project directory");
+    let router = app.clone().into_router();
+    crate::relay::start(&app.peers, app.sockets.clone(), router.clone());
+
+    let (peer, _inbox) = app.sockets.connect_peer();
+    app.sockets
+        .subscribe(peer, "process_1")
+        .expect("subscribed");
+    app.sockets
+        .take_control(peer, "process_1")
+        .expect("control");
+    for (operation, args) in [
+        (
+            "patterm:agent:send",
+            json!({ "process_id": "process_1", "message_id": "paired", "text": "Read process_2" }),
+        ),
+        (
+            "patterm:agent:command",
+            json!({ "process_id": "process_1", "name": "review", "text": "process_2" }),
+        ),
+        (
+            "patterm:agent:goal",
+            json!({ "process_id": "process_1", "action": "set", "objective": "Read process_2" }),
+        ),
+    ] {
+        reply_with(&one, &[PromptReply::Accepted]);
+        // The fake host answers only prompts; an unconfirmed command would
+        // keep its grant all the same.
+        let _ = app.sockets.run(&app, peer, operation, args).await;
+        refused(read_thread(&app, "identity-1", "process_2").await);
+    }
+    for op in ["prompt", "command", "goal"] {
+        assert_eq!(count_op(&one, op), 1, "{op} reached the agent");
+    }
+
+    let script = Arc::new(Script::default());
+    let socket = data.path().join("launches.sock");
+    attach_host(
+        &app,
+        &socket,
+        "launches",
+        "session_launches",
+        Arc::clone(&script),
+    )
+    .await;
+    let launch = json!({
+        "harness": "codex", "project_id": "project_a", "initial_prompt": "Read process_2",
+    });
+    reply_with(&script, &[PromptReply::Accepted, PromptReply::Accepted]);
+    let caller = crate::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let relayed = crate::relay::serve::api(
+        &app,
+        &caller,
+        json!({ "method": "POST", "path": "/api/agents", "body": launch }),
+    )
+    .await
+    .expect("relayed launch");
+    let request = axum::http::Request::post("/api/agents")
+        .header("host", app.config.public_host())
+        .header("origin", &app.config.public_origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(launch.to_string()))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("local launch");
+    assert!(response.status().is_success(), "{}", response.status());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let local: Value = serde_json::from_slice(&body).expect("launched");
+    for (launched, opened) in [(relayed, false), (local, true)] {
+        let session = launched["session_id"].as_str().expect("session");
+        let reached =
+            crate::mentions::reach(&app.db, session, "process_2", crate::mentions::Reach::Read)
+                .await
+                .expect("reach");
+        assert_eq!(reached.is_some(), opened, "{launched}");
     }
 }
