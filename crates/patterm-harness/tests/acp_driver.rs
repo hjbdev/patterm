@@ -403,10 +403,22 @@ async fn auto_approval_managed_forces_default_and_disables_mcp_auto_allow() {
         Some("default"),
         "managed ACP session forces default mode"
     );
-    // Toggle off restores unmanaged state without corrupting saved policy.
-    assert!(driver.set_auto_approval_managed(false).unwrap());
+    // Toggle off restores unmanaged state without corrupting saved policy, and waits for native confirmation.
+    assert!(driver.set_auto_approval_managed(false).await.unwrap());
     assert!(!driver.snapshot().controls.auto_approval_managed);
     assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    // Toggle back on confirms native `default` mode synchronously against the fake ACP daemon.
+    assert!(driver.set_auto_approval_managed(true).await.unwrap());
+    assert_eq!(
+        driver
+            .snapshot()
+            .controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "mode")
+            .and_then(|o| o["currentValue"].as_str()),
+        Some("default"),
+    );
     driver.stop().await;
 }
 

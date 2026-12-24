@@ -411,7 +411,7 @@ impl Live for Agy {
                 }
                 Command::UpdateQueued { .. } => Err("Antigravity has no prompt queue".into()),
                 Command::SetAutoApprovalManaged { enabled } => {
-                    match self.driver.get()?.set_auto_approval_managed(enabled) {
+                    match self.driver.get()?.set_auto_approval_managed(enabled).await {
                         Ok(applied) => Ok(json!({ "deferred": !applied })),
                         Err(error) => Err(error.to_string()),
                     }

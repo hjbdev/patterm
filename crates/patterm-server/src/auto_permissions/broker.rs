@@ -167,6 +167,10 @@ impl PermissionBroker {
         settings: &AutoPermissionSettings,
         snapshot: &mut Snapshot,
     ) {
+        // Always observe the latest snapshot (even when Off/excluded) so deferred
+        // Antigravity toggles clear only on native mode confirmation and never stick.
+        app.auto_permissions.observe_snapshot(process_id, snapshot);
+
         let evaluates = settings.evaluates_harness(harness, session_role);
         let manages = settings.manages_harness(harness, session_role);
         let is_on = evaluates && settings.mode == AutoPermissionMode::On;
@@ -177,7 +181,8 @@ impl PermissionBroker {
         self.prune_withdrawn(process_id, &active_ids);
 
         if !evaluates {
-            snapshot.auto_managed = manages.then_some(true);
+            snapshot.auto_managed =
+                (manages && !app.auto_permissions.is_process_unapplied(process_id)).then_some(true);
             snapshot.auto_reviewing = None;
             snapshot.auto_approved = self.approved_entries(process_id);
             return;
@@ -295,9 +300,6 @@ impl PermissionBroker {
             && snapshot.status == DeliveryStatus::Permission
         {
             snapshot.status = DeliveryStatus::Working;
-        }
-        if snapshot.status == DeliveryStatus::Idle {
-            app.auto_permissions.note_session_idle(process_id);
         }
         snapshot.auto_managed =
             (manages && !app.auto_permissions.is_process_unapplied(process_id)).then_some(true);

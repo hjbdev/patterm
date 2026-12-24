@@ -138,17 +138,49 @@ impl AutoPermissions {
             .is_some_and(|s| s.sync_status != SyncStatus::Synced)
     }
 
-    /// Marks a deferred Antigravity toggle as synced once the session reports Idle.
-    pub(crate) fn note_session_idle(&self, process_id: &str) {
+    /// Observes a session's latest projected snapshot (even when Auto mode is
+    /// Off or excludes this session) so a deferred Antigravity toggle only clears
+    /// once native confirmation is actually reflected in the snapshot controls.
+    pub(crate) fn observe_snapshot(
+        &self,
+        process_id: &str,
+        snapshot: &patterm_protocol::conversation::Snapshot,
+    ) {
+        use patterm_protocol::conversation::DeliveryStatus;
+        if snapshot.status != DeliveryStatus::Idle {
+            return;
+        }
         let mut map = self
             .reconciler
             .processes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = map.get_mut(process_id)
-            && entry.sync_status == SyncStatus::Deferred
-        {
-            entry.sync_status = SyncStatus::Synced;
+        let Some(entry) = map.get_mut(process_id) else {
+            return;
+        };
+        if entry.sync_status != SyncStatus::Deferred {
+            return;
+        }
+        match entry.applied {
+            Some(true) => {
+                // Only confirm a deferred enable once the native mode selector actually
+                // reports `default` or `plan` (never on Idle alone while still `auto`).
+                let mode_current = snapshot
+                    .controls
+                    .selectors
+                    .iter()
+                    .find(|s| s.id == "mode")
+                    .map(|s| s.value.as_str());
+                if matches!(mode_current, Some("default" | "plan")) {
+                    entry.sync_status = SyncStatus::Synced;
+                }
+            }
+            Some(false) => {
+                // Turning Auto Off or excluding a busy Antigravity session: once the turn
+                // finishes and the session returns to Idle, clear the deferred warning.
+                entry.sync_status = SyncStatus::Synced;
+            }
+            None => {}
         }
     }
 
