@@ -37,40 +37,7 @@ impl FigureImages {
     /// Stores the image at `file`, a resolved path, returning its hash, or
     /// `None` when it isn't a PNG, JPEG, GIF or WebP under 10 MiB.
     pub async fn from_file(&self, file: &Path) -> Option<String> {
-        let metadata = tokio::fs::metadata(file).await.ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let bytes = tokio::fs::read(file).await.ok()?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let extension = image_extension(&bytes)?;
-        let sha256 = hex::encode(Sha256::digest(&bytes));
-        self.store(&sha256, extension, &bytes).await.ok()?;
-        Some(sha256)
-    }
-
-    async fn store(&self, sha256: &str, extension: &str, bytes: &[u8]) -> std::io::Result<()> {
-        patterm_platform::fs::create_private_dir_async(&self.directory).await?;
-        let filename = self.directory.join(format!("{sha256}.{extension}"));
-        // A repeat keeps the existing copy fresh for retention.
-        if super::touch(&filename).await.is_err() {
-            let temporary = self
-                .directory
-                .join(format!(".{}.part", uuid::Uuid::new_v4()));
-            let written = async {
-                let mut file = patterm_platform::fs::create_new_private_async(&temporary).await?;
-                file.write_all(bytes).await?;
-                file.flush().await?;
-                tokio::fs::rename(&temporary, &filename).await
-            }
-            .await;
-            if written.is_err() {
-                let _ = tokio::fs::remove_file(&temporary).await;
-            }
-            written?;
-        }
+        let sha256 = store_file(&self.directory, file).await?;
         if self
             .stored
             .fetch_add(1, Ordering::Relaxed)
@@ -78,8 +45,52 @@ impl FigureImages {
         {
             prune(&self.directory).await;
         }
-        Ok(())
+        Some(sha256)
     }
+}
+
+/// Copies the image at `file` into `directory` as `<sha256>.<ext>`, returning
+/// its hash, or `None` when it isn't a PNG, JPEG, GIF or WebP under 10 MiB.
+/// Nothing is pruned here.
+pub(crate) async fn store_file(directory: &Path, file: &Path) -> Option<String> {
+    let metadata = tokio::fs::metadata(file).await.ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = tokio::fs::read(file).await.ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let extension = image_extension(&bytes)?;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    write(directory, &sha256, extension, &bytes).await.ok()?;
+    Some(sha256)
+}
+
+async fn write(
+    directory: &Path,
+    sha256: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    patterm_platform::fs::create_private_dir_async(directory).await?;
+    let filename = directory.join(format!("{sha256}.{extension}"));
+    // A repeat keeps the existing copy fresh for retention.
+    if super::touch(&filename).await.is_ok() {
+        return Ok(());
+    }
+    let temporary = directory.join(format!(".{}.part", uuid::Uuid::new_v4()));
+    let written = async {
+        let mut file = patterm_platform::fs::create_new_private_async(&temporary).await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        tokio::fs::rename(&temporary, &filename).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    written
 }
 
 /// The stored extension for an image's content type.
