@@ -1,7 +1,7 @@
 <template>
   <SettingsPanel title="Harnesses" description="Each profile starts an agent CLI with its own model, reasoning effort and Codex speed. A CLI's default profile applies when none is chosen.">
     <template #actions>
-      <Button type="button" size="sm" variant="outline" :disabled="refreshBusy" @click="refreshModels">{{ refreshBusy ? 'Rescanning…' : 'Rescan' }}</Button>
+      <Button type="button" size="sm" variant="outline" :disabled="refreshBusy" @click="refreshModels">{{ refreshLabels[refreshBusy ? 1 : 0] }}</Button>
     </template>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
 
@@ -73,7 +73,7 @@
 </template>
 
 <script setup lang="ts">
-import { harnessApi } from '../api/client';
+import { harnessApi, typedApi } from '../api/client';
 import { randomId } from '../lib/randomId';
 import { computed, onMounted, reactive, ref } from 'vue';
 import { Badge } from './ui/badge';
@@ -139,6 +139,8 @@ const editorTitle = ref('');
 const editorError = ref('');
 const error = ref('');
 const refreshBusy = ref(false);
+// Electron only refreshes models; the Rust server finds the CLIs again first.
+const refreshLabels = typedApi() ? ['Rescan', 'Rescanning…'] : ['Discover models', 'Discovering…'];
 const loaded = ref(false);
 
 onMounted(() => {
