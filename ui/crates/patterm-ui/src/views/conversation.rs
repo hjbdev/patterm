@@ -185,7 +185,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                         .older
                         .cursor
                         .as_ref()
-                        .map(|_| {
+                        .map(|cursor| {
                             let older = &s.conversation.older;
                             // The error shares the one line, so a failure moves nothing.
                             let label = if older.pending.is_some() {
@@ -209,9 +209,16 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                                 })
                                 .on_press(|st: &mut AppState| st.load_older_rows())
                                 .child(row_label(label, color));
-                            // A new element per page: one that stays in view reports again, so a
-                            // short page is followed by the next.
-                            col().key(format!("conv-earlier-{}", older.pages)).child(button)
+                            // A new element for each thing to ask: one that stays in view reports
+                            // again, so a short page is followed by the next, and a request
+                            // dropped by a moved cursor, restart or disconnect is asked again.
+                            col()
+                                .key(format!(
+                                    "conv-earlier-{}-{cursor}-{}",
+                                    s.conversation.epoch.as_deref().unwrap_or_default(),
+                                    s.conn == crate::state::ConnState::Live,
+                                ))
+                                .child(button)
                         })
                         .map(prose),
                 )
@@ -1957,6 +1964,65 @@ mod tests {
         assert!(find(&rt, "conv-media-viewer").is_some());
         tap(&mut rt, "conv-media-close");
         assert!(find(&rt, "conv-media-viewer").is_none());
+    }
+
+    /// A resumed conversation starts with only saved messages, and its place among them moves
+    /// while the history import catches up or its agent restarts.
+    #[test]
+    fn a_resumed_conversation_loads_its_saved_messages_unasked() {
+        use patterm_protocol::agents::AgentConversation;
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:1".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = crate::state::ConnState::Live;
+        let process = app.active_agent_process_id().expect("demo agent").to_owned();
+        let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive()
+            .snapshot
+            .expect("demo snapshot");
+        snapshot.messages.clear();
+        snapshot.queue.clear();
+        app.messages.clear();
+        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        for (step, epoch, cursor) in [
+            ("on opening", "first", "c0"),
+            ("once its place has moved", "first", "c1"),
+            ("once its agent has restarted", "second", "c1"),
+        ] {
+            snapshot.history_cursor = Some(cursor.into());
+            snapshot.revision += 1;
+            let conv = AgentConversation {
+                process_id: process.clone(),
+                epoch: epoch.into(),
+                harness: "claude".into(),
+                capabilities: None,
+                snapshot: snapshot.clone(),
+            };
+            rt.update(move |s, _| s.apply_conversation(conv));
+            settle(&mut rt);
+            settle(&mut rt);
+            assert!(rt.state.conversation.older.pending.is_some(), "it asks {step}");
+        }
+        rt.update(|s, tx| {
+            s.on_net_event(
+                crate::net::NetEvent::Disconnected {
+                    reason: "gone".into(),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(rt.state.conversation.older.pending.is_none());
+        rt.update(|s, _| s.conn = crate::state::ConnState::Live);
+        settle(&mut rt);
+        settle(&mut rt);
+        assert!(
+            rt.state.conversation.older.pending.is_some(),
+            "it asks once reconnected"
+        );
     }
 
     #[test]

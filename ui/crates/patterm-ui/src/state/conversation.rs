@@ -287,8 +287,6 @@ pub(crate) struct OlderRows {
     pub cursor: Option<String>,
     pub pending: Option<String>,
     pub error: Option<String>,
-    /// Pages received so far.
-    pub pages: usize,
     loaded: bool,
 }
 
@@ -366,7 +364,6 @@ impl AppState {
             self.expanded_rows.insert(new);
         }
         older.loaded = true;
-        older.pages += 1;
         older.cursor = page.cursor.filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
     }
 }
@@ -431,7 +428,7 @@ pub struct ConversationUiState {
     pub(super) subscription: String,
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
-    epoch: Option<String>,
+    pub(crate) epoch: Option<String>,
     restart_wake: RestartWake,
     /// Failed reads of this thread in a row, and when to try again.
     pub(crate) read_failures: u8,
