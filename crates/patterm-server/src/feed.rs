@@ -145,7 +145,7 @@ pub async fn post(app: &App, caller: &Caller, draft: Draft) -> AppResult<String>
     Ok(post_id)
 }
 
-/// The newest posts, with every waiting question however old.
+/// The posts with the newest activity, and every waiting question however old.
 pub async fn page(db: &Database, limit: Option<u32>) -> AppResult<FeedPage> {
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -181,7 +181,11 @@ pub async fn page(db: &Database, limit: Option<u32>) -> AppResult<FeedPage> {
                 feed_posts.waiting, feed_posts.created_at
          from feed_posts join projects on projects.id = feed_posts.project_id
          where feed_posts.waiting = 1
-            or feed_posts.id in (select id from feed_posts order by created_at desc, id desc limit ?)
+            or feed_posts.id in (
+                 select id from feed_posts
+                 order by max(created_at, coalesce(
+                     (select max(created_at) from feed_replies where post_id = feed_posts.id), ''
+                 )) desc, id desc limit ?)
          order by feed_posts.created_at desc, feed_posts.id desc",
     )
     .bind(limit)
@@ -295,11 +299,19 @@ pub async fn reply(app: &App, post_id: &str, input: FeedReplyInput) -> AppResult
             },
         )
         .await?;
-    if sent.delivery == DeliveryOutcome::Dropped {
-        return Err(AppError::http(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("{author_name} didn't take the reply. Try again."),
-        ));
+    // Neither is recorded as an answer. Sending an unconfirmed reply again
+    // only checks for it, so the agent never gets it twice.
+    let unsent = match sent.delivery {
+        DeliveryOutcome::Dropped => {
+            Some(format!("{author_name} didn't take the reply. Try again."))
+        }
+        DeliveryOutcome::Uncertain => Some(format!(
+            "Patterm couldn't confirm that {author_name} got this. Send it again to check, or look in its conversation."
+        )),
+        _ => None,
+    };
+    if let Some(message) = unsent {
+        return Err(AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message));
     }
     let created_at = now_iso();
     let mut tx = app.db.begin().await?;

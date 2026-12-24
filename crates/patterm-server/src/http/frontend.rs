@@ -35,7 +35,7 @@ pub(crate) const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; de
 /// Client routes, which all load `index.html`.
 static PAGE: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [
-        r"^/(?:settings|usage|routines(?:/log)?|bots/[^/]+)/?$",
+        r"^/(?:settings|usage|feed|routines(?:/log)?|bots/[^/]+)/?$",
         r"^/projects(?:/[^/]+(?:/(?:worktrees|history|media|library|(?:todos|scratchpads)(?:/[^/]+)?|processes/[^/]+|bots/[^/]+|agents/[^/]+(?:/diffs)?|new))?)?/?$",
     ]
     .map(|pattern| Regex::new(pattern).expect("the page patterns are valid"))
