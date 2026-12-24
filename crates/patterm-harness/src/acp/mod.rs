@@ -714,23 +714,25 @@ impl AcpDriver {
 
     /// Toggles Patterm Auto mode on a live ACP session. Immediately disables
     /// `allows_mcp()` short-circuiting when enabled; applies `mode` switch now
-    /// if idle, or queues it until `end_turn()` if busy. Never overwrites the
-    /// user's saved `mode` or `mcp_policy` on disk while managed.
-    pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), AcpError> {
+    /// if idle (`Ok(true)`), or queues it until `end_turn()` if busy (`Ok(false)`).
+    /// Never overwrites the user's saved `mode` or `mcp_policy` on disk while managed.
+    pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<bool, AcpError> {
         let mut state = lock(&self.state);
         state.auto_approval_managed = enabled;
         state.emit(AcpEvent::Controls);
         if state.loaded && !state.failed && !state.stopping {
             if state.busy() || state.configuring {
                 state.pending_auto_mode_sync = true;
+                Ok(false)
             } else {
                 state.pending_auto_mode_sync = false;
                 state.sync_auto_mode();
+                Ok(true)
             }
         } else {
             state.pending_auto_mode_sync = true;
+            Ok(false)
         }
-        Ok(())
     }
 
     /// Closes the session if agy supports it, then ends the CLI.

@@ -296,7 +296,11 @@ impl PermissionBroker {
         {
             snapshot.status = DeliveryStatus::Working;
         }
-        snapshot.auto_managed = manages.then_some(true);
+        if snapshot.status == DeliveryStatus::Idle {
+            app.auto_permissions.note_session_idle(process_id);
+        }
+        snapshot.auto_managed =
+            (manages && !app.auto_permissions.is_process_unapplied(process_id)).then_some(true);
         snapshot.auto_reviewing = any_evaluating.then_some(true);
         snapshot.auto_approved = self.approved_entries(process_id);
     }

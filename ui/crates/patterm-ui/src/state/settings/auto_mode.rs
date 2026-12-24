@@ -74,6 +74,7 @@ impl AutoModeUiState {
             has_stored_key: true,
             credential_source: AutoPermissionCredentialSource::Stored,
             circuit_open_until: None,
+            sync_warnings: Vec::new(),
             stats: AutoPermissionStats {
                 total: 2,
                 approved_auto: 0,
@@ -446,9 +447,20 @@ impl AppState {
                     if sub == "save_key" {
                         ui.api_key = TextEdit::new("");
                     }
+                    let has_warnings = !view.sync_warnings.is_empty();
                     ui.adopt_view(view);
                     if sub != "get" && self.tab == super::Tab::Settings {
-                        self.shell.feedback = Some((crate::state::shell::Feedback::Saved, None));
+                        if has_warnings {
+                            self.shell.feedback = Some((
+                                crate::state::shell::Feedback::Notice(
+                                    "Saved; some running sessions need attention".into(),
+                                ),
+                                None,
+                            ));
+                        } else {
+                            self.shell.feedback =
+                                Some((crate::state::shell::Feedback::Saved, None));
+                        }
                     }
                 } else {
                     ui.error =

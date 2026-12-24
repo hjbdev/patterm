@@ -42,10 +42,19 @@ impl Setting for AutoPermissionSettings {
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings, ChangeTopic::Workbench];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncStatus {
+    Synced,
+    Pending,
+    Deferred,
+    RestartRequired,
+}
+
 struct ProcessReconcile {
     running: bool,
     dirty: bool,
     applied: Option<bool>,
+    sync_status: SyncStatus,
     target_seq: u64,
     done_tx: tokio::sync::watch::Sender<u64>,
 }
@@ -57,6 +66,7 @@ impl ProcessReconcile {
             running: false,
             dirty: false,
             applied: initial_applied,
+            sync_status: SyncStatus::Synced,
             target_seq: 0,
             done_tx,
         }
@@ -104,14 +114,81 @@ impl AutoPermissions {
             .await
             .map_or(AutoPermissionCredentialSource::None, |(_, src)| src);
         let stats = broker::decision_stats(&app.db).await?;
+        let sync_warnings = self.sync_warnings(app);
         Ok(AutoPermissionSettingsView {
             endpoint_url: cfg.resolved_endpoint(),
             settings: cfg,
             has_stored_key,
             credential_source,
             circuit_open_until: self.classifier.circuit_open_until_iso(),
+            sync_warnings,
             stats,
         })
+    }
+
+    /// Returns whether a running process has an unapplied, deferred, or failed
+    /// Auto mode toggle so its conversation UI does not claim `Auto` prematurely.
+    pub(crate) fn is_process_unapplied(&self, process_id: &str) -> bool {
+        let map = self
+            .reconciler
+            .processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(process_id)
+            .is_some_and(|s| s.sync_status != SyncStatus::Synced)
+    }
+
+    /// Marks a deferred Antigravity toggle as synced once the session reports Idle.
+    pub(crate) fn note_session_idle(&self, process_id: &str) {
+        let mut map = self
+            .reconciler
+            .processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(process_id)
+            && entry.sync_status == SyncStatus::Deferred
+        {
+            entry.sync_status = SyncStatus::Synced;
+        }
+    }
+
+    fn sync_warnings(&self, app: &App) -> Vec<String> {
+        let mut map = self
+            .reconciler
+            .processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|pid, state| {
+            state.running || (app.agents.is_live(pid) && !app.agents.is_hibernated(pid))
+        });
+        let mut pending = 0usize;
+        let mut deferred = 0usize;
+        let mut restart_required = 0usize;
+        for state in map.values() {
+            match state.sync_status {
+                SyncStatus::Synced => {}
+                SyncStatus::Pending => pending += 1,
+                SyncStatus::Deferred => deferred += 1,
+                SyncStatus::RestartRequired => restart_required += 1,
+            }
+        }
+        let mut warnings = Vec::new();
+        if pending > 0 {
+            warnings.push(format!(
+                "Applying Auto mode to {pending} running session(s)…"
+            ));
+        }
+        if deferred > 0 {
+            warnings.push(format!(
+                "{deferred} busy Antigravity session(s) will switch Auto mode when their current turn ends."
+            ));
+        }
+        if restart_required > 0 {
+            warnings.push(format!(
+                "{restart_required} running session(s) could not be toggled live (for example, an older host generation); restart those agents to apply Auto mode."
+            ));
+        }
+        warnings
     }
 
     /// Updates Auto mode settings and/or the sealed API key, then live-toggles
@@ -188,10 +265,16 @@ impl AutoPermissions {
             self.classifier.reset_circuit();
             self.broker.on_settings_changed(next.mode);
 
+            let is_scope_patch = patch.mode.is_some()
+                || patch.force_ask_in_shadow.is_some()
+                || patch.harnesses.is_some()
+                || patch.include_routines.is_some();
+
             // Queue server-owned per-process reconciliation while holding `update_lock`
             // so target sequence numbers match DB commit order, then release `update_lock`
             // before awaiting any needed live harness toggles.
-            self.sync_running_sessions(app, &before, &next).await
+            self.sync_running_sessions(app, &before, &next, is_scope_patch)
+                .await
         };
 
         for (mut rx, wait_seq) in waiters {
@@ -305,6 +388,7 @@ impl AutoPermissions {
         app: &App,
         before: &AutoPermissionSettings,
         after: &AutoPermissionSettings,
+        is_scope_patch: bool,
     ) -> Vec<(tokio::sync::watch::Receiver<u64>, u64)> {
         #[derive(sqlx::FromRow)]
         struct LiveSession {
@@ -347,25 +431,29 @@ impl AutoPermissions {
                 let entry = map
                     .entry(row.process_id.clone())
                     .or_insert_with(|| ProcessReconcile::new(Some(was_managed)));
-                let needs_toggle = entry.applied != Some(now_managed) || entry.running;
-                if needs_toggle {
+                let mode_changed = was_managed != now_managed;
+                let needs_retry = entry.applied != Some(now_managed);
+                if mode_changed || needs_retry {
                     entry.target_seq = entry.target_seq.saturating_add(1);
                     let wait_seq = entry.target_seq;
                     entry.dirty = true;
-                    waiters.push((entry.done_tx.subscribe(), wait_seq));
+                    entry.sync_status = SyncStatus::Pending;
+                    // Only block the PUT response when this save itself changed mode/scope
+                    // (or retried a mode/scope toggle); key/model/provider-only saves never
+                    // wait behind an unrelated running or failed harness toggle.
+                    if is_scope_patch {
+                        waiters.push((entry.done_tx.subscribe(), wait_seq));
+                    }
                     if !entry.running {
                         entry.running = true;
                         to_spawn.push(row);
                     }
-                } else {
-                    // Managed state did not change (e.g. key/model/provider save while Off or On):
-                    // send zero native harness commands and only refresh snapshots asynchronously
-                    // when Auto mode is active or was active.
-                    if before.evaluates_harness(&row.harness, &row.session_role)
-                        || after.evaluates_harness(&row.harness, &row.session_role)
-                    {
-                        to_refresh_only.push((row.process_id, row.session_id));
-                    }
+                } else if before.evaluates_harness(&row.harness, &row.session_role)
+                    || after.evaluates_harness(&row.harness, &row.session_role)
+                {
+                    // Managed state did not change (e.g. key/model/provider save):
+                    // send zero native harness commands and refresh snapshots asynchronously.
+                    to_refresh_only.push((row.process_id, row.session_id));
                 }
             }
         }
@@ -455,7 +543,11 @@ async fn reconcile_process(
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(value) => {
+                    let deferred = value
+                        .get("deferred")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
                     let mut map = app
                         .auto_permissions
                         .reconciler
@@ -464,6 +556,11 @@ async fn reconcile_process(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = map.get_mut(&process_id) {
                         entry.applied = Some(desired);
+                        entry.sync_status = if deferred {
+                            SyncStatus::Deferred
+                        } else {
+                            SyncStatus::Synced
+                        };
                     }
                 }
                 Err(error) => {
@@ -473,7 +570,28 @@ async fn reconcile_process(
                         %error,
                         "live auto-mode toggle did not apply to running agent"
                     );
+                    let mut map = app
+                        .auto_permissions
+                        .reconciler
+                        .processes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = map.get_mut(&process_id) {
+                        entry.sync_status = SyncStatus::RestartRequired;
+                    }
                 }
+            }
+        } else {
+            let mut map = app
+                .auto_permissions
+                .reconciler
+                .processes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&process_id)
+                && entry.sync_status == SyncStatus::Pending
+            {
+                entry.sync_status = SyncStatus::Synced;
             }
         }
         let _ = done_tx.send(target_seq);

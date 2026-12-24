@@ -53,6 +53,19 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .wrap(),
         )
         .children(ui.error.clone().map(components::error_line))
+        .children(ui.view.sync_warnings.iter().enumerate().map(|(i, warning)| {
+            text(warning.clone())
+                .key(format!("settings-auto-mode-sync-warning-{i}"))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(r::MD)
+                .border(1.0, c.warning.alpha(0.35))
+                .fill(c.warning.alpha(0.08))
+                .font(ty::caption())
+                .color(c.warning)
+                .wrap()
+        }))
         .child(settings_row(
             "Mode",
             Some(

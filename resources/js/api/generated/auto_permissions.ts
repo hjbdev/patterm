@@ -52,7 +52,13 @@ apiKey?: string, };
  * Owner-facing settings view returned by `GET /api/settings/auto-permissions`.
  * Never includes the raw API key.
  */
-export type AutoPermissionSettingsView = { settings: AutoPermissionSettings, hasStoredKey: boolean, credentialSource: AutoPermissionCredentialSource, endpointUrl: string, circuitOpenUntil?: string, stats: AutoPermissionStats, };
+export type AutoPermissionSettingsView = { settings: AutoPermissionSettings, hasStoredKey: boolean, credentialSource: AutoPermissionCredentialSource, endpointUrl: string, circuitOpenUntil?: string,
+/**
+ * Honest notices for running sessions whose native harness toggle is still
+ * pending, deferred until an active turn finishes, or rejected (e.g. older
+ * host generation requiring agent restart).
+ */
+syncWarnings?: Array<string>, stats: AutoPermissionStats, };
 
 export type AutoPermissionStats = { total: number, approvedAuto: number, escalated: number, shadowWouldApprove: number, shadowWouldEscalate: number, };
 

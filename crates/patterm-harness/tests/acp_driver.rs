@@ -404,7 +404,7 @@ async fn auto_approval_managed_forces_default_and_disables_mcp_auto_allow() {
         "managed ACP session forces default mode"
     );
     // Toggle off restores unmanaged state without corrupting saved policy.
-    driver.set_auto_approval_managed(false).unwrap();
+    assert!(driver.set_auto_approval_managed(false).unwrap());
     assert!(!driver.snapshot().controls.auto_approval_managed);
     assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
     driver.stop().await;

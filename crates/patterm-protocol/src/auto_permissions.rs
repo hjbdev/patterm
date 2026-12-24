@@ -278,6 +278,11 @@ pub struct AutoPermissionSettingsView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub circuit_open_until: Option<String>,
+    /// Honest notices for running sessions whose native harness toggle is still
+    /// pending, deferred until an active turn finishes, or rejected (e.g. older
+    /// host generation requiring agent restart).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_warnings: Vec<String>,
     pub stats: AutoPermissionStats,
 }
 
