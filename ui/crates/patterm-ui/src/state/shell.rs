@@ -259,7 +259,7 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["usage"] => NotificationTarget::Usage,
         // Automations show the log that used to have its own page.
         ["routines", "log"] => NotificationTarget::Routines {
-            host: None,
+            host: param("host"),
             report: None,
             run: None,
             automation: None,
@@ -5825,6 +5825,15 @@ mod project_tests {
             Some(T::Routines {
                 host: Some("work".into()),
                 report: Some("run:7".into()),
+                run: None,
+                automation: None,
+            })
+        );
+        assert_eq!(
+            notification_target("/routines/log?host=work"),
+            Some(T::Routines {
+                host: Some("work".into()),
+                report: None,
                 run: None,
                 automation: None,
             })

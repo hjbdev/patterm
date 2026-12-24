@@ -186,10 +186,12 @@ const WEB_MISSING: &str = "<!doctype html><html lang=\"en\"><head><meta charset=
      <code>dist/renderer</code>, then the checkout’s <code>ui/target/web</code>.</p></body></html>";
 
 /// The directory holding Rune's web build, if there is one: the configured
-/// one, else a source checkout's `ui/target/web`.
+/// one, the install's, or a source checkout's `ui/target/web`. A configured
+/// one can still hold the Vue build it was set for.
 fn web_dir(config: &ServerConfig) -> Option<PathBuf> {
     [
         config.renderer_dir.clone(),
+        config.app_root.join("dist/renderer"),
         config.app_root.join("ui/target/web"),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/target/web"),
     ]

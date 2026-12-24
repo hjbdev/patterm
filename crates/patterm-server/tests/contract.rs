@@ -433,7 +433,7 @@ async fn the_web_client_revalidates_assets_and_keeps_session_html_private() {
     cached.assert_status(304);
     assert_eq!(cached.header("etag"), Some(tag));
     assert!(cached.text().is_empty());
-    std::fs::write(wasm, "other").unwrap();
+    std::fs::write(&wasm, "other").unwrap();
     let updated = app
         .get(url)
         .header("host", HOST)
@@ -442,6 +442,16 @@ async fn the_web_client_revalidates_assets_and_keeps_session_html_private() {
     updated.assert_ok();
     assert_eq!(updated.text(), "other");
     assert_ne!(updated.header("etag"), Some(tag));
+
+    // A configured directory that holds a Vue build gives way to the install's.
+    std::fs::remove_file(wasm).unwrap();
+    let installed = server._data.path().join("app/dist/renderer");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("index.html"), "<head></head>Installed").unwrap();
+    std::fs::write(installed.join("app_bg.wasm"), "").unwrap();
+    let page = app.get("/").header("host", HOST).await;
+    page.assert_ok();
+    assert!(page.text().contains("Installed"), "{}", page.text());
 }
 
 #[tokio::test]
