@@ -62,7 +62,7 @@ test('service worker caches only offline assets and never intercepts commands or
   assert(claimed);
   const request = (pathname, method = 'GET', mode = 'cors') => {
     let response;
-    handlers.get('fetch')({ request: { method, mode, url: new URL(pathname, 'https://patterm.example.ts.net').href }, respondWith: (promise) => { response = promise; } });
+    handlers.get('fetch')({ request: { method, mode, destination: mode === 'navigate' ? 'document' : '', url: new URL(pathname, 'https://patterm.example.ts.net').href }, respondWith: (promise) => { response = promise; } });
     return response;
   };
   assert.equal(await (await request('/', 'GET', 'navigate')).text(), 'live page');

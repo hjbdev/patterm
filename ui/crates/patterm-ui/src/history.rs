@@ -12,6 +12,66 @@ mod imp {
         hist.state().ok()?.as_string()
     }
 
+    #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export function pattermInstallApp(open) {
+  navigator.serviceWorker?.addEventListener('message', (event) => {
+    const data = event.data;
+    if (data?.type === 'patterm:navigate' && typeof data.url === 'string') open(data.url);
+  });
+  // An installed app's shortcuts and links reuse its window; the first launch is this page's.
+  let launched = false;
+  window.launchQueue?.setConsumer(({ targetURL }) => {
+    if (launched && targetURL) {
+      const url = new URL(targetURL);
+      if (url.origin === location.origin) open(url.pathname + url.search);
+    }
+    launched = true;
+  });
+  // The offline page, and push notifications once they are turned on.
+  navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' })
+    .catch((error) => console.warn('Patterm offline support is unavailable', error));
+}
+let shown = null;
+export function pattermShowUnread(total) {
+  if (shown === total) return;
+  shown = total;
+  // Chrome puts an installed app's name before its title unless the title starts with it.
+  document.title = total ? `Patterm (${total})` : 'Patterm';
+  (total ? navigator.setAppBadge?.(total) : navigator.clearAppBadge?.())?.catch(() => {});
+}
+"#)]
+    extern "C" {
+        #[wasm_bindgen(js_name = pattermInstallApp)]
+        fn install_app(open: &Closure<dyn FnMut(String)>);
+        #[wasm_bindgen(js_name = pattermShowUnread)]
+        pub fn show_unread(total: u32);
+    }
+
+    /// Calls `open` with the page a push notification or an app shortcut names.
+    pub fn on_link(open: impl Fn(String) + 'static) {
+        let open = Closure::<dyn FnMut(String)>::new(open);
+        install_app(&open);
+        open.forget();
+    }
+
+    /// The page this one was opened at, once: the address goes back to the app's own, so a
+    /// reload restores what is open by then.
+    pub fn take_link() -> Option<String> {
+        let win = web_sys::window()?;
+        let loc = win.location();
+        let path = loc.pathname().ok()?;
+        let search = loc.search().ok().unwrap_or_default();
+        let hash = loc.hash().ok().unwrap_or_default();
+        let (base, page) = super::split_base(&path);
+        if page.is_empty() {
+            return None;
+        }
+        let history = win.history().ok()?;
+        let state = history.state().unwrap_or_default();
+        let _ = history.replace_state_with_url(&state, "", Some(&format!("{base}{hash}")));
+        Some(format!("/{page}{search}"))
+    }
+
     /// The page's exact current URL, including its base path.
     ///
     /// The app can be served from `/` or from a prefix such as
@@ -76,9 +136,26 @@ mod imp {
     pub fn install(_on_popstate: impl Fn() + 'static) {}
     pub fn push_detail() {}
     pub fn sync_home() {}
+    pub fn take_link() -> Option<String> {
+        None
+    }
 }
 
-pub use imp::{install, push_detail, sync_home};
+pub use imp::{install, push_detail, sync_home, take_link};
+#[cfg(target_arch = "wasm32")]
+pub use imp::{on_link, show_unread};
+
+/// The app's own address and the page after it.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn split_base(path: &str) -> (&str, &str) {
+    const PREFIX: &str = "/experimental/";
+    let at = if path.starts_with(PREFIX) {
+        PREFIX.len()
+    } else {
+        1
+    };
+    path.split_at(at.min(path.len()))
+}
 
 /// Keep the server path intact, including deployments under a prefix. Only IDs
 /// and navigation state go in the fragment, never drafts or transcript text.
@@ -140,5 +217,20 @@ pub(crate) fn sync_location(s: &crate::state::AppState) {
     if let Ok(history) = win.history() {
         let state = history.state().unwrap_or_default();
         let _ = history.replace_state_with_url(&state, "", Some(&hash));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_link_is_split_from_the_address_the_app_is_served_at() {
+        for (path, split) in [
+            ("/", ("/", "")),
+            ("/projects/p/agents/a", ("/", "projects/p/agents/a")),
+            ("/experimental/", ("/experimental/", "")),
+            ("/experimental/usage", ("/experimental/", "usage")),
+        ] {
+            assert_eq!(super::split_base(path), split);
+        }
     }
 }

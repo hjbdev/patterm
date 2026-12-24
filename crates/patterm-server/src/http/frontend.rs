@@ -139,10 +139,10 @@ async fn experimental_file(
         let Ok(body) = tokio::fs::read(file).await else {
             return super::error(StatusCode::NOT_FOUND, "Not found");
         };
-        let html = with_session_relative(
-            &String::from_utf8_lossy(&body),
-            &session_json(&app, cookies),
-        );
+        // A page's address has more segments, so its links can't be relative.
+        let index = String::from_utf8_lossy(&body)
+            .replace(r#"src="./"#, &format!(r#"src="{EXPERIMENTAL_UI_PATH}/"#));
+        let html = with_session_relative(&index, &session_json(&app, cookies));
         return no_store(axum::response::Html(html).into_response());
     }
 
@@ -248,6 +248,9 @@ fn experimental_relative(path: &str) -> Option<PathBuf> {
     let decoded = percent_encoding::percent_decode_str(rest)
         .decode_utf8()
         .ok()?;
+    if PAGE.iter().any(|page| page.is_match(&decoded)) {
+        return Some(PathBuf::from("index.html"));
+    }
     safe_relative(&decoded)
 }
 
@@ -369,6 +372,10 @@ mod tests {
         assert_eq!(
             experimental_relative("/experimental/app_bg.wasm"),
             Some(PathBuf::from("app_bg.wasm"))
+        );
+        assert_eq!(
+            experimental_relative("/experimental/projects/p/todos/t"),
+            Some(PathBuf::from("index.html"))
         );
         assert_eq!(experimental_relative("/experimentalised/app.js"), None);
     }

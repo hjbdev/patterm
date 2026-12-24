@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
+- Rune in the browser has Patterm’s icon, can be installed as an app, shows a page when you are offline, and counts unread notifications in its title and on the installed app’s icon.
+
 ## [0.9.0-beta.13] - 2026-12-23
 
 ### Added

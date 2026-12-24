@@ -2455,9 +2455,13 @@ impl AppState {
 
         if !self.location_ready {
             self.location_ready = true;
+            let link = crate::history::take_link();
             if let Some(location) = crate::history::read_location() {
                 self.restore_location(location);
+            } else if link.is_some() {
+                self.shell.pending_link = link;
             }
+            self.open_pending_link();
         }
         if let Some(pending) = self.shell.pending_drawer_process.clone()
             && let Some(pty) = self
