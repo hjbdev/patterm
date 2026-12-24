@@ -35,6 +35,7 @@ use super::types::{
 use super::{AppState, ConnState, Tab};
 use crate::activity::AgentActivity;
 use crate::net::NetCommand;
+use crate::state::context::ProjectPageKind;
 
 /// Request IDs for sidebar row actions (snooze, timer, wake, status) handled by
 /// [`AppState::sidebar_action_on_reply`].
@@ -178,6 +179,16 @@ pub enum NotificationTarget {
     },
     Project(String),
     Projects,
+    NewConversation(String),
+    /// A project page, and the todo, scratchpad or imported conversation open on it.
+    Page {
+        project: String,
+        page: ProjectPageKind,
+        record: Option<String>,
+        /// The message a history link points at.
+        message: Option<String>,
+    },
+    Usage,
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -204,7 +215,7 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Parse a notification's app-relative `url` into a page Rune can open.
+/// Parse a notification's or a link's app-relative `url` into a page Rune can open.
 pub fn notification_target(url: &str) -> Option<NotificationTarget> {
     if !url.starts_with('/') || url.starts_with("//") || url.contains('\\') {
         return None;
@@ -228,6 +239,12 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         .collect();
     let segments = segments?;
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let page = |project: &str, page, record: Option<&str>| NotificationTarget::Page {
+        project: project.to_owned(),
+        page,
+        record: record.map(str::to_owned),
+        message: None,
+    };
     Some(match segments.as_slice() {
         ["routines"] => NotificationTarget::Routines {
             host: param("host"),
@@ -238,8 +255,36 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["settings"] => NotificationTarget::Settings(param("tab")),
         ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
         ["projects"] => NotificationTarget::Projects,
-        ["projects", project] => NotificationTarget::Project((*project).to_owned()),
-        ["projects", project, "agents", session] => NotificationTarget::Agent {
+        ["usage"] => NotificationTarget::Usage,
+        // Automations show the log that used to have its own page.
+        ["routines", "log"] => NotificationTarget::Routines {
+            host: None,
+            report: None,
+            run: None,
+            automation: None,
+        },
+        ["projects", project] | ["projects", project, "library"] => {
+            NotificationTarget::Project((*project).to_owned())
+        }
+        ["projects", project, "new"] => NotificationTarget::NewConversation((*project).to_owned()),
+        ["projects", project, "worktrees"] => page(project, ProjectPageKind::Worktrees, None),
+        ["projects", project, "media"] => page(project, ProjectPageKind::Media, None),
+        ["projects", project, "todos", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Todos, record.first().copied())
+        }
+        ["projects", project, "scratchpads", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Scratchpads, record.first().copied())
+        }
+        ["projects", project, "history"] => NotificationTarget::Page {
+            project: (*project).to_owned(),
+            page: ProjectPageKind::History,
+            record: param("conversation"),
+            message: param("message"),
+        },
+        // A bot opens the same way beside any project.
+        ["projects", _, "bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
+        ["projects", project, "agents", session]
+        | ["projects", project, "agents", session, "diffs"] => NotificationTarget::Agent {
             project: (*project).to_owned(),
             session: (*session).to_owned(),
         },
@@ -680,6 +725,8 @@ pub struct ShellUiState {
     pub last_workbench_tab: Tab,
     /// A shell the drawer just asked for, opened once the workbench lists it.
     pub pending_drawer_process: Option<String>,
+    /// A link waiting for the workspace, or the bots, to load.
+    pub pending_link: Option<String>,
 }
 
 impl ShellUiState {
@@ -742,6 +789,7 @@ impl ShellUiState {
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
         }
     }
 
@@ -887,6 +935,7 @@ impl ShellUiState {
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
         }
     }
 
@@ -930,6 +979,7 @@ impl ShellUiState {
         self.terminal_drawer_open = false;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
+        self.pending_link = None;
     }
 
     /// Unread rows for a process (`unreadUrgency` keys): the server's counts once read,
@@ -3737,9 +3787,7 @@ impl AppState {
         let Some(process_id) = process_id else {
             return;
         };
-        if let Some(session_id) =
-            self.sessions.iter().find(|s| s.process_id == process_id).map(|s| s.id.clone())
-        {
+        if let Some(session_id) = self.session_for_process(process_id) {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
             self.select_session(&session_id);
@@ -3793,11 +3841,39 @@ impl AppState {
         });
     }
 
+    /// Opens a link from the address bar, a push notification or an installed app's shortcut.
+    /// It waits for the workspace, and for the bots when it may name one.
+    pub fn open_link(&mut self, url: &str) {
+        self.shell.pending_link = None;
+        let Some(target) = notification_target(url) else {
+            return;
+        };
+        let bots = match &target {
+            NotificationTarget::Bot(_) => true,
+            NotificationTarget::Agent { session, .. } => !self.can_open_session(session),
+            _ => false,
+        };
+        if !self.location_ready || (bots && !self.bots.loaded) {
+            self.shell.pending_link = Some(url.to_owned());
+            self.ensure_bots_loaded();
+            return;
+        }
+        self.open_notification_page(target);
+    }
+
+    /// Opens a link that was waiting for what has now loaded.
+    pub(super) fn open_pending_link(&mut self) {
+        if let Some(url) = self.shell.pending_link.take() {
+            self.open_link(&url);
+        }
+    }
+
     /// The routes `notification_url` makes, opened the way Rune shows them.
     pub fn open_notification_page(&mut self, target: NotificationTarget) {
+        self.leave_phone_bots();
         match target {
             NotificationTarget::Agent { project, session } => {
-                if self.sessions.iter().any(|s| s.id == session) {
+                if self.can_open_session(&session) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some(bot) = self
@@ -3813,9 +3889,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Process { project, process } => {
-                if let Some(session) =
-                    self.sessions.iter().find(|s| s.process_id == process).map(|s| s.id.clone())
-                {
+                if let Some(session) = self.session_for_process(&process) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some((owner, pty)) = self
@@ -3834,6 +3908,28 @@ impl AppState {
                 }
             }
             NotificationTarget::Project(project) => self.open_notification_project(&project),
+            NotificationTarget::NewConversation(project) => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.open_new_conversation();
+                }
+            }
+            NotificationTarget::Page {
+                project,
+                page,
+                record,
+                message,
+            } => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.context.page = page;
+                    self.open_mobile_tab(Tab::ProjectPages);
+                    if let Some(id) = record {
+                        self.open_project_record(&id, message.as_deref());
+                    }
+                }
+            }
+            NotificationTarget::Usage => self.open_mobile_tab(Tab::Usage),
             // The desktop has no projects page: the tray just closes.
             NotificationTarget::Projects => {
                 if self.startup.phone.get() == Some(true) {
@@ -3865,7 +3961,7 @@ impl AppState {
                 self.open_tab(Tab::Routines);
                 self.shell.notif.report = None;
                 // A paired host's link opens that host's automations (`?host=`).
-                let switched = self.select_routines_host(host.clone());
+                self.select_routines_host(host.clone());
                 if let Some(report) = report {
                     match self.notification_run(|r| r.id == report).filter(|_| host.is_none()) {
                         Some(run) => self.open_routine_report(run),
@@ -3874,13 +3970,10 @@ impl AppState {
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
                         Some(run) => self.open_routine_report(run),
-                        None => self.open_routines_list(),
+                        None => self.await_routine_process(&run),
                     }
-                } else if let Some(automation) = automation.filter(|id| {
-                    // The new host's list is still loading; its reports load by id.
-                    switched || self.routines.routines.iter().any(|r| r.record.id == *id)
-                }) {
-                    self.open_routine(&automation);
+                } else if let Some(automation) = automation {
+                    self.open_linked_routine(&automation);
                 } else {
                     self.open_routines_list();
                 }
@@ -3947,6 +4040,8 @@ impl AppState {
     /// Each frame's notification upkeep, called from `poll`.
     pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let changed = self.settings_notifications_poll_push();
+        #[cfg(target_arch = "wasm32")]
+        crate::history::show_unread(self.shell.unread_total());
         let visible = tx.window_visible();
         if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
@@ -5747,6 +5842,33 @@ mod project_tests {
         );
         assert_eq!(notification_target("/projects/p"), Some(T::Project("p".into())));
         assert_eq!(notification_target("/projects"), Some(T::Projects));
+        assert_eq!(notification_target("/usage"), Some(T::Usage));
+        assert_eq!(
+            notification_target("/projects/p/new"),
+            Some(T::NewConversation("p".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/bots/work%3Ab"),
+            Some(T::Bot("work:b".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/todos/t"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::Todos,
+                record: Some("t".into()),
+                message: None
+            })
+        );
+        assert_eq!(
+            notification_target("/projects/p/history?conversation=c&message=m"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::History,
+                record: Some("c".into()),
+                message: Some("m".into())
+            })
+        );
         for refused in [
             "https://example.test/",
             "//example.test/x",
@@ -5756,6 +5878,75 @@ mod project_tests {
         ] {
             assert_eq!(notification_target(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_link_waits_for_the_workspace_and_its_bots() {
+        let mut state = AppState::demo();
+        state.location_ready = false;
+        state.open_link("/usage");
+        assert_ne!(state.tab, Tab::Usage);
+        state.location_ready = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Usage);
+        assert_eq!(state.shell.pending_link, None);
+
+        let bot = state.bots.bots[0].id.clone();
+        state.bots.loaded = false;
+        state.open_link(&format!("/bots/{bot}"));
+        assert_eq!(state.tab, Tab::Usage);
+        state.bots.loaded = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Bots);
+        assert_eq!(state.bots.selected_bot_id, Some(bot));
+
+        state.open_link("https://example.test/");
+        assert_eq!(state.tab, Tab::Bots, "only the app's own pages open");
+
+        // A phone's bot chat makes way for the page.
+        state.startup.phone.set(Some(true));
+        assert_eq!(state.shell.mobile_section, MobileSection::Bots);
+        state.open_link("/usage");
+        assert_eq!(state.shell.mobile_section, MobileSection::Threads);
+    }
+
+    #[test]
+    fn an_automation_link_outlasts_the_page_s_first_read() {
+        let mut state = AppState::demo();
+        state.conn = ConnState::Live;
+        state.location_ready = true;
+        let list = json!({ "automations": state.routines.routines.iter()
+            .map(|r| serde_json::to_value(&r.record).unwrap()).collect::<Vec<_>>() });
+        // Not the one the page would open on by itself.
+        let id = state.routines.routines.last().unwrap().record.id.clone();
+        state.routines.routines.clear();
+        state.routines.runs.clear();
+        state.routines.loaded = false;
+        state.open_link(&format!("/routines?automation={id}"));
+        let list_id = state.routines.host.fence("routines:list");
+        state.on_routines_reply(&list_id, true, Some(list), None);
+        assert_eq!(state.routines.selected_routine.as_deref(), Some(id.as_str()));
+
+        state.open_link("/routines?run=process_9");
+        assert_eq!(state.routines.selected_run, None);
+        let run = json!({
+            "id": "run_9", "automation_id": id, "scheduled_for": "2026-12-01T10:00:00Z",
+            "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+            "status": "reported", "outcome": null, "output": null, "state_changed": false,
+            "report_status": null, "needs_you": false, "excerpt": null, "report": "done",
+            "live": false, "session_id": null, "process_id": "process_9", "project_id": null,
+        });
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [run] })), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_9"));
+
+        // A run older than the log opens the agent it is still using.
+        let agent = state.sessions[0].clone();
+        state.open_link(&format!("/routines?run={}", agent.process_id));
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [] })), None);
+        assert_eq!(state.selected_session_id.as_deref(), Some(agent.id.as_str()));
+        assert_ne!(state.tab, Tab::Routines);
     }
 
     #[test]

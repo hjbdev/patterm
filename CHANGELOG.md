@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
+- Rune in the browser has Patterm’s icon, can be installed as an app, shows a page when you are offline, and counts unread notifications in its title and on the installed app’s icon.
+- Rune opens the conversation of an automation that belongs to no project while its agent is running, so you can follow it and answer what it asks. When the agent stops, Rune goes back to Automations.
 - In Rune, a prompt waiting in OpenCode’s own queue shows as Queued or Steering, and Edit takes it back to the composer. One that left the queue without reaching the agent says Not delivered, with Send again and Dismiss.
 - Drop files onto a terminal in Rune, or paste an image: they upload to the terminal’s host and their paths are pasted. The desktop app also takes pasted files.
 - Set or clear an agent’s status label from its menu in Rune.
@@ -17,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune no longer takes the agent of an automation that belongs to no project for the assistant’s own conversation.
+- Opening a todo or scratchpad from a bot’s context in Rune reads it from the bot’s own project, instead of sometimes finding nothing.
+- Reopening Rune after the agent you were reading has closed shows another agent in the project, or Automations if it was an automation’s, instead of an empty conversation.
 - A prompt sent from Rune no longer disappears between the agent accepting it and listing it.
 
 ## [0.9.0-beta.13] - 2026-12-23

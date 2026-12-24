@@ -212,6 +212,9 @@ impl AppState {
             }
         }
         let draft = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
+        if self.workspace_run != next {
+            self.drop_workspace_run();
+        }
         self.selected_session_id = next;
         self.composer = draft.editor;
         self.messages = draft.outgoing;

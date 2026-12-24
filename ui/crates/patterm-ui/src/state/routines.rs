@@ -467,6 +467,8 @@ pub struct RoutinesUiState {
     /// (`openRequestedReport` in `RoutinesPage.vue`). Until it arrives nothing else shows,
     /// so no other report stands in for it.
     pub awaiting_run: Option<String>,
+    /// The agent of a run to open once the page has read the latest runs.
+    awaiting_process: Option<String>,
     /// That report could not be read. It stays until the user opens something else.
     pub report_missing: bool,
     /// The form is open in the automation's place.
@@ -506,6 +508,7 @@ impl RoutinesUiState {
             selected_routine: None,
             selected_run: None,
             awaiting_run: None,
+            awaiting_process: None,
             report_missing: false,
             editor_open: false,
             draft_kept: false,
@@ -715,6 +718,7 @@ impl AppState {
         self.sessions
             .iter()
             .filter(|x| x.status == "running" && x.host.as_deref() == host)
+            .filter(|x| self.workspace_run.as_ref() != Some(&x.id))
             .collect()
     }
 
@@ -851,8 +855,8 @@ impl AppState {
     /// Whom a run's conversation is with, while this window can still open it.
     fn run_conversation(&self, run: &AutomationRunRecord) -> Option<RunConversation> {
         let process = run.process_id.as_deref()?;
-        if let Some(session) = self.sessions.iter().find(|s| s.process_id == process) {
-            return Some(RunConversation::Session(session.id.clone()));
+        if let Some(session) = self.session_for_process(process) {
+            return Some(RunConversation::Session(session));
         }
         let session = run.session_id.as_deref()?;
         self.bots
@@ -1007,6 +1011,7 @@ impl AppState {
         r.selected_routine = None;
         r.selected_run = None;
         r.awaiting_run = None;
+        r.awaiting_process = None;
         r.report_missing = false;
         r.confirm_delete = None;
         r.confirm_pin = None;
@@ -1060,7 +1065,25 @@ impl AppState {
         r.selected_routine = None;
         r.selected_run = None;
         r.awaiting_run = None;
+        r.awaiting_process = None;
         r.report_missing = false;
+    }
+
+    /// Opens an automation a link names, which the page may not have read yet.
+    pub fn open_linked_routine(&mut self, id: &str) {
+        self.open_routine(id);
+        if self.routines.loaded && self.routines.routine(id).is_none() {
+            self.refresh_routines();
+        }
+    }
+
+    /// Opens the run an agent worked on, once the page has read it.
+    pub fn await_routine_process(&mut self, process: &str) {
+        self.open_routines_list();
+        self.routines.awaiting_process = Some(process.to_owned());
+        if self.routines.loaded {
+            self.refresh_routines();
+        }
     }
 
     /// Opens an automation on its newest run.
@@ -1096,6 +1119,7 @@ impl AppState {
         let r = &self.routines;
         let followed = r.routine(automation).and_then(|a| r.followed_run(a));
         let follow = followed.is_some_and(|r| r.id == run_id);
+        self.routines.awaiting_process = None;
         self.routines.selected_routine = Some(automation.to_owned());
         self.routines.selected_run = (!follow).then(|| run_id.to_owned());
     }
@@ -1825,8 +1849,22 @@ impl AppState {
                 if let Some(Ok(runs)) =
                     result.filter(|_| ok).map(serde_json::from_value::<AutomationRuns>)
                 {
+                    let process = self.routines.awaiting_process.take();
+                    let linked = process.as_ref().and_then(|process| {
+                        runs.runs.iter().find(|r| r.process_id.as_ref() == Some(process)).cloned()
+                    });
                     self.routines.merge_runs(runs.runs);
                     self.fill_run_strips();
+                    if let Some(run) = linked {
+                        self.open_routine_report(run);
+                    } else if self.tab == super::Tab::Routines {
+                        // The log holds only the newest runs. An older one's agent may still be open.
+                        let session = process.and_then(|id| self.session_for_process(&id));
+                        if let Some(id) = session {
+                            self.shell.mobile_section = super::shell::MobileSection::Threads;
+                            self.select_session(&id);
+                        }
+                    }
                 }
             }
             _ => {
@@ -3899,5 +3937,113 @@ mod tests {
         assert!(s.routines_step_back(), "Escape closes the form");
         s.open_new_routine();
         assert_eq!(s.routines.draft.prompt.text, "", "and drops what was in it");
+    }
+
+    #[test]
+    fn a_run_without_a_project_opens_until_its_agent_stops() {
+        use crate::state::workbench::{project_bot_sessions, project_bots};
+        use crate::state::{HeldWorkbench, MobileScreen, Tab};
+        let session = |id: &str, process: &str, role: &str| {
+            json!({
+                "id": id, "parentId": null, "parentProcessId": null, "processId": process,
+                "processStatus": "running", "worktreeId": null, "harness": "claude",
+                "sessionRole": role, "botId": null, "resumeStatus": "none", "resumeId": null,
+                "activity": "waiting", "backgroundTasks": 0, "lastTitle": null, "displayName": null,
+                "title": id,
+                "model": null, "reasoning": null, "startedAt": "2026-12-10T15:00:00Z",
+                "exitedAt": null
+            })
+        };
+        let project = |id: &str, kind: &str, sessions: Vec<Value>| {
+            json!({
+                "project": { "id": id, "name": id, "path": "/p", "logo": null, "kind": kind,
+                    "contextRevision": 0 },
+                "projectSessions": sessions, "processes": [], "worktrees": [], "timers": [],
+            })
+        };
+        let held = |version: u64, assistant: Vec<Value>| HeldWorkbench {
+            epoch: "e".into(),
+            version,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: serde_json::from_value(json!([
+                    project(
+                        "proj",
+                        "workspace",
+                        vec![session("agent", "process_1", "orchestrator")]
+                    ),
+                    project("assistant", "assistant", assistant),
+                ]))
+                .unwrap(),
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        };
+        let main = || session("main", "process_2", "assistant");
+        let running = held(1, vec![main(), session("run", "process_3", "routine")]);
+        // The assistant's own conversation is never the automation's.
+        assert_eq!(project_bot_sessions(&running.snapshot).len(), 1);
+        assert_eq!(project_bots(&running.snapshot).len(), 1);
+
+        let mut s = AppState::live();
+        s.conn = ConnState::Live;
+        s.held_workbench = Some(running.clone());
+        s.sync_from_held_workbench();
+        s.nav.sidebar.all_agents = true;
+        assert!(!s.sessions.iter().any(|x| x.id == "run"));
+        let selected = |s: &AppState| s.active_session().map(|x| x.id.clone());
+
+        s.open_notification_target(Some("process_3"));
+        assert_eq!((s.tab, selected(&s).as_deref()), (Tab::Conversation, Some("run")));
+        assert_eq!(s.active_agent_process_id(), Some("process_3"));
+        assert_eq!(s.selected_project_id.as_deref(), Some("proj"));
+        assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
+        assert!(!s.sidebar_scope().iter().any(|x| x.id == "run"));
+        assert!(!s.routine_sessions().iter().any(|x| x.id == "run"));
+        // Its todo opens in its own project, and the project's own pages stay the project's.
+        s.select_todo("todo");
+        assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
+        s.open_tab(Tab::ProjectPages);
+        assert_eq!(s.context_project_id().as_deref(), Some("proj"));
+        s.open_tab(Tab::Conversation);
+        s.sync_from_held_workbench();
+        assert_eq!(selected(&s).as_deref(), Some("run"));
+
+        s.select_session("agent");
+        assert!(
+            !s.sessions.iter().any(|x| x.id == "run"),
+            "it left the list with the view"
+        );
+        s.select_session("run");
+        s.held_workbench = Some(held(2, vec![main()]));
+        s.sync_from_held_workbench();
+        assert_eq!(s.tab, Tab::Routines, "another agent took its place");
+        assert_eq!(selected(&s).as_deref(), Some("agent"));
+        assert_eq!(s.session_for_process("process_3"), None);
+
+        // The same when it stopped while the app was closed.
+        let reopen = |session: &str, workspace_run: bool| {
+            let mut s = AppState::live();
+            s.conn = ConnState::Live;
+            s.held_workbench = Some(held(2, vec![main()]));
+            s.sync_from_held_workbench();
+            s.restore_location(crate::history::Location {
+                project: "proj".into(),
+                session: Some(session.into()),
+                tab: Tab::Conversation,
+                page: s.context.page,
+                section: s.shell.mobile_section,
+                screen: MobileScreen::Detail,
+                all: false,
+                bot: None,
+                pty: None,
+                worktree: None,
+                record: None,
+                workspace_run,
+            });
+            (s.tab, selected(&s))
+        };
+        assert_eq!(reopen("run", true), (Tab::Routines, Some("agent".into())));
+        assert_eq!(reopen("gone", false), (Tab::Conversation, Some("agent".into())));
     }
 }

@@ -3903,6 +3903,7 @@ impl AppState {
             .iter()
             .filter(|s| {
                 !hidden.contains(&s.id)
+                    && self.workspace_run.as_ref() != Some(&s.id)
                     && if self.nav.sidebar.all_agents {
                         !self.project_snoozed(&s.project_id)
                     } else {
