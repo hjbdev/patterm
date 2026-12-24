@@ -740,6 +740,10 @@ pub fn start() {
             st.open_link(&url);
         });
     });
+    let paste_handle = handle.clone();
+    history::on_paste(move || {
+        paste_handle.update(|st, _| st.paste_begins());
+    });
     wire_live_network(handle);
     app.run();
 }

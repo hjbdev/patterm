@@ -302,7 +302,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
     let [fw, fh] = browser.frame_size;
     let frame = browser.frame.as_ref().filter(|_| sw > 0.0 && sh > 0.0).map(|image| {
         let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
-        el().key(BROWSER_FRAME)
+        super::terminal::follow_typing(el(), BROWSER_FRAME)
             .role("img")
             .label("The agent's browser")
             .focusable(true)
@@ -356,6 +356,14 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 }
                 true
             })
+            // Asks the browser Patterm runs in for native pastes and composed text. A phone would
+            // open its keyboard at every tap on the page.
+            .children(
+                (super::terminal::TAKES_IME
+                    && !mobile
+                    && s.typing_into.as_deref() == Some(BROWSER_FRAME))
+                .then(|| el().key("browser-caret").w(1.0).h(1.0).ime_cursor()),
+            )
     });
     let showing = frame.is_some();
     let stage = col()

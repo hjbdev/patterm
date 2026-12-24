@@ -279,11 +279,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Only the outermost element hears a paste made outside a text field.
     rune_kit::root(root.on_key_preview(keys), layer).on_paste_content(
         |st: &mut AppState, content, tx: &mut rune::Tx| {
-            if tx.focused() == Some(crate::state::browser::BROWSER_FRAME) {
-                st.browser_paste(content.text());
-            } else {
-                terminal::paste_into_focused(st, content, tx);
-            }
+            terminal::paste_into_focused(st, content, tx);
         },
     )
 }

@@ -31,6 +31,18 @@ export function pattermInstallApp(open) {
   navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' })
     .catch((error) => console.warn('Patterm offline support is unavailable', error));
 }
+// Windows reports AltGr as Ctrl+Alt, which Rune would turn into a shortcut. Left alone, the
+// browser types the character instead. `pasting` hears a paste that holds files begin.
+export function pattermFollowInput(pasting) {
+  window.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.altKey && event.getModifierState('AltGraph') && [...event.key].length === 1) {
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  window.addEventListener('paste', (event) => {
+    if (event.clipboardData?.types.includes('Files')) pasting();
+  }, true);
+}
 let shown = null;
 export function pattermShowUnread(total) {
   if (shown === total) return;
@@ -43,6 +55,8 @@ export function pattermShowUnread(total) {
     extern "C" {
         #[wasm_bindgen(js_name = pattermInstallApp)]
         fn install_app(open: &Closure<dyn FnMut(String)>);
+        #[wasm_bindgen(js_name = pattermFollowInput)]
+        fn follow_input(pasting: &Closure<dyn FnMut()>);
         #[wasm_bindgen(js_name = pattermShowUnread)]
         pub fn show_unread(total: u32);
     }
@@ -52,6 +66,13 @@ export function pattermShowUnread(total) {
         let open = Closure::<dyn FnMut(String)>::new(open);
         install_app(&open);
         open.forget();
+    }
+
+    /// Lets AltGr type, and calls `pasting` as each paste that holds files begins.
+    pub fn on_paste(pasting: impl Fn() + 'static) {
+        let pasting = Closure::<dyn FnMut()>::new(pasting);
+        follow_input(&pasting);
+        pasting.forget();
     }
 
     /// The page this one was opened at, once: the address goes back to the app's own, so a
@@ -143,7 +164,7 @@ mod imp {
 
 pub use imp::{install, push_detail, sync_home, take_link};
 #[cfg(target_arch = "wasm32")]
-pub use imp::{on_link, show_unread};
+pub use imp::{on_link, on_paste, show_unread};
 
 /// The app's own address and the page after it.
 #[cfg(any(test, target_arch = "wasm32"))]

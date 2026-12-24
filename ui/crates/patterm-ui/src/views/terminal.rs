@@ -13,6 +13,7 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::net::UploadFile;
 use crate::state::AppState;
+use crate::state::browser::BROWSER_FRAME;
 use crate::state::shortcuts::{DRAWER_CANVAS, PAGE_CANVAS};
 use crate::state::terminal::{MousePhase, terminal_tag};
 use crate::state::tiling::{PINNED_TERMINAL, PinKind};
@@ -326,11 +327,9 @@ pub(super) fn canvas(
     mobile: bool,
     touch_bar: bool,
 ) -> El {
-    let focus_key: Rc<str> = key.into();
     let target: Option<Rc<str>> = pty.map(Into::into);
     let (laid_out, typed, dropped) = (target.clone(), target.clone(), target.clone());
-    let canvas = el()
-        .key(key.to_owned())
+    let canvas = follow_typing(el(), key)
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -341,13 +340,6 @@ pub(super) fn canvas(
         .effect(TERM_SLOT)
         .effect_data([terminal_tag(pty), 0.0, 0.0, 0.0])
         .effect_fallback(ds::c().surface)
-        .on_focus_change(move |st: &mut AppState, focused, _| {
-            if focused {
-                st.focused_terminal = Some(focus_key.clone());
-            } else if st.focused_terminal.as_ref() == Some(&focus_key) {
-                st.focused_terminal = None;
-            }
-        })
         .on_layout(move |st: &mut AppState, rect| {
             st.on_terminal(laid_out.as_deref(), |st| st.fit_terminal(rect[2], rect[3], mobile));
         })
@@ -363,7 +355,7 @@ pub(super) fn canvas(
     let shown = pty.or(s.selected_pty_id.as_deref());
     let offered = s.context.capture.as_ref().is_some_and(|c| Some(c.pty.as_str()) == shown);
     let look = s.terminal_look(pty).filter(|look| {
-        TAKES_IME && !touch_bar && look.controlling && s.focused_terminal.as_deref() == Some(key)
+        TAKES_IME && !touch_bar && look.controlling && s.typing_into.as_deref() == Some(key)
     });
     pointer(s, canvas, target, mobile)
         .children(look.map(|look| input_caret(s, look.terminal, mobile)))
@@ -372,7 +364,19 @@ pub(super) fn canvas(
 
 /// A browser hands over accents, composed text, a phone keyboard's typing and copied files only
 /// while a caret asks for them. The desktop apps read the keyboard and clipboard themselves.
-const TAKES_IME: bool = cfg!(any(target_arch = "wasm32", test));
+pub(super) const TAKES_IME: bool = cfg!(any(target_arch = "wasm32", test));
+
+/// Keys an element that takes typing, and keeps [`AppState::typing_into`] up to date with it.
+pub(super) fn follow_typing(el: El, key: &str) -> El {
+    let focus_key: Rc<str> = key.into();
+    el.key(key.to_owned()).on_focus_change(move |st: &mut AppState, focused, _| {
+        if focused {
+            st.typing_into = Some(focus_key.clone());
+        } else if st.typing_into.as_ref() == Some(&focus_key) {
+            st.typing_into = None;
+        }
+    })
+}
 
 /// The invisible caret that asks for them, over the terminal's cursor.
 fn input_caret(s: &AppState, terminal: &Terminal, mobile: bool) -> El {
@@ -391,11 +395,15 @@ fn input_caret(s: &AppState, terminal: &Terminal, mobile: bool) -> El {
         .ime_purpose(ImePurpose::Terminal)
 }
 
-/// Text from the input method, for the focused terminal.
+/// Text from the input method, for the focused terminal or agent's browser.
 pub(crate) fn on_ime(st: &mut AppState, ime: &Ime, tx: &mut Tx) -> bool {
     let Ime::Commit(typed) = ime else {
         return false;
     };
+    if tx.focused() == Some(BROWSER_FRAME) {
+        st.browser_paste(typed);
+        return true;
+    }
     let Some(pty) = focused_terminal(tx) else {
         return false;
     };
@@ -413,8 +421,19 @@ fn focused_terminal(tx: &Tx) -> Option<Option<String>> {
     }
 }
 
-/// Pastes into the terminal with keyboard focus, if one has it.
+/// Pastes into the terminal or agent's browser with keyboard focus, if one has it. An image
+/// pasted somewhere else, before focus moved here, is dropped.
 pub(super) fn paste_into_focused(st: &mut AppState, content: &ClipboardContent, tx: &mut Tx) {
+    if content.image().is_some()
+        && let Some(began) = st.paste_began.take()
+        && began != tx.focused().and_then(|key| st.typing_target(key))
+    {
+        return;
+    }
+    if tx.focused() == Some(BROWSER_FRAME) {
+        st.browser_paste(content.text());
+        return;
+    }
     if let Some(pty) = focused_terminal(tx) {
         st.on_terminal(pty.as_deref(), |st| paste(st, content));
         tx.instant();

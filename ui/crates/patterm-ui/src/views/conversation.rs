@@ -2402,6 +2402,7 @@ mod tests {
                     .collect();
                 assert_eq!(sent, ["mousePressed", "mouseReleased"]);
                 rt.state.browser.sent_log.clear();
+                assert!(find(&rt, "browser-caret").is_some(), "it asks for native pastes");
                 rt.paste("typed elsewhere");
                 settle(&mut rt);
                 let pasted = rt.state.browser.sent_log.last().expect("the paste");

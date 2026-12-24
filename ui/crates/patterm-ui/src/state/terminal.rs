@@ -6,7 +6,10 @@ use patterm_protocol::socket::MouseReporting;
 use rune::{Mods, PointerButton};
 
 use super::AppState;
+use super::browser::BROWSER_FRAME;
 use super::conversation::{ATTACHMENT_TOO_LARGE, attachment_too_large, upload_path};
+use super::shortcuts::{DRAWER_CANVAS, PAGE_CANVAS};
+use super::tiling::PINNED_TERMINAL;
 use super::types::{ConnState, Tab};
 use crate::net::{NetCommand, UploadFile};
 use crate::terminal::{CellPoint, PAD_X, PAD_Y, Terminal, TerminalProvider};
@@ -242,6 +245,22 @@ impl AppState {
         self.selected_pty_id = selected;
         self.pinned_terminals.insert(pty.to_owned(), pane);
         result
+    }
+
+    /// What the element with this key types into: a terminal's PTY, or the agent's browser.
+    pub(crate) fn typing_target(&self, key: &str) -> Option<String> {
+        match key {
+            DRAWER_CANVAS | PAGE_CANVAS => self.selected_pty_id.clone(),
+            BROWSER_FRAME => Some(key.to_owned()),
+            _ => key.strip_prefix(PINNED_TERMINAL).map(str::to_owned),
+        }
+    }
+
+    /// A browser's paste event that holds files has fired.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn paste_begins(&mut self) {
+        let target = self.typing_into.as_deref().and_then(|key| self.typing_target(key));
+        self.paste_began = Some(target);
     }
 
     /// Selects a terminal, taking its state from its tile if it has one. The one selected
@@ -903,6 +922,21 @@ mod tests {
         assert!(rt.state.terminal_uploads.sending.is_none());
         let png = rune::ClipboardImage::from_rgba(1, 1, &[0; 4]).expect("png");
         rt.paste_content(rune::ClipboardContent::new("").with_image(png));
+        settle(&mut rt);
+        assert!(rt.state.terminal_uploads.sending.is_some());
+
+        // A browser reads a pasted image after the paste, by when another terminal may have focus.
+        rt.state.terminal_uploads = Default::default();
+        let png = rune::ClipboardImage::from_rgba(1, 1, &[0; 4]).expect("png");
+        let screenshot = rune::ClipboardContent::new("").with_image(png);
+        rt.update(|s, _| {
+            s.paste_began = Some(Some("another terminal".into()));
+        });
+        rt.paste_content(screenshot.clone());
+        settle(&mut rt);
+        assert!(rt.state.terminal_uploads.sending.is_none(), "it was pasted elsewhere");
+        rt.update(|s, _| s.paste_begins());
+        rt.paste_content(screenshot);
         settle(&mut rt);
         assert!(rt.state.terminal_uploads.sending.is_some());
 
