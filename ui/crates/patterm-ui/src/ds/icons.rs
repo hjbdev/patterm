@@ -493,6 +493,13 @@ pub static ACTIVITY: Icon = Icon {
     body: r#"<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Lucide `reply` (reply to a feed post).
+pub static REPLY: Icon = Icon {
+    name: "reply",
+    view: 24.0,
+    body: r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="m9 17-5-5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Lucide `workflow` (workflow task kind).
 pub static WORKFLOW: Icon = Icon {
     name: "workflow",

@@ -525,7 +525,13 @@ pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
     }
     !matches!(
         s.tab,
-        Tab::Terminal | Tab::Diff | Tab::Figure | Tab::Settings | Tab::Usage | Tab::Routines
+        Tab::Terminal
+            | Tab::Diff
+            | Tab::Figure
+            | Tab::Settings
+            | Tab::Usage
+            | Tab::Routines
+            | Tab::Feed
     )
 }
 
@@ -2069,6 +2075,14 @@ fn context_section(s: &AppState) -> El {
                 .fill(c.tool_section)
                 .a11y_hidden(),
         )
+        .child(library_row(
+            "ctx-open-feed",
+            &icons::ACTIVITY,
+            "Feed",
+            15.0,
+            s.feed.waiting_count(),
+            |st| st.open_mobile_tab(Tab::Feed),
+        ))
         .child(library_row(
             "ctx-open-scheduled",
             &icons::CALENDAR_CLOCK,

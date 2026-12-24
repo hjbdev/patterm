@@ -265,6 +265,11 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/api/automation-runs", "automation_log"),
     route("GET", "/api/automation-runs/{run}", "automation_run"),
+    // The feed, reached by `?host=`. It has no TypeScript counterpart.
+    route("GET", "/api/feed", "feed"),
+    route("POST", "/api/feed/seen", "feed"),
+    route("POST", "/api/feed/{post}/replies", "feed"),
+    route("POST", "/api/feed/{post}/dismiss", "feed"),
     // BROWSER_TOOLS: status labels.
     route(
         "GET",

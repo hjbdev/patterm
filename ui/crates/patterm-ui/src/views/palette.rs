@@ -58,6 +58,7 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::GoTo => &icons::ARROW_UP_RIGHT,
         PaletteGlyph::Arrow => &icons::ARROW_RIGHT,
         PaletteGlyph::Settings => &icons::SETTINGS,
+        PaletteGlyph::Feed => &icons::ACTIVITY,
         PaletteGlyph::Usage => &icons::GAUGE,
         PaletteGlyph::Routines => &icons::CALENDAR_CLOCK,
         PaletteGlyph::Timer => &icons::TIMER,
