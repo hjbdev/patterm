@@ -1,6 +1,7 @@
 //! How the native desktop app starts: which server it opens, the one window it keeps, and the
 //! flags that only print.
 
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -111,15 +112,22 @@ fn installed_version() -> Option<String> {
     build.lines().find_map(|line| line.strip_prefix("version=")).map(str::to_owned)
 }
 
+/// The server named at launch, if any.
+fn named_server() -> Option<OsString> {
+    std::env::var_os(SERVER_ENV)
+        .filter(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()))
+}
+
+/// Whether this is the everyday window. One for a server named at launch runs beside it.
+pub(crate) fn shares_window() -> bool {
+    named_server().is_none()
+}
+
 /// Chooses the server and claims the single window. Returns false when a running Patterm was
 /// brought forward instead. Exits after showing the problem when the choice is invalid, so a
 /// broken setting never connects to a different server.
 pub(crate) fn prepare() -> bool {
-    let explicit = std::env::var_os(SERVER_ENV)
-        .filter(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()));
-    // A window for a server named at launch runs beside the everyday one.
-    let shares_window = explicit.is_none();
-    let server = match explicit {
+    let server = match named_server() {
         Some(value) => value
             .to_str()
             .ok_or_else(|| "it is not valid text".to_owned())
@@ -138,7 +146,7 @@ pub(crate) fn prepare() -> bool {
             std::process::exit(1);
         }
     }
-    !shares_window || rune::single_instance(INSTANCE_ID)
+    !shares_window() || rune::single_instance(INSTANCE_ID)
 }
 
 /// The settings file the previous desktop window used, so an existing choice carries over.

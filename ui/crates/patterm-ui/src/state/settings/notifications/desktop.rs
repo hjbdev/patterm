@@ -6,7 +6,8 @@
 //! and pending notices are cleared on disconnect, sign-in and host changes.
 //!
 //! Only the title, body, urgency, ID and Patterm page of a notice leave the process, for the
-//! system's notification service. Nothing is logged or passed on a command line.
+//! system's notification service. Nothing is logged. Only a click on Windows puts anything on a
+//! command line: the ID and page, in the link that opens Patterm.
 
 use patterm_protocol::notifications::{
     NotificationAudience, NotificationDelivery, NotificationRecord, NotificationSource,
@@ -133,6 +134,8 @@ pub(crate) fn supported() -> bool {
     cfg!(not(any(target_arch = "wasm32", target_os = "android")))
 }
 
+#[cfg(windows)]
+pub(crate) use native::open_url;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub(crate) use native::{check, deliver, listen, register, show_unread, window_opened};
 
@@ -148,7 +151,7 @@ mod native {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use rune_notify::{Identity, Notification, Permission, Urgency};
+    use rune_notify::{Click, Identity, Notification, Permission, Urgency};
 
     use super::{NativeNotification, NotificationUrgency};
     use crate::state::AppState;
@@ -161,14 +164,21 @@ mod native {
         "patterm"
     };
     const URL: &str = "url";
+    /// The links a click on Windows opens, so one can start Patterm after it quit.
+    const SCHEME: &str = "patterm";
 
-    /// Names this process to the system. Windows needs it before a window opens.
-    pub(crate) fn register() {
+    /// Names this process to the system. Windows needs it before a window opens. With
+    /// `takes_links`, Windows starts this executable for clicks from now on, so each start
+    /// follows an update.
+    pub(crate) fn register(takes_links: bool) {
         let mut identity = Identity::new(IDENTITY, "Patterm");
         if cfg!(windows)
             && let Some(icon) = installed_icon()
         {
             identity = identity.icon(icon);
+        }
+        if cfg!(windows) && takes_links {
+            identity = identity.activation(SCHEME);
         }
         if let Err(why) = rune_notify::register(&identity) {
             eprintln!("patterm-ui: notifications are unavailable: {why}");
@@ -189,13 +199,24 @@ mod native {
         rune_notify::on_click(move |click| {
             // A Wayland window needs the server's token to take the focus.
             handle.activate(click.activation_token().unwrap_or_default());
-            handle.update(move |st, tx| {
-                // Windows refuses the call above to an app that isn't in front already.
-                rune_notify::bring_to_front();
-                tx.instant();
-                st.open_desktop_notification(&click.id, click.get(URL).unwrap_or_default());
-            });
+            handle.update(move |st, tx| open(&click, st, tx));
         });
+    }
+
+    /// A click that Windows delivers as a link. Any website can open one, so it does no more
+    /// than a click: its page goes through `notification_target`, and other links do nothing.
+    #[cfg(windows)]
+    pub(crate) fn open_url(st: &mut AppState, url: &str, tx: &mut rune::Tx) {
+        if let Some(click) = rune_notify::click_from_url(url) {
+            open(&click, st, tx);
+        }
+    }
+
+    fn open(click: &Click, st: &mut AppState, tx: &mut rune::Tx) {
+        // Windows refuses `AppHandle::activate` to an app that isn't in front already.
+        rune_notify::bring_to_front();
+        tx.instant();
+        st.open_desktop_notification(&click.id, click.get(URL).unwrap_or_default());
     }
 
     fn notification(note: &NativeNotification) -> Notification {
@@ -251,7 +272,7 @@ mod native {
     /// lists it.
     pub(crate) fn check() -> Result<(), String> {
         const ID: &str = "patterm-check";
-        register();
+        register(false);
         let (answer, answered) = mpsc::channel();
         rune_notify::request_permission(move |permission| {
             let _ = answer.send(permission);

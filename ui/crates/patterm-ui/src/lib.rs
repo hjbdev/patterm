@@ -680,7 +680,7 @@ pub fn run_native() {
             return;
         }
         if !demo_mode && !rune::is_headless() {
-            notifications::register();
+            notifications::register(desktop::shares_window());
         }
         desktop::name_window();
     }
@@ -716,6 +716,8 @@ pub fn run_native() {
         .wheel_curve(rune::WheelCurve::CubicBezier(0.0, 0.0, 0.58, 1.0));
     #[cfg(not(target_os = "android"))]
     let app = app.on_window(notifications::window_opened);
+    #[cfg(windows)]
+    let app = app.on_open_url(notifications::open_url);
     let handle = app.handle();
     // Before the window opens, so a click that started the app on macOS arrives too.
     #[cfg(not(target_os = "android"))]

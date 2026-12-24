@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune shows desktop notifications on Windows and macOS, by the same settings and rules as on Linux. macOS asks for your permission with the first one.
 - Rune shows how many notifications are unread on the macOS Dock icon, the Windows taskbar button, and Linux docks that support it, such as Ubuntu’s and KDE’s.
-- Clicking a desktop notification in Rune, on Linux too, brings the window forward and opens what it is about.
+- Clicking a desktop notification in Rune, on Linux too, brings the window forward and opens what it is about. On Windows that works after Patterm has quit, too.
 - `patterm-ui --check-notifications` shows a notification and says whether the system took it.
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 
