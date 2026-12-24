@@ -264,12 +264,13 @@ impl AutoPermissions {
     ) {
         #[derive(sqlx::FromRow)]
         struct LiveSession {
+            session_id: String,
             process_id: String,
             harness: String,
             session_role: String,
         }
         let rows = sqlx::query_as::<_, LiveSession>(
-            "select s.process_id, s.harness, s.session_role
+            "select s.id as session_id, s.process_id, s.harness, s.session_role
              from sessions s
              join processes p on p.id = s.process_id
              where p.status = 'running' and s.exited_at is null",
@@ -279,15 +280,11 @@ impl AutoPermissions {
         .unwrap_or_default();
 
         for row in rows {
-            let was_managed = before.manages_harness(&row.harness, &row.session_role);
-            let now_managed = after.manages_harness(&row.harness, &row.session_role);
-            let mode_changed = before.mode != after.mode || before.preset != after.preset;
-            if was_managed == now_managed && !mode_changed {
-                continue;
-            }
             if !app.agents.is_live(&row.process_id) || app.agents.is_hibernated(&row.process_id) {
                 continue;
             }
+            let was_managed = before.manages_harness(&row.harness, &row.session_role);
+            let now_managed = after.manages_harness(&row.harness, &row.session_role);
             if was_managed != now_managed
                 && let Err(error) = app
                     .agents
@@ -307,7 +304,12 @@ impl AutoPermissions {
                     "live auto-mode toggle did not apply to running agent"
                 );
             }
-            app.agents.resync(app, &row.process_id).await;
+            // Always refresh every live session (even when only provider/model/key changed
+            // and even when no browser is subscribed) so aborted evaluations re-evaluate
+            // or surface immediately.
+            app.agents
+                .refresh_after_auto_escalation(app, &row.process_id, &row.session_id)
+                .await;
         }
     }
 }
@@ -792,14 +794,37 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        // 1b. Secret crossing the 140-char preview boundary must be redacted BEFORE clipping
+        // so no unmasked prefix leaks into auto_permission_decisions / JSONL export.
+        let padded_cmd = format!("echo {} {canary}", "a".repeat(130));
+        let mut boundary_snap = empty_snapshot(vec![perm(
+            "perm_boundary",
+            "Run curl",
+            Some("execute"),
+            Some(&padded_cmd),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_boundary",
+            "session_boundary",
+            "claude",
+            "user",
+            &dir.path().display().to_string(),
+            "repo",
+            &[],
+            &view.settings,
+            &mut boundary_snap,
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
         let exported = app
             .auto_permissions
             .export_jsonl(&app.db)
             .await
             .expect("export jsonl");
         assert!(
-            !exported.contains(canary),
-            "vault secret leaked into decision log/export: {exported}"
+            !exported.contains("unpatterned-vault"),
+            "partial or full vault secret leaked into decision log/export: {exported}"
         );
         assert!(
             !exported.contains("ghp_1234567890abcdefghij1234567890"),
@@ -807,14 +832,87 @@ mod tests {
         );
         assert!(exported.contains("[REDACTED]"));
 
-        // 2. Switching On -> Shadow while a classifier call is in flight aborts it so it never
-        // records an On-mode approval.
-        let mut inflight_snap = empty_snapshot(vec![perm(
-            "perm_inflight",
-            "Run script",
-            Some("execute"),
-            Some("./scripts/slow-check.sh"),
-        )]);
+        // 2. Switching On -> Shadow while a real pending code-mode MCP approval is waiting on an
+        // in-flight classifier response must abort it and leave the real approval unsettled.
+        let hit_notify = Arc::new(tokio::sync::Notify::new());
+        let hit_notify_srv = hit_notify.clone();
+        let slow_router = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(_body): Json<Value>| {
+                let notify = hit_notify_srv.clone();
+                async move {
+                    notify.notify_one();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Json(json!({
+                        "model": "jev-1.13",
+                        "answers": {
+                            "in_scope": { "type": "noul", "noul": 0.96 },
+                            "user_authorized": { "type": "noul", "noul": 0.96 },
+                            "external_side_effect": { "type": "noul", "noul": 0.01 },
+                            "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
+                            "risk_level": {
+                                "type": "choice",
+                                "choice": "low",
+                                "probabilities": { "low": 0.95, "medium": 0.04, "high": 0.01, "critical": 0.0 }
+                            },
+                            "action_category": {
+                                "type": "choice",
+                                "choice": "local_build_test",
+                                "probabilities": { "local_build_test": 0.95 }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow loopback");
+        let slow_addr = slow_listener.local_addr().expect("slow addr");
+        let slow_server = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_router).await;
+        });
+
+        let view2 = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::On),
+                    provider: Some(AutoPermissionProvider::Custom),
+                    custom_endpoint: Some(format!("http://{slow_addr}/v1/systemone")),
+                    api_key: Some("test-token".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-point to slow classifier");
+
+        let app_wait = app.clone();
+        let mcp_task = tokio::spawn(async move {
+            let ask = crate::mcp::permissions::Ask {
+                server_key: "ext_srv",
+                server_name: "External",
+                tool_name: "run_check",
+                description: "Run non-destructive check",
+                hint: "Tool on External".into(),
+            };
+            let deadline = crate::mcp::code_mode::Deadline::new(Duration::from_secs(30));
+            app_wait
+                .approvals
+                .ask_external(&app_wait, "process_inflight", &ask, &json!({}), &deadline)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let pending_perms = app.approvals.pending_for("process_inflight");
+        assert_eq!(
+            pending_perms.len(),
+            1,
+            "real pending MCP approval registered"
+        );
+        let pending_id = pending_perms[0].id.clone();
+
+        let mut inflight_snap = empty_snapshot(pending_perms);
         app.auto_permissions.broker.process_snapshot(
             &app,
             "process_inflight",
@@ -824,10 +922,15 @@ mod tests {
             &dir.path().display().to_string(),
             "repo",
             &[],
-            &view.settings,
+            &view2.settings,
             &mut inflight_snap,
         );
         assert_eq!(inflight_snap.auto_reviewing, Some(true));
+        // Wait until the classifier HTTP endpoint has actually received the request.
+        tokio::time::timeout(Duration::from_secs(2), hit_notify.notified())
+            .await
+            .expect("classifier received request");
+
         app.auto_permissions
             .update(
                 &app,
@@ -837,21 +940,21 @@ mod tests {
                 },
             )
             .await
-            .expect("switch to shadow while in flight");
+            .expect("switch to shadow while classifier in flight");
         tokio::time::sleep(Duration::from_millis(320)).await;
-        let page = app
-            .auto_permissions
-            .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
-            .await
-            .expect("list decisions");
         assert!(
-            !page
-                .items
-                .iter()
-                .any(|r| r.request_id == "perm_inflight" && r.decision == "approved_auto"),
-            "aborted in-flight On evaluation must never approve after switching to Shadow"
+            !mcp_task.is_finished(),
+            "real pending MCP approval must remain unsettled after switching to Shadow"
         );
-
+        assert!(
+            app.approvals
+                .pending_for("process_inflight")
+                .iter()
+                .any(|p| p.id == pending_id),
+            "pending MCP approval must still be waiting on the owner"
+        );
+        mcp_task.abort();
+        slow_server.abort();
         server.abort();
     }
 

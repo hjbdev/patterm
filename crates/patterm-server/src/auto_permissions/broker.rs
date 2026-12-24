@@ -45,9 +45,48 @@ struct RequestKey {
 
 enum RequestState {
     Evaluating { abort: AbortHandle },
-    ApprovedAuto,
+    ApprovedAuto { abort: Option<AbortHandle> },
     Escalated { reason: String, decision_id: String },
     Shadowed { decision_id: String },
+}
+
+/// Unclipped permission fields carried into async redaction so secrets crossing
+/// the 140-char preview boundary are redacted before any truncation occurs.
+#[derive(Clone)]
+struct SummarySource {
+    action: String,
+    command: Option<String>,
+    first_resource: Option<String>,
+}
+
+impl SummarySource {
+    fn from_permission(p: &Permission) -> Self {
+        Self {
+            action: p.action.clone(),
+            command: p.command.clone(),
+            first_resource: p.resources.first().cloned(),
+        }
+    }
+
+    fn format_redacted(&self, redactor: &Redactor) -> String {
+        let action = redactor.redact(Some(&self.action)).text;
+        if let Some(cmd) = self.command.as_deref().filter(|s| !s.trim().is_empty()) {
+            let masked = redactor.redact(Some(cmd)).text;
+            let line = masked.lines().next().unwrap_or(&masked).trim();
+            let clipped: String = line.chars().take(140).collect();
+            return format!("{action}: {clipped}");
+        }
+        if let Some(first) = self
+            .first_resource
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let masked = redactor.redact(Some(first)).text;
+            let clipped: String = masked.chars().take(140).collect();
+            return format!("{action}: {clipped}");
+        }
+        action.chars().take(160).collect()
+    }
 }
 
 struct CachedAllow {
@@ -177,7 +216,7 @@ impl PermissionBroker {
 
                 match guard.requests.get(&key) {
                     Some(RequestState::Evaluating { .. }) => Some(Observed::Evaluating),
-                    Some(RequestState::ApprovedAuto) => Some(Observed::ApprovedAuto),
+                    Some(RequestState::ApprovedAuto { .. }) => Some(Observed::ApprovedAuto),
                     Some(RequestState::Escalated { reason, .. }) => {
                         Some(Observed::Escalated(reason.clone()))
                     }
@@ -254,26 +293,21 @@ impl PermissionBroker {
 
         // 1. Check short-lived session allow cache (On mode only; Shadow runs full eval).
         if is_on && let Some(reason) = self.cached_allow(&cache_key) {
-            {
-                let mut guard = lock(&self.inner);
-                guard
-                    .requests
-                    .insert(key.clone(), RequestState::ApprovedAuto);
-            }
             let app_clone = app.clone();
-            let action = raw_action_summary(&ctx.permission);
+            let key_clone = key.clone();
+            let summary = SummarySource::from_permission(&ctx.permission);
             let tool_kind = ctx.permission.tool_kind.clone();
             let harness = ctx.harness.clone();
             let session_role = ctx.session_role.clone();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 Self::finish_auto_allow(
                     app_clone,
-                    key,
+                    key_clone,
                     generation,
                     session_id,
                     harness,
                     session_role,
-                    action,
+                    summary,
                     tool_kind,
                     "session_cache".into(),
                     reason,
@@ -282,6 +316,15 @@ impl PermissionBroker {
                 )
                 .await;
             });
+            {
+                let mut guard = lock(&self.inner);
+                guard.requests.insert(
+                    key,
+                    RequestState::ApprovedAuto {
+                        abort: Some(handle.abort_handle()),
+                    },
+                );
+            }
             return Observed::ApprovedAuto;
         }
 
@@ -311,6 +354,7 @@ impl PermissionBroker {
                     );
                 }
                 let app_clone = app.clone();
+                let summary = SummarySource::from_permission(&ctx.permission);
                 let row = DecisionInsert {
                     id: decision_id,
                     process_id: key.process_id.clone(),
@@ -321,13 +365,13 @@ impl PermissionBroker {
                     decision: decision_str.to_owned(),
                     reason: reason.clone(),
                     source: format!("rule:{rule}"),
-                    action_summary: raw_action_summary(&ctx.permission),
+                    action_summary: String::new(),
                     tool_kind: ctx.permission.tool_kind,
                     latency_ms: Some(0),
                     probabilities_json: None,
                 };
                 tokio::spawn(async move {
-                    let _ = insert_decision_redacted(&app_clone, row).await;
+                    let _ = insert_decision_redacted(&app_clone, row, summary).await;
                 });
                 return if is_on {
                     Observed::Escalated(reason)
@@ -338,26 +382,21 @@ impl PermissionBroker {
             PrefilterDecision::HardAllow { rule, reason } => {
                 if is_on {
                     self.store_cached_allow(&session_id, cache_key, reason.clone());
-                    {
-                        let mut guard = lock(&self.inner);
-                        guard
-                            .requests
-                            .insert(key.clone(), RequestState::ApprovedAuto);
-                    }
                     let app_clone = app.clone();
-                    let action = raw_action_summary(&ctx.permission);
+                    let key_clone = key.clone();
+                    let summary = SummarySource::from_permission(&ctx.permission);
                     let tool_kind = ctx.permission.tool_kind.clone();
                     let harness = ctx.harness.clone();
                     let session_role = ctx.session_role.clone();
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         Self::finish_auto_allow(
                             app_clone,
-                            key,
+                            key_clone,
                             generation,
                             session_id,
                             harness,
                             session_role,
-                            action,
+                            summary,
                             tool_kind,
                             format!("rule:{rule}"),
                             reason,
@@ -366,6 +405,15 @@ impl PermissionBroker {
                         )
                         .await;
                     });
+                    {
+                        let mut guard = lock(&self.inner);
+                        guard.requests.insert(
+                            key,
+                            RequestState::ApprovedAuto {
+                                abort: Some(handle.abort_handle()),
+                            },
+                        );
+                    }
                     return Observed::ApprovedAuto;
                 } else {
                     let decision_id = format!("auto_{}", uuid::Uuid::new_v4());
@@ -379,6 +427,7 @@ impl PermissionBroker {
                         );
                     }
                     let app_clone = app.clone();
+                    let summary = SummarySource::from_permission(&ctx.permission);
                     let row = DecisionInsert {
                         id: decision_id,
                         process_id: key.process_id.clone(),
@@ -389,13 +438,13 @@ impl PermissionBroker {
                         decision: "shadow_would_approve".to_owned(),
                         reason,
                         source: format!("rule:{rule}"),
-                        action_summary: raw_action_summary(&ctx.permission),
+                        action_summary: String::new(),
                         tool_kind: ctx.permission.tool_kind,
                         latency_ms: Some(0),
                         probabilities_json: None,
                     };
                     tokio::spawn(async move {
-                        let _ = insert_decision_redacted(&app_clone, row).await;
+                        let _ = insert_decision_redacted(&app_clone, row, summary).await;
                     });
                     return Observed::Shadowed;
                 }
@@ -526,17 +575,18 @@ impl PermissionBroker {
                             }
                             {
                                 let mut guard = lock(&app.auto_permissions.broker.inner);
-                                if guard.settings_generation != generation
-                                    || !matches!(
-                                        guard.requests.get(&key),
-                                        Some(RequestState::Evaluating { .. })
-                                    )
-                                {
+                                if guard.settings_generation != generation {
                                     return;
                                 }
-                                guard
-                                    .requests
-                                    .insert(key.clone(), RequestState::ApprovedAuto);
+                                let Some(RequestState::Evaluating { abort }) =
+                                    guard.requests.remove(&key)
+                                else {
+                                    return;
+                                };
+                                guard.requests.insert(
+                                    key.clone(),
+                                    RequestState::ApprovedAuto { abort: Some(abort) },
+                                );
                             }
                             app.auto_permissions.broker.store_cached_allow(
                                 &session_id,
@@ -550,7 +600,7 @@ impl PermissionBroker {
                                 session_id,
                                 ctx.harness,
                                 ctx.session_role,
-                                action_summary(&ctx.permission, &redactor),
+                                SummarySource::from_permission(&ctx.permission),
                                 ctx.permission.tool_kind,
                                 format!("classifier:{}", settings.model),
                                 reason,
@@ -638,16 +688,22 @@ impl PermissionBroker {
         session_id: String,
         harness: String,
         session_role: String,
-        action: String,
+        summary: SummarySource,
         tool_kind: Option<String>,
         source: String,
         reason: String,
         latency_ms: Option<u64>,
         probabilities_json: Option<String>,
     ) {
-        if lock(&app.auto_permissions.broker.inner).settings_generation != generation {
-            return;
-        }
+        // Perform all async prep (redaction + live DB settings read) BEFORE the final
+        // synchronous generation gate so there is no await gap before sending `Once`.
+        let (safe_action, safe_reason) = match fresh_redactor(&app).await {
+            Ok(redactor) => (
+                summary.format_redacted(&redactor),
+                redactor.redact(Some(&reason)).text,
+            ),
+            Err(()) => ("[REDACTED]".to_owned(), reason),
+        };
         let still_on = app
             .auto_permissions
             .settings(&app.db)
@@ -659,14 +715,6 @@ impl PermissionBroker {
         if !still_on || lock(&app.auto_permissions.broker.inner).settings_generation != generation {
             return;
         }
-
-        let (safe_action, safe_reason) = match fresh_redactor(&app).await {
-            Ok(redactor) => (
-                redactor.redact(Some(&action)).text,
-                redactor.redact(Some(&reason)).text,
-            ),
-            Err(()) => ("[REDACTED]".to_owned(), reason),
-        };
 
         // Always respond `Once` ONLY (never `Always`) when auto-approving.
         let replied = app
@@ -907,8 +955,10 @@ impl PermissionBroker {
         guard.allow_cache.clear();
         guard.session_cache_keys.clear();
         for (_, state) in guard.requests.drain() {
-            if let RequestState::Evaluating { abort } = state {
-                abort.abort();
+            match state {
+                RequestState::Evaluating { abort }
+                | RequestState::ApprovedAuto { abort: Some(abort) } => abort.abort(),
+                _ => {}
             }
         }
         guard.latest_fingerprint.clear();
@@ -1013,21 +1063,8 @@ fn latest_message_text(messages: &[Message], role: Role) -> Option<String> {
         .map(|m| m.text.trim().to_owned())
 }
 
-fn raw_action_summary(p: &Permission) -> String {
-    if let Some(cmd) = p.command.as_deref().filter(|s| !s.trim().is_empty()) {
-        let line = cmd.lines().next().unwrap_or(cmd).trim();
-        let clipped: String = line.chars().take(140).collect();
-        return format!("{}: {clipped}", p.action);
-    }
-    if let Some(first) = p.resources.first().filter(|s| !s.trim().is_empty()) {
-        let clipped: String = first.chars().take(140).collect();
-        return format!("{}: {clipped}", p.action);
-    }
-    p.action.chars().take(160).collect()
-}
-
 fn action_summary(p: &Permission, redactor: &Redactor) -> String {
-    redactor.redact(Some(&raw_action_summary(p))).text
+    SummarySource::from_permission(p).format_redacted(redactor)
 }
 
 /// Loads current vault secret values (plus any stored Auto mode classifier API
@@ -1047,10 +1084,14 @@ async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
     Ok(redactor)
 }
 
-async fn insert_decision_redacted(app: &App, mut row: DecisionInsert) -> AppResult<()> {
+async fn insert_decision_redacted(
+    app: &App,
+    mut row: DecisionInsert,
+    summary: SummarySource,
+) -> AppResult<()> {
     match fresh_redactor(app).await {
         Ok(redactor) => {
-            row.action_summary = redactor.redact(Some(&row.action_summary)).text;
+            row.action_summary = summary.format_redacted(&redactor);
             row.reason = redactor.redact(Some(&row.reason)).text;
         }
         Err(()) => {

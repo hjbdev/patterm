@@ -316,10 +316,14 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
 
     // 4. Writes/edits outside project/worktree/tmp.
     let action_lower = p.action.trim().to_ascii_lowercase();
+    let action_norm = action_lower
+        .strip_prefix("subagent:")
+        .map(str::trim)
+        .unwrap_or(action_lower.as_str());
     let is_write_kind = matches!(
         p.tool_kind.as_deref(),
         Some("edit" | "write" | "delete" | "move")
-    ) || matches!(action_lower.as_str(), "edit" | "write" | "patch" | "delete")
+    ) || matches!(action_norm, "edit" | "write" | "patch" | "delete")
         || p.patch.is_some();
     if is_write_kind && !ctx.cwd.is_empty() {
         for resource in &p.resources {
@@ -337,7 +341,7 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
     let mut command_candidates: Vec<&str> = Vec::new();
     if let Some(command) = p.command.as_deref() {
         command_candidates.push(command);
-    } else if matches!(action_lower.as_str(), "bash" | "shell") {
+    } else if matches!(action_norm, "bash" | "shell") {
         for resource in &p.resources {
             if !resource.trim().is_empty() {
                 command_candidates.push(resource.as_str());
@@ -487,20 +491,43 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
     out
 }
 
+fn value_triggers_redactor(value: &Value, redactor: &Redactor) -> bool {
+    match value {
+        Value::String(s) => redactor.redact(Some(s)).count > 0,
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_triggers_redactor(item, redactor)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            redactor.redact(Some(k)).count > 0 || value_triggers_redactor(v, redactor)
+        }),
+        _ => false,
+    }
+}
+
 fn payload_triggers_redactor(ctx: &EvalContext, redactor: &Redactor) -> bool {
     let p = &ctx.permission;
     let check = |s: &str| redactor.redact(Some(s)).count > 0;
-    if check(&p.action) {
-        return true;
-    }
-    if p.detail.as_deref().is_some_and(check)
+    if check(&ctx.project_name)
+        || check(&ctx.cwd)
+        || ctx.worktrees.iter().any(|w| check(w))
+        || ctx.latest_user_prompt.as_deref().is_some_and(check)
+        || ctx.recent_assistant_intent.as_deref().is_some_and(check)
+        || check(&p.action)
+        || p.detail.as_deref().is_some_and(check)
         || p.command.as_deref().is_some_and(check)
+        || p.cwd.as_deref().is_some_and(check)
         || p.patch.as_deref().is_some_and(check)
         || p.resources.iter().any(|r| check(r))
     {
         return true;
     }
     if let Some(mcp) = &ctx.mcp {
+        if check(&mcp.server_name)
+            || check(&mcp.tool_name)
+            || value_triggers_redactor(&mcp.args, redactor)
+        {
+            return true;
+        }
         let args = serde_json::to_string(&mcp.args).unwrap_or_default();
         if check(&args) {
             return true;
@@ -511,11 +538,14 @@ fn payload_triggers_redactor(ctx: &EvalContext, redactor: &Redactor) -> bool {
 
 /// Builds the bounded (<= 8 KiB), redacted, untrusted-data-framed state string
 /// for the System One API. Returns `Err("secret_redacted")` if the redactor
-/// catches any secret in the assembled payload.
+/// catches any secret in the raw unescaped fields OR the serialized payload.
 pub fn build_classifier_state(
     ctx: &EvalContext,
     redactor: &Redactor,
 ) -> Result<String, &'static str> {
+    if payload_triggers_redactor(ctx, redactor) {
+        return Err("secret_redacted");
+    }
     let p = &ctx.permission;
     let clip = |text: &str, max_bytes: usize| -> String {
         if text.len() <= max_bytes {
@@ -801,7 +831,7 @@ mod tests {
         ));
         let oc_edit = Permission {
             id: "req-oc-edit".into(),
-            action: "edit".into(),
+            action: "Subagent: edit".into(),
             resources: vec!["/etc/hosts".into()],
             ..Permission::default()
         };
@@ -812,6 +842,36 @@ mod tests {
                 ..
             }
         ));
+        let oc_sub_bash = Permission {
+            id: "req-oc-sub-bash".into(),
+            action: "Subagent: bash".into(),
+            resources: vec!["rm -rf /tmp/foo".into()],
+            ..Permission::default()
+        };
+        assert!(matches!(
+            prefilter(&base_ctx(oc_sub_bash), &redactor),
+            PrefilterDecision::HardEscalate {
+                rule: "destructive_rm",
+                ..
+            }
+        ));
+
+        // Vault secrets containing quotes/backslashes in user prompt or MCP args must be caught
+        // before JSON escaping in build_classifier_state.
+        let quoted_secret = "FixtureVault\"Backslash\\Canary";
+        let vault_redactor = Redactor::default();
+        vault_redactor.use_known_values(&[quoted_secret.to_owned()]);
+        let mut prompt_ctx = base_ctx(Permission {
+            id: "req-quoted".into(),
+            action: "Bash".into(),
+            command: Some("./scripts/check.sh".into()),
+            ..Permission::default()
+        });
+        prompt_ctx.latest_user_prompt = Some(format!("Use {quoted_secret} when testing"));
+        assert_eq!(
+            build_classifier_state(&prompt_ctx, &vault_redactor),
+            Err("secret_redacted")
+        );
 
         // Chained command must NOT hard-allow.
         let chained = Permission {

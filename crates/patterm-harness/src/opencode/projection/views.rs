@@ -68,21 +68,24 @@ pub(super) fn permission(row: &Value) -> Option<Permission> {
         .map(|resources| resources.iter().map(super::value_string).collect())
         .unwrap_or_default();
     let action_lower = action.trim().to_ascii_lowercase();
-    let tool_kind =
-        string(&row["tool_kind"])
-            .map(str::to_owned)
-            .or_else(|| match action_lower.as_str() {
-                "bash" | "shell" => Some("execute".to_owned()),
-                "edit" | "write" | "patch" => Some("edit".to_owned()),
-                "delete" | "remove" => Some("delete".to_owned()),
-                "read" | "glob" | "grep" | "list" => Some("read".to_owned()),
-                _ => None,
-            });
+    let action_norm = action_lower
+        .strip_prefix("subagent:")
+        .map(str::trim)
+        .unwrap_or(action_lower.as_str());
+    let tool_kind = string(&row["tool_kind"])
+        .map(str::to_owned)
+        .or_else(|| match action_norm {
+            "bash" | "shell" => Some("execute".to_owned()),
+            "edit" | "write" | "patch" => Some("edit".to_owned()),
+            "delete" | "remove" => Some("delete".to_owned()),
+            "read" | "glob" | "grep" | "list" => Some("read".to_owned()),
+            _ => None,
+        });
     let command = string(&row["command"])
         .or_else(|| string(&row["metadata"]["command"]))
         .map(str::to_owned)
         .or_else(|| {
-            matches!(action_lower.as_str(), "bash" | "shell")
+            matches!(action_norm, "bash" | "shell")
                 .then(|| {
                     let joined: Vec<&str> = resources
                         .iter()
@@ -392,5 +395,14 @@ mod tests {
         assert_eq!(edit.tool_kind.as_deref(), Some("edit"));
         assert_eq!(edit.command, None);
         assert_eq!(edit.resources, vec!["/etc/hosts"]);
+
+        let subagent_bash = permission(&json!({
+            "id": "perm_3",
+            "action": "Subagent: bash",
+            "resources": ["rm -rf /tmp/demo"]
+        }))
+        .expect("subagent bash permission");
+        assert_eq!(subagent_bash.tool_kind.as_deref(), Some("execute"));
+        assert_eq!(subagent_bash.command.as_deref(), Some("rm -rf /tmp/demo"));
     }
 }
