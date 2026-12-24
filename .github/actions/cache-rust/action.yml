@@ -21,9 +21,17 @@ runs:
       run: |
         echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
         echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+        echo 'CARGO_PROFILE_DEV_CODEGEN_UNITS=256' >> "$GITHUB_ENV"
+    # Only main saves Electron archives so PRs don't fill the repository's 10 GB cache cap.
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-      # Validation uses Node and Electron stubs; only Electron packaging needs the archive.
-      if: inputs.electron == 'true' || (inputs.electron == '' && inputs.variant == 'release')
+      if: github.ref == 'refs/heads/main' && (inputs.electron == 'true' || (inputs.electron == '' && inputs.variant == 'release'))
+      with:
+        path: ${{ runner.temp }}/patterm-electron
+        key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          electron-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      if: github.ref != 'refs/heads/main' && (inputs.electron == 'true' || (inputs.electron == '' && inputs.variant == 'release'))
       with:
         path: ${{ runner.temp }}/patterm-electron
         key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
@@ -55,7 +63,7 @@ runs:
       id: key
       shell: bash
       env:
-        PREFIX: rust-v5-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml', 'crates/patterm-mcp-shim/Cargo.toml', 'crates/patterm-protocol/Cargo.toml') }}-
+        PREFIX: rust-v6-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml', 'crates/patterm-mcp-shim/Cargo.toml', 'crates/patterm-protocol/Cargo.toml') }}-
         SOURCES: ${{ hashFiles('crates/patterm-terminal/src/**', 'crates/patterm-terminal/tests/**', 'crates/patterm-terminal/vendor/**', 'crates/patterm-mcp-shim/src/**', 'crates/patterm-mcp-shim/tests/**', 'crates/patterm-protocol/src/**') }}
       run: |
         echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
@@ -84,28 +92,58 @@ runs:
           target
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}
-    - name: Preserve unchanged Rust source freshness on an exact cache hit
-      if: steps.main-cache.outputs.cache-hit == 'true' || steps.branch-cache.outputs.cache-hit == 'true'
+    - name: Preserve unchanged Rust source freshness on an exact or partial cache hit
+      if: steps.main-cache.outputs.cache-hit == 'true' || steps.branch-cache.outputs.cache-hit == 'true' || steps.main-cache.outputs.cache-matched-key != '' || steps.branch-cache.outputs.cache-matched-key != ''
       shell: bash
-      # Only rewind files covered by the exact key. Changed sources or tests
-      # use a partial cache hit and keep checkout mtimes, so they still rebuild.
+      # On an exact hit, rewind all sidecar + shim + protocol sources.
+      # On a partial hit (e.g. only patterm-protocol changed), rewind unchanged
+      # patterm-terminal/alacritty_terminal sources if their own hash matches
+      # the recorded sidecar hash so patterm-terminal doesn't recompile.
+      env:
+        EXACT_HIT: ${{ steps.main-cache.outputs.cache-hit == 'true' || steps.branch-cache.outputs.cache-hit == 'true' }}
       run: |
         node --input-type=module <<'JS'
+        import { createHash } from 'node:crypto';
         import fs from 'node:fs';
         import path from 'node:path';
-        const crates = {
-          'crates/patterm-terminal': ['src', 'tests', 'vendor'],
-          'crates/patterm-mcp-shim': ['src', 'tests'],
-          'crates/patterm-protocol': ['src'],
+        const REWIND = 946684800;
+        const groups = {
+          terminal: {
+            files: ['Cargo.toml', 'Cargo.lock', 'crates/patterm-terminal/Cargo.toml'],
+            dirs: ['crates/patterm-terminal/src', 'crates/patterm-terminal/tests', 'crates/patterm-terminal/vendor'],
+          },
+          shim: {
+            files: ['Cargo.toml', 'Cargo.lock', 'crates/patterm-mcp-shim/Cargo.toml', 'crates/patterm-protocol/Cargo.toml'],
+            dirs: ['crates/patterm-mcp-shim/src', 'crates/patterm-mcp-shim/tests', 'crates/patterm-protocol/src'],
+          },
         };
-        const files = ['Cargo.toml', 'Cargo.lock'];
-        for (const [root, directories] of Object.entries(crates)) {
-          files.push(path.join(root, 'Cargo.toml'));
-          for (const directory of directories) {
-            for (const entry of fs.readdirSync(path.join(root, directory), { recursive: true, withFileTypes: true })) {
-              if (entry.isFile()) files.push(path.join(entry.parentPath, entry.name));
+        function list(group) {
+          const out = [...group.files].filter((f) => fs.existsSync(f));
+          for (const dir of group.dirs) {
+            if (!fs.existsSync(dir)) continue;
+            for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+              if (entry.isFile()) out.push(path.join(entry.parentPath, entry.name));
             }
           }
+          out.sort();
+          return out;
         }
-        for (const file of files) fs.utimesSync(file, 946684800, 946684800);
+        function digest(files) {
+          const h = createHash('sha256');
+          for (const f of files) { h.update(f); h.update('\0'); h.update(fs.readFileSync(f)); h.update('\0'); }
+          return h.digest('hex');
+        }
+        const marker = 'target/.patterm-sidecar-hashes.json';
+        const saved = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : null;
+        const current = {};
+        for (const [name, group] of Object.entries(groups)) {
+          const files = list(group);
+          const hash = digest(files);
+          current[name] = hash;
+          if (process.env.EXACT_HIT === 'true' || (saved && saved[name] === hash)) {
+            for (const file of files) fs.utimesSync(file, REWIND, REWIND);
+          }
+        }
+        fs.mkdirSync('target', { recursive: true });
+        fs.writeFileSync(marker, JSON.stringify(current, null, 2) + '\n');
         JS

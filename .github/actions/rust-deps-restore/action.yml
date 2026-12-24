@@ -1,8 +1,8 @@
 name: Restore pruned Rust dependency cache
-description: Set up the pinned Rust toolchain and restore dependency-only Cargo caches.
+description: Set up the pinned Rust toolchain and restore shared Cargo home plus per-crate target caches.
 inputs:
   name:
-    description: Unique cache bucket name (e.g. server-test, ui-android, macos-server).
+    description: Unique cache bucket name (e.g. server-unit, server-contract, ui-android).
     required: true
   directory:
     description: Workspace directory containing Cargo.toml and Cargo.lock.
@@ -18,19 +18,27 @@ inputs:
     default: ''
 outputs:
   cache-hit:
-    description: Whether the exact dependency cache key matched.
-    value: ${{ steps.cache.outputs.cache-hit }}
+    description: Whether the exact target cache key matched.
+    value: ${{ steps.target-cache.outputs.cache-hit }}
   cache-primary-key:
-    description: The primary cache key for rust-deps-save.
-    value: ${{ steps.cache.outputs.cache-primary-key }}
+    description: Primary target cache key for rust-deps-save.
+    value: ${{ steps.target-cache.outputs.cache-primary-key }}
+  cargo-home-hit:
+    description: Whether the shared cargo-home cache key matched.
+    value: ${{ steps.cargo-home.outputs.cache-hit }}
+  cargo-home-key:
+    description: Primary cargo-home cache key for rust-deps-save.
+    value: ${{ steps.cargo-home.outputs.cache-primary-key }}
 runs:
   using: composite
   steps:
-    - name: Keep debug builds small and deterministic
+    - name: Configure fast, compact debug builds
       shell: bash
       run: |
         echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
         echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+        # Non-incremental builds default to 16 CGUs; 256 restores parallel LLVM codegen.
+        echo 'CARGO_PROFILE_DEV_CODEGEN_UNITS=256' >> "$GITHUB_ENV"
     - name: Install Rust ${{ inputs.rust-version }}
       shell: bash
       env:
@@ -49,17 +57,28 @@ runs:
         if [[ -n "$RUST_TARGET" ]]; then
           rustup target add "$RUST_TARGET"
         fi
-    - name: Restore dependency cache
-      id: cache
+    # One shared registry + git DB cache per OS and workspace so parallel jobs don't duplicate ~250 MB each.
+    - name: Restore shared Cargo registry and git cache
+      id: cargo-home
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: |
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-          ${{ inputs.directory }}/target
-        # Key on lockfile + manifest (profile settings) so dependency artefacts
-        # are reused across all PRs without saving Patterm's own crates.
-        key: rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}
+        key: cargo-home-v1-${{ runner.os }}-${{ inputs.directory == 'ui' && 'ui' || 'server' }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory)) }}
         restore-keys: |
-          rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-
+          cargo-home-v1-${{ runner.os }}-${{ inputs.directory == 'ui' && 'ui' || 'server' }}-
+    - name: Restore target cache
+      id: target-cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ inputs.directory }}/target
+        # Key on lockfile + manifest (profile settings) so dependency and unchanged
+        # upstream crate artefacts are reused across all PRs.
+        key: rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}
+        restore-keys: |
+          rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-
+    - name: Restore mtimes for unchanged local crates
+      shell: bash
+      run: node "$GITHUB_WORKSPACE/scripts/ci/rust-crate-cache.mjs" restore "${{ inputs.directory }}"

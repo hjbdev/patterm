@@ -97,6 +97,46 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.fdeflate]
 opt-level = 2
+[profile.dev.package.rune-tiny-skia-path]
+opt-level = 2
+[profile.dev.package.rune-justify]
+opt-level = 2
+[profile.dev.package.rune-motion]
+opt-level = 2
+[profile.dev.package.rune-image]
+opt-level = 2
+[profile.dev.package.hashbrown]
+opt-level = 2
+[profile.dev.package.smallvec]
+opt-level = 2
+[profile.dev.package.kurbo]
+opt-level = 2
+[profile.dev.package.pulldown-cmark]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.simd-adler32]
+opt-level = 2
+[profile.dev.package.crc32fast]
+opt-level = 2
+[profile.dev.package.bytemuck]
+opt-level = 2
+[profile.dev.package.memchr]
+opt-level = 2
+[profile.dev.package.unicode-bidi]
+opt-level = 2
+[profile.dev.package.unicode-segmentation]
+opt-level = 2
+[profile.dev.package.unicode-normalization]
+opt-level = 2
+[profile.dev.package.unicode-width]
+opt-level = 2
+[profile.dev.package.zune-core]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.weezl]
+opt-level = 2
 
 [profile.release]
 codegen-units = 16
