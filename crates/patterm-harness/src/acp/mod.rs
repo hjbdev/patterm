@@ -80,6 +80,7 @@ pub struct AcpLaunch {
     pub settings_directory: PathBuf,
     /// agy's private session store, `~/.gemini/antigravity-cli/brain`.
     pub brain: PathBuf,
+    pub auto_approval_managed: bool,
     pub capture: Option<Capture>,
 }
 
@@ -189,6 +190,7 @@ pub struct AcpControls {
     pub mcp_policy: McpPolicy,
     pub commands: Vec<Value>,
     pub title: Option<String>,
+    pub auto_approval_managed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +415,10 @@ struct State {
     available_commands: Vec<Value>,
     title: Option<String>,
     mcp_policy: McpPolicy,
+    auto_approval_managed: bool,
+    pending_auto_managed: Option<bool>,
+    inflight_auto_managed: Option<bool>,
+    auto_mode_syncing: bool,
     cancelling: bool,
     configuring: bool,
     saved: Option<SavedControls>,
@@ -482,6 +488,10 @@ impl AcpDriver {
                 available_commands: Vec::new(),
                 title: None,
                 mcp_policy: McpPolicy::Allow,
+                auto_approval_managed: launch.auto_approval_managed,
+                pending_auto_managed: None,
+                inflight_auto_managed: None,
+                auto_mode_syncing: false,
                 cancelling: false,
                 configuring: false,
                 saved: None,
@@ -660,6 +670,9 @@ impl AcpDriver {
             }
             let (id, value) = match setting {
                 AcpSetting::McpPolicy(policy) => {
+                    if state.auto_approval_managed {
+                        return Err(AcpError::UnknownSetting);
+                    }
                     // Commit the policy only once it is saved, so a failed save
                     // never enables approvals the UI still shows as Ask.
                     if let Err(error) = state.remember_settings(policy) {
@@ -670,7 +683,15 @@ impl AcpDriver {
                     state.emit(AcpEvent::Controls);
                     return Ok(());
                 }
-                AcpSetting::Option { id, value } => (id, value),
+                AcpSetting::Option { id, value } => {
+                    if state.auto_approval_managed
+                        && id == "mode"
+                        && matches!(value.as_str(), "auto" | "accept-edits")
+                    {
+                        return Err(AcpError::UnknownValue);
+                    }
+                    (id, value)
+                }
             };
             let option = state.option(&id).ok_or(AcpError::UnknownSetting)?;
             if !option_values(option).any(|entry| entry == value) {
@@ -693,6 +714,48 @@ impl AcpDriver {
             receiver
         };
         applied.await.unwrap_or(Err(AcpError::SettingUnconfirmed))
+    }
+
+    /// Toggles Patterm Auto mode on a live ACP session. Immediately disables
+    /// `allows_mcp()` short-circuiting when enabled; awaits native `mode`
+    /// confirmation if idle (`Ok(true)` on confirmation, `Err` if rejected or
+    /// timed out), or queues it until idle if busy/configuring (`Ok(false)`).
+    /// Reversing a queued toggle while busy back to the already-confirmed state
+    /// cancels the pending change and returns `Ok(true)` immediately. Never
+    /// mutates `auto_approval_managed` or overwrites saved `mode`/`mcp_policy`
+    /// until native confirmation succeeds.
+    pub async fn set_auto_approval_managed(&self, enabled: bool) -> Result<bool, AcpError> {
+        let receiver = {
+            let mut state = lock(&self.state);
+            if state.failed || state.stopping {
+                state.ready()?;
+            }
+            if !state.loaded {
+                state.pending_auto_managed = Some(enabled);
+                return Ok(false);
+            }
+            if state.configuring {
+                state.pending_auto_managed = Some(enabled);
+                state.update_status();
+                return Ok(false);
+            }
+            if state.busy() {
+                if state.auto_approval_managed == enabled {
+                    state.pending_auto_managed = None;
+                    return Ok(true);
+                }
+                state.pending_auto_managed = Some(enabled);
+                return Ok(false);
+            }
+            state.pending_auto_managed = None;
+            if !enabled && !state.auto_approval_managed {
+                return Ok(true);
+            }
+            let (sender, receiver) = oneshot::channel();
+            state.sync_auto_mode_to(enabled, Some(sender));
+            receiver
+        };
+        receiver.await.unwrap_or(Err(AcpError::SettingUnconfirmed))
     }
 
     /// Closes the session if agy supports it, then ends the CLI.
@@ -759,6 +822,7 @@ impl State {
                 mcp_policy: self.mcp_policy,
                 commands: self.available_commands.clone(),
                 title: self.title.clone(),
+                auto_approval_managed: self.auto_approval_managed,
             },
             pending: self
                 .pending

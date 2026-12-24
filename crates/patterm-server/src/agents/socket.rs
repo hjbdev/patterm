@@ -386,6 +386,10 @@ impl Agents {
         }
         let mut snapshot = subscribed.snapshot;
         self.with_approvals(app, process_id, &mut snapshot).await;
+        if let Some(session_id) = self.session_of(process_id) {
+            self.apply_auto_broker(app, process_id, &session_id, &mut snapshot)
+                .await;
+        }
         let prepared = start.elapsed();
         let held = self.held_queue(&app.db, process_id).await?;
         snapshot.queue.extend(held);
@@ -486,6 +490,10 @@ impl Agents {
         request_id: &str,
         reply: PermissionReply,
     ) -> AppResult<()> {
+        app.auto_permissions
+            .broker
+            .record_user_reply(&app.db, process_id, request_id, &reply)
+            .await;
         if Approvals::handles(request_id) {
             if !app
                 .approvals

@@ -112,11 +112,16 @@ impl CodexDriver {
             &launch.executable,
             launch.env.iter().map(|(key, value)| (key, value)),
         );
+        let reviewer_config = if launch.settings.auto_approval_managed {
+            "approvals_reviewer=\"user\""
+        } else {
+            "approvals_reviewer=\"auto_review\""
+        };
         command.current_dir(&launch.cwd).args([
             "-c",
             "approval_policy=\"on-request\"",
             "-c",
-            "approvals_reviewer=\"auto_review\"",
+            reviewer_config,
         ]);
         for value in &launch.config {
             command.args(["-c", value]);
@@ -223,17 +228,25 @@ impl CodexDriver {
 
     async fn open_thread(&self, launch: &CodexLaunch) -> Result<(), CodexError> {
         let tier = launch.settings.service_tier.as_ref();
+        let reviewer = if launch.settings.auto_approval_managed {
+            "user"
+        } else {
+            "auto_review"
+        };
         let (method, mut params) = match &launch.resume_id {
             Some(thread) => (
                 "thread/resume",
                 json!({
                     "threadId": thread, "cwd": launch.cwd, "developerInstructions": launch.context,
-                    "approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "excludeTurns": true,
+                    "approvalPolicy": "on-request", "approvalsReviewer": reviewer, "excludeTurns": true,
                 }),
             ),
             None => (
                 "thread/start",
-                json!({ "cwd": launch.cwd, "developerInstructions": launch.context, "ephemeral": false }),
+                json!({
+                    "cwd": launch.cwd, "developerInstructions": launch.context, "ephemeral": false,
+                    "approvalPolicy": "on-request", "approvalsReviewer": reviewer,
+                }),
             ),
         };
         if let Some(tier) = tier {

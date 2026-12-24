@@ -3,6 +3,7 @@
 //! `resources/js/api/generated/` when this crate's tests run (`bindings`).
 
 pub mod agents;
+pub mod auto_permissions;
 pub mod auto_summaries;
 pub mod automations;
 #[cfg(test)]

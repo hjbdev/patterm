@@ -199,6 +199,9 @@ impl super::Agents {
                 last_turn_boundary_at: None,
                 mcp_failures: vec![],
                 history_unavailable: None,
+                auto_managed: None,
+                auto_reviewing: None,
+                auto_approved: vec![],
             },
         })?
         .ok_or_else(|| {
