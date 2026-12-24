@@ -40,6 +40,65 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Optimise only the CPU layout, text-shaping, and software-rasterisation crates
+# that dominate headless verification tests, keeping cold builds fast.
+[profile.dev.package.rune]
+opt-level = 2
+[profile.dev.package.rune-core]
+opt-level = 2
+[profile.dev.package.rune-paint]
+opt-level = 2
+[profile.dev.package.rune-render]
+opt-level = 2
+[profile.dev.package.rune-text]
+opt-level = 2
+[profile.dev.package.rune-taffy]
+opt-level = 2
+[profile.dev.package.rune-headless]
+opt-level = 2
+[profile.dev.package.rune-kit]
+opt-level = 2
+[profile.dev.package.rune-kit-core]
+opt-level = 2
+[profile.dev.package.rune-edit]
+opt-level = 2
+[profile.dev.package.fontdue]
+opt-level = 2
+[profile.dev.package.parley]
+opt-level = 2
+[profile.dev.package.parley_engine]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
+[profile.dev.package.skrifa]
+opt-level = 2
+[profile.dev.package.taffy]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+[profile.dev.package.zeno]
+opt-level = 2
+[profile.dev.package.resvg]
+opt-level = 2
+[profile.dev.package.usvg]
+opt-level = 2
+[profile.dev.package.ab_glyph]
+opt-level = 2
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
+
 [profile.release]
 codegen-units = 16
 incremental = true
