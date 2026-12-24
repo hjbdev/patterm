@@ -8,6 +8,7 @@ pub mod browser;
 pub mod conversation;
 pub mod coordination;
 pub mod discord;
+pub mod feed;
 pub mod figures;
 pub mod focus;
 pub mod harness;

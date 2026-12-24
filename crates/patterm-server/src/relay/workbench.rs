@@ -600,9 +600,10 @@ pub fn announce(peers: &Peers) {
 /// Shared topics, each announced on its own so an older host that only
 /// knows `context` still reads it. History changes announce too so clients
 /// may cache this host's history reads.
-const SHARED_TOPICS: [(&str, ChangeTopic); 2] = [
+const SHARED_TOPICS: [(&str, ChangeTopic); 3] = [
     ("context", ChangeTopic::Context),
     ("history", ChangeTopic::History),
+    ("feed", ChangeTopic::Feed),
 ];
 
 fn shared_topic(name: &str) -> Option<ChangeTopic> {

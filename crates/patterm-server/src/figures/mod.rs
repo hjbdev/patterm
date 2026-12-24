@@ -223,7 +223,7 @@ pub async fn store_local(figures: &Figures, caller: &Caller, html: &str) -> AppR
     })
 }
 
-fn outside(requested: &str) -> String {
+pub(crate) fn outside(requested: &str) -> String {
     format!("\"{requested}\" must be an existing file inside your working directory or the project")
 }
 
@@ -379,14 +379,14 @@ pub async fn stored(db: &Database, sha256: &str) -> AppResult<Option<StoredFigur
 
 /// Where a caller's files may come from: its working directory and its
 /// project.
-struct Roots {
+pub(crate) struct Roots {
     cwd: Option<PathBuf>,
     /// Each root resolved once, before any file is opened.
     real: Vec<PathBuf>,
 }
 
 impl Roots {
-    async fn of(caller: &Caller) -> Self {
+    pub(crate) async fn of(caller: &Caller) -> Self {
         let named: Vec<PathBuf> = [&caller.cwd, &caller.project_path]
             .into_iter()
             .flatten()
@@ -406,7 +406,7 @@ impl Roots {
     }
 
     /// The real path of a file the page names, when it is inside a root.
-    async fn file(&self, requested: &str) -> Option<PathBuf> {
+    pub(crate) async fn file(&self, requested: &str) -> Option<PathBuf> {
         let base = self.cwd.as_ref()?;
         let real = patterm_platform::fs::canonicalize_async(&lexical(&base.join(requested)))
             .await

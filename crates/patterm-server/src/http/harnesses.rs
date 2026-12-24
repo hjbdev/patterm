@@ -76,8 +76,13 @@ async fn transcript_image(
     Path(sha256): Path<String>,
 ) -> AppResult<Json<TranscriptImage>> {
     let directory = transcript_images::directory(&app.config.data_dir);
-    transcript_images::read(&directory, &sha256)
-        .await
+    let mut image = transcript_images::read(&directory, &sha256).await;
+    if image.is_none() {
+        // Feed posts keep their images past the transcript store's week.
+        let feed = crate::feed::image_directory(&app.config.data_dir);
+        image = transcript_images::read(&feed, &sha256).await;
+    }
+    image
         .map(Json)
         .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This image is no longer stored"))
 }

@@ -8,6 +8,7 @@ mod bots;
 pub(crate) mod browser;
 mod context;
 mod events;
+mod feed;
 mod figures;
 pub(crate) mod frontend;
 mod harnesses;
@@ -154,6 +155,7 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
         .merge(automations::routes())
         .merge(harnesses::routes())
         .merge(search::routes())
+        .merge(feed::routes())
         .merge(figures::routes())
         .merge(secrets::routes())
         .merge(mcp_servers::routes())

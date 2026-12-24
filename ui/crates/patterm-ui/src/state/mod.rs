@@ -10,6 +10,7 @@ pub mod context;
 pub mod conversation;
 mod device_store;
 pub mod diff;
+pub mod feed;
 pub mod figures;
 pub mod gallery;
 pub mod harness_names;
@@ -251,6 +252,7 @@ pub struct AppState {
     pub onboarding: onboarding::OnboardingUi,
     /// Boxed, as the state is moved by value and test threads have small stacks.
     pub settings: Box<settings::SettingsUiState>,
+    pub feed: feed::FeedUiState,
     pub routines: routines::RoutinesUiState,
     pub ui_build: ui_build::UiBuild,
     pub usage: usage::UsageUiState,
@@ -477,6 +479,7 @@ impl AppState {
             nav: palette::NavUiState::live(),
             onboarding: onboarding::OnboardingUi::default(),
             settings: Box::new(settings::SettingsUiState::live()),
+            feed: feed::FeedUiState::live(),
             routines: routines::RoutinesUiState::live(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::live(),
@@ -796,6 +799,7 @@ impl AppState {
             nav: palette::NavUiState::demo(),
             onboarding: onboarding::OnboardingUi::default(),
             settings: Box::new(settings::SettingsUiState::demo()),
+            feed: feed::FeedUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::demo(),
@@ -1231,6 +1235,9 @@ impl AppState {
         if tab.is_standalone() && !self.tab.is_standalone() {
             self.shell.last_workbench_tab = self.tab;
         }
+        if self.tab == Tab::Feed && tab != Tab::Feed {
+            self.leave_feed();
+        }
         if tab == Tab::Terminal {
             // One terminal surface at a time: the full page replaces the drawer.
             self.shell.terminal_drawer_open = false;
@@ -1265,6 +1272,7 @@ impl AppState {
             Tab::Settings => self.ensure_settings_loaded(),
             Tab::Routines => self.ensure_routines_loaded(),
             Tab::Usage => self.ensure_usage_loaded(),
+            Tab::Feed => self.open_feed(),
         }
         if matches!(tab, Tab::Conversation | Tab::NewConversation) {
             self.ensure_mention_host_data();
@@ -1357,6 +1365,9 @@ impl AppState {
         }
         self.drawer_open = false;
         self.project_menu_open = false;
+        if self.tab == Tab::Feed {
+            self.leave_feed();
+        }
         self.tab = Tab::Conversation;
         self.sync_gallery();
         let workspace_run = self.hold_workspace_run(session_id);
@@ -1779,6 +1790,7 @@ impl AppState {
                     Tab::Usage => self.ensure_usage_loaded(),
                     _ => {}
                 }
+                self.feed_on_connected();
                 self.request_notifications();
                 self.browser_on_connected();
                 self.read_secrets();
@@ -2132,6 +2144,10 @@ impl AppState {
                     self.on_routines_reply(&id, ok, result, error);
                     return;
                 }
+                if id.starts_with("feed:") {
+                    self.on_feed_reply(&id, ok, result, error);
+                    return;
+                }
                 if id.starts_with("usage:") {
                     self.on_usage_reply(&id, ok, result, error);
                     return;
@@ -2335,6 +2351,7 @@ impl AppState {
                             self.load_gallery(self.gallery.filter, self.gallery.offset);
                         }
                     }
+                    self.feed_on_data_changed(&payload);
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
                     self.hosts_on_data_changed(&payload);
@@ -2399,6 +2416,7 @@ impl AppState {
         self.secrets = secrets::SecretsState::default();
         self.context.reset_for_live();
         self.settings.reset_for_live();
+        self.feed.reset_for_live();
         self.routines.reset_for_live();
         self.usage.reset_for_live();
         self.usage_telemetry.reset();
