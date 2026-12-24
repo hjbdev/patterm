@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Checking for updates with prereleases on works again on Linux. It failed once GitHub's list of releases passed 1 MB.
 - A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.
 
 ## [0.9.0-beta.14] - 2026-12-24
