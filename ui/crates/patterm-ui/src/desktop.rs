@@ -76,9 +76,9 @@ pub(crate) fn restart(tx: &mut Tx) {
         return;
     };
     // `RUNE_RELAUNCH_AFTER` is how `Tx::relaunch` tells the new process to wait for this one to
-    // exit before it claims the single window.
+    // exit before it claims the single window. No arguments go along: the only one a window
+    // starts with is the link of a click it has already followed.
     let started = std::process::Command::new(&updated)
-        .args(std::env::args_os().skip(1))
         .env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
