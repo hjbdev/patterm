@@ -49,10 +49,15 @@ New work goes into the Rust server and the Rune client:
 - `ui/`: the Rune client, in its own Cargo workspace. `ui/RUNE_GUIDE.md` covers
   its layout, motion rules, and known pitfalls.
 
+The Rust server gives browsers Rune at `/`, from the web build
+`ui/scripts/build-web.sh` makes (`dist/renderer` in an install). The page must work
+at every old Vue address, and `public/sw.js` keeps its path and root scope: saved
+links, installed apps and push subscriptions depend on them.
+
 The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
-(`app/`) are deprecated, but still in use: browsers open Vue by default, and the
-macOS and Windows builds use Electron. Don't add features there, and don't break
-the endpoints they call. They need Node >=24 <27 and pnpm v11.
+(`app/`) are deprecated. The Rust server no longer serves Vue; only the macOS and
+Windows Electron builds and the TypeScript server use it. Don't add features there,
+and don't break the endpoints they call. They need Node >=24 <27 and pnpm v11.
 
 ## Terminal Implementation
 
@@ -82,6 +87,8 @@ Browser paths are server paths; hide native directory browsing in browser mode.
 - Antigravity, Codex, and Claude get the tools in `CORE_TOOLS`
   (`crates/patterm-protocol/src/mcp.rs`) directly and reach the rest through
   `help` and `execute`; OpenCode has its own code mode and gets every tool.
+- Agents show figures with `figure_render`. To take a tool away, register it as
+  `retired` with what replaced it: agents started before the update still call it.
 - Everything a tool returns or declares costs agents context. Keep descriptions
   to a sentence, give each tool only its own usage notes, and don't repeat them
   in launch instructions (`crates/patterm-server/src/agents/context.rs`).

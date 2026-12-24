@@ -206,7 +206,7 @@ jobs:
           $version = Join-Path $root 'versions\ci'
           $bin = Join-Path $version 'target\release'
           New-Item -ItemType Directory -Force $bin, "$version\dist\renderer" | Out-Null
-          Set-Content "$version\dist\renderer\index.html" '<html><body>ok</body></html>'
+          foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "$version\dist\renderer\$file" 'ok' }
           Copy-Item target\debug\patterm-*.exe $bin
           & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $version --data-dir $data --port 18797
           if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
@@ -297,7 +297,7 @@ jobs:
           # Ed25519, like the release key. minisign 2 would make another kind.
           minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
           mkdir -p dist/renderer
-          echo '<html><body>ok</body></html>' > dist/renderer/index.html
+          echo ok | tee dist/renderer/index.html > dist/renderer/app_bg.wasm
           for version in 0.0.1 0.0.2 0.0.3; do
             out="$RUNNER_TEMP/releases/$version"
             node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile debug

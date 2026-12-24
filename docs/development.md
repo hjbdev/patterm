@@ -18,6 +18,11 @@ pnpm run build:server
 node --test tests/serviceInstallerSmoke.mjs
 ```
 
+For the Rust server, build the web client it gives browsers with
+`bash ui/scripts/build-web.sh`, which needs `wasm-bindgen` at the version in
+`ui/Cargo.lock` and the `wasm32-unknown-unknown` target. A server run from a
+checkout finds it in `ui/target/web`. `./install.sh` builds its own copy.
+
 `build:server` compiles the Node application, renderer, MCP shim, and release
 Rust sidecar. `start:server` runs the built server. For desktop development,
 use `pnpm run dev`; `pnpm run build` builds desktop artefacts.

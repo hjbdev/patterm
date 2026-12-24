@@ -108,8 +108,8 @@ done
 if [[ ! -x "$SCRIPT_DIR/ui/target/$PROFILE/patterm-ui" ]]; then
   fail "ui/target/$PROFILE/patterm-ui was not built"
 fi
-if [[ ! -f "$SCRIPT_DIR/dist/renderer/index.html" ]]; then
-  fail 'renderer build not found at dist/renderer/index.html'
+if [[ ! -f "$SCRIPT_DIR/dist/renderer/app_bg.wasm" ]]; then
+  fail 'web client build not found in dist/renderer'
 fi
 if [[ ! -f "$SCRIPT_DIR/scripts/release/patterm-rust.sh" ]]; then
   fail 'launcher script not found at scripts/release/patterm-rust.sh'

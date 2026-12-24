@@ -49,7 +49,7 @@ jobs:
 
   build-macos:
     if: github.server_url == 'https://github.com'
-    needs: check
+    needs: [check, build] # For its web client.
     strategy:
       fail-fast: false
       matrix:
@@ -72,8 +72,10 @@ jobs:
         run: npm install --global "$(node -p "require('./package.json').packageManager")"
       - uses: ./.github/actions/cache-rust
       - run: pnpm install --frozen-lockfile
-      - name: Build the renderer
-        run: pnpm run build:renderer
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rune
+          path: dist/renderer
       - name: Build the Rust release binaries
         run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
       - name: Build the native Rune desktop app
@@ -95,7 +97,7 @@ jobs:
 
   build-windows:
     if: github.server_url == 'https://github.com'
-    needs: check
+    needs: [check, build] # For its web client.
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -109,8 +111,10 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/cache-rust
       - run: pnpm install --frozen-lockfile
-      - name: Build the renderer
-        run: pnpm run build:renderer
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rune
+          path: dist/renderer
       - name: Build the Rust release binaries
         run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
       - name: Build the native Rune desktop app

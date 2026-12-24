@@ -31,24 +31,17 @@ worktrees, diffs and history stay in one window. The native CLIs do the work.
 - **Find old conversations.** Browse and search Claude Code, Codex, OpenCode
   and Antigravity history, including sessions started outside Patterm.
 - **Watch your limits.** See available Claude Code, Codex and Antigravity
-  limits, reset times and quota history. Compare subscription costs with
+  limits and reset times. Compare subscription costs with
   estimated API prices and get alerts for runaway threads.
 - **Work while you're away.** Routines start an agent on a schedule, and notify
   you when it reports. Bots can also answer mentions and DMs on Discord.
 - **Pair your machines.** Agents on your dev box and your desktop can message
   each other, and you see all of them in one window. Manage remote settings,
   notifications, routines and usage from the host switcher.
-- **Organise your workspace.** Group agents in sidebar folders, pin context
+- **Organise your workspace.** Group agents by project or status, pin context
   panels beside a conversation, and search settings.
 - **Share secrets with care.** Agents can request credentials without putting
   their values in the conversation; see [agent secrets](docs/agent-secrets.md).
-
-## Try the Rune browser prerelease
-
-On a Linux server running [0.9.0-beta.15](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.15),
-open `/experimental/` in the same browser origin to try Rune. Return to `/`
-for Vue. Both interfaces act on your real sessions. The normal installer
-continues to select the latest stable release.
 
 ## Install
 
@@ -100,8 +93,10 @@ per file and 10 MiB per image. The agent gets a path on its own machine for
 ZIPs, videos and files over 10 MiB. Its usual file permissions still apply.
 For uploads over 10 MiB to a paired machine, update both servers.
 
-On Linux, `patterm` and the Patterm desktop entry open the native Rune app. The
-browser at `http://localhost:8787` still opens Vue. The app needs libxkbcommon
+On Linux, `patterm` and the Patterm desktop entry open the native Rune app, and
+the browser at `http://localhost:8787` opens the same interface. Reload any tab
+that was open during the update. Links, installed browser apps and push
+notifications from earlier versions keep working. The app needs libxkbcommon
 and either Wayland or X11, and no longer uses WebKitGTK. It opens the server on
 this machine unless `~/.config/patterm-shell/config.json` names another, such as
 `{"server_url": "https://patterm.example.com/"}`. `PATTERM_SERVER_URL` overrides
@@ -110,8 +105,7 @@ old web window. The app keeps that sign-in in the system keyring, such as GNOME
 Keyring or KWallet. Without a keyring you sign in each time you open the app.
 
 The app updates with the Patterm install on this machine. If it opens a server
-on another machine, update that server separately. Pairing hosts doesn't change
-which interface opens.
+on another machine, update that server separately.
 
 The Linux app sends desktop notifications through the session bus when the
 window is in the background. It has no unread badge on its icon. Voice calls
@@ -182,11 +176,10 @@ or 11 are attached to each [release](https://github.com/hjbdev/patterm/releases)
 They haven't had hands-on testing with agent CLIs yet, and have no background
 service.
 
-Agents can use `figure_render` to show sandboxed, interactive `@rune/ui` figures
-in Rune. Saved templates keep their original version when an agent publishes
-a new one. Manage figures and inspect versions in Settings › Figures. The web
-client still supports `html_render` and existing HTML templates. Rune never
-executes HTML from a transcript.
+Agents can use `figure_render` to show sandboxed, interactive `@rune/ui` figures.
+Saved templates keep their original version when an agent publishes a new one.
+Manage figures and inspect versions in Settings › Figures. HTML figures and
+templates from earlier versions no longer show; a note stands in their place.
 
 Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.

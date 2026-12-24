@@ -1,6 +1,6 @@
 //! Native Rune figures: PsychoScript pages agents show in Rune's sandboxed
-//! `@rune/ui` renderer. The legacy HTML figure store and tools in the parent
-//! module stay untouched for Vue.
+//! `@rune/ui` renderer. The parent module holds the HTML figures before them,
+//! which paired hosts on older versions can still read.
 
 use axum::http::StatusCode;
 use patterm_protocol::figures::StoredNativeFigure;

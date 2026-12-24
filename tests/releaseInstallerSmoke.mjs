@@ -752,7 +752,7 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.mkdirSync(source, { recursive: true });
     for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'licence');
     fs.mkdirSync(path.join(source, 'dist/renderer'), { recursive: true });
-    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), '<html></html>');
+    for (const file of ['index.html', 'app_bg.wasm']) fs.writeFileSync(path.join(source, 'dist/renderer', file), '<html></html>');
     fs.mkdirSync(path.join(source, 'target/release'), { recursive: true });
     for (const name of ['patterm-server', 'patterm-host', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
     fs.mkdirSync(path.join(source, 'ui/target/release'), { recursive: true });

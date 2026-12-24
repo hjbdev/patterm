@@ -40,7 +40,7 @@ pub struct ServerConfig {
     pub public_origin: String,
     /// The tailnet login allowed through the public origin, if any.
     pub owner_login: Option<String>,
-    /// The Vue client's build.
+    /// Rune's web build.
     pub renderer_dir: PathBuf,
     /// Addresses to listen on. Loopback always comes first.
     pub listen: Vec<IpAddr>,

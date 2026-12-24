@@ -336,7 +336,8 @@ impl AppState {
             .collect()
     }
 
-    /// The `/api/agents` request path for a target host (relayed through `?host=`).
+    /// The `/api/agents` request path for a target host (relayed through `?host=`). A host on a
+    /// 0.9 beta needs `figures=rune` to offer its agent native figures; later ones ignore it.
     pub(crate) fn launch_agents_path(&self, host: Option<&str>) -> String {
         on_host("/api/agents?figures=rune", host)
     }

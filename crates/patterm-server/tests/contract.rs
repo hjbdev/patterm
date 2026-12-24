@@ -356,46 +356,70 @@ fn session_cookie(response: &TestResponse) -> String {
 }
 
 #[tokio::test]
-async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private() {
+async fn the_web_client_revalidates_assets_and_keeps_session_html_private() {
     let server = server(Some(node_access())).await;
     let app = &server.app;
-    let renderer = server._data.path().join("renderer");
-    let dir = renderer.join("experimental");
+    let dir = server._data.path().join("renderer");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(renderer.join("index.html"), "<head></head>Vue").unwrap();
     std::fs::write(
         dir.join("index.html"),
-        r#"<head></head><script src="./boot.js"></script>"#,
+        r#"<head></head><script src="/boot.js"></script>Rune"#,
     )
     .unwrap();
+    std::fs::write(dir.join("sw.js"), "worker").unwrap();
     let wasm = dir.join("app_bg.wasm");
     std::fs::write(&wasm, "first").unwrap();
 
-    let redirect = app.get("/experimental").header("host", HOST).await;
-    redirect.assert_status(307);
-    assert_eq!(redirect.header("location"), Some("/experimental/"));
-    assert!(
-        app.get("/")
+    // Links and tabs from when Rune was at /experimental/.
+    for (former, now) in [
+        ("/experimental", "/"),
+        ("/experimental/", "/"),
+        ("/experimental/usage", "/usage"),
+        (
+            "/experimental/projects/p/history?conversation=c&message=m",
+            "/projects/p/history?conversation=c&message=m",
+        ),
+        ("/experimental//evil.example", "/evil.example"),
+    ] {
+        let redirect = app.get(former).header("host", HOST).await;
+        redirect.assert_status(307);
+        assert_eq!(redirect.header("location"), Some(now), "{former}");
+    }
+
+    // Every page, old Vue ones included, is Rune with this browser's session.
+    for path in ["/", "/projects/p/agents/a", "/projects/p/launches/l"] {
+        let page = app
+            .get(path)
             .header("host", HOST)
-            .await
-            .text()
-            .contains("Vue")
-    );
-    let page = app
-        .get("/experimental/")
-        .header("host", HOST)
-        .header("if-none-match", "*")
-        .await;
-    page.assert_ok();
-    assert!(page.text().contains(r#"src="/experimental/boot.js""#));
-    assert!(page.text().contains("&quot;signed_in&quot;:false"));
-    assert_eq!(page.header("cache-control"), Some("no-store"));
-    app.get("/experimental/missing.js")
+            .header("if-none-match", "*")
+            .await;
+        page.assert_ok();
+        assert!(page.text().contains("Rune"), "{path}");
+        assert!(page.text().contains("&quot;signed_in&quot;:false"));
+        assert_eq!(page.header("cache-control"), Some("no-store"));
+    }
+    app.get("/missing.js")
         .header("host", HOST)
         .await
         .assert_status(404);
+    let worker = app.get("/sw.js").header("host", HOST).await;
+    worker.assert_ok();
+    assert_eq!(
+        worker.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(worker.header("cache-control"), Some("no-cache"));
 
-    let url = "/experimental/app_bg.wasm";
+    // A Vue page left open reloads into Rune when it loads its next script.
+    let chunk = app
+        .get("/assets/SettingsPage-1a2b3c.js")
+        .header("host", HOST)
+        .await;
+    chunk.assert_ok();
+    assert_eq!(chunk.text(), "location.reload();");
+    assert_eq!(chunk.header("cache-control"), Some("no-store"));
+
+    let url = "/app_bg.wasm";
     let asset = app.get(url).header("host", HOST).await;
     asset.assert_ok();
     assert_eq!(asset.header("content-type"), Some("application/wasm"));
@@ -507,6 +531,7 @@ async fn a_signed_in_cookie_matches_node() {
         "<html><head></head><body></body></html>",
     )
     .expect("index");
+    std::fs::write(renderer.join("app_bg.wasm"), "").expect("client");
     let page = app
         .get("/")
         .header("host", HOST)
@@ -6348,15 +6373,18 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await
         .expect("external MCP");
     let figure_tools = [
-        "html_render",
-        "html_preview",
-        "template_list",
-        "template_get",
-        "template_publish",
         "figure_render",
         "figure_template_list",
         "figure_template_get",
         "figure_template_publish",
+    ];
+    // Offered to nobody. An agent that still knows one is told what replaced it.
+    let retired_tools = [
+        ("html_render", "figure_render"),
+        ("html_preview", "figure_render"),
+        ("template_list", "figure_template_list"),
+        ("template_get", "figure_template_list"),
+        ("template_publish", "figure_template_list"),
     ];
 
     for (identity, allowed) in [
@@ -6381,10 +6409,48 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
                 "{identity} catalogue: {tool}"
             );
         }
+        for (tool, replacement) in retired_tools {
+            assert!(!names.contains(&tool), "{identity} catalogue: {tool}");
+            let expected = if allowed {
+                replacement
+            } else {
+                "not available to bots"
+            };
+            for request in [
+                json!({ "tool": tool, "identity": identity, "args": {} }),
+                json!({ "tool": "help", "identity": identity, "args": { "tool": tool } }),
+            ] {
+                let reply = mcp_request(&socket, &request).await;
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains(expected)),
+                    "{identity} {tool}: {reply}"
+                );
+            }
+        }
+        if allowed {
+            let ran = mcp_request(
+                &socket,
+                &json!({
+                    "tool": "execute",
+                    "identity": identity,
+                    "args": { "code": "return await patterm.html_render({ title: 'Old', html: '<p>x</p>' })" }
+                }),
+            )
+            .await;
+            assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
+            assert!(
+                ran["result"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("Use figure_render")),
+                "{identity}: {ran}"
+            );
+        }
 
         let listed = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "query": "html_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "query": "figure_render" } }),
         )
         .await;
         // A search gives signatures; the bare list doesn't.
@@ -6396,7 +6462,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         );
         let listed = listed["result"].to_string();
         assert_eq!(
-            listed.contains("template_get"),
+            listed.contains("figure_template_get"),
             allowed,
             "{identity} help list: {listed}"
         );
@@ -6417,7 +6483,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
 
         let described = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "tool": "html_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "tool": "figure_render" } }),
         )
         .await;
         let ran = mcp_request(
@@ -6425,14 +6491,14 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             &json!({
                 "tool": "execute",
                 "identity": identity,
-                "args": { "code": "return await patterm.template_list({})" }
+                "args": { "code": "return await patterm.figure_template_list({})" }
             }),
         )
         .await;
         let called = mcp_request(
             &socket,
             &json!({
-                "tool": "template_get",
+                "tool": "figure_template_get",
                 "identity": identity,
                 "args": { "name": "status-cards/verdict" }
             }),
@@ -6440,7 +6506,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await;
         if allowed {
             assert_eq!(
-                described["result"]["name"], "html_render",
+                described["result"]["name"], "figure_render",
                 "{identity}: {described}"
             );
             assert!(
@@ -6453,13 +6519,13 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
                 &json!({
                     "tool": "execute",
                     "identity": identity,
-                    "args": { "code": "await patterm.template_list({}); await patterm.template_list({}); return 1" }
+                    "args": { "code": "await patterm.figure_template_list({}); await patterm.figure_template_list({}); return 1" }
                 }),
             )
             .await;
             assert_eq!(
                 twice["result"]["calls"],
-                json!([{ "server": "patterm", "tool": "template_list", "ok": true }]),
+                json!([{ "server": "patterm", "tool": "figure_template_list", "ok": true }]),
                 "{identity}: {twice}"
             );
             assert!(
@@ -6477,7 +6543,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
             assert!(
                 ran["result"]["error"]["message"].as_str().is_some_and(
-                    |error| error.contains("Unknown Patterm tool patterm.template_list")
+                    |error| error.contains("Unknown Patterm tool patterm.figure_template_list")
                 ),
                 "{identity}: {ran}"
             );
@@ -6500,10 +6566,9 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
 }
 
 /// Native figures and templates round-trip through the real MCP tools and
-/// HTTP read routes, the figures switch gates them, and legacy HTML figures
-/// remain stored and readable for Vue.
+/// HTTP read routes, and the figures switch gates them.
 #[tokio::test]
-async fn native_figures_templates_and_legacy_html_round_trip() {
+async fn native_figures_and_templates_round_trip() {
     let server = server(None).await;
     let fixture = tempfile::Builder::new()
         .prefix("patterm-native-figures-")
@@ -6765,31 +6830,7 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
         "reading an example never changes saved template versions"
     );
 
-    // Legacy HTML figures keep their own store and endpoint for Vue.
-    let legacy = mcp_request(
-        &socket,
-        &json!({
-            "tool": "html_render",
-            "identity": "identity-orch",
-            "args": { "title": "Legacy", "html": "<!doctype html><p>Still here</p>" }
-        }),
-    )
-    .await;
-    assert_eq!(legacy["result"]["ok"], true, "{legacy}");
-    let legacy_sha = legacy["result"]["sha256"].as_str().expect("legacy sha");
-    let legacy_stored = server
-        .app
-        .get(format!("/api/figures/{legacy_sha}"))
-        .header("host", HOST)
-        .await;
-    legacy_stored.assert_ok();
-    assert!(
-        legacy_stored.json()["page"]["html"]
-            .as_str()
-            .is_some_and(|html| html.contains("Still here"))
-    );
-
-    // Turning figures off hides and refuses both HTML and native tools.
+    // Turning figures off hides and refuses their tools.
     server
         .app
         .put("/api/settings/figures")
@@ -6801,12 +6842,7 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     patterm_server::figures::enabled(&server.app.db)
         .await
         .expect("reload figures switch");
-    for tool in [
-        "figure_render",
-        "html_render",
-        "figure_template_list",
-        "template_list",
-    ] {
+    for tool in ["figure_render", "html_render", "figure_template_list"] {
         let reply = mcp_request(
             &socket,
             &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),

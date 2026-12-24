@@ -601,7 +601,7 @@ fn panel(
         ),
         SettingsSection::Figures => (
             "Figures",
-            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files. Legacy HTML pages from html_render stay available in the web client.",
+            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files.",
             None,
             figures::figure_sections(s, cx, k, fit),
         ),

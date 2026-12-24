@@ -1,6 +1,6 @@
 # Patterm Rune UI Guide (`ui/`)
 
-Practical reference for engineers and swarm workers implementing experimental Patterm UI features in `ui/crates/patterm-ui`.
+Practical reference for engineers and swarm workers implementing Patterm UI features in `ui/crates/patterm-ui`.
 
 ## 1. Local Rune Source (Don't Guess APIs!)
 - Use the checkout matching the revision in `ui/Cargo.toml`. After resolving dependencies, find it under `~/.cargo/git/checkouts/rune-*/116a53a/`. Check the revision of any separate clone before relying on its APIs.
