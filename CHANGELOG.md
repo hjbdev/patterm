@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
 - A first install on Windows that fails part-way can be run again, and the Windows and macOS installers stop before changing anything if another program has Patterm’s port.
 - A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.
 
