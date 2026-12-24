@@ -355,6 +355,10 @@ pub(super) fn assignee_name(s: &AppState, id: &str) -> String {
         .iter()
         .find(|sess| sess.id == id)
         .map(|sess| sess.title.clone())
+        .or_else(|| {
+            let mut closed = s.closed_todo_assignees().into_iter();
+            closed.find(|(closed, _)| *closed == id).map(|(_, title)| title)
+        })
         .unwrap_or_else(|| id.to_owned())
 }
 

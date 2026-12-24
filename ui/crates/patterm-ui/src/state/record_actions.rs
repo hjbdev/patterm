@@ -5,7 +5,8 @@ use patterm_protocol::context::{Scratchpad, Todo, TodoBlocker, TodoStatus};
 use serde_json::{Value, json};
 
 use super::context::ProjectPageKind;
-use super::shell::{ConfirmAction, ConfirmDialog};
+use super::shell::{ConfirmAction, ConfirmDialog, Feedback};
+use super::workbench::session_title;
 use super::{AppState, ConnState, SessionEntry, Tab, url_encode_component};
 use crate::net::NetCommand;
 
@@ -131,6 +132,31 @@ impl AppState {
             .collect()
     }
 
+    /// Agents that have closed but still have a listed todo, which can be filtered by.
+    pub fn closed_todo_assignees(&self) -> Vec<(&str, String)> {
+        let project = self.context_project_id();
+        let projects = self.held_workbench.iter().flat_map(|held| &held.snapshot.projects);
+        projects
+            .filter(|p| Some(&p.project.project.id) == project.as_ref())
+            .flat_map(|p| &p.project_sessions)
+            .filter(|s| {
+                self.sessions.iter().all(|open| open.id != s.id)
+                    && self.context.todos.iter().any(|t| t.assignments.contains(&s.id))
+            })
+            .map(|s| (s.id.as_str(), session_title(s)))
+            .collect()
+    }
+
+    /// The todos one in view can wait on: a bot's are in its own project, so only those its
+    /// session lists are known here.
+    pub fn todo_blocker_choices(&self) -> &[Todo] {
+        if self.context_is_bots() {
+            &self.context.session_todos
+        } else {
+            &self.context.todos
+        }
+    }
+
     /// Lists only the todos assigned to `assignee` (an agent, or [`USER`]), or everyone's.
     pub fn filter_todos_by_assignee(&mut self, assignee: Option<&str>) {
         self.context.todo_assignee = assignee.filter(|a| !a.is_empty()).map(str::to_owned);
@@ -141,7 +167,7 @@ impl AppState {
     /// to choose what the open one waits on. Each page's reply asks again.
     pub(super) fn load_remaining_todos(&mut self) {
         let needed = self.context.todo_assignee.is_some() || self.context.selected_todo.is_some();
-        if needed && self.context.more.contains("todo_list") {
+        if needed && !self.context_is_bots() && self.context.more.contains("todo_list") {
             self.more_context("todo_list");
         }
     }
@@ -291,7 +317,14 @@ impl AppState {
             Ok(Ok(pad)) if self.selected_project_id.as_deref() == Some(project_id) => {
                 self.open_captured(pad);
             }
-            Ok(_) => {}
+            Ok(Ok(pad)) => {
+                // Another project's terminal: say where it went rather than leave this one.
+                let project = self.projects.iter().find(|p| p.id == project_id);
+                let place = project.map_or("its project", |p| p.name.as_str());
+                let notice = format!("Saved “{}” to {place}’s scratchpads", pad.title);
+                self.shell.feedback = Some((Feedback::Notice(notice), None));
+            }
+            Ok(Err(_)) => {}
             Err(error) => self.action_failed(error, "Could not save the selection."),
         }
     }
@@ -501,5 +534,17 @@ mod tests {
             (&json!("cargo test"), &json!("cargo test\nok"))
         );
         assert!(app.context.capture.is_none());
+
+        // Saved to another project, it says where instead of leaving this one.
+        let saved = serde_json::to_value(&app.context.scratchpads[0]).unwrap();
+        let other = app.projects.iter().find(|p| p.id != process.project_id).unwrap().clone();
+        app.selected_project_id = Some(process.project_id.clone());
+        let tab = app.tab;
+        app.on_terminal_captured(&other.id, Ok(saved));
+        assert_eq!(app.tab, tab);
+        assert!(matches!(
+            &app.shell.feedback,
+            Some((Feedback::Notice(said), _)) if said.contains(&other.name)
+        ));
     }
 }

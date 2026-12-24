@@ -199,6 +199,16 @@ impl AppState {
         };
     }
 
+    /// A check sent over the old connection may never answer, so the next poll asks again.
+    pub(super) fn onboarding_on_connected(&mut self) {
+        let ui = &mut self.onboarding;
+        ui.seq += 1;
+        ui.asked = false;
+        ui.in_flight = false;
+        ui.again = false;
+        ui.checking = false;
+    }
+
     /// The first project folder added to this host. Personal is built in, so it doesn't count.
     pub fn onboarding_project(&self) -> Option<&str> {
         self.projects
@@ -566,6 +576,22 @@ mod tests {
             settle(&mut rt);
             assert!(find(&rt, "get-started").is_some());
         }
+    }
+
+    #[test]
+    fn a_check_lost_with_the_connection_is_asked_again() {
+        let mut app = home(status(1));
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.check_sign_in_again();
+        assert!(app.onboarding.in_flight && app.onboarding.checking);
+        app.onboarding_on_connected();
+        assert!(!app.onboarding.checking && app.onboarding.shown(), "still on screen");
+        app.onboarding_poll(1.0, &mut Tx::default());
+        assert!(app.onboarding.in_flight);
     }
 
     #[test]

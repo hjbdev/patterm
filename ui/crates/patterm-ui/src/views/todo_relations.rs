@@ -27,6 +27,11 @@ pub(super) fn assignee_filter(s: &AppState, k: &Kit, mobile: bool, layer: &mut V
     let current = s.context.todo_assignee.as_deref();
     let mut options = vec![ComboboxOption::new("", "Everyone")];
     options.extend(people(s));
+    options.extend(
+        s.closed_todo_assignees()
+            .into_iter()
+            .map(|(id, title)| ComboboxOption::new(id, title).detail("Closed")),
+    );
     let label = current.map_or_else(|| "Everyone".into(), |id| assignee_name(s, id));
     let state = &s.context.todo_assignee_combo;
     row().max_w(FILTER_MAX_W).child(components::searchable_select(
@@ -128,7 +133,7 @@ pub(super) fn blockers(
         let (id, open, remove) = (todo.id.clone(), blocker.id.clone(), blocker.id.clone());
         let done = blocker.status == TodoStatus::Completed;
         // One outside the loaded list has no row to open from.
-        let listed = s.context.todos.iter().any(|t| t.id == blocker.id);
+        let listed = s.todo_blocker_choices().iter().any(|t| t.id == blocker.id);
         let name = row()
             .key(format!("todo-blocker-{open}"))
             .min_w(0.0)
@@ -169,8 +174,7 @@ pub(super) fn blockers(
             ))
     });
     let options: Vec<_> = s
-        .context
-        .todos
+        .todo_blocker_choices()
         .iter()
         .filter(|t| t.id != todo.id)
         .map(|t| {

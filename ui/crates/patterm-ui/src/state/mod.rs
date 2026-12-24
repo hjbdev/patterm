@@ -867,6 +867,11 @@ impl AppState {
         } else {
             format!("Connecting to {}...", self.server_url)
         };
+        // A live app keeps its state through the first connection, so its choices load here.
+        if self.live_hydrated {
+            self.load_sidebar_view();
+            self.reset_onboarding();
+        }
     }
 
     pub(super) fn can_mutate(&self) -> bool {
@@ -1657,6 +1662,7 @@ impl AppState {
                 self.ui_build_on_connected();
                 self.ensure_mention_host_data();
                 self.bots_on_connected();
+                self.onboarding_on_connected();
                 self.routines.loaded = false;
                 self.usage.loaded_days = None;
                 match self.tab {

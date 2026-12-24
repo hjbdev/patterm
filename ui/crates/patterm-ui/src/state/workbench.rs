@@ -34,6 +34,15 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
     ids
 }
 
+/// The name an agent goes by.
+pub(super) fn session_title(s: &SessionDto) -> String {
+    s.title
+        .clone()
+        .or_else(|| s.display_name.clone())
+        .or_else(|| s.last_title.clone())
+        .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()))
+}
+
 /// The agents the workbench lists (`activeAgentSessions` in `agentTabs.ts`): live ones,
 /// failures from the last day, and any stopped ancestor a listed agent still has, so a
 /// parent that exits keeps its subagents nested under it. A closed ancestor, or one
@@ -127,16 +136,10 @@ pub fn project_snapshot(
             if !listed.contains(s.id.as_str()) {
                 continue;
             }
-            let title = s
-                .title
-                .clone()
-                .or_else(|| s.display_name.clone())
-                .or_else(|| s.last_title.clone())
-                .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()));
             sessions.push(SessionEntry {
                 id: s.id.clone(),
                 project_id: proj_id.clone(),
-                title,
+                title: session_title(s),
                 process_id: s.process_id.clone().unwrap_or_default(),
                 // A listed agent that exited reads as stopped whatever its process says.
                 status: s
