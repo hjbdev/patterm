@@ -294,7 +294,7 @@ try {
         throw "$dataDirectory holds the data of an earlier, TypeScript-based Patterm, which this version can't take over on Windows. Set PATTERM_DATA_DIR to another directory and retry."
     }
     if (-not $previous) {
-        if ((Get-EarlierProcess).Count) {
+        if (Get-EarlierProcess) {
             throw 'The earlier Patterm is running. Quit it, which stops its agents, then rerun this installer. Its data stays where it is, but this version starts without it.'
         }
         if (Test-PortInUse $servicePort) {
