@@ -172,7 +172,7 @@ jobs:
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # Rune UI formatting & Clippy (runs in parallel with rust-ui-android and rust-ui-test).
+  # Rune UI formatting & Clippy (runs in parallel with the other rust-ui jobs).
   rust-ui-lint:
     needs: changes
     if: needs.changes.outputs.rust_ui == 'true'
@@ -224,6 +224,32 @@ jobs:
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang" AR_aarch64_linux_android="$bin/llvm-ar"
           cargo clippy --locked --lib --target aarch64-linux-android -- -D warnings
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The client browsers get. Only releases build it.
+  rust-ui-web:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-web
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+          target: wasm32-unknown-unknown
+      - name: Check the browser client
+        run: cargo check --locked -p patterm-ui --lib --target wasm32-unknown-unknown
       - uses: ./.github/actions/rust-deps-save
         with:
           directory: ui
