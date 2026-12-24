@@ -115,8 +115,8 @@ impl State {
     /// session with `auto_approval_managed`, without overwriting the user's
     /// saved mode on disk.
     pub(super) fn sync_auto_mode(&mut self) {
-        let current_managed = self.auto_approval_managed;
-        self.sync_auto_mode_with_notify(current_managed, None);
+        let prev_managed = !self.auto_approval_managed;
+        self.sync_auto_mode_with_notify(prev_managed, None);
     }
 
     pub(super) fn sync_auto_mode_with_notify(
@@ -140,12 +140,20 @@ impl State {
                 .and_then(|saved| saved.mode.clone())
                 .unwrap_or_else(|| "auto".to_owned())
         };
+        if current.as_deref() == Some(wanted.as_str()) {
+            if let Some(tx) = notify {
+                let _ = tx.send(Ok(true));
+            }
+            return;
+        }
         let offered = self
             .option("mode")
             .is_some_and(|option| option_values(option).any(|value| value == wanted));
-        if !offered || current.as_deref() == Some(wanted.as_str()) {
+        if !offered {
+            self.auto_approval_managed = prev_managed;
+            self.emit(AcpEvent::Controls);
             if let Some(tx) = notify {
-                let _ = tx.send(Ok(true));
+                let _ = tx.send(Err(super::AcpError::SettingUnconfirmed));
             }
             return;
         }
@@ -165,7 +173,7 @@ impl State {
                         .option("mode")
                         .and_then(current_value)
                         .is_some_and(|v| v == wanted_check);
-                    if !confirmed && notify.is_some() {
+                    if !confirmed {
                         state.auto_approval_managed = prev_managed;
                     }
                     state.emit(AcpEvent::Controls);
@@ -178,9 +186,7 @@ impl State {
                     }
                 }
                 Err(_) => {
-                    if notify.is_some() {
-                        state.auto_approval_managed = prev_managed;
-                    }
+                    state.auto_approval_managed = prev_managed;
                     state.emit(AcpEvent::Controls);
                     if let Some(tx) = notify {
                         let _ = tx.send(Err(super::AcpError::SettingUnconfirmed));

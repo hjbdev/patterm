@@ -161,26 +161,31 @@ impl AutoPermissions {
         if entry.sync_status != SyncStatus::Deferred {
             return;
         }
+        let mode_selector = snapshot.controls.selectors.iter().find(|s| s.id == "mode");
+        let mode_current = mode_selector.map(|s| s.value.as_str());
+        let offers_native_auto = mode_selector.is_some_and(|s| {
+            s.options
+                .iter()
+                .any(|o| matches!(o.value.as_str(), "auto" | "accept-edits"))
+        });
         match entry.applied {
+            Some(false) | None => {
+                // Waiting for a deferred enable (`desired == true`, `applied` still `false`).
+                if matches!(mode_current, Some("default" | "plan")) && !offers_native_auto {
+                    entry.applied = Some(true);
+                    entry.sync_status = SyncStatus::Synced;
+                } else if offers_native_auto {
+                    // Driver rolled back `auto_approval_managed = false` after rejection/timeout.
+                    entry.sync_status = SyncStatus::RestartRequired;
+                }
+            }
             Some(true) => {
-                // Only confirm a deferred enable once the native mode selector actually
-                // reports `default` or `plan` (never on Idle alone while still `auto`).
-                let mode_current = snapshot
-                    .controls
-                    .selectors
-                    .iter()
-                    .find(|s| s.id == "mode")
-                    .map(|s| s.value.as_str());
-                if matches!(mode_current, Some("default" | "plan")) {
+                // Waiting for a deferred disable (`desired == false`, `applied` still `true`).
+                if offers_native_auto {
+                    entry.applied = Some(false);
                     entry.sync_status = SyncStatus::Synced;
                 }
             }
-            Some(false) => {
-                // Turning Auto Off or excluding a busy Antigravity session: once the turn
-                // finishes and the session returns to Idle, clear the deferred warning.
-                entry.sync_status = SyncStatus::Synced;
-            }
-            None => {}
         }
     }
 
@@ -587,12 +592,15 @@ async fn reconcile_process(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = map.get_mut(&process_id) {
-                        entry.applied = Some(desired);
-                        entry.sync_status = if deferred {
-                            SyncStatus::Deferred
+                        if deferred {
+                            // Leave `entry.applied` at its previous confirmed state until
+                            // `observe_snapshot` confirms the native mode actually changed,
+                            // so a failed/rejected deferred toggle can be retried on save.
+                            entry.sync_status = SyncStatus::Deferred;
                         } else {
-                            SyncStatus::Synced
-                        };
+                            entry.applied = Some(desired);
+                            entry.sync_status = SyncStatus::Synced;
+                        }
                     }
                 }
                 Err(error) => {
