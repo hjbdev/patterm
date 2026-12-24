@@ -71,11 +71,16 @@ On Windows, from PowerShell:
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
 ```
 
+Until 0.9.0 is out, `latest` is 0.8.0, with the Electron app. For a beta, use the
+commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
+
 The installer starts Patterm's service, which also starts when you sign in, and
 adds Patterm to `~/Applications` or the Start menu and a `patterm` command. The
 service listens on port 8787, or `PATTERM_PORT` if you set it for the first
-install; the installer stops if another program has the port. Install and sign
-in to your agent CLIs separately.
+install; the installer stops if another program has the port. For another port it
+also writes the app's server to `~/.config/patterm-shell/config.json`, unless that
+file exists. If you change the port later, change it there too. Install and sign in
+to your agent CLIs separately.
 
 Update from Settings › About, or by hand:
 
@@ -97,7 +102,7 @@ browser. The zips need the installer: unpacking one doesn't install it.
 
 ### Coming from the Electron app
 
-Releases up to 0.8 and the 0.9.0 prereleases to beta.14 had an Electron app on
+Releases up to 0.8 and the 0.9.0 prereleases to beta.15 had an Electron app on
 macOS and Windows. It doesn't update to this version: it says the release has no
 package for it. Quit it, then run the command above, which refuses to install
 while it runs. Its projects and conversations aren't carried over. Its data stays
@@ -108,7 +113,8 @@ untouched in `~/Library/Application Support/patterm-desktop` or
   there. A copy in `/Applications` stays where it is.
 - On Windows it stays in `%LOCALAPPDATA%\Patterm\versions`; run `Patterm.cmd` in
   its version's directory to open it. The Start menu entry and the `patterm`
-  command open the new version.
+  command open the new version. Electron points that entry back at the old app
+  when it first shows a notification.
 
 ### The Electron app from source
 

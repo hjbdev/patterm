@@ -191,6 +191,9 @@ On Windows, from PowerShell:
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
 ```
 
+Until 0.9.0 is out, these install 0.8.0's Electron app. For a beta, use the
+commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
+
 The app shows no desktop notifications on macOS or Windows yet. Turn them on in a
 browser at `http://localhost:8787` instead. If you have the earlier Electron app,
 quit it first. Its projects and conversations aren't carried over, and its files
