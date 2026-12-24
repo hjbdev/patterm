@@ -75,6 +75,87 @@ fn listed_sessions<'a>(
     listed
 }
 
+fn session_entry(project_id: &str, s: &SessionDto) -> SessionEntry {
+    let title = s
+        .title
+        .clone()
+        .or_else(|| s.display_name.clone())
+        .or_else(|| s.last_title.clone())
+        .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()));
+    SessionEntry {
+        id: s.id.clone(),
+        project_id: project_id.to_owned(),
+        title,
+        process_id: s.process_id.clone().unwrap_or_default(),
+        // A listed agent that exited reads as stopped whatever its process says.
+        status: s
+            .process_status
+            .clone()
+            .filter(|st| s.exited_at.is_none() || super::conversation::session_ended(st))
+            .unwrap_or_else(|| {
+                if s.exited_at.is_some() {
+                    "exited".into()
+                } else {
+                    s.resume_status.clone()
+                }
+            }),
+        activity: s.activity.as_str().into(),
+        harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
+        model: s.model.clone(),
+        host: s.host.clone(),
+        status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
+            name: label.name.clone(),
+            color: label.color,
+        }),
+        asking: s.asking.clone(),
+        close_request: s.close_request.clone(),
+        snooze: s.snooze.clone(),
+        parent_id: s.parent_id.clone(),
+        native_agents: s
+            .native_agents
+            .iter()
+            .filter(|task| task.native_agent.is_some())
+            .cloned()
+            .collect(),
+        activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
+        goal: s.summary.as_ref().and_then(|summary| {
+            summary
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(str::to_owned)
+        }),
+    }
+}
+
+/// Whether a session is the agent of an automation that belongs to no project. Those run in
+/// the assistant's hidden project without being the assistant's.
+fn is_workspace_run(s: &SessionDto) -> bool {
+    s.session_role == "routine"
+}
+
+/// The live agent of an automation that belongs to no project.
+pub fn workspace_run(
+    snapshot: &WorkbenchSnapshot,
+    matches: impl Fn(&SessionDto) -> bool,
+) -> Option<SessionEntry> {
+    snapshot
+        .projects
+        .iter()
+        .filter(|pw| pw.project.project.kind == ProjectKind::Assistant)
+        .flat_map(|pw| pw.project_sessions.iter().map(|s| (&pw.project.project.id, s)))
+        .find(|(_, s)| {
+            is_workspace_run(s)
+                && s.exited_at.is_none()
+                && s.process_status.as_deref() != Some("closed")
+                && s.process_id.as_deref().is_some_and(|id| !id.is_empty())
+                && matches(s)
+        })
+        .map(|(project, s)| session_entry(project, s))
+}
+
 /// Project a `WorkbenchSnapshot` into flat UI lists.
 pub fn project_snapshot(
     snapshot: &WorkbenchSnapshot,
@@ -127,58 +208,7 @@ pub fn project_snapshot(
             if !listed.contains(s.id.as_str()) {
                 continue;
             }
-            let title = s
-                .title
-                .clone()
-                .or_else(|| s.display_name.clone())
-                .or_else(|| s.last_title.clone())
-                .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()));
-            sessions.push(SessionEntry {
-                id: s.id.clone(),
-                project_id: proj_id.clone(),
-                title,
-                process_id: s.process_id.clone().unwrap_or_default(),
-                // A listed agent that exited reads as stopped whatever its process says.
-                status: s
-                    .process_status
-                    .clone()
-                    .filter(|st| s.exited_at.is_none() || super::conversation::session_ended(st))
-                    .unwrap_or_else(|| {
-                        if s.exited_at.is_some() {
-                            "exited".into()
-                        } else {
-                            s.resume_status.clone()
-                        }
-                    }),
-                activity: s.activity.as_str().into(),
-                harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
-                model: s.model.clone(),
-                host: s.host.clone(),
-                status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
-                    name: label.name.clone(),
-                    color: label.color,
-                }),
-                asking: s.asking.clone(),
-                close_request: s.close_request.clone(),
-                snooze: s.snooze.clone(),
-                parent_id: s.parent_id.clone(),
-                native_agents: s
-                    .native_agents
-                    .iter()
-                    .filter(|task| task.native_agent.is_some())
-                    .cloned()
-                    .collect(),
-                activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
-                goal: s.summary.as_ref().and_then(|summary| {
-                    summary
-                        .status
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
-                        .map(str::to_owned)
-                }),
-            });
+            sessions.push(session_entry(&proj_id, s));
         }
 
         for p in &pw.processes {
@@ -226,7 +256,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
         }
         let project_id = pw.project.project.id.clone();
 
-        for s in &pw.project_sessions {
+        for s in pw.project_sessions.iter().filter(|s| !is_workspace_run(s)) {
             let process_id = s.process_id.clone().unwrap_or_default();
             let bot_id = s.bot_id.clone().or_else(|| {
                 (project_kind == ProjectKind::Assistant).then(|| "assistant".to_owned())
@@ -263,7 +293,8 @@ pub fn project_bots(snapshot: &WorkbenchSnapshot) -> Vec<BotEntry> {
             continue;
         }
         for s in &pw.project_sessions {
-            if s.exited_at.is_some()
+            if is_workspace_run(s)
+                || s.exited_at.is_some()
                 || s.process_status.as_deref() == Some("closed")
                 || s.process_id.as_deref().unwrap_or("").is_empty()
             {

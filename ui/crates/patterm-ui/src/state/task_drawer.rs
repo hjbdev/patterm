@@ -376,9 +376,7 @@ impl AppState {
         {
             return None;
         }
-        let session = self.sessions.iter().find(|s| {
-            s.id == selection.session_id && Some(&s.project_id) == self.selected_project_id.as_ref()
-        })?;
+        let session = self.active_session()?;
         if session.process_id != selection.process_id {
             return None;
         }
@@ -510,14 +508,14 @@ impl AppState {
     /// Open a harness-owned native child read-only over its parent conversation. Only a real
     /// native agent listed on the owning session can be selected; anything else is ignored.
     pub fn open_native_agent(&mut self, session_id: &str, task_id: &str) {
-        let Some((project_id, process_id, listed_task)) =
+        let Some((process_id, listed_task)) =
             self.sessions.iter().find(|session| session.id == session_id).map(|session| {
                 let listed = session
                     .native_agents
                     .iter()
                     .find(|task| task.id == task_id && task.native_agent.is_some())
                     .cloned();
-                (session.project_id.clone(), session.process_id.clone(), listed)
+                (session.process_id.clone(), listed)
             })
         else {
             return;
@@ -539,9 +537,7 @@ impl AppState {
         let Some(task) = listed_task.or(fallback_task) else {
             return;
         };
-        let needs_select = self.selected_session_id.as_deref() != Some(session_id)
-            || self.selected_project_id.as_deref() != Some(project_id.as_str());
-        if needs_select {
+        if self.active_session().is_none_or(|session| session.id != session_id) {
             self.select_session(session_id);
         } else {
             // Already bound to this parent, perhaps from another tab or the phone library:
@@ -555,9 +551,7 @@ impl AppState {
             self.sync_gallery();
             self.enter_mobile_detail();
         }
-        if self.selected_session_id.as_deref() != Some(session_id)
-            || self.selected_project_id.as_deref() != Some(project_id.as_str())
-        {
+        if self.active_session().is_none_or(|session| session.id != session_id) {
             return;
         }
         let Some(session) = self.sessions.iter().find(|session| session.id == session_id) else {

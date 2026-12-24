@@ -387,7 +387,7 @@ async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private()
         .header("if-none-match", "*")
         .await;
     page.assert_ok();
-    assert!(page.text().contains("./boot.js"));
+    assert!(page.text().contains(r#"src="/experimental/boot.js""#));
     assert!(page.text().contains("&quot;signed_in&quot;:false"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     app.get("/experimental/missing.js")

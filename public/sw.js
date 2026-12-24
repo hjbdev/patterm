@@ -21,7 +21,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   // API responses, uploads, and terminal traffic always go straight to the server.
-  if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/projects' || url.pathname.startsWith('/projects/'))) {
+  if (request.mode === 'navigate' && request.destination === 'document' && !url.pathname.startsWith('/api/')) {
     event.respondWith(fetch(request).catch(() => caches.match('/offline.html')));
   } else if (OFFLINE_ASSETS.includes(url.pathname)) {
     event.respondWith(caches.match(url.pathname).then((cached) => cached || fetch(request)));
