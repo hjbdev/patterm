@@ -1762,6 +1762,8 @@ impl AppState {
                 self.workbench_failures = 0;
                 self.retry_at = None;
                 self.workbench_rebind = true;
+                self.hosts_requested = false;
+                self.hosts_changed = false;
                 self.reset_mention_presets();
                 self.figures.reset();
                 self.request_workbench_sync(false);

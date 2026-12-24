@@ -2748,10 +2748,8 @@ impl AppState {
             return "No project".into();
         };
         let name = self.display_project_name(project);
-        match self.launch_target_host() {
-            Some(host) => format!("{name} · {host}"),
-            None => format!("{name} · This computer"),
-        }
+        let host = self.launch_target_host();
+        format!("{name} · {}", host.as_deref().unwrap_or(self.this_host_label()))
     }
 
     fn palette_launch_worktree_label(&self) -> String {
@@ -2795,7 +2793,7 @@ impl AppState {
                 self.active_launch_targets()
                     .into_iter()
                     .map(|target| {
-                        let hint = target.host.clone().unwrap_or_else(|| "This computer".into());
+                        let hint = target.host.unwrap_or_else(|| self.this_host_label().to_owned());
                         let current =
                             selected.as_deref() == Some(target.target_project_id.as_str());
                         row(

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Mention agents from your other projects in Rune: `@` lists them below the current project’s, each with its project’s name. The agent you’re writing to can then read that conversation and message its agent, which can reply. It gets no other access to that project.
 
+### Changed
+
+- Rune calls the computer it is connected to by its host name, as set in Settings, instead of “This computer” or “This host”.
+
 ### Fixed
 
 - A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.

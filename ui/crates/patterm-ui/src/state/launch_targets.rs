@@ -116,7 +116,8 @@ impl AppState {
             }
             if peer.link.state != PeerLinkState::Connected {
                 return Some(format!(
-                    "The paired host {host} is offline. Reconnect it or choose This computer."
+                    "The paired host {host} is offline. Reconnect it or choose {}.",
+                    self.this_host_label()
                 ));
             }
         }
@@ -467,7 +468,7 @@ mod tests {
         s.palette_push(PalettePage::LaunchField(PaletteLaunchField::Target));
         let rows = s.palette_visible();
         assert!(rows.iter().any(|row| row.hint.as_deref() == Some("mac-studio") && row.current));
-        assert!(rows.iter().any(|row| row.hint.as_deref() == Some("This computer")));
+        assert!(rows.iter().any(|row| row.hint.as_deref() == Some("workstation")));
         s.close_palette();
 
         // Offline refuses before dispatch, keeping the draft and attachments.
@@ -481,7 +482,11 @@ mod tests {
             .unwrap()
             .link
             .state = PeerLinkState::Offline;
-        assert!(s.launch_target_error().unwrap().contains("offline"));
+        let error = s.launch_target_error().unwrap();
+        assert!(
+            error.contains("offline") && error.contains("choose workstation."),
+            "{error}"
+        );
         s.shell.launch_harness = HarnessId::Claude;
         s.launch_agent();
         assert!(!s.shell.launch_pending);

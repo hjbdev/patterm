@@ -462,6 +462,7 @@ fn link_form(
     let local_id = peer.host_id.clone();
     let local_access = peer.host_id.clone();
     let local_key = format!("settings-peer-{}-link-local", peer.host_id);
+    let local_label_text = format!("Project on {}", overview.identity.name);
     let choose_local = move |st: &mut AppState, value: &str, _: &mut rune::Tx| {
         st.host_edit_pick_local(&local_id, value);
     };
@@ -480,7 +481,7 @@ fn link_form(
                 .local_combo
         },
         local_current.as_deref(),
-        "Project on this host",
+        &local_label_text,
         "Search projects…",
         menu_w,
         Placement::BottomStart,
