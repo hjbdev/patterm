@@ -64,6 +64,7 @@ impl State {
     pub(super) fn allows_mcp(&self, request: &RequestPermissionRequest) -> bool {
         if self.auto_approval_managed
             || self.pending_auto_managed == Some(true)
+            || self.inflight_auto_managed == Some(true)
             || self.cancelling
             || self.mcp_policy != McpPolicy::Allow
             || self.option("mode").and_then(current_value) != Some("auto")

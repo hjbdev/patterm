@@ -161,6 +161,7 @@ impl State {
             return;
         }
         self.configuring = true;
+        self.inflight_auto_managed = Some(target);
         if notify.is_none() {
             self.auto_mode_syncing = true;
         }
@@ -172,6 +173,7 @@ impl State {
         let wanted_check = wanted;
         let apply = move |state: &mut State, result: Result<Value, RpcFailure>| {
             state.configuring = false;
+            state.inflight_auto_managed = None;
             state.auto_mode_syncing = false;
             match result {
                 Ok(result) => {
