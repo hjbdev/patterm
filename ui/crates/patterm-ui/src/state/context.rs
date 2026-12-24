@@ -330,6 +330,29 @@ struct RecentSession {
     context: SessionContext,
 }
 
+/// What a link can be, with its name in the editor.
+pub const LINK_KINDS: &[(&str, &str)] = &[
+    ("generic", "Link"),
+    ("issue", "Issue"),
+    ("pull_request", "PR"),
+    ("preview", "Preview"),
+];
+
+/// An attached link's editor.
+pub struct LinkEdit {
+    id: String,
+    project_id: String,
+    revision: i64,
+    /// One of [`LINK_KINDS`].
+    pub kind: String,
+    pub url: TextEdit,
+    pub identifier: TextEdit,
+    pub title: TextEdit,
+    /// The save waiting for its answer.
+    pub saving: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Session context and project page state.
 pub struct ContextState {
     /// The project whose context is loaded, with the revision key it was read at.
@@ -390,6 +413,8 @@ pub struct ContextState {
     pub sidebar_open: bool,
     pub mobile_sheet_open: bool,
     pub link_form_open: bool,
+    /// The attached link being edited (`LinkEditPopover.vue`).
+    pub link_edit: Option<Box<LinkEdit>>,
     pub todo_filter: TodoFilter,
     pub scratch_tab: ScratchTab,
     pub todo_query: TextEdit,
@@ -486,6 +511,7 @@ impl ContextState {
             sidebar_open: false,
             mobile_sheet_open: false,
             link_form_open: false,
+            link_edit: None,
             todo_filter: TodoFilter::All,
             scratch_tab: ScratchTab::Active,
             todo_query: TextEdit::new(""),
@@ -573,6 +599,7 @@ impl ContextState {
         self.scratch_editing = false;
         self.scratch_open = false;
         self.link_form_open = false;
+        self.link_edit = None;
         self.todo_draft = TextEdit::new("");
         self.todo_edit.close();
         self.scratchpad_draft = TextEdit::new("");
@@ -2332,6 +2359,119 @@ impl AppState {
         self.context_bump();
     }
 
+    /// Opens the editor for an attached link. A save names the version it opened, so the server
+    /// refuses it if the link has changed since.
+    pub fn open_link_edit(&mut self, id: &str) {
+        let Some(project_id) = self.context_project_id() else {
+            return;
+        };
+        let ctx = &mut self.context;
+        let Some(link) = ctx.session_references.iter().chain(&ctx.references).find(|r| r.id == id)
+        else {
+            return;
+        };
+        let known = LINK_KINDS.iter().any(|(kind, _)| *kind == link.resource_type);
+        ctx.link_edit = Some(Box::new(LinkEdit {
+            id: link.id.clone(),
+            project_id,
+            revision: link.revision,
+            kind: if known {
+                link.resource_type.clone()
+            } else {
+                "generic".into()
+            },
+            url: TextEdit::new(&link.url),
+            identifier: TextEdit::new(link.identifier.as_deref().unwrap_or_default()),
+            title: TextEdit::new(link.title.as_deref().unwrap_or_default()),
+            saving: None,
+            error: None,
+        }));
+    }
+
+    pub fn close_link_edit(&mut self) {
+        self.context.link_edit = None;
+    }
+
+    pub fn save_link_edit(&mut self) {
+        if !self.can_change() {
+            return;
+        }
+        let (seq, live) = (self.context.seq, self.conn == ConnState::Live);
+        let Some(edit) = &mut self.context.link_edit else {
+            return;
+        };
+        if edit.saving.is_some() {
+            return;
+        }
+        let url = edit.url.text.trim().to_owned();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            edit.error = Some("Links must start with http:// or https://".into());
+            return;
+        }
+        edit.error = None;
+        if live {
+            let Some(net) = self.net.clone() else { return };
+            let request = format!("ctx:{seq}:link_save:{}", crate::state::uuid::new_v4());
+            net.send(NetCommand::HttpPost {
+                id: request.clone(),
+                path: format!(
+                    "/api/projects/{}/context/reference_update",
+                    url_encode_component(&edit.project_id)
+                ),
+                body: Some(json!({
+                    "reference_id": edit.id,
+                    "revision": edit.revision,
+                    "url": url,
+                    "resource_type": edit.kind,
+                    "identifier": edit.identifier.text.trim(),
+                    "title": edit.title.text.trim(),
+                })),
+            });
+            edit.saving = Some(request);
+            return;
+        }
+        let Some(edit) = self.context.link_edit.take() else {
+            return;
+        };
+        let ctx = &mut self.context;
+        for link in ctx.session_references.iter_mut().chain(&mut ctx.references) {
+            if link.id == edit.id {
+                link.url = url.clone();
+                link.resource_type = edit.kind.clone();
+                link.identifier = Some(edit.identifier.text.trim().to_owned());
+                link.title = Some(edit.title.text.trim().to_owned());
+                link.revision += 1;
+            }
+        }
+        self.context_bump();
+    }
+
+    /// The answer to a link save. A refusal stays in the editor that asked, with its text.
+    fn on_link_saved(&mut self, request: &str, ok: bool, error: Option<String>) {
+        let open = self
+            .context
+            .link_edit
+            .as_mut()
+            .filter(|edit| edit.saving.as_deref() == Some(request));
+        if ok {
+            if open.is_some() {
+                self.context.link_edit = None;
+            }
+            self.context_bump();
+            self.ensure_context_loaded();
+            self.ensure_session_context_loaded();
+            return;
+        }
+        let error = error.unwrap_or_else(|| "Could not save the link".into());
+        match open {
+            Some(edit) => {
+                edit.saving = None;
+                edit.error = Some(error);
+            }
+            None => self.context.session_error = Some(error),
+        }
+    }
+
     /// Closes the todo dialog.
     pub fn close_todo(&mut self) {
         self.context.todo_edit.close();
@@ -2923,7 +3063,9 @@ impl AppState {
             let op = after.split(':').next().unwrap_or(after);
             op_name = op;
             let current = match kind {
-                "ctx" if !matches!(op, "mutate" | "todo_save" | "scratchpad_save") => {
+                "ctx"
+                    if !matches!(op, "mutate" | "todo_save" | "scratchpad_save" | "link_save") =>
+                {
                     Some(self.context.seq)
                 }
                 "ctxs" => Some(self.context.session_seq),
@@ -2935,6 +3077,10 @@ impl AppState {
             if kind == "ctx" && matches!(op, "todo_save" | "scratchpad_save") {
                 let record_id = after.split_once(':').map_or("", |(_, id)| id);
                 self.on_record_saved(op, record_id, ok, result, error);
+                return;
+            }
+            if kind == "ctx" && op == "link_save" {
+                self.on_link_saved(id, ok, error);
                 return;
             }
             if kind == "ctx"
@@ -3843,6 +3989,45 @@ mod tests {
             "created_at": "", "updated_at": "", "completed_at": null,
             "assignments": [], "blockers": [], "lease": null, "blocked": false,
         })
+    }
+
+    #[test]
+    fn a_link_edit_saves_the_version_it_opened_and_keeps_its_text_when_refused() {
+        let mut app = live_records();
+        let link = |revision: i64| -> Reference {
+            serde_json::from_value(json!({
+                "id": "ref_1", "project_id": "proj_a", "url": "https://example.com/1",
+                "provider": "generic", "resource_type": "generic", "external_id": null,
+                "identifier": null, "title": "One", "revision": revision,
+                "created_at": "", "updated_at": "",
+            }))
+            .unwrap()
+        };
+        app.context.session_references = vec![link(3)];
+        app.open_link_edit("ref_1");
+        app.context.session_references = vec![link(4)];
+        let edit = app.context.link_edit.as_mut().unwrap();
+        assert_eq!((edit.revision, edit.title.text.as_str()), (3, "One"));
+        edit.title.replace_text("Mine");
+        app.save_link_edit();
+        let request = app.context.link_edit.as_ref().unwrap().saving.clone().unwrap();
+
+        // The lists may be read again before the answer, which still belongs to this edit.
+        app.context.seq += 1;
+        app.on_context_reply(&request, false, None, Some("It changed".into()));
+        let edit = app.context.link_edit.as_ref().unwrap();
+        assert_eq!(
+            (edit.error.as_deref(), edit.title.text.as_str()),
+            (Some("It changed"), "Mine")
+        );
+        assert!(edit.saving.is_none());
+
+        app.save_link_edit();
+        app.on_context_reply(&request, true, Some(Value::Null), None);
+        assert!(app.context.link_edit.is_some(), "an earlier save's answer");
+        let request = app.context.link_edit.as_ref().unwrap().saving.clone().unwrap();
+        app.on_context_reply(&request, true, Some(Value::Null), None);
+        assert!(app.context.link_edit.is_none());
     }
 
     /// Lists todos as the server does, without their notes.

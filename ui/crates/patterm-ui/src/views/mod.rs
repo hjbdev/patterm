@@ -200,6 +200,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
     secrets::mount_dialog(s, kit, mobile, &mut layer);
+    context_sidebar::mount_link_edit(s, kit, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
@@ -2009,6 +2010,70 @@ mod verification {
                 rt.state.shell.confirm.is_none(),
                 "Escape must dismiss Confirm Close dialog ({vw}x{vh})"
             );
+        }
+    }
+
+    #[test]
+    fn link_dialog_fits_the_viewport_saves_from_the_keyboard_and_dismisses() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            let mobile = vw < 640.0;
+            if mobile {
+                state.context.mobile_sheet_open = true;
+            } else {
+                state.context.sidebar_open = true;
+            }
+            let id = state.context.session_references[0].id.clone();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let open = |rt: &mut Runtime<AppState>| {
+                rt.update(|s, _| s.open_link_edit(&id));
+                settle(rt);
+            };
+            if !mobile {
+                rt.click(&format!("ctx-link-edit-{id}"));
+                settle(&mut rt);
+                assert!(rt.state.context.link_edit.is_some(), "the row's Edit opens it");
+            }
+            open(&mut rt);
+            for key in ["link-edit-url", "link-edit-identifier", "link-edit-title"] {
+                let field = find_live(&rt, key).unwrap_or_else(|| panic!("{key} ({vw}x{vh})"));
+                assert_in_viewport(&field, vw, vh, 60.0, &format!("{key} ({vw}x{vh})"));
+            }
+            for name in ["Cancel", "Save"] {
+                let button = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.role == "button" && e.label.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("{name} ({vw}x{vh})"));
+                assert_in_viewport(&button, vw, vh, 60.0, &format!("{name} ({vw}x{vh})"));
+            }
+
+            rt.click("link-edit-title");
+            rt.state.context.link_edit.as_mut().unwrap().title.replace_text("");
+            send_key(&mut rt, Key::Text("Renamed".into()));
+            send_key(&mut rt, Key::Enter);
+            assert!(rt.state.context.link_edit.is_none(), "Enter saves ({vw}x{vh})");
+            let title = |rt: &Runtime<AppState>| {
+                rt.state.context.session_references[0].title.clone().unwrap_or_default()
+            };
+            assert_eq!(title(&rt), "Renamed");
+
+            open(&mut rt);
+            rt.state.context.link_edit.as_mut().unwrap().title.replace_text("Unsaved");
+            send_key(&mut rt, Key::Escape);
+            assert!(rt.state.context.link_edit.is_none(), "Escape closes ({vw}x{vh})");
+            open(&mut rt);
+            rt.pointer_down(3.0, 3.0);
+            rt.pointer_up(3.0, 3.0);
+            settle(&mut rt);
+            assert!(
+                rt.state.context.link_edit.is_none(),
+                "a press outside closes ({vw}x{vh})"
+            );
+            assert_eq!(title(&rt), "Renamed", "dismissing saves nothing");
         }
     }
 

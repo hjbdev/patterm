@@ -8,6 +8,7 @@ use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
+use crate::net::UploadFile;
 use crate::state::AppState;
 use crate::state::terminal::{MousePhase, terminal_tag};
 use crate::state::tiling::PinKind;
@@ -317,7 +318,7 @@ pub(crate) fn toggle_search(st: &mut AppState, pty: Option<&str>, tx: &mut Tx) {
 /// and pointer.
 pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -> El {
     let target: Option<Rc<str>> = pty.map(Into::into);
-    let (laid_out, typed) = (target.clone(), target.clone());
+    let (laid_out, typed, dropped) = (target.clone(), target.clone(), target.clone());
     let canvas = el()
         .key(key.to_owned())
         .grow(1.0)
@@ -332,6 +333,10 @@ pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -
         .effect_fallback(ds::c().surface)
         .on_layout(move |st: &mut AppState, rect| {
             st.on_terminal(laid_out.as_deref(), |st| st.fit_terminal(rect[2], rect[3], mobile));
+        })
+        .on_drop_file_handles(move |st: &mut AppState, files, _| {
+            let files = files.iter().cloned().map(UploadFile::Handle).collect();
+            st.on_terminal(dropped.as_deref(), |st| st.upload_to_terminal(files));
         })
         .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             st.on_terminal(typed.as_deref(), |st| {
@@ -382,8 +387,9 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
         return true;
     }
 
-    // Ctrl/Cmd+V and Shift+Insert paste plain text; an image paste falls back to the
-    // terminal's own paste key (`\x16`) exactly as Vue does.
+    // Ctrl/Cmd+V and Shift+Insert paste plain text, or the stored paths of pasted files. A
+    // browser offers this read a copied image but not copied files, which have to be dropped. An
+    // empty clipboard falls back to the terminal's own paste key (`\x16`).
     let paste_chord = (is_key(ev, 'v') && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt)
         || (ev.key == Key::Insert && ev.mods.shift && plain_shift);
     if paste_chord {
@@ -413,7 +419,10 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
                     tx.instant();
                     return;
                 }
-                if !text.is_empty() {
+                let files = UploadFile::from_clipboard(content);
+                if !files.is_empty() {
+                    st.upload_to_terminal(files);
+                } else if !text.is_empty() {
                     st.send_terminal_paste(text);
                 } else {
                     st.send_terminal_bytes("\u{16}");
