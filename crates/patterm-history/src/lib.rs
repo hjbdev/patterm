@@ -6,8 +6,6 @@
 //! with a trained zstd dictionary, and the FTS5 index reads them back through
 //! the `history_text` function that every connection registers.
 
-#[cfg(test)]
-mod bindings;
 mod codec;
 mod families;
 mod import;

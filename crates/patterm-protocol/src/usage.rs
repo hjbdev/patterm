@@ -3,46 +3,34 @@
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// `GET /api/usage`: the days the summary covers, ending today.
-#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "usage.ts")]
 pub struct UsageQuery {
     /// 1, 7, 30 or 90; 30 when unset.
-    #[ts(optional)]
     pub days: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageTokens {
-    #[ts(type = "number")]
     pub input_tokens: i64,
-    #[ts(type = "number")]
     pub cache_read_tokens: i64,
-    #[ts(type = "number")]
     pub cache_write_tokens: i64,
-    #[ts(type = "number")]
     pub output_tokens: i64,
-    #[ts(type = "number")]
     pub reasoning_tokens: i64,
-    #[ts(type = "number")]
     pub responses: i64,
     /// What the tokens would cost at API list prices, or OpenCode's own
     /// figure for models without one.
     pub cost_usd: f64,
     /// Processed tokens from models without a known price, left out of
     /// `costUsd`.
-    #[ts(type = "number")]
     pub unpriced_tokens: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageDay {
     pub day: String,
     pub provider: String,
@@ -50,9 +38,8 @@ pub struct UsageDay {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageModel {
     pub provider: String,
     pub model: Option<String>,
@@ -60,9 +47,8 @@ pub struct UsageModel {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageProject {
     pub project_id: Option<String>,
     pub name: Option<String>,
@@ -70,17 +56,15 @@ pub struct UsageProject {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct QuotaPoint {
     pub at: String,
     pub used_percent: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "usage.ts")]
 pub enum QuotaThreadKind {
     Routine,
     Bot,
@@ -89,9 +73,8 @@ pub enum QuotaThreadKind {
 
 /// The conversation at the root of a thread: subagents and Codex's automatic
 /// reviews count with the conversation that started them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct QuotaThread {
     pub conversation_id: String,
     pub project_id: Option<String>,
@@ -104,10 +87,8 @@ pub struct QuotaThread {
     pub percent: f64,
     /// What its usage in the window would cost at API prices.
     pub cost_usd: f64,
-    #[ts(type = "number")]
     pub responses: i64,
     /// Codex automatic review checks, which ChatGPT plans do not count.
-    #[ts(type = "number")]
     pub free_responses: i64,
     /// Points shared to its usage in the last hour.
     pub last_hour_percent: f64,
@@ -115,9 +96,8 @@ pub struct QuotaThread {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct QuotaAttribution {
     /// The usage this window counts, such as "Codex, and GPT models in
     /// OpenCode".
@@ -125,7 +105,6 @@ pub struct QuotaAttribution {
     pub threads: Vec<QuotaThread>,
     /// Points shared by threads below the top ones.
     pub other_percent: f64,
-    #[ts(type = "number")]
     pub other_threads: i64,
     /// Points with no usage in Patterm's history, such as from a provider's
     /// own apps.
@@ -139,25 +118,21 @@ pub struct QuotaAttribution {
     /// Cumulative points per top thread at each point of the window, then
     /// other threads, then unseen usage. Left out for agents.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cumulative: Option<Vec<Vec<f64>>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct PreviousWindow {
     pub start: String,
     pub end: String,
     pub points: Vec<QuotaPoint>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct QuotaWindowHistory {
     pub start: String,
-    #[ts(type = "number")]
     pub length_minutes: i64,
     /// The running highest reading in the window, at each rise.
     pub points: Vec<QuotaPoint>,
@@ -169,9 +144,8 @@ pub struct QuotaWindowHistory {
     pub value_per_point_usd: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageLimit {
     pub harness: String,
     pub label: String,
@@ -188,18 +162,16 @@ pub struct UsageLimit {
     pub history: Option<QuotaWindowHistory>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UnusedAtReset {
     pub percent: f64,
     pub value: Option<f64>,
 }
 
 /// What a subscription's quota is worth at API prices.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsagePlanValue {
     pub harness: PlanHarness,
     /// The weekly window the value comes from.
@@ -218,22 +190,18 @@ pub struct UsagePlanValue {
     pub unused_at_last_reset: Option<UnusedAtReset>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageSkill {
     pub name: String,
-    #[ts(type = "number")]
     pub agent_uses: i64,
-    #[ts(type = "number")]
     pub user_uses: i64,
     pub providers: Vec<String>,
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsageSummary {
     pub since: String,
     pub days: u32,
@@ -251,9 +219,8 @@ pub struct UsageSummary {
 }
 
 /// A harness with a subscription whose value the Usage page shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "usage.ts")]
 pub enum PlanHarness {
     Claude,
     Codex,
@@ -273,9 +240,8 @@ impl PlanHarness {
 }
 
 /// Monthly prices in the plans' currency; unset when unknown.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[ts(export_to = "usage.ts")]
 pub struct PlanPrices {
     pub claude: Option<f64>,
     pub codex: Option<f64>,
@@ -295,9 +261,8 @@ impl PlanPrices {
 /// `GET` and `PUT /api/settings/usage-plans`: what each subscription costs a
 /// month, in one currency, and how many units of it a US dollar buys. The
 /// rate is entered by hand: Patterm fetches no exchange rates.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "usage.ts")]
 pub struct UsagePlanSettings {
     /// An ISO 4217 code, such as GBP.
     pub currency: String,

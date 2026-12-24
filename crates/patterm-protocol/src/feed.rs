@@ -2,14 +2,12 @@
 //! wait on, and the user's replies.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::agents::DeliveryOutcome;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "feed.ts")]
 pub enum FeedKind {
     /// Something new, or that works differently.
     Change,
@@ -20,23 +18,20 @@ pub enum FeedKind {
     Question,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "feed.ts")]
 pub enum FeedAuthor {
     User,
     Agent,
 }
 
 /// An image in a post, read through `GET /api/transcript-images/{sha256}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedImage {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedReply {
     pub id: String,
     pub author: FeedAuthor,
@@ -45,8 +40,7 @@ pub struct FeedReply {
     pub created_at: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPost {
     pub id: String,
     pub project_id: String,
@@ -69,8 +63,7 @@ pub struct FeedPost {
 }
 
 /// `GET /api/feed`: the newest posts, with every waiting question.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPage {
     /// Newest first.
     pub posts: Vec<FeedPost>,
@@ -79,20 +72,17 @@ pub struct FeedPage {
     pub seen_at: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[ts(export_to = "feed.ts")]
 pub struct FeedQuery {
     /// 1 to 500; 100 when left out.
-    #[ts(optional)]
     pub limit: Option<u32>,
 }
 
 /// `patterm:feed:reply`: sends the text to the post's agent, from the client
 /// that controls it.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "feed.ts")]
 pub struct FeedReplyInput {
     pub process_id: String,
     pub post_id: String,
@@ -101,16 +91,14 @@ pub struct FeedReplyInput {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FeedReplied {
     pub delivery: DeliveryOutcome,
     pub reply: FeedReply,
 }
 
 /// `POST /api/feed/{post}/dismiss` and `POST /api/feed/seen`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "feed.ts")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FeedUpdated {
     pub ok: bool,
 }

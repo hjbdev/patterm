@@ -3,46 +3,39 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use ts_rs::TS;
 
 use crate::routines::{
     RoutineCreator, RoutineDelivery, RoutineHarness, RoutineReportStatus, RoutineRunStatus,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "automations.ts")]
 pub enum AutomationTrigger {
     At {
         at: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         tz: Option<String>,
     },
     Every {
         every: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         tz: Option<String>,
     },
     Cron {
         cron: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         tz: Option<String>,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "automations.ts")]
 pub enum AutomationAction {
     Code {
         code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "unknown")]
         args: Option<Value>,
     },
     Prompt {
@@ -50,10 +43,9 @@ pub enum AutomationAction {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "automations.ts")]
 pub enum AutomationTarget {
     WakeBot {
         bot_id: String,
@@ -64,32 +56,25 @@ pub enum AutomationTarget {
     SpawnAgent {
         harness: RoutineHarness,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         preset: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         service_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         worktree_id: Option<String>,
         #[serde(default)]
         delivery: RoutineDelivery,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         delivery_bot_id: Option<String>,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "automations.ts")]
 pub enum AutomationStatus {
     Active,
     Paused,
@@ -115,10 +100,9 @@ impl AutomationStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "automations.ts")]
 pub enum AutomationOutcome {
     Quiet,
     Fired,
@@ -147,8 +131,7 @@ impl AutomationOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationRecord {
     pub id: String,
     pub project_id: Option<String>,
@@ -162,11 +145,8 @@ pub struct AutomationRecord {
     pub target: AutomationTarget,
     pub script_hash: Option<String>,
     pub approved_capabilities: Vec<String>,
-    #[ts(type = "unknown")]
     pub state: Option<Value>,
-    #[ts(type = "number")]
     pub run_count: i64,
-    #[ts(type = "number")]
     pub consecutive_failures: i64,
     pub next_run_at: Option<String>,
     pub last_run_at: Option<String>,
@@ -179,8 +159,7 @@ pub struct AutomationRecord {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRunRecord {
     pub id: String,
     pub automation_id: String,
@@ -188,7 +167,6 @@ pub struct AutomationRunRecord {
     pub started_at: Option<String>,
     pub reported_at: Option<String>,
     pub finished_at: Option<String>,
-    #[ts(type = "number | null")]
     pub duration_ms: Option<i64>,
     pub status: RoutineRunStatus,
     pub outcome: Option<AutomationOutcome>,
@@ -204,57 +182,42 @@ pub struct AutomationRunRecord {
     pub project_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "automations.ts")]
 pub struct AutomationCreate {
     pub name: String,
     #[serde(default)]
-    #[ts(optional)]
     pub project_id: Option<String>,
     pub trigger: AutomationTrigger,
     #[serde(default)]
-    #[ts(optional)]
     pub timezone: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub expires: Option<String>,
     pub action: AutomationAction,
     #[serde(default)]
-    #[ts(optional)]
     pub target: Option<AutomationTarget>,
     #[serde(default)]
-    #[ts(optional)]
     pub enabled: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "automations.ts")]
 pub struct AutomationUpdate {
     #[serde(default)]
-    #[ts(optional)]
     pub name: Option<String>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub project_id: Option<Option<String>>,
     #[serde(default)]
-    #[ts(optional)]
     pub status: Option<AutomationStatus>,
     #[serde(default)]
-    #[ts(optional)]
     pub trigger: Option<AutomationTrigger>,
     #[serde(default)]
-    #[ts(optional)]
     pub timezone: Option<String>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub expires: Option<Option<String>>,
     #[serde(default)]
-    #[ts(optional)]
     pub action: Option<AutomationAction>,
     #[serde(default)]
-    #[ts(optional)]
     pub target: Option<AutomationTarget>,
 }
 
@@ -268,42 +231,33 @@ mod present {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationList {
     pub automations: Vec<AutomationRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationRuns {
     pub runs: Vec<AutomationRunRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutomationDeleted {
     pub ok: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct AutomationRunsQuery {
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export_to = "automations.ts")]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct AutomationLogQuery {
     #[serde(default)]
-    #[ts(optional)]
     pub automation_id: Option<String>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<i64>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub offset: Option<i64>,
 }

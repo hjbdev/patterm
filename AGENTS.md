@@ -176,10 +176,6 @@ cargo test --locked --manifest-path ui/Cargo.toml
 For the deprecated TypeScript and Vue code: `pnpm run typecheck`, `check`,
 `build`, `build:server`, and `node --test tests/serviceInstallerSmoke.mjs`.
 
-A test fails when the TypeScript bindings in `resources/js/api/generated/` are out
-of date. Rewrite them with
-`UPDATE_BINDINGS=1 cargo test -p patterm-protocol -p patterm-history export_bindings`.
-
 ## Licences
 
 Patterm is MIT licensed. After adding, removing, or upgrading a dependency, run

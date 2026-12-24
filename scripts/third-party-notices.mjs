@@ -48,7 +48,6 @@ const overrides = {
   http_ece: { license: 'MIT', file: 'http_ece.LICENSE' },
   lru_map: { license: 'MIT', file: 'lru_map.LICENSE' },
   'alloc-stdlib': { license: 'BSD-3-Clause', file: 'alloc-stdlib.LICENSE' },
-  'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' },
   'agent-client-protocol-schema': { license: 'Apache-2.0', file: 'agent-client-protocol-schema.LICENSE' },
   // The oxc parser crates under psychoscript; the text is the oxc repository's.
   oxc_allocator: { license: 'MIT', file: 'oxc.LICENSE' },

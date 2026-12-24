@@ -51,7 +51,7 @@ jobs:
             grep -qvE '^(ui/|crates/patterm-(server|harness|history|host|mcp-client|platform|service)/|docs/|README\.md$|CHANGELOG\.md$)|^$' <<< "$files" \
               || changed '/Cargo\.(toml|lock)$' || core=false
             rust_server=false
-            if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|resources/js/api/generated/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
+            if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
             rust_ui=false
             # Everything the client compiles in from outside ui/.
             if changed '^(ui/|crates/patterm-protocol/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi

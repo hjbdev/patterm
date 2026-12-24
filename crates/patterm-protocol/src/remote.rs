@@ -4,12 +4,10 @@
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// This machine only, through Tailscale Serve, or on a network address.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "remote.ts")]
 pub enum RemoteAccessMode {
     #[default]
     Local,
@@ -17,8 +15,7 @@ pub enum RemoteAccessMode {
     Network,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
-#[ts(export_to = "remote.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RemoteAccess {
     pub mode: RemoteAccessMode,
     /// The address to listen on in network mode, besides loopback.
@@ -61,8 +58,7 @@ impl<'de> Deserialize<'de> for RemoteAccess {
 }
 
 /// What the server runs with, which changes only when it restarts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "remote.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunningAccess {
     pub mode: RemoteAccessMode,
     pub origin: String,
@@ -72,9 +68,8 @@ pub struct RunningAccess {
 }
 
 /// This machine's Tailscale name and owner, or why they can't be read.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[ts(export_to = "remote.ts")]
 pub enum TailscaleView {
     Connected {
         hostname: String,
@@ -87,8 +82,7 @@ pub enum TailscaleView {
 }
 
 /// Settings › Remote access.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "remote.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteAccessView {
     pub saved: Option<RemoteAccess>,
     pub running: RunningAccess,
@@ -101,11 +95,9 @@ pub struct RemoteAccessView {
 }
 
 /// A saved change, and whether the server is restarting to apply it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "remote.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteAccessSaved {
     #[serde(flatten)]
-    #[ts(flatten)]
     pub view: RemoteAccessView,
     pub restarting: bool,
 }
