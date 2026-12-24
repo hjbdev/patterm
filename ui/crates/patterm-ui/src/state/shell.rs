@@ -317,8 +317,8 @@ struct CloseSelection {
     epoch: u64,
 }
 
-/// Whether a failed close reply leaves delivery unknown rather than a definite refusal.
-fn close_delivery_unknown(error: &str) -> bool {
+/// Whether a failed reply leaves delivery unknown rather than a definite refusal.
+pub(super) fn delivery_unknown(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("delivery unknown")
         || error.contains("connection lost")
@@ -2556,7 +2556,7 @@ impl AppState {
             return;
         }
         let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
         let target_valid = self.sidebar_target_valid(&pending.target);
         let refusal = error
             .as_deref()
@@ -3395,7 +3395,7 @@ impl AppState {
     /// read. The write is never retried here, but the user can close it again.
     pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
         let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
         if !ok {
             self.action_failed(error, "Could not close it");
         }
@@ -6413,9 +6413,9 @@ mod close_tests {
         assert!(
             matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
         );
-        assert!(close_delivery_unknown(lost));
-        assert!(close_delivery_unknown("workstation did not answer in time."));
-        assert!(!close_delivery_unknown("workstation is not connected."));
+        assert!(delivery_unknown(lost));
+        assert!(delivery_unknown("workstation did not answer in time."));
+        assert!(!delivery_unknown("workstation is not connected."));
     }
 
     #[test]

@@ -2069,7 +2069,11 @@ impl AppState {
                         _ => None,
                     };
                     if let Some(message_id) = id.strip_prefix("agent_queue:") {
-                        self.on_agent_queue_reply(message_id, false);
+                        if error.as_deref().is_some_and(shell::delivery_unknown) {
+                            self.keep_unanswered_queued();
+                        } else {
+                            self.on_agent_queue_reply(message_id, false);
+                        }
                     }
                     if let Some(fallback) = refused {
                         self.action_failed(error, fallback);

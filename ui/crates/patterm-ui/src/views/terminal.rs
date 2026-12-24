@@ -387,7 +387,8 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
         return true;
     }
 
-    // Ctrl/Cmd+V and Shift+Insert paste plain text, or the stored paths of pasted files. An
+    // Ctrl/Cmd+V and Shift+Insert paste plain text, or the stored paths of pasted files. A
+    // browser offers this read a copied image but not copied files, which have to be dropped. An
     // empty clipboard falls back to the terminal's own paste key (`\x16`).
     let paste_chord = (is_key(ev, 'v') && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt)
         || (ev.key == Key::Insert && ev.mods.shift && plain_shift);

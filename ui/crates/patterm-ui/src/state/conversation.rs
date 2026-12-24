@@ -228,7 +228,22 @@ impl AppState {
         self.ensure_mention_host_data();
     }
 
+    /// The connection dropped before the agent said whether it gave a prompt up, so the queue
+    /// may no longer have it. Its text goes to its thread's draft rather than being lost.
+    pub(super) fn keep_unanswered_queued(&mut self) {
+        let open = (&mut self.composer, &mut self.conversation);
+        let drafts = self.drafts.values_mut().map(|d| (&mut d.editor, &mut d.ui));
+        for (editor, ui) in std::iter::once(open).chain(drafts) {
+            let editor = ui.goal_stash.as_mut().unwrap_or(editor);
+            for (_, QueueThen::Edit(text) | QueueThen::Resend(text)) in ui.queue_then.drain() {
+                editor.finish_composition();
+                append_draft(editor, &text);
+            }
+        }
+    }
+
     pub(super) fn mark_delivery_interrupted(&mut self) {
+        self.keep_unanswered_queued();
         for ui in std::iter::once(&mut self.conversation)
             .chain(self.drafts.values_mut().map(|d| &mut d.ui))
         {
@@ -240,7 +255,6 @@ impl AppState {
             }
             ui.responding.clear();
             ui.pending_interactions.clear();
-            ui.queue_then.clear();
             if let Some(command) = ui.command.take() {
                 ui.uncertain = Some(command.uncertain("Connection lost.".into()));
             }
@@ -5916,8 +5930,26 @@ mod upload_tests {
         assert_eq!(app.composer.text, "My draft\n\nCheck the phone");
         assert!(app.conversation.queued_rows.is_empty() && app.conversation.queue().is_empty());
 
-        // Answered after moving to another thread, the text waits in its own thread's draft.
+        // A dropped connection leaves the answer unknown, so the text is kept, not sent.
         show_window(&mut app, 2, window(), &queue);
+        app.conversation.observing = false;
+        app.composer = TextEdit::new("");
+        app.resend_queued("msg_a");
+        app.on_net_event(
+            crate::net::NetEvent::RpcReply {
+                id: "agent_queue:msg_a".into(),
+                ok: false,
+                result: None,
+                error: Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+            },
+            &mut rune::Tx::default(),
+        );
+        assert_eq!(app.composer.text, "Check the phone");
+        app.mark_delivery_interrupted();
+        assert_eq!(app.composer.text, "Check the phone", "kept once");
+
+        // Answered after moving to another thread, the text waits in its own thread's draft.
+        show_window(&mut app, 3, window(), &queue);
         app.composer = TextEdit::new("");
         app.conversation.observing = false;
         app.edit_queued("msg_a");
