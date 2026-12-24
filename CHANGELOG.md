@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 
+### Fixed
+
+- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart, except in the Electron app. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
+
 ## [0.9.0-beta.15] - 2026-12-24
 
 ### Added
