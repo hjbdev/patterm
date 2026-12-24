@@ -92,23 +92,28 @@ pub fn display_name(harness: &str) -> &'static str {
 
 /// The context to send and, for a bot, the digest of its base instructions.
 async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String, Option<String>)> {
-    match plan.session_role.as_str() {
-        "assistant" | "bot" => {
-            let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
-            app.bots.context(&app.db, bot_id, &plan.harness).await
-        }
-        "routine" => Ok((context::routine(), None)),
-        role => Ok((
-            context::project(
-                &plan.project_id,
-                figures,
-                uses_code_mode(&plan.harness),
-                plan.rune_figures,
-                role == "child",
-            ),
-            None,
-        )),
+    let role = plan.session_role.as_str();
+    if matches!(role, "assistant" | "bot") {
+        let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
+        return app.bots.context(&app.db, bot_id, &plan.harness).await;
     }
+    let namespaces = if uses_code_mode(&plan.harness) {
+        Some(crate::mcp::code_mode::external_namespaces(app).await?)
+    } else {
+        None
+    };
+    let text = if role == "routine" {
+        context::routine(namespaces.as_deref())
+    } else {
+        context::project(
+            &plan.project_id,
+            figures,
+            namespaces.as_deref(),
+            plan.rune_figures,
+            role == "child",
+        )
+    };
+    Ok((text, None))
 }
 
 /// Registers the agent and starts it. Returns once the harness host holds
