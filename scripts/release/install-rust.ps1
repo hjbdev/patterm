@@ -190,6 +190,54 @@ function Write-Settings([string]$Root, [string]$DataDirectory, [string]$Temp) {
     else { [IO.File]::Move($staged, $settings) }
 }
 
+# Gives the Start menu entry the app's own identity (IDENTITY in Rune's
+# notifications), so a pinned entry and its window share a taskbar button and
+# notifications show its name and icon. WScript.Shell can't write it.
+function Set-ShortcutIdentity([string]$Path) {
+    if (-not ('PattermShortcut' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PattermShortcut {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PropertyKey { public Guid Format; public uint Id; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct PropVariant {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public IntPtr Value;
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+        [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+        [PreserveSig] int Commit();
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetPropertyStoreFromParsingName(string path, IntPtr context, uint flags, ref Guid iid, out IPropertyStore store);
+
+    public static void SetAppId(string path, string appId) {
+        Guid iid = typeof(IPropertyStore).GUID;
+        IPropertyStore store;
+        Marshal.ThrowExceptionForHR(SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store)); // GPS_READWRITE
+        var key = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 }; // PKEY_AppUserModel_ID
+        var value = new PropVariant { Type = 31, Value = Marshal.StringToCoTaskMemUni(appId) }; // VT_LPWSTR
+        try {
+            Marshal.ThrowExceptionForHR(store.SetValue(ref key, ref value));
+            Marshal.ThrowExceptionForHR(store.Commit());
+        } finally {
+            Marshal.FreeCoTaskMem(value.Value);
+            Marshal.ReleaseComObject(store);
+        }
+    }
+}
+'@
+    }
+    [PattermShortcut]::SetAppId($Path, 'Patterm.Desktop')
+}
+
 function Install-Launcher {
     [void](New-Item -ItemType Directory -Path $bin -Force)
     $lines = @(
@@ -220,6 +268,8 @@ function Install-Launcher {
         $shortcut.Description = 'Patterm agent workbench'
         $shortcut.Save()
     } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    try { Set-ShortcutIdentity (Join-Path $StartMenuDirectory 'Patterm.lnk') }
+    catch { Write-Warning "The Start menu entry may open a second taskbar button: $($_.Exception.Message)" }
     if (-not $NoPath) {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (($userPath -split ';') -notcontains $bin) {

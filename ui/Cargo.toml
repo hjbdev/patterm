@@ -11,6 +11,7 @@ publish = false
 rune = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0", default-features = false }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0", default-features = false, features = ["syntax", "markdown", "mermaid"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0", features = ["runtime", "serde"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "116a53ace9317ee077ebbf1f7e1409337d19cdd0" }
 

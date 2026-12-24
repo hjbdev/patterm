@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune shows desktop notifications on Windows and macOS, by the same settings and rules as on Linux. macOS asks for your permission with the first one.
+- Rune shows how many notifications are unread on the macOS Dock icon, the Windows taskbar button, and Linux docks that support it, such as Ubuntu’s and KDE’s.
+- Clicking a desktop notification in Rune, on Linux too, brings the window forward and opens what it is about.
+- `patterm-ui --check-notifications` shows a notification and says whether the system took it.
+
 ### Fixed
 
 - Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart, except in the Electron app. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.

@@ -10891,6 +10891,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 - rune-media 0.0.1 (Rust crate)
 - rune-mermaid 0.0.1 (Rust crate)
 - rune-motion 0.1.0 (Rust crate)
+- rune-notify 0.0.1 (Rust crate)
 - rune-paint 0.0.1 (Rust crate)
 - rune-present 0.0.1 (Rust crate)
 - rune-preview 0.0.1 (Rust crate)

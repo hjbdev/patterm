@@ -3802,6 +3802,13 @@ impl AppState {
         }
     }
 
+    /// A clicked desktop notification: read it and open its page.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn open_desktop_notification(&mut self, id: &str, url: &str) {
+        self.read_notification(id);
+        self.open_link(url);
+    }
+
     /// Open the agent a process belongs to, when this client lists it.
     pub fn open_notification_target(&mut self, process_id: Option<&str>) {
         let Some(process_id) = process_id else {
@@ -4062,6 +4069,8 @@ impl AppState {
         let changed = self.settings_notifications_poll_push();
         #[cfg(target_arch = "wasm32")]
         crate::history::show_unread(self.shell.unread_total());
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        super::settings::notifications::desktop::show_unread(self.shell.unread_total());
         let visible = tx.window_visible();
         if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
@@ -5243,6 +5252,12 @@ mod project_tests {
         assert_eq!(due[0].title, "Hello on work");
         assert_eq!(due[0].body, "Body");
         assert_eq!(due[0].urgency, NotificationUrgency::Normal);
+
+        // Clicking it reads it and opens its page, once the workspace has loaded.
+        assert_eq!(state.shell.unread_total(), 1);
+        state.open_desktop_notification(&due[0].id, &due[0].url);
+        assert_eq!(state.shell.unread_total(), 0);
+        assert_eq!(state.shell.pending_link.as_deref(), Some("/projects/proj_p/agents/s"));
 
         // A focused window swallows a due notice instead of showing it later.
         raised(

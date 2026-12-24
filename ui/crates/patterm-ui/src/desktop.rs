@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::components::forms::primary_button;
 use crate::ds::{self, ty};
+use crate::state::settings::notifications::desktop as notifications;
 
 /// The server a default install runs on this machine (`PATTERM_PORT`).
 const LOCAL_SERVER: &str = "http://127.0.0.1:8787";
@@ -34,11 +35,19 @@ pub(crate) fn print_info() -> bool {
             println!("{}", installed_version().as_deref().unwrap_or("unknown"));
         }
         Some("--help" | "-h") => println!(
-            "Usage: patterm-ui [--version]\n\n\
-             Opens the Patterm desktop window.\n\n\
+            "Usage: patterm-ui [--version | --check-notifications]\n\n\
+             Opens the Patterm desktop window. --check-notifications shows a notification\n\
+             and says whether the system took it.\n\n\
              The server comes from {SERVER_ENV}, then server_url in\n\
              $XDG_CONFIG_HOME/patterm-shell/config.json, then {LOCAL_SERVER}."
         ),
+        Some("--check-notifications") => match notifications::check() {
+            Ok(()) => println!("The system shows Patterm's notifications."),
+            Err(why) => {
+                eprintln!("patterm-ui: no notification was shown: {why}");
+                std::process::exit(1);
+            }
+        },
         _ => return false,
     }
     true

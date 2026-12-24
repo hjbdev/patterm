@@ -241,6 +241,13 @@ jobs:
             Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
             Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
           }
+      # Nothing else compiles it for Windows before a release.
+      - name: Build the native Rune desktop app
+        run: |
+          rustup update stable --no-self-update
+          cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+      - name: Show a notification
+        run: ui\target\debug\patterm-ui.exe --check-notifications
 
   check-macos-rust:
     # The Rust server on macOS, and its release installed and updated.
