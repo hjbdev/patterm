@@ -43,6 +43,7 @@ impl Setting for AutoPermissionSettings {
 /// Top-level service held by [`crate::app::AppState`].
 pub struct AutoPermissions {
     vault: Vault,
+    update_lock: tokio::sync::Mutex<()>,
     pub broker: PermissionBroker,
     pub classifier: DecisionClassifierClient,
 }
@@ -51,6 +52,7 @@ impl AutoPermissions {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             vault: Vault::new(data_dir.join("secrets.key")),
+            update_lock: tokio::sync::Mutex::new(()),
             broker: PermissionBroker::default(),
             classifier: DecisionClassifierClient::default(),
         }
@@ -86,6 +88,7 @@ impl AutoPermissions {
         app: &App,
         patch: AutoPermissionSettingsPatch,
     ) -> AppResult<AutoPermissionSettingsView> {
+        let _guard = self.update_lock.lock().await;
         let before = self.settings(&app.db).await?;
         let mut next = before.clone();
 
@@ -279,39 +282,54 @@ impl AutoPermissions {
         .await
         .unwrap_or_default();
 
+        let mut toggles = tokio::task::JoinSet::new();
+        let mut to_refresh = Vec::new();
         for row in rows {
             if !app.agents.is_live(&row.process_id) || app.agents.is_hibernated(&row.process_id) {
                 continue;
             }
             let was_managed = before.manages_harness(&row.harness, &row.session_role);
             let now_managed = after.manages_harness(&row.harness, &row.session_role);
-            let app_clone = app.clone();
-            // Spawn per-session live toggle and snapshot refresh concurrently off the
-            // settings PUT path so a stalled host never times out the save or delays
-            // other agents' refreshes.
-            tokio::spawn(async move {
-                if was_managed != now_managed
-                    && let Err(error) = app_clone
+            if was_managed != now_managed {
+                let app_clone = app.clone();
+                let process_id = row.process_id.clone();
+                let harness = row.harness.clone();
+                // Apply managed-mode toggles concurrently and await them under `update_lock`
+                // before returning so successive saves can never apply harness PATCHes out of
+                // order, and key/model-only saves never wait on any harness command.
+                toggles.spawn(async move {
+                    if let Err(error) = app_clone
                         .agents
                         .command(
                             &app_clone,
-                            &row.process_id,
+                            &process_id,
                             Command::SetAutoApprovalManaged {
                                 enabled: now_managed,
                             },
                         )
                         .await
-                {
-                    tracing::debug!(
-                        process = %row.process_id,
-                        harness = %row.harness,
-                        %error,
-                        "live auto-mode toggle did not apply to running agent"
-                    );
-                }
+                    {
+                        tracing::debug!(
+                            process = %process_id,
+                            harness = %harness,
+                            %error,
+                            "live auto-mode toggle did not apply to running agent"
+                        );
+                    }
+                });
+            }
+            to_refresh.push((row.process_id, row.session_id));
+        }
+        while toggles.join_next().await.is_some() {}
+
+        // Refresh snapshots asynchronously after toggles have settled so a stalled host
+        // snapshot never times out the settings PUT or blocks other agents.
+        for (process_id, session_id) in to_refresh {
+            let app_clone = app.clone();
+            tokio::spawn(async move {
                 app_clone
                     .agents
-                    .refresh_after_auto_escalation(&app_clone, &row.process_id, &row.session_id)
+                    .refresh_after_auto_escalation(&app_clone, &process_id, &session_id)
                     .await;
             });
         }
@@ -860,7 +878,7 @@ mod tests {
                     &app_mcp,
                     "process_mcp_secret",
                     &ask,
-                    &json!({ "body": quoted_canary, "pad": format!("{}{}", "x".repeat(80), canary) }),
+                    &json!({ "nested": { "value": quoted_canary, "pad": format!("{}{}", "x".repeat(80), canary) } }),
                     &deadline,
                 )
                 .await
@@ -868,6 +886,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let mcp_secret_perms = app.approvals.pending_for("process_mcp_secret");
         assert_eq!(mcp_secret_perms.len(), 1);
+        let mcp_secret_perm_id = mcp_secret_perms[0].id.clone();
         let mut mcp_secret_snap = empty_snapshot(mcp_secret_perms);
         app.auto_permissions.broker.process_snapshot(
             &app,
@@ -894,6 +913,10 @@ mod tests {
             .export_jsonl(&app.db)
             .await
             .expect("export jsonl");
+        assert!(
+            exported.contains(&mcp_secret_perm_id),
+            "MCP secret decision row must be logged in export: {exported}"
+        );
         assert!(
             !exported.contains("unpatterned-vault"),
             "partial or full vault secret leaked into decision log/export: {exported}"
