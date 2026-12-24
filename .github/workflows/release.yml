@@ -1,7 +1,7 @@
 name: Release
 
-# Tags publish Linux packages, a portable Windows zip, macOS app zips and,
-# when release signing is configured, an Android ARM64 APK.
+# Tags publish the Linux, macOS and Windows packages and, when release signing
+# is configured, an Android ARM64 APK.
 # A suffix marks a prerelease.
 on:
   push:
@@ -50,7 +50,7 @@ jobs:
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
 
-  # The Linux packages and the unsigned Android APK.
+  # Every package, and the unsigned Android APK.
   build:
     if: github.server_url == 'https://github.com'
     uses: ./.github/workflows/build-release.yml
@@ -58,105 +58,8 @@ jobs:
       version: ${{ github.ref_name }}
       android: true
 
-  build-windows:
-    # Portable Windows packages stay outside the Linux installer manifest.
-    if: github.server_url == 'https://github.com'
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - uses: ./.github/actions/cache-rust
-      - name: Build the sidecar
-        run: |
-          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
-          cargo test --release --locked -p patterm-terminal
-      - run: pnpm install --frozen-lockfile
-      - name: Build the application
-        run: |
-          pnpm run build:main
-          pnpm run build:renderer
-          pnpm run build:mcp
-      - name: Package
-        run: node scripts/release/package-windows.mjs --version $("$env:GITHUB_REF_NAME".Substring(1)) --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
-      - name: Test the Windows installer with the built package
-        shell: powershell
-        run: ./tests/windowsInstallerSmoke.ps1 -PackageDirectory "$env:RUNNER_TEMP/release" -CheckStartRegistration
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  build-macos:
-    if: github.server_url == 'https://github.com'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      # Intel macOS has no standalone pnpm v11 binary; install Node first.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version-file: .node-version
-      # The pnpm action's self-update also selects a missing Intel native binary.
-      - name: Install the pinned pnpm version through npm
-        run: npm install --global "$(node -p "require('./package.json').packageManager")"
-      - name: Find the pnpm store
-        id: pnpm-store
-        run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - uses: ./.github/actions/cache-rust
-      - name: Build and test the sidecar
-        run: |
-          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
-          cargo test --release --locked -p patterm-terminal
-      - run: pnpm install --frozen-lockfile
-      - name: Build the application
-        run: |
-          pnpm run build:main
-          pnpm run build:renderer
-          pnpm run build:mcp
-      - name: Package
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          node scripts/release/package-macos.mjs --version "$version" --sidecar target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
-      - name: Test the packaged Mac app
-        env:
-          MAC_PACKAGE_DIRECTORY: ${{ runner.temp }}/release
-        run: node --test tests/macInstallerSmoke.mjs tests/macPackageSmoke.mjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-${{ matrix.arch }}
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
   publish:
-    needs: [check, build, build-windows, build-macos]
+    needs: [check, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -220,9 +123,8 @@ jobs:
           # Publish it as both install.sh (the documented curl URL) and install-rust.sh.
           cp release/install-rust.sh release/install.sh
           cp scripts/release/uninstall.sh release/uninstall.sh
-          cp scripts/release/install.ps1 release/install.ps1
-          cp scripts/release/install-macos.sh release/install-macos.sh
-          if grep -n '@PATTERM_REPO@\|@MINISIGN_PUBLIC_KEY@' release/install.sh release/install-rust.sh; then exit 1; fi
+          # The macOS and Windows packages come with theirs: install-macos.sh and install.ps1.
+          if grep -n '@PATTERM_REPO@\|@MINISIGN_PUBLIC_KEY@' release/install.sh release/install-rust.sh release/install-macos.sh release/install.ps1; then exit 1; fi
           (cd release && sha256sum install.sh install-rust.sh uninstall.sh install.ps1 install-macos.sh > scripts.sha256)
       - name: Publish
         env:

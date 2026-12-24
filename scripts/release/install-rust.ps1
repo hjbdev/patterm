@@ -11,9 +11,13 @@
 # first install has nothing to check it with unless minisign is on PATH: it
 # trusts GitHub over HTTPS for the manifest, whose SHA-256 checks the package.
 #
-# Usage: install-rust.ps1 [-Version VERSION] [-Update] [-NoPath]
-#        install-rust.ps1 -Update -Version VERSION -Package FILE -Sha256 SHA256
-#                         -Manifest FILE -Signature FILE
+# The earlier, Electron-based Patterm used the same directory. Its versions and
+# data stay; the Start menu entry and the patterm command become this one's.
+#
+# Releases publish this as install.ps1.
+# Usage: install.ps1 [-Version VERSION] [-Update] [-NoPath]
+#        install.ps1 -Update -Version VERSION -Package FILE -Sha256 SHA256
+#                    -Manifest FILE -Signature FILE
 [CmdletBinding()]
 param(
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Patterm'),
@@ -40,7 +44,7 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ($env:OS -ne 'Windows_NT') { throw 'This installer requires Windows.' }
 $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($architecture -ne 'AMD64') { throw "There is no Patterm release for Windows on $architecture." }
-if ($publicKey.StartsWith('@')) { throw 'Run the install-rust.ps1 attached to a release.' }
+if ($publicKey.StartsWith('@')) { throw 'Run the install.ps1 attached to a release.' }
 $releaseUrl = if ($env:PATTERM_RELEASE_URL) { $env:PATTERM_RELEASE_URL.TrimEnd('/') } else { $null }
 if ($Version) {
     $Version = $Version -replace '^v', ''
@@ -56,6 +60,8 @@ $current = Join-Path $InstallRoot 'current'
 $versions = Join-Path $InstallRoot 'versions'
 $settings = Join-Path $InstallRoot 'patterm.env'
 $bin = Join-Path $InstallRoot 'bin'
+$launcher = Join-Path $bin 'patterm.cmd'
+$shortcutPath = Join-Path $StartMenuDirectory 'Patterm.lnk'
 $binaries = @('patterm-server.exe', 'patterm-host.exe', 'patterm-mcp.exe', 'patterm-service.exe')
 
 # Runs a program to its end and returns what it printed. A non-zero exit throws.
@@ -172,10 +178,8 @@ function Confirm-Release([string]$Root, [string]$Archive, [string]$Approved, [st
 # install-service writes only the settings it manages. Every other line of the
 # previous file stays as it was.
 function Write-Settings([string]$Root, [string]$DataDirectory, [string]$Temp) {
-    $port = Get-Setting 'PATTERM_PORT'
     $origin = Get-Setting 'PATTERM_PUBLIC_ORIGIN'
-    $arguments = @('install-service', '--output-dir', $Temp, '--data-dir', $DataDirectory, '--app-root', $Root)
-    if ($port) { $arguments += @('--port', $port) }
+    $arguments = @('install-service', '--output-dir', $Temp, '--data-dir', $DataDirectory, '--app-root', $Root, '--port', $servicePort)
     if ($origin) { $arguments += @('--public-origin', $origin) }
     [void](Invoke-Program (Join-Path $Root 'target\release\patterm-server.exe') $arguments)
     $managed = [IO.File]::ReadAllLines((Join-Path $Temp 'patterm.env'))
@@ -198,17 +202,24 @@ function Install-Launcher {
         '  "%~dp0..\current\target\release\patterm-service.exe" start',
         '  exit /b',
         ')',
+        # The app has no console to print to.
+        'if /i "%~1"=="--version" (',
+        '  for /f "tokens=2 delims==" %%v in (''findstr /b version= "%~dp0..\current\BUILD"'') do @echo %%v',
+        '  exit /b',
+        ')',
         'if exist "%~dp0..\current\target\release\patterm-ui.exe" (',
         '  start "" "%~dp0..\current\target\release\patterm-ui.exe" %*',
         ') else (',
         "  start `"`" `"http://127.0.0.1:$servicePort/`"",
         ')'
     )
-    [IO.File]::WriteAllText((Join-Path $bin 'patterm.cmd'), (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText($launcher, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
     [void](New-Item -ItemType Directory -Path $StartMenuDirectory -Force)
+    # An existing shortcut would keep Electron's icon, identity and window state.
+    if (Test-Path -LiteralPath $shortcutPath) { Remove-Item -LiteralPath $shortcutPath -Force }
     $shell = New-Object -ComObject WScript.Shell
     try {
-        $shortcut = $shell.CreateShortcut((Join-Path $StartMenuDirectory 'Patterm.lnk'))
+        $shortcut = $shell.CreateShortcut($shortcutPath)
         $app = Join-Path $current 'target\release\patterm-ui.exe'
         if (Test-Path -LiteralPath $app) {
             $shortcut.TargetPath = $app
@@ -226,7 +237,23 @@ function Install-Launcher {
             $updated = if ($userPath) { $userPath.TrimEnd(';') + ';' + $bin } else { $bin }
             [Environment]::SetEnvironmentVariable('Path', $updated, 'User')
         }
+        if (($env:Path -split ';') -notcontains $bin) { $env:Path += ';' + $bin }
     }
+}
+
+# The earlier, Electron-based Patterm, while it runs from this directory.
+function Get-EarlierProcess {
+    $prefix = $InstallRoot + '\'
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'Patterm.exe' OR Name = 'electron.exe'" | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+}
+
+function Test-PortInUse([int]$Port) {
+    $client = New-Object Net.Sockets.TcpClient
+    try { return $client.ConnectAsync('127.0.0.1', $Port).Wait(2000) -and $client.Connected }
+    catch { return $false }
+    finally { $client.Dispose() }
 }
 
 function Wait-Healthy {
@@ -255,17 +282,25 @@ $previous = $null
 try {
     [void](New-Item -ItemType Directory -Path $temp)
     $previous = Get-CurrentTarget
-    $launcher = Join-Path $bin 'patterm.cmd'
-    if (-not $previous -and (Test-Path -LiteralPath $launcher)) {
-        throw "An earlier, Electron-based Patterm is installed in $InstallRoot. This release cannot take over its data yet; pass -InstallRoot to install beside it."
-    }
     $active = Test-ServiceActive
     if ($active -and -not $Update) { throw 'The background service is running; rerun with -Update to replace and restart it.' }
     if ($inApp -and -not $active) { throw 'An in-app update needs the Patterm service running.' }
     $dataDirectory = Get-Setting 'PATTERM_DATA_DIR'
     if (-not $dataDirectory) { $dataDirectory = if ($env:PATTERM_DATA_DIR) { $env:PATTERM_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'patterm-server' } }
     $servicePort = Get-Setting 'PATTERM_PORT'
-    if (-not $servicePort) { $servicePort = '8787' }
+    if (-not $servicePort) { $servicePort = if ($env:PATTERM_PORT) { $env:PATTERM_PORT } else { '8787' } }
+    if ($servicePort -notmatch '^\d{1,5}$' -or [int]$servicePort -lt 1 -or [int]$servicePort -gt 65535) { throw 'PATTERM_PORT must be between 1 and 65535.' }
+    if ((Test-Path -LiteralPath (Join-Path $dataDirectory 'app.db')) -and -not (Test-Path -LiteralPath (Join-Path $dataDirectory '.patterm-rust'))) {
+        throw "$dataDirectory holds the data of an earlier, TypeScript-based Patterm, which this version can't take over on Windows. Set PATTERM_DATA_DIR to another directory and retry."
+    }
+    if (-not $previous) {
+        if ((Get-EarlierProcess).Count) {
+            throw 'The earlier Patterm is running. Quit it, which stops its agents, then rerun this installer. Its data stays where it is, but this version starts without it.'
+        }
+        if (Test-PortInUse $servicePort) {
+            throw "Another program is using port $servicePort. Stop it, or set PATTERM_PORT to another port, then rerun this installer."
+        }
+    }
 
     if ($inApp) {
         $releaseVersion = $Version
@@ -284,9 +319,9 @@ try {
         $releaseVersion = [string]$details.version
         if ($releaseVersion -notmatch $versionPattern) { throw 'The release manifest has no valid version.' }
         if ($Version -and $Version -ne $releaseVersion) { throw "The manifest is for $releaseVersion, not $Version." }
-        $name = if ($details.PSObject.Properties['windows-x64']) { [string]$details.'windows-x64' } else { '' }
+        $name = if ($details.PSObject.Properties['windows-rust-x64']) { [string]$details.'windows-rust-x64' } else { '' }
         if ($name -cne "patterm-$releaseVersion-windows-x64.zip") { throw "Patterm $releaseVersion has no Windows x64 build." }
-        $approved = [string]$details.'windows-x64-sha256'
+        $approved = [string]$details.'windows-rust-x64-sha256'
         $archive = Join-Path $temp $name
         Write-Host "Downloading Patterm $releaseVersion..."
         Invoke-WebRequest -UseBasicParsing -Uri "$releaseUrl/$name" -OutFile $archive
@@ -352,6 +387,9 @@ try {
     $marker = Join-Path $dataDirectory '.patterm-rust'
     if (-not (Test-Path -LiteralPath $marker)) { [IO.File]::WriteAllText($marker, "rust-release`n") }
     Write-Settings $target $dataDirectory $temp
+    foreach ($entry in @($launcher, $shortcutPath)) {
+        if (Test-Path -LiteralPath $entry) { Copy-Item -LiteralPath $entry -Destination $temp }
+    }
     $switched = $true
     Set-Current $target
     Install-Launcher
@@ -370,6 +408,8 @@ try {
     foreach ($directory in @(Get-ChildItem -LiteralPath $versions -Directory -Force)) {
         $path = $directory.FullName
         if ($path -eq $target -or $path -eq $previous) { continue }
+        # The earlier Patterm's versions aren't this installer's to remove.
+        if (Test-Path -LiteralPath (Join-Path $path 'Patterm.cmd')) { continue }
         if (Test-InUse $path) { Write-Host "Kept ${path}: a running process still uses it."; continue }
         Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -377,7 +417,14 @@ try {
 } catch {
     if (-not $started -and ($switched -or $stopped)) {
         # Nothing of the new version ran yet, so the previous one comes back.
-        if ($switched -and $previous) { Set-Current $previous }
+        if ($switched) {
+            if ($previous) { Set-Current $previous } elseif (Get-CurrentTarget) { [IO.Directory]::Delete($current) }
+            foreach ($entry in @($launcher, $shortcutPath)) {
+                $saved = Join-Path $temp ([IO.Path]::GetFileName($entry))
+                if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved -Destination $entry -Force }
+                elseif (Test-Path -LiteralPath $entry) { Remove-Item -LiteralPath $entry -Force }
+            }
+        }
         if ($switched -and (Test-Path -LiteralPath "$settings.previous")) { Copy-Item -LiteralPath "$settings.previous" -Destination $settings -Force }
         if ($stopped) { [void](Invoke-Service $current 'start') }
     }
@@ -387,4 +434,6 @@ try {
         if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue }
     }
     $lock.Dispose()
+    # `irm ... | iex` runs this in the person's own session.
+    Set-StrictMode -Off
 }

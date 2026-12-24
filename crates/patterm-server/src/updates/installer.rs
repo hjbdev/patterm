@@ -68,14 +68,14 @@ const LINUX: Installer = Installer {
 
 const MACOS: Installer = Installer {
     script: "install-release.sh",
-    by_hand: "install-rust-macos.sh --update",
+    by_hand: "install-macos.sh --update",
     service: "Patterm service",
     plan: macos_plan,
 };
 
 const WINDOWS: Installer = Installer {
     script: "install-release.ps1",
-    by_hand: "install-rust.ps1 -Update",
+    by_hand: "install.ps1 -Update",
     service: "Patterm service",
     plan: windows_plan,
 };

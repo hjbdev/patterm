@@ -41,11 +41,40 @@ conversations stay. Keep a matching backup if you might go back.
 - A prompt sent from Rune no longer disappears before the agent lists it.
 - Reopening Rune after an agent has closed no longer shows an empty conversation.
 
-### Rust server on Windows and macOS
+### Windows and macOS
 
-The Rust server now runs on Windows and macOS, but it isn't in this prerelease's
-downloads yet. The Windows and macOS packages here still contain the TypeScript
-version.
+The Windows and macOS downloads are now the Rust server and Rune, as on Linux.
+Agents and terminals keep running when you close the app, Patterm starts when you
+sign in, and it updates itself from Settings › About. It is experimental: it has
+been tested in CI, but not yet by hand with agent CLIs.
+
+On macOS (Apple silicon or Intel):
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash
+```
+
+On Windows 10 (1809 or later) or 11, in PowerShell:
+
+```powershell
+irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
+```
+
+If you use the earlier Electron app:
+
+- **Your projects, conversations and settings aren't carried over.** The new
+  version starts empty. The old data stays on disk, untouched, in
+  `~/Library/Application Support/patterm-desktop` or
+  `%LOCALAPPDATA%\patterm-desktop`.
+- It can't update itself to this version, and says the release has no package for
+  it. Quit it, then run the command above.
+- The old app stays too: as `Patterm (earlier version).app` in `~/Applications`,
+  or in `%LOCALAPPDATA%\Patterm\versions`. Anything you pinned to the Dock or
+  taskbar still opens it, so pin the new one.
+
+The new app has no desktop notifications, unread badge or voice calls on Windows
+and macOS yet. For notifications and voice, open `http://localhost:8787` in a
+browser.
 
 The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.14/CHANGELOG.md)
 lists every change.

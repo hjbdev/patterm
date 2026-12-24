@@ -32,6 +32,7 @@ function signer() {
 
 type Signer = ReturnType<typeof signer>;
 
+// `macos-arm64` and `windows-x64` are the keys releases with an Electron package had.
 function manifest(version: string, platforms = ['linux-x64', 'macos-arm64', 'windows-x64']): Buffer {
   const body: Record<string, unknown> = { version, prerelease: version.includes('-'), commit: '0'.repeat(40), published_at: '2026-10-14T00:00:00Z' };
   for (const platform of platforms) {
@@ -217,8 +218,33 @@ async function testReleaseManifest(directory: string): Promise<void> {
   const body = execFileSync(process.execPath, ['scripts/release/manifest.mjs', '1.3.0', 'b'.repeat(40), ...files]);
   const key = signer();
   const parsed = parseManifest(key.publicKey, body, key.sign(body, 'patterm 1.3.0'));
-  assert.deepEqual(Object.keys(parsed.packages).sort(), ['linux-arm64', 'linux-x64', 'macos-arm64', 'macos-x64', 'windows-x64']);
-  assert.deepEqual(parsed.packages['windows-x64'], { file: 'patterm-1.3.0-windows-x64.zip', sha256: '4'.repeat(64) });
+  // This updater and the published Rust servers' both skip keys with a second hyphen.
+  assert.deepEqual(Object.keys(parsed.packages).sort(), ['linux-arm64', 'linux-x64']);
+  assert.deepEqual(parsed.packages['linux-x64'], { file: 'patterm-1.3.0-linux-x64.tar.gz', sha256: '0'.repeat(64) });
+  const raw = JSON.parse(body.toString());
+  assert.deepEqual(Object.keys(raw).filter((name) => /^(macos|windows)/.test(name)).sort(), ['macos-arm64', 'macos-x64', 'windows-x64']
+    .flatMap((name) => [name.replace('-', '-rust-'), `${name.replace('-', '-rust-')}-sha256`]).sort());
+  assert.equal(raw['windows-rust-x64'], 'patterm-1.3.0-windows-x64.zip');
+  assert.equal(raw['windows-rust-x64-sha256'], '4'.repeat(64));
+  // An installed Electron app hears of the release, but never quits for a package it can't install.
+  const releases = new FakeReleases(key);
+  releases.files.set('https://releases.test/latest/download/manifest.json', body);
+  releases.files.set('https://releases.test/latest/download/manifest.json.minisig', key.sign(body, 'patterm 1.3.0'));
+  for (const [platform, arch] of [['macos', 'arm64'], ['macos', 'x64'], ['windows', 'x64']] as const) {
+    let applied = false;
+    const applier: UpdateApplier = { unavailable: () => null, apply: async () => { applied = true; return { quit: true, log: '' }; } };
+    const electron = service({ install: install('0.8.0', key, platform, arch), releases, applier, requiresQuit: true });
+    const state = await electron.updates.check();
+    assert.equal(state.status, 'available', state.error ?? undefined);
+    assert.equal(state.latest?.version, '1.3.0');
+    assert.equal(state.canApply, false);
+    assert.equal(state.applyUnavailable, `This release has no package for ${platform}-${arch}.`);
+    assert.deepEqual(electron.notices, [{ version: '1.3.0', canApply: false }]);
+    await assert.rejects(electron.updates.apply('1.3.0'), /no package for/);
+    assert.equal(applied, false);
+  }
+  const linux = await service({ install: install('1.2.0', key), releases }).updates.check();
+  assert.equal(linux.canApply, true, linux.error ?? undefined);
   // install.sh reads the Linux entries with sed, one key per line.
   assert.match(body.toString(), /^  "linux-x64": "patterm-1\.3\.0-linux-x64\.tar\.gz",$/m);
   const wrong = path.join(sums, 'wrong.sha256');

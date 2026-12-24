@@ -1,0 +1,38 @@
+name: Test the Windows release
+description: Install and update packages of the Rust programs already built here, over an earlier Electron app. Changes the checkout's signing key.
+inputs:
+  profile:
+    description: The Cargo profile they were built with.
+    default: release
+  check-app:
+    description: Also open the desktop app.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Package three releases under a key made here
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        temp="$(cygpath -u "$RUNNER_TEMP")"
+        tools="$temp/minisign"
+        curl --fail --silent --show-error --location --retry 3 --create-dirs --output "$tools/minisign.zip" \
+          https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip
+        echo "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9  $tools/minisign.zip" | sha256sum -c -
+        unzip -q "$tools/minisign.zip" -d "$tools"
+        minisign="$tools/minisign-win64/x86_64/minisign.exe"
+        # Ed25519, like the release key. minisign 2 would make another kind.
+        "$minisign" -G -E -W -f -p scripts/release/minisign.pub -s "$temp/key"
+        for version in 0.0.1 0.0.2 0.0.3; do
+          out="$temp/releases/$version"
+          node scripts/release/package-windows-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile "$PROFILE"
+          node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
+          "$minisign" -S -W -s "$temp/key" -m "$out/manifest.json" -t "patterm $version"
+        done
+    # Windows PowerShell 5.1, which the documented command runs in.
+    - name: Install and update
+      shell: powershell
+      env:
+        CHECK_APP: ${{ inputs.check-app }}
+      run: ./tests/windowsInstallerSmoke.ps1 -RustReleases "$env:RUNNER_TEMP/releases" -CheckApp:($env:CHECK_APP -eq 'true')

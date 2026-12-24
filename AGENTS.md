@@ -50,9 +50,9 @@ New work goes into the Rust server and the Rune client:
   its layout, motion rules, and known pitfalls.
 
 The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
-(`app/`) are deprecated, but still in use: browsers open Vue by default, and the
-macOS and Windows builds use Electron. Don't add features there, and don't break
-the endpoints they call. They need Node >=24 <27 and pnpm v11.
+(`app/`) are deprecated. Browsers still open Vue by default, but no release uses
+Electron or the TypeScript backend. Don't add features there, and don't break the
+endpoints they call. They need Node >=24 <27 and pnpm v11.
 
 ## Terminal Implementation
 
