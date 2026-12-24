@@ -187,6 +187,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             bot_id: None,
             name: args.name.clone(),
             initial_prompt: Some(instructions),
+            prompt_from_owner: false,
             initial_attachments: Vec::new(),
             resume: None,
         },

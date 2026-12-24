@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use super::history_source::{
     HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_host_of,
 };
-use super::types::{ChatRow, ConnState};
+use super::types::{ChatRow, ConnState, SessionEntry};
 use super::{AppState, url_encode_component, uuid};
 use crate::net::{NetClient, NetCommand};
 
@@ -694,16 +694,19 @@ pub enum MentionKind {
     Preset(String),
     /// A harness the agent can be asked to launch.
     Launcher(String),
+    /// A live agent of another project on this host.
+    OtherProject(String),
 }
 
 impl MentionKind {
-    /// The menu group this kind belongs to (0 Agents … 3 New agents).
+    /// The menu group this kind belongs to (0 Agents … 3 New agents, 4 Other projects).
     pub fn group(&self) -> u8 {
         match self {
             MentionKind::Agent(_) => 0,
             MentionKind::Bot(_) => 1,
             MentionKind::Process => 2,
             MentionKind::Preset(_) | MentionKind::Launcher(_) => 3,
+            MentionKind::OtherProject(_) => 4,
         }
     }
 }
@@ -895,7 +898,8 @@ pub struct MentionCandidate {
     pub label: String,
     /// The name the row shows and matches against.
     pub name: String,
-    /// The right-aligned muted note: parent agent, owner, `Bot` or `New agent`.
+    /// The right-aligned muted note: parent agent, owner, `Bot`, `New agent`, or another project's
+    /// name.
     pub detail: Option<String>,
     pub kind: MentionKind,
     /// What the pill sends (`outgoingText`): a process ID or a launch token.
@@ -953,6 +957,15 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
         .collect();
     ranked.sort_by_key(|(r, len, order, _)| (*r, *len, *order));
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
+}
+
+/// What a mention calls an agent: its title, or its harness while it has none.
+fn mention_label(session: &SessionEntry) -> String {
+    if session.title.trim().is_empty() {
+        session.harness.clone()
+    } else {
+        session.title.clone()
+    }
 }
 
 /// Session statuses that mean the agent's process is gone.
@@ -1498,7 +1511,32 @@ impl AppState {
         }
     }
 
-    /// Filtered mention candidates for the current project and composer `@query`.
+    /// Live agents of this host's other projects, each with its project's name. None when the
+    /// agent being messaged is on a paired host, which can't reach them. Bots' hidden projects
+    /// aren't in `projects`, so theirs are left out.
+    fn other_project_agents(&self) -> impl Iterator<Item = (&SessionEntry, &str)> {
+        let own = self.mention_self();
+        let current = self.mention_project().filter(|_| self.mention_target_host().is_none());
+        self.sessions
+            .iter()
+            .filter(move |session| {
+                current.is_some_and(|id| session.project_id != id)
+                    && session.host.is_none()
+                    && !session.process_id.is_empty()
+                    && Some(session.process_id.as_str()) != own
+                    && !session_ended(&session.status)
+            })
+            .filter_map(|session| {
+                let project = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == session.project_id && p.host.is_none())?;
+                Some((session, project.name.as_str()))
+            })
+    }
+
+    /// Filtered mention candidates for the composer `@query`: the current project's, then
+    /// agents of other projects.
     pub fn mention_candidates(&self) -> Vec<MentionCandidate> {
         let Some(query) = self.active_mention_query() else {
             return Vec::new();
@@ -1521,11 +1559,7 @@ impl AppState {
             })
             .map(|session| MentionCandidate {
                 id: format!("agent:{}", session.id),
-                label: if session.title.trim().is_empty() {
-                    session.harness.clone()
-                } else {
-                    session.title.clone()
-                },
+                label: mention_label(session),
                 name: session.title.clone(),
                 detail: session.parent_id.as_deref().and_then(title_of),
                 kind: MentionKind::Agent(session.harness.clone()),
@@ -1568,10 +1602,26 @@ impl AppState {
             })
             .collect();
 
+        let elsewhere: Vec<MentionCandidate> = self
+            .other_project_agents()
+            .map(|(session, project)| {
+                let label = mention_label(session);
+                MentionCandidate {
+                    id: format!("agent:{}", session.id),
+                    name: label.clone(),
+                    label,
+                    detail: Some(project.to_owned()),
+                    kind: MentionKind::OtherProject(session.harness.clone()),
+                    token: session.process_id.clone(),
+                }
+            })
+            .collect();
+
         let mut entries = rank_mentions(agents, &query);
         entries.extend(rank_mentions(bots, &query));
         entries.extend(rank_mentions(processes, &query));
         entries.extend(rank_mentions(self.mention_launchers(), &query));
+        entries.extend(rank_mentions(elsewhere, &query));
         entries
     }
 
@@ -1631,20 +1681,18 @@ impl AppState {
 
     fn process_chip(&self, id: &str) -> Option<MentionChip> {
         let qualified = (!id.contains(':'))
-            .then(|| self.active_session().and_then(|s| s.host.as_deref()))
+            .then(|| match self.mention_target() {
+                MentionTarget::Hero => self.launch_target_host(),
+                MentionTarget::Composer => self.active_session().and_then(|s| s.host.clone()),
+            })
             .flatten()
             .map(|host| format!("{host}:{id}"));
         let id = qualified.as_deref().unwrap_or(id);
         let mut sessions = self.sessions.iter().filter(|s| s.process_id == id);
         let first = sessions.clone().next();
         if let Some(session) = sessions.find(|s| !session_ended(&s.status)).or(first) {
-            let name = if session.title.trim().is_empty() {
-                session.harness.clone()
-            } else {
-                session.title.clone()
-            };
             return Some(MentionChip {
-                name,
+                name: mention_label(session),
                 tone: if session_ended(&session.status) {
                     ChipTone::Ended
                 } else {
@@ -1712,6 +1760,7 @@ impl AppState {
                 && !session_ended(&sess.status)
         }) || self.processes.iter().any(|p| project.is_none_or(|id| p.project_id == id))
             || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
+            || self.other_project_agents().next().is_some()
             || !self
                 .mention_installed_harnesses(self.mention_target_host().as_deref())
                 .is_empty()

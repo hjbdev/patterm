@@ -8,15 +8,17 @@ use serde_json::Value;
 use crate::conversations::output::{self, Include, Read};
 use crate::error::AppResult;
 use crate::mcp::{Call, Registry};
+use crate::mentions::Reach;
 
 pub fn register(registry: &mut Registry) {
     registry
         .tool(
             "get_conversation_output",
             "cli.process",
-            "Read what an agent said, in pages, newest first, with its turn state, latest answer and last report.",
+            "Read what an agent in your project, or one the user mentions from another, said: in pages, newest first, with its turn state, latest answer and last report.",
         )
         .usage(&[
+            "An agent in another project can be read once the user names its process ID in a message to you. list_processes doesn't show it.",
             "For older messages, pass next_before as before until has_more is false. If a cursor no longer matches, read again without before. A long message can start the next page or be cut (truncated).",
             "turn.state ended means the agent stopped its turn, not that its task is done. Treat work as done only after its report (last_report) or a clear final answer.",
             "Agents that aren't live are read from imported history; stale says when it may be behind.",
@@ -67,9 +69,9 @@ fn sixteen_thousand() -> i64 {
 }
 
 async fn conversation_output(call: Call, args: ConversationOutput) -> AppResult<Value> {
-    let process_id = call
+    let (process_id, _) = call
         .caller
-        .process_for(&call.app.db, &args.process_id)
+        .thread_for(&call.app.db, &args.process_id, Reach::Read)
         .await?;
     // History may not be open yet; a live agent does not need it, and a
     // non-live one reads as empty history, as before.

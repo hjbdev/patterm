@@ -218,6 +218,7 @@ async fn restart(
                     // its generated or native title.
                     name: source.display_name.clone(),
                     initial_prompt: None,
+                    prompt_from_owner: false,
                     initial_attachments: Vec::new(),
                     resume: Some(Resume {
                         resume_id: source.resume_id.clone().unwrap_or_default(),

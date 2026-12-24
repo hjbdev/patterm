@@ -466,7 +466,7 @@ impl IdleCompaction {
         set_notice(&app.db, process_id, Some(&attempt)).await?;
         let Err(error) = app
             .agents
-            .turn_command(app, process_id, Command::Compact)
+            .turn_command(app, process_id, Command::Compact, false)
             .await
         else {
             return Ok(());

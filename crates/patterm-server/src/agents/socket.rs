@@ -36,7 +36,11 @@ pub fn register(operations: &mut Operations) {
         Lane::Interruptible,
         Access::Controller,
         async |caller: Caller, request: AgentSend| -> AppResult<AgentSent> {
-            caller.app.agents.send_input(&caller.app, request).await
+            caller
+                .app
+                .agents
+                .send_input(&caller.app, request, !caller.relayed)
+                .await
         },
     );
     operations.add(
@@ -158,6 +162,7 @@ pub fn register(operations: &mut Operations) {
                         name: request.name,
                         text: request.text,
                     },
+                    !caller.relayed,
                 )
                 .await
         },
@@ -187,6 +192,7 @@ pub fn register(operations: &mut Operations) {
                         action,
                         objective: request.objective,
                     },
+                    !caller.relayed,
                 )
                 .await
         },
@@ -199,7 +205,7 @@ pub fn register(operations: &mut Operations) {
             caller
                 .app
                 .agents
-                .turn_command(&caller.app, &request.process_id, Command::Compact)
+                .turn_command(&caller.app, &request.process_id, Command::Compact, false)
                 .await
         },
     );
@@ -408,7 +414,13 @@ impl Agents {
 
     /// A browser's prompt. File references and uploads are checked against
     /// the agent's working directory and the upload store first.
-    pub async fn send_input(&self, app: &App, request: AgentSend) -> AppResult<AgentSent> {
+    /// `opens_mentions` is false for one relayed from a paired host.
+    pub async fn send_input(
+        &self,
+        app: &App,
+        request: AgentSend,
+        opens_mentions: bool,
+    ) -> AppResult<AgentSent> {
         let (references, attachments) = super::files::resolve(
             app,
             &request.process_id,
@@ -425,6 +437,7 @@ impl Agents {
                     message_id: Some(request.message_id),
                     references,
                     attachments,
+                    from_owner: opens_mentions,
                     ..Resolved::default()
                 },
             )

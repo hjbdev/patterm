@@ -87,7 +87,12 @@ Browser paths are server paths; hide native directory browsing in browser mode.
   in launch instructions (`crates/patterm-server/src/agents/context.rs`).
 - Tools enforce the caller's project scope, and a caller-supplied `project_id`
   never widens it. Only the assistant and workspace routines reach across
-  projects. A bot is scoped to its own hidden project plus the user projects its
+  projects, with one exception: an agent may read (`get_conversation_output`) and
+  message (`send_message`) a thread of another user project on this host that the
+  owner named in a prompt to it, and that thread may reply once messaged. Only
+  text the owner sent on this host grants this
+  (`crates/patterm-server/src/mentions.rs`), never an agent's, bot's, timer's or
+  routine's. A bot is scoped to its own hidden project plus the user projects its
   settings name, when it names one. The assistant is the built-in bot (`bots.v1`
   entry `assistant`) with the `assistant` session role.
 - Register owner-only tools (settings, MCP servers) as hidden, so agents can
