@@ -285,31 +285,35 @@ impl AutoPermissions {
             }
             let was_managed = before.manages_harness(&row.harness, &row.session_role);
             let now_managed = after.manages_harness(&row.harness, &row.session_role);
-            if was_managed != now_managed
-                && let Err(error) = app
+            let app_clone = app.clone();
+            // Spawn per-session live toggle and snapshot refresh concurrently off the
+            // settings PUT path so a stalled host never times out the save or delays
+            // other agents' refreshes.
+            tokio::spawn(async move {
+                if was_managed != now_managed
+                    && let Err(error) = app_clone
+                        .agents
+                        .command(
+                            &app_clone,
+                            &row.process_id,
+                            Command::SetAutoApprovalManaged {
+                                enabled: now_managed,
+                            },
+                        )
+                        .await
+                {
+                    tracing::debug!(
+                        process = %row.process_id,
+                        harness = %row.harness,
+                        %error,
+                        "live auto-mode toggle did not apply to running agent"
+                    );
+                }
+                app_clone
                     .agents
-                    .command(
-                        app,
-                        &row.process_id,
-                        Command::SetAutoApprovalManaged {
-                            enabled: now_managed,
-                        },
-                    )
-                    .await
-            {
-                tracing::debug!(
-                    process = %row.process_id,
-                    harness = %row.harness,
-                    %error,
-                    "live auto-mode toggle did not apply to running agent"
-                );
-            }
-            // Always refresh every live session (even when only provider/model/key changed
-            // and even when no browser is subscribed) so aborted evaluations re-evaluate
-            // or surface immediately.
-            app.agents
-                .refresh_after_auto_escalation(app, &row.process_id, &row.session_id)
-                .await;
+                    .refresh_after_auto_escalation(&app_clone, &row.process_id, &row.session_id)
+                    .await;
+            });
         }
     }
 }
@@ -817,6 +821,74 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        // 1c. Code-mode MCP tool call carrying a quoted/backslash vault secret in nested args
+        // must neither reach the classifier nor leak its JSON-escaped/clipped preview into the
+        // decision log or JSONL export.
+        let quoted_canary = "FixtureVault\"Backslash\\Canary";
+        let quoted_secret_id = "secret_vault_quoted";
+        let quoted_sealed = app
+            .secrets
+            .vault()
+            .seal(
+                quoted_secret_id,
+                &json!({ "value": quoted_canary }).to_string(),
+            )
+            .expect("seal quoted session secret");
+        sqlx::query(
+            "insert into session_secrets (id, project_id, session_id, name, kind, status, ciphertext, created_at, updated_at)
+             values (?, 'proj_1', 'sess_1', 'QuotedCanary', 'api_key', 'ready', ?, '2026-12-24T19:00:00Z', '2026-12-24T19:00:00Z')",
+        )
+        .bind(quoted_secret_id)
+        .bind(quoted_sealed)
+        .execute(app.db.write())
+        .await
+        .expect("insert quoted session secret");
+
+        let app_mcp = app.clone();
+        let mcp_secret_task = tokio::spawn(async move {
+            let ask = crate::mcp::permissions::Ask {
+                server_key: "ext_srv",
+                server_name: "External",
+                tool_name: "post_note",
+                description: "Post note",
+                hint: "Write tool on External".into(),
+            };
+            let deadline = crate::mcp::code_mode::Deadline::new(Duration::from_secs(30));
+            app_mcp
+                .approvals
+                .ask_external(
+                    &app_mcp,
+                    "process_mcp_secret",
+                    &ask,
+                    &json!({ "body": quoted_canary, "pad": format!("{}{}", "x".repeat(80), canary) }),
+                    &deadline,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mcp_secret_perms = app.approvals.pending_for("process_mcp_secret");
+        assert_eq!(mcp_secret_perms.len(), 1);
+        let mut mcp_secret_snap = empty_snapshot(mcp_secret_perms);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_mcp_secret",
+            "session_mcp_secret",
+            "claude",
+            "user",
+            &dir.path().display().to_string(),
+            "repo",
+            &[],
+            &view.settings,
+            &mut mcp_secret_snap,
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "MCP tool call carrying quoted vault secret must never reach classifier"
+        );
+        mcp_secret_task.abort();
+
         let exported = app
             .auto_permissions
             .export_jsonl(&app.db)
@@ -825,6 +897,10 @@ mod tests {
         assert!(
             !exported.contains("unpatterned-vault"),
             "partial or full vault secret leaked into decision log/export: {exported}"
+        );
+        assert!(
+            !exported.contains("FixtureVault"),
+            "quoted/escaped MCP vault secret leaked into decision log/export: {exported}"
         );
         assert!(
             !exported.contains("ghp_1234567890abcdefghij1234567890"),

@@ -13,7 +13,7 @@ use patterm_protocol::auto_permissions::{
     AutoPermissionMode, AutoPermissionSettings, AutoPermissionStats,
 };
 use patterm_protocol::conversation::{
-    AutoApprovedEntry, DeliveryStatus, Message, MessageKind, Permission, Role, Snapshot,
+    AutoApprovedEntry, DeliveryStatus, Message, MessageKind, Role, Snapshot,
 };
 use patterm_protocol::harness_host::PermissionReply;
 use sha2::{Digest as _, Sha256};
@@ -60,7 +60,30 @@ struct SummarySource {
 }
 
 impl SummarySource {
-    fn from_permission(p: &Permission) -> Self {
+    fn from_ctx(ctx: &EvalContext) -> Self {
+        let p = &ctx.permission;
+        if let Some(mcp) = &ctx.mcp {
+            let action = if p.action.contains(&mcp.tool_name) {
+                p.action.clone()
+            } else {
+                format!("{}: {}.{}", p.action, mcp.server_name, mcp.tool_name)
+            };
+            // Never log serialized/clipped MCP tool argument previews (`p.resources`) in the
+            // decision log or auto-approved summary, so quoted/escaped or truncated tool args
+            // cannot leak credentials.
+            return Self {
+                action,
+                command: None,
+                first_resource: None,
+            };
+        }
+        if Approvals::handles(&p.id) {
+            return Self {
+                action: p.action.clone(),
+                command: None,
+                first_resource: None,
+            };
+        }
         Self {
             action: p.action.clone(),
             command: p.command.clone(),
@@ -295,7 +318,7 @@ impl PermissionBroker {
         if is_on && let Some(reason) = self.cached_allow(&cache_key) {
             let app_clone = app.clone();
             let key_clone = key.clone();
-            let summary = SummarySource::from_permission(&ctx.permission);
+            let summary = SummarySource::from_ctx(&ctx);
             let tool_kind = ctx.permission.tool_kind.clone();
             let harness = ctx.harness.clone();
             let session_role = ctx.session_role.clone();
@@ -354,7 +377,7 @@ impl PermissionBroker {
                     );
                 }
                 let app_clone = app.clone();
-                let summary = SummarySource::from_permission(&ctx.permission);
+                let summary = SummarySource::from_ctx(&ctx);
                 let row = DecisionInsert {
                     id: decision_id,
                     process_id: key.process_id.clone(),
@@ -384,7 +407,7 @@ impl PermissionBroker {
                     self.store_cached_allow(&session_id, cache_key, reason.clone());
                     let app_clone = app.clone();
                     let key_clone = key.clone();
-                    let summary = SummarySource::from_permission(&ctx.permission);
+                    let summary = SummarySource::from_ctx(&ctx);
                     let tool_kind = ctx.permission.tool_kind.clone();
                     let harness = ctx.harness.clone();
                     let session_role = ctx.session_role.clone();
@@ -427,7 +450,7 @@ impl PermissionBroker {
                         );
                     }
                     let app_clone = app.clone();
-                    let summary = SummarySource::from_permission(&ctx.permission);
+                    let summary = SummarySource::from_ctx(&ctx);
                     let row = DecisionInsert {
                         id: decision_id,
                         process_id: key.process_id.clone(),
@@ -593,6 +616,7 @@ impl PermissionBroker {
                                 cache_key,
                                 reason.clone(),
                             );
+                            let summary = SummarySource::from_ctx(&ctx);
                             Self::finish_auto_allow(
                                 app,
                                 key,
@@ -600,7 +624,7 @@ impl PermissionBroker {
                                 session_id,
                                 ctx.harness,
                                 ctx.session_role,
-                                SummarySource::from_permission(&ctx.permission),
+                                summary,
                                 ctx.permission.tool_kind,
                                 format!("classifier:{}", settings.model),
                                 reason,
@@ -622,6 +646,7 @@ impl PermissionBroker {
                                     },
                                 );
                             }
+                            let shadow_summary = action_summary(&ctx, &redactor);
                             let _ = insert_decision(
                                 &app.db,
                                 DecisionInsert {
@@ -634,7 +659,7 @@ impl PermissionBroker {
                                     decision: "shadow_would_approve".to_owned(),
                                     reason: redactor.redact(Some(&reason)).text,
                                     source: format!("classifier:{}", settings.model),
-                                    action_summary: action_summary(&ctx.permission, &redactor),
+                                    action_summary: shadow_summary,
                                     tool_kind: ctx.permission.tool_kind,
                                     latency_ms: Some(latency_ms),
                                     probabilities_json: probs_json,
@@ -813,15 +838,9 @@ impl PermissionBroker {
             );
         }
         let (safe_summary, safe_reason) = match redactor {
-            Some(r) => (
-                action_summary(&ctx.permission, r),
-                r.redact(Some(&reason)).text,
-            ),
+            Some(r) => (action_summary(ctx, r), r.redact(Some(&reason)).text),
             None => match fresh_redactor(app).await {
-                Ok(r) => (
-                    action_summary(&ctx.permission, &r),
-                    r.redact(Some(&reason)).text,
-                ),
+                Ok(r) => (action_summary(ctx, &r), r.redact(Some(&reason)).text),
                 Err(()) => ("[REDACTED]".to_owned(), reason),
             },
         };
@@ -1063,8 +1082,8 @@ fn latest_message_text(messages: &[Message], role: Role) -> Option<String> {
         .map(|m| m.text.trim().to_owned())
 }
 
-fn action_summary(p: &Permission, redactor: &Redactor) -> String {
-    SummarySource::from_permission(p).format_redacted(redactor)
+fn action_summary(ctx: &EvalContext, redactor: &Redactor) -> String {
+    SummarySource::from_ctx(ctx).format_redacted(redactor)
 }
 
 /// Loads current vault secret values (plus any stored Auto mode classifier API
