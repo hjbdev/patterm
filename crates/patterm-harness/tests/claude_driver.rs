@@ -336,6 +336,16 @@ async fn auto_approval_managed_forces_manual_and_toggles_live() {
     // Toggle off and verify live mode switches cleanly.
     driver.set_auto_approval_managed(false).unwrap();
     assert!(!driver.snapshot().controls.auto_approval_managed);
+    // Explicitly switching an unmanaged session back to manual and calling
+    // set_auto_approval_managed(false) again must be a no-op (never re-enable native auto).
+    driver
+        .configure(patterm_harness::claude::ClaudeSetting::Mode(
+            "default".into(),
+        ))
+        .unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
+    driver.set_auto_approval_managed(false).unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
     driver.stop();
 }
 

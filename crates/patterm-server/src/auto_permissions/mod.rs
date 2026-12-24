@@ -42,16 +42,30 @@ impl Setting for AutoPermissionSettings {
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings, ChangeTopic::Workbench];
 }
 
-#[derive(Default)]
 struct ProcessReconcile {
     running: bool,
     dirty: bool,
     applied: Option<bool>,
+    target_seq: u64,
+    done_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl ProcessReconcile {
+    fn new(initial_applied: Option<bool>) -> Self {
+        let (done_tx, _) = tokio::sync::watch::channel(0);
+        Self {
+            running: false,
+            dirty: false,
+            applied: initial_applied,
+            target_seq: 0,
+            done_tx,
+        }
+    }
 }
 
 /// Server-owned per-process reconciler for `SetAutoApprovalManaged`. Keeps
 /// ordered harness reconciliation alive independently of HTTP request lifetimes
-/// so rapid saves converge in order and never block or time out `PUT`.
+/// while letting mode/scope `PUT`s await toggle completion via `watch`.
 #[derive(Default)]
 struct Reconciler {
     processes: Mutex<HashMap<String, ProcessReconcile>>,
@@ -107,76 +121,82 @@ impl AutoPermissions {
         app: &App,
         patch: AutoPermissionSettingsPatch,
     ) -> AppResult<AutoPermissionSettingsView> {
-        let _guard = self.update_lock.lock().await;
-        let before = self.settings(&app.db).await?;
-        let mut next = before.clone();
+        let waiters = {
+            let _guard = self.update_lock.lock().await;
+            let before = self.settings(&app.db).await?;
+            let mut next = before.clone();
 
-        if let Some(mode) = patch.mode {
-            next.mode = mode;
-        }
-        if let Some(force) = patch.force_ask_in_shadow {
-            next.force_ask_in_shadow = force;
-        }
-        if let Some(provider) = patch.provider {
-            next.provider = provider;
-        }
-        if let Some(custom) = patch.custom_endpoint {
-            let trimmed = custom.trim().to_owned();
-            next.custom_endpoint = (!trimmed.is_empty()).then_some(trimmed);
-        }
-        if let Some(model) = patch.model {
-            let trimmed = model.trim();
-            next.model = if trimmed.is_empty() {
-                DEFAULT_AUTO_MODEL.to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-        }
-        if let Some(preset) = patch.preset {
-            next.preset = preset;
-        }
-        if let Some(harnesses) = patch.harnesses {
-            next.harnesses = harnesses;
-        }
-        if let Some(include_routines) = patch.include_routines {
-            next.include_routines = include_routines;
-        }
-        if let Some(reuse) = patch.reuse_opencode_zen_key {
-            next.reuse_opencode_zen_key = reuse;
-        }
-
-        // Validate endpoint before saving if custom or enabled.
-        let endpoint = next.resolved_endpoint();
-        if (!endpoint.is_empty()
-            || next.mode != patterm_protocol::auto_permissions::AutoPermissionMode::Off)
-            && let Err(error) = DecisionClassifierClient::validate_endpoint(&endpoint)
-        {
-            return Err(AppError::http(StatusCode::BAD_REQUEST, error.to_string()));
-        }
-
-        if let Some(api_key) = patch.api_key {
-            let trimmed = api_key.trim();
-            if trimmed.is_empty() {
-                settings::remove_raw(&app.db, API_KEY_SETTING).await?;
-            } else {
-                let sealed = self
-                    .vault
-                    .seal_field(VAULT_TABLE, VAULT_ID, VAULT_COL, trimmed)
-                    .map_err(|error| {
-                        AppError::http(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                    })?;
-                settings::store(&app.db, API_KEY_SETTING, &BASE64.encode(sealed)).await?;
+            if let Some(mode) = patch.mode {
+                next.mode = mode;
             }
+            if let Some(force) = patch.force_ask_in_shadow {
+                next.force_ask_in_shadow = force;
+            }
+            if let Some(provider) = patch.provider {
+                next.provider = provider;
+            }
+            if let Some(custom) = patch.custom_endpoint {
+                let trimmed = custom.trim().to_owned();
+                next.custom_endpoint = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(model) = patch.model {
+                let trimmed = model.trim();
+                next.model = if trimmed.is_empty() {
+                    DEFAULT_AUTO_MODEL.to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+            }
+            if let Some(preset) = patch.preset {
+                next.preset = preset;
+            }
+            if let Some(harnesses) = patch.harnesses {
+                next.harnesses = harnesses;
+            }
+            if let Some(include_routines) = patch.include_routines {
+                next.include_routines = include_routines;
+            }
+            if let Some(reuse) = patch.reuse_opencode_zen_key {
+                next.reuse_opencode_zen_key = reuse;
+            }
+
+            // Validate endpoint before saving if custom or enabled.
+            let endpoint = next.resolved_endpoint();
+            if (!endpoint.is_empty()
+                || next.mode != patterm_protocol::auto_permissions::AutoPermissionMode::Off)
+                && let Err(error) = DecisionClassifierClient::validate_endpoint(&endpoint)
+            {
+                return Err(AppError::http(StatusCode::BAD_REQUEST, error.to_string()));
+            }
+
+            if let Some(api_key) = patch.api_key {
+                let trimmed = api_key.trim();
+                if trimmed.is_empty() {
+                    settings::remove_raw(&app.db, API_KEY_SETTING).await?;
+                } else {
+                    let sealed = self
+                        .vault
+                        .seal_field(VAULT_TABLE, VAULT_ID, VAULT_COL, trimmed)
+                        .map_err(|error| {
+                            AppError::http(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                        })?;
+                    settings::store(&app.db, API_KEY_SETTING, &BASE64.encode(sealed)).await?;
+                }
+            }
+
+            settings::update(app, next.clone()).await?;
+            self.classifier.reset_circuit();
+            self.broker.on_settings_changed(next.mode);
+
+            // Queue server-owned per-process reconciliation while holding `update_lock`
+            // so target sequence numbers match DB commit order, then release `update_lock`
+            // before awaiting any needed live harness toggles.
+            self.sync_running_sessions(app, &before, &next).await
+        };
+
+        for (mut rx, wait_seq) in waiters {
+            let _ = rx.wait_for(|&done| done >= wait_seq).await;
         }
-
-        settings::update(app, next.clone()).await?;
-        self.classifier.reset_circuit();
-        self.broker.on_settings_changed(next.mode);
-
-        // Trigger server-owned per-process reconciliation off the HTTP request
-        // lifetime so PUT returns immediately and rapid toggles stay strictly
-        // ordered per running session.
-        self.sync_running_sessions(app).await;
 
         self.view(app).await
     }
@@ -280,7 +300,12 @@ impl AutoPermissions {
         }
     }
 
-    async fn sync_running_sessions(&self, app: &App) {
+    async fn sync_running_sessions(
+        &self,
+        app: &App,
+        before: &AutoPermissionSettings,
+        after: &AutoPermissionSettings,
+    ) -> Vec<(tokio::sync::watch::Receiver<u64>, u64)> {
         #[derive(sqlx::FromRow)]
         struct LiveSession {
             session_id: String,
@@ -307,6 +332,8 @@ impl AutoPermissions {
         let live_ids: HashSet<&str> = live.iter().map(|r| r.process_id.as_str()).collect();
 
         let mut to_spawn = Vec::new();
+        let mut waiters = Vec::new();
+        let mut to_refresh_only = Vec::new();
         {
             let mut map = self
                 .reconciler
@@ -315,11 +342,30 @@ impl AutoPermissions {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.retain(|pid, state| state.running || live_ids.contains(pid.as_str()));
             for row in live {
-                let entry = map.entry(row.process_id.clone()).or_default();
-                entry.dirty = true;
-                if !entry.running {
-                    entry.running = true;
-                    to_spawn.push(row);
+                let was_managed = before.manages_harness(&row.harness, &row.session_role);
+                let now_managed = after.manages_harness(&row.harness, &row.session_role);
+                let entry = map
+                    .entry(row.process_id.clone())
+                    .or_insert_with(|| ProcessReconcile::new(Some(was_managed)));
+                let needs_toggle = entry.applied != Some(now_managed) || entry.running;
+                if needs_toggle {
+                    entry.target_seq = entry.target_seq.saturating_add(1);
+                    let wait_seq = entry.target_seq;
+                    entry.dirty = true;
+                    waiters.push((entry.done_tx.subscribe(), wait_seq));
+                    if !entry.running {
+                        entry.running = true;
+                        to_spawn.push(row);
+                    }
+                } else {
+                    // Managed state did not change (e.g. key/model/provider save while Off or On):
+                    // send zero native harness commands and only refresh snapshots asynchronously
+                    // when Auto mode is active or was active.
+                    if before.evaluates_harness(&row.harness, &row.session_role)
+                        || after.evaluates_harness(&row.harness, &row.session_role)
+                    {
+                        to_refresh_only.push((row.process_id, row.session_id));
+                    }
                 }
             }
         }
@@ -337,13 +383,25 @@ impl AutoPermissions {
                 .await;
             });
         }
+
+        for (process_id, session_id) in to_refresh_only {
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                app_clone
+                    .agents
+                    .refresh_after_auto_escalation(&app_clone, &process_id, &session_id)
+                    .await;
+            });
+        }
+
+        waiters
     }
 }
 
 /// Single server-owned worker per `process_id`: drains coalesced settings
 /// changes sequentially against the latest committed SQLite settings so rapid
 /// `Off -> On` toggles can never apply out of order or be cancelled by an HTTP
-/// timeout/disconnect.
+/// timeout/disconnect, while signalling `done_tx` as each pass settles.
 async fn reconcile_process(
     app: App,
     session_id: String,
@@ -352,7 +410,7 @@ async fn reconcile_process(
     session_role: String,
 ) {
     loop {
-        let applied = {
+        let (applied, target_seq, done_tx) = {
             let mut map = app
                 .auto_permissions
                 .reconciler
@@ -367,10 +425,11 @@ async fn reconcile_process(
                 return;
             }
             entry.dirty = false;
-            entry.applied
+            (entry.applied, entry.target_seq, entry.done_tx.clone())
         };
 
         if !app.agents.is_live(&process_id) || app.agents.is_hibernated(&process_id) {
+            let _ = done_tx.send(target_seq);
             let mut map = app
                 .auto_permissions
                 .reconciler
@@ -382,6 +441,7 @@ async fn reconcile_process(
         }
 
         let Ok(cfg) = app.auto_permissions.settings(&app.db).await else {
+            let _ = done_tx.send(target_seq);
             continue;
         };
         let desired = cfg.manages_harness(&harness, &session_role);
@@ -416,9 +476,10 @@ async fn reconcile_process(
                 }
             }
         }
+        let _ = done_tx.send(target_seq);
 
         // Refresh snapshots asynchronously so a stalled host snapshot read
-        // never blocks subsequent mode toggles for this session either.
+        // never blocks `PUT` or subsequent mode toggles for this session.
         let app_refresh = app.clone();
         let pid = process_id.clone();
         let sid = session_id.clone();

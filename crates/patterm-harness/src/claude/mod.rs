@@ -524,10 +524,13 @@ impl ClaudeDriver {
     }
 
     /// Toggles Patterm Auto mode's forced ask-Patterm state on a live session.
-    /// Preserves `plan` mode; otherwise switches between `default` (`manual`)
-    /// when managed and `auto` when unmanaged.
+    /// No-ops when the managed state is unchanged so an unmanaged session in
+    /// `manual` mode is never flipped to native `auto`. Preserves `plan` mode.
     pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), ClaudeError> {
         let mut state = lock(&self.state);
+        if state.controls.auto_approval_managed == enabled {
+            return Ok(());
+        }
         state.controls.auto_approval_managed = enabled;
         if state.controls.mode != "plan" {
             let (wire, display) = if enabled {
