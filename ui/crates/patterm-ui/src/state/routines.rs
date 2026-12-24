@@ -718,6 +718,7 @@ impl AppState {
         self.sessions
             .iter()
             .filter(|x| x.status == "running" && x.host.as_deref() == host)
+            .filter(|x| self.workspace_run.as_ref() != Some(&x.id))
             .collect()
     }
 
@@ -854,8 +855,8 @@ impl AppState {
     /// Whom a run's conversation is with, while this window can still open it.
     fn run_conversation(&self, run: &AutomationRunRecord) -> Option<RunConversation> {
         let process = run.process_id.as_deref()?;
-        if let Some(session) = self.sessions.iter().find(|s| s.process_id == process) {
-            return Some(RunConversation::Session(session.id.clone()));
+        if let Some(session) = self.session_for_process(process) {
+            return Some(RunConversation::Session(session));
         }
         let session = run.session_id.as_deref()?;
         self.bots
@@ -1858,11 +1859,7 @@ impl AppState {
                         self.open_routine_report(run);
                     } else if self.tab == super::Tab::Routines {
                         // The log holds only the newest runs. An older one's agent may still be open.
-                        let session = self
-                            .sessions
-                            .iter()
-                            .find(|s| Some(&s.process_id) == process.as_ref())
-                            .map(|s| s.id.clone());
+                        let session = process.and_then(|id| self.session_for_process(&id));
                         if let Some(id) = session {
                             self.shell.mobile_section = super::shell::MobileSection::Threads;
                             self.select_session(&id);
@@ -3940,5 +3937,88 @@ mod tests {
         assert!(s.routines_step_back(), "Escape closes the form");
         s.open_new_routine();
         assert_eq!(s.routines.draft.prompt.text, "", "and drops what was in it");
+    }
+
+    #[test]
+    fn a_run_without_a_project_opens_until_its_agent_stops() {
+        use crate::state::workbench::{project_bot_sessions, project_bots};
+        use crate::state::{HeldWorkbench, Tab};
+        let session = |id: &str, process: &str, role: &str| {
+            json!({
+                "id": id, "parentId": null, "parentProcessId": null, "processId": process,
+                "processStatus": "running", "worktreeId": null, "harness": "claude",
+                "sessionRole": role, "botId": null, "resumeStatus": "none", "resumeId": null,
+                "activity": "waiting", "backgroundTasks": 0, "lastTitle": null, "displayName": null,
+                "title": id,
+                "model": null, "reasoning": null, "startedAt": "2026-12-10T15:00:00Z",
+                "exitedAt": null
+            })
+        };
+        let project = |id: &str, kind: &str, sessions: Vec<Value>| {
+            json!({
+                "project": { "id": id, "name": id, "path": "/p", "logo": null, "kind": kind,
+                    "contextRevision": 0 },
+                "projectSessions": sessions, "processes": [], "worktrees": [], "timers": [],
+            })
+        };
+        let held = |version: u64, assistant: Vec<Value>| HeldWorkbench {
+            epoch: "e".into(),
+            version,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: serde_json::from_value(json!([
+                    project(
+                        "proj",
+                        "workspace",
+                        vec![session("agent", "process_1", "orchestrator")]
+                    ),
+                    project("assistant", "assistant", assistant),
+                ]))
+                .unwrap(),
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        };
+        let main = || session("main", "process_2", "assistant");
+        let running = held(1, vec![main(), session("run", "process_3", "routine")]);
+        // The assistant's own conversation is never the automation's.
+        assert_eq!(project_bot_sessions(&running.snapshot).len(), 1);
+        assert_eq!(project_bots(&running.snapshot).len(), 1);
+
+        let mut s = AppState::live();
+        s.conn = ConnState::Live;
+        s.held_workbench = Some(running.clone());
+        s.sync_from_held_workbench();
+        s.nav.sidebar.all_agents = true;
+        assert!(!s.sessions.iter().any(|x| x.id == "run"));
+        let selected = |s: &AppState| s.active_session().map(|x| x.id.clone());
+
+        s.open_notification_target(Some("process_3"));
+        assert_eq!((s.tab, selected(&s).as_deref()), (Tab::Conversation, Some("run")));
+        assert_eq!(s.active_agent_process_id(), Some("process_3"));
+        assert_eq!(s.selected_project_id.as_deref(), Some("proj"));
+        assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
+        assert!(!s.sidebar_scope().iter().any(|x| x.id == "run"));
+        assert!(!s.routine_sessions().iter().any(|x| x.id == "run"));
+        // Its todo opens in its own project, and the project's own pages stay the project's.
+        s.select_todo("todo");
+        assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
+        s.open_tab(Tab::ProjectPages);
+        assert_eq!(s.context_project_id().as_deref(), Some("proj"));
+        s.open_tab(Tab::Conversation);
+        s.sync_from_held_workbench();
+        assert_eq!(selected(&s).as_deref(), Some("run"));
+
+        s.select_session("agent");
+        assert!(
+            !s.sessions.iter().any(|x| x.id == "run"),
+            "it left the list with the view"
+        );
+        s.select_session("run");
+        s.held_workbench = Some(held(2, vec![main()]));
+        s.sync_from_held_workbench();
+        assert_eq!(s.tab, Tab::Routines, "another agent took its place");
+        assert_eq!(selected(&s).as_deref(), Some("agent"));
+        assert_eq!(s.session_for_process("process_3"), None);
     }
 }

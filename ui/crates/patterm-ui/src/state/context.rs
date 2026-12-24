@@ -404,6 +404,8 @@ pub struct ContextState {
     pub scratch_open: bool,
     /// The project pages show a record opened from the selected bot's context.
     pub bot_records: bool,
+    /// They show one opened from the context of a run that belongs to no project.
+    pub run_records: bool,
 
     // Drafts.
     pub todo_draft: TextEdit,
@@ -495,6 +497,7 @@ impl ContextState {
             scratch_editing: false,
             scratch_open: false,
             bot_records: false,
+            run_records: false,
             todo_draft: TextEdit::new(""),
             todo_priority: TodoPriority::Medium,
             todo_edit: RecordEdit::default(),
@@ -832,9 +835,17 @@ impl AppState {
     pub fn context_project_id(&self) -> Option<String> {
         if self.context_is_bots() {
             self.bots.selected().and_then(|bot| bot.project_id.clone())
+        } else if let Some(run) = self.context_run() {
+            Some(run.project_id.clone())
         } else {
             self.selected_project_id.clone()
         }
+    }
+
+    /// The open automation's agent that belongs to no project, while context is its own.
+    fn context_run(&self) -> Option<&super::SessionEntry> {
+        self.open_workspace_run()
+            .filter(|_| self.tab != super::Tab::ProjectPages || self.context.run_records)
     }
 
     /// The session whose context is showing: the open bot's, else the selected agent's.
@@ -855,11 +866,13 @@ impl AppState {
     /// Opens a record from session context on its project page.
     fn open_context_record(&mut self, page: ProjectPageKind) {
         let bots = self.context_is_bots();
+        let run = self.context_run().is_some();
         self.leave_context_sheet();
         self.context.page = page;
         self.open_tab(super::Tab::ProjectPages);
-        if bots {
-            self.context.bot_records = true;
+        if bots || run {
+            self.context.bot_records = bots;
+            self.context.run_records = run && !bots;
             self.ensure_context_loaded();
         }
     }
@@ -1407,13 +1420,13 @@ impl AppState {
             self.send_history_list(offset > 0);
             return;
         }
-        let (Some(net), Some(project)) = (&self.net, &self.selected_project_id) else {
+        let (Some(net), Some(project)) = (&self.net, self.context_project_id()) else {
             return;
         };
         if self.conn != ConnState::Live || !self.context.pending_lists.insert(op.into()) {
             return;
         }
-        let base = format!("/api/projects/{}", url_encode_component(project));
+        let base = format!("/api/projects/{}", url_encode_component(&project));
         let id = format!("ctx:{}:{op}", self.context.seq);
         match op {
             "todo_list" | "scratchpad_list" => net.send(NetCommand::HttpPost {
@@ -1527,6 +1540,7 @@ impl AppState {
         self.context.session_seq = self.context.session_seq.wrapping_add(1);
         self.context.reset_for_live();
         self.context.bot_records = false;
+        self.context.run_records = false;
         self.context.history_query = TextEdit::new("");
         self.ensure_session_context_loaded();
     }
@@ -1572,8 +1586,13 @@ impl AppState {
     /// The record open on the project page in view.
     pub(crate) fn open_record(&self) -> Option<&String> {
         match self.context.page {
-            // A bot's record belongs to its own project, not the one in the address.
-            _ if self.tab != super::Tab::ProjectPages || self.context.bot_records => None,
+            // A bot's or run's record belongs to its own project, not the one in the address.
+            _ if self.tab != super::Tab::ProjectPages
+                || self.context.bot_records
+                || self.context.run_records =>
+            {
+                None
+            }
             ProjectPageKind::Todos => self.context.selected_todo.as_ref(),
             ProjectPageKind::Scratchpads => {
                 self.context.selected_scratchpad.as_ref().filter(|_| self.context.scratch_open)

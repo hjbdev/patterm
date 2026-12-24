@@ -3630,9 +3630,7 @@ impl AppState {
         let Some(process_id) = process_id else {
             return;
         };
-        if let Some(session_id) =
-            self.sessions.iter().find(|s| s.process_id == process_id).map(|s| s.id.clone())
-        {
+        if let Some(session_id) = self.session_for_process(process_id) {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
             self.select_session(&session_id);
@@ -3695,9 +3693,7 @@ impl AppState {
         };
         let bots = match &target {
             NotificationTarget::Bot(_) => true,
-            NotificationTarget::Agent { session, .. } => {
-                !self.sessions.iter().any(|s| s.id == *session)
-            }
+            NotificationTarget::Agent { session, .. } => !self.can_open_session(session),
             _ => false,
         };
         if !self.location_ready || (bots && !self.bots.loaded) {
@@ -3720,7 +3716,7 @@ impl AppState {
         self.leave_phone_bots();
         match target {
             NotificationTarget::Agent { project, session } => {
-                if self.sessions.iter().any(|s| s.id == session) {
+                if self.can_open_session(&session) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some(bot) = self
@@ -3736,9 +3732,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Process { project, process } => {
-                if let Some(session) =
-                    self.sessions.iter().find(|s| s.process_id == process).map(|s| s.id.clone())
-                {
+                if let Some(session) = self.session_for_process(&process) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some((owner, pty)) = self

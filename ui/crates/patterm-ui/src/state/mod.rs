@@ -226,6 +226,9 @@ pub struct AppState {
     pub worktrees: Vec<WorktreeEntry>,
 
     pub selected_project_id: Option<String>,
+    /// The open agent of an automation that belongs to no project. It is in `sessions` only
+    /// while it is open, since no list shows it (`RoutineRunDialog.vue`).
+    pub(crate) workspace_run: Option<String>,
     pub selected_session_id: Option<String>,
     pub selected_pty_id: Option<String>,
     pub selected_worktree_id: Option<String>,
@@ -446,6 +449,7 @@ impl AppState {
             processes: Vec::new(),
             worktrees: Vec::new(),
             selected_project_id: None,
+            workspace_run: None,
             selected_session_id: None,
             selected_pty_id: None,
             selected_worktree_id: None,
@@ -737,6 +741,7 @@ impl AppState {
         let messages = build_demo_messages();
 
         Self {
+            workspace_run: None,
             startup: PhoneStartup::default(),
             link_menu: None,
             sheet_bottom: Default::default(),
@@ -1093,7 +1098,8 @@ impl AppState {
             return;
         }
         let session = location.session.filter(|id| {
-            self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
+            self.hold_workspace_run(id)
+                || self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
         });
         self.mobile_screen = location.screen;
         if self.passive_library() {
@@ -1194,6 +1200,7 @@ impl AppState {
         }
         self.tab = tab;
         self.context.bot_records = false;
+        self.context.run_records = false;
         self.sync_gallery();
         self.shell.notification_tray_open = false;
         match tab {
@@ -1311,13 +1318,14 @@ impl AppState {
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
         self.sync_gallery();
+        let workspace_run = self.hold_workspace_run(session_id);
         let Some(project) =
             self.sessions.iter().find(|s| s.id == session_id).map(|s| s.project_id.clone())
         else {
             return;
         };
         self.enter_mobile_detail();
-        if self.selected_project_id.as_ref() != Some(&project) {
+        if !workspace_run && self.selected_project_id.as_ref() != Some(&project) {
             self.bind_project(&project, Some(session_id.to_owned()));
         } else {
             self.bind_session(session_id);
@@ -1444,9 +1452,64 @@ impl AppState {
             return None;
         }
         let id = self.selected_session_id.as_ref()?;
+        self.sessions.iter().find(|s| &s.id == id && self.in_view_scope(s))
+    }
+
+    /// Whether an agent can show in the selected project: it belongs there, or to no project.
+    fn in_view_scope(&self, s: &SessionEntry) -> bool {
+        Some(&s.project_id) == self.selected_project_id.as_ref()
+            || self.workspace_run.as_ref() == Some(&s.id)
+    }
+
+    /// The open agent, when it is an automation's that belongs to no project.
+    pub fn open_workspace_run(&self) -> Option<&SessionEntry> {
+        self.active_session().filter(|s| self.workspace_run.as_ref() == Some(&s.id))
+    }
+
+    /// Lists the agent of an automation that belongs to no project, so it can open. Returns
+    /// whether `session_id` is one.
+    fn hold_workspace_run(&mut self, session_id: &str) -> bool {
+        if self.workspace_run.as_deref() == Some(session_id) {
+            return true;
+        }
+        let Some(run) = self.held_workspace_run(|s| s.id == session_id) else {
+            return false;
+        };
+        // Leaving this agent, or opening another, takes it off the list again.
+        self.drop_workspace_run();
+        self.workspace_run = Some(run.id.clone());
+        self.sessions.push(run);
+        true
+    }
+
+    fn drop_workspace_run(&mut self) {
+        if let Some(id) = self.workspace_run.take() {
+            self.sessions.retain(|s| s.id != id);
+        }
+    }
+
+    fn held_workspace_run(
+        &self,
+        matches: impl Fn(&patterm_protocol::workbench::SessionDto) -> bool,
+    ) -> Option<SessionEntry> {
+        workbench::workspace_run(&self.held_workbench.as_ref()?.snapshot, matches)
+    }
+
+    /// The session of an agent this window can open, by its process.
+    pub(crate) fn session_for_process(&self, process_id: &str) -> Option<String> {
         self.sessions
             .iter()
-            .find(|s| &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref())
+            .find(|s| s.process_id == process_id)
+            .map(|s| s.id.clone())
+            .or_else(|| {
+                self.held_workspace_run(|s| s.process_id.as_deref() == Some(process_id))
+                    .map(|s| s.id)
+            })
+    }
+
+    pub(crate) fn can_open_session(&self, session_id: &str) -> bool {
+        self.sessions.iter().any(|s| s.id == session_id)
+            || self.held_workspace_run(|s| s.id == session_id).is_some()
     }
 
     pub fn active_agent_process_id(&self) -> Option<&str> {
@@ -2227,6 +2290,7 @@ impl AppState {
         self.reset_mention_presets();
         self.projects.clear();
         self.sessions.clear();
+        self.workspace_run = None;
         self.processes.clear();
         self.worktrees.clear();
         self.selected_project_id = None;
@@ -2301,8 +2365,15 @@ impl AppState {
             return;
         };
 
-        let (projects, sessions, processes, worktrees) =
+        let (projects, mut sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
+        let run = self
+            .workspace_run
+            .as_ref()
+            .and_then(|id| workbench::workspace_run(&held.snapshot, |s| s.id == *id));
+        // A stopped run's report says how it went; another agent must not take its place.
+        let run_ended = run.is_none() && self.open_workspace_run().is_some();
+        sessions.extend(run);
         let peers = workbench::peer_ids(&held.snapshot);
         // A dropped link removes every project and session for a peer. That is
         // not an authoritative close. Pin only the open thread, never a new choice.
@@ -2397,11 +2468,16 @@ impl AppState {
         }
         if !waiting_for_peer
             && self.selected_session_id.as_ref().is_none_or(|id| {
-                !self.sessions.iter().any(|s| {
-                    &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref()
-                })
+                !self.sessions.iter().any(|s| &s.id == id && self.in_view_scope(s))
             })
         {
+            if run_ended
+                && self.tab == Tab::Conversation
+                && !(self.startup.phone.get() == Some(true)
+                    && self.mobile_screen == MobileScreen::Home)
+            {
+                self.open_tab(Tab::Routines);
+            }
             let session = self
                 .sessions
                 .iter()

@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
 - Rune in the browser has Patterm’s icon, can be installed as an app, shows a page when you are offline, and counts unread notifications in its title and on the installed app’s icon.
+- Rune opens the conversation of an automation that belongs to no project while its agent is running, so you can follow it and answer what it asks. When the agent stops, Rune goes back to Automations.
+
+### Fixed
+
+- Rune no longer takes the agent of an automation that belongs to no project for the assistant’s own conversation.
+- Opening a todo or scratchpad from a bot’s context in Rune reads it from the bot’s own project, instead of sometimes finding nothing.
 
 ## [0.9.0-beta.13] - 2026-12-23
 
