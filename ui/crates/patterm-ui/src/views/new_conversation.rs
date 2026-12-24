@@ -334,16 +334,13 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             .iter()
             .filter_map(|target| {
                 let owner = s.projects.iter().find(|p| p.id == target.project_id)?;
-                let detail = match &target.host {
-                    Some(host) => format!("on {host}"),
-                    None => "This computer".into(),
-                };
+                let machine = target.host.as_deref().unwrap_or(s.this_host_label());
                 Some(
                     ComboboxOption::new(
                         target.target_project_id.clone(),
                         s.display_project_name(owner).to_owned(),
                     )
-                    .detail(detail),
+                    .detail(machine),
                 )
             })
             .collect();

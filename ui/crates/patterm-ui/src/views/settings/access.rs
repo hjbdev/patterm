@@ -193,7 +193,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         );
         return vec![settings_section(
             "hosts",
-            "This host",
+            s.this_host_label(),
             None,
             None,
             content,
@@ -224,7 +224,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
 
     vec![settings_section(
         "hosts",
-        "This host",
+        s.this_host_label(),
         None,
         None,
         content,

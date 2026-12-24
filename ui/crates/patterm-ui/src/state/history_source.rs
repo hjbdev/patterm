@@ -306,8 +306,9 @@ pub(super) struct HistorySource {
 }
 
 impl HistorySource {
-    pub fn label(&self) -> String {
-        self.host.clone().unwrap_or_else(|| "This computer".into())
+    /// The host's name; `this_host` is [`AppState::this_host_label`].
+    pub fn label(&self, this_host: &str) -> String {
+        self.host.as_deref().unwrap_or(this_host).to_owned()
     }
 
     pub fn is_local(&self) -> bool {

@@ -705,8 +705,8 @@ impl AppState {
         }
     }
 
-    /// Read the paired hosts again, for a page that offers a host picker: on entering it, on
-    /// a reconnect and on the `settings` topic, as Vue's `loadHosts`. Link states change, so a
+    /// Read this host's name and the paired hosts again: on connecting, on the `settings`
+    /// topic and on entering a page that offers a host picker. Link states change, so a
     /// page never relies on a list read earlier. One read at a time.
     pub fn ensure_hosts_loaded(&mut self) {
         if self.conn != ConnState::Live || self.hosts_requested {
@@ -728,7 +728,7 @@ impl AppState {
         // A change during the read may be newer than its answer, so one more read follows.
         let again = std::mem::take(&mut self.hosts_changed);
         self.mention_hosts.hosts_checked = !again;
-        if again && matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+        if again && self.tab != super::Tab::Settings {
             self.ensure_hosts_loaded();
         }
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
@@ -742,8 +742,8 @@ impl AppState {
         self.refresh_launch_target_fence();
     }
 
-    /// A `settings` change (pairing, renames, link changes or saved presets): pages showing a
-    /// host picker read the hosts again. Settings reads them itself. The composer's cached
+    /// A `settings` change (pairing, renames, link changes or saved presets) reads the hosts
+    /// again, as any page may name them. Settings reads them itself. The composer's cached
     /// paired presets are dropped so the next remote read gets fresh data and a failed read can
     /// recover; this host's conversations stay local and issue no host reads.
     pub(crate) fn hosts_on_data_changed(&mut self, payload: &serde_json::Value) {
@@ -756,9 +756,10 @@ impl AppState {
         }
         self.hosts_changed |= self.hosts_requested;
         self.reset_mention_presets();
-        if matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+        if self.tab != super::Tab::Settings {
             self.ensure_hosts_loaded();
-        } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
+        }
+        if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
             self.ensure_mention_host_data();
         }
         if self.tab == super::Tab::NewConversation
@@ -767,6 +768,12 @@ impl AppState {
         {
             self.ensure_launch_host_data();
         }
+    }
+
+    /// This host's name, as paired hosts see it. The server keeps it different from every
+    /// paired host's name.
+    pub fn this_host_label(&self) -> &str {
+        self.settings.hosts.as_ref().map_or("This host", |hosts| &hosts.identity.name)
     }
 
     /// Names of the paired hosts a page offers now, in the server's order.
@@ -785,11 +792,11 @@ impl AppState {
         self.connected_hosts(list).contains(&name)
     }
 
-    /// The picker's options: This host, each connected host, and the chosen host marked
+    /// The picker's options: this host, each connected host, and the chosen host marked
     /// offline when it is no longer connected. Empty when there is nothing to choose.
     pub fn host_options(&self, list: HostList, selected: Option<&str>) -> Vec<SelectOption> {
         let connected = self.connected_hosts(list);
-        let mut options = vec![SelectOption::new(THIS_HOST, "This host")];
+        let mut options = vec![SelectOption::new(THIS_HOST, self.this_host_label())];
         options.extend(connected.iter().map(|&n| SelectOption::new(n, n)));
         if let Some(s) = selected.filter(|s| !connected.contains(s)) {
             options.push(SelectOption::new(s, format!("{s} (offline)")));
@@ -1120,13 +1127,12 @@ mod tests {
         assert_eq!(pending(&s), Some((true, true)), "the next opening reads again");
         write(&mut s, "");
 
-        // A settings change with the menu shut reads nothing. During a hosts read, however many
-        // changes arrive, one more read follows it.
+        // A settings change with the menu shut reads only the hosts, for their names. During
+        // that read, however many changes arrive, one more read follows it.
         s.hosts_requested = false;
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
-        assert!(!s.hosts_requested && s.mention_hosts.hosts.is_empty());
+        assert!(s.hosts_requested && s.mention_hosts.hosts.is_empty());
         write(&mut s, "@");
-        assert!(s.hosts_requested);
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
         s.hosts_on_reply();
