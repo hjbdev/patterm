@@ -226,6 +226,13 @@ async fn scan_one(
     }
 }
 
+/// [`discover`] with PATH read again, so a CLI installed, moved or removed
+/// since start-up is noticed.
+pub async fn rediscover(app: &App) -> AppResult<Discovery> {
+    let environment = crate::shell_environment::fresh().await;
+    discover(app, &environment).await
+}
+
 /// Scans for harnesses and records what it found, one row per harness,
 /// keeping when each was first found. The timeline records a scan only
 /// when it changed something, since onboarding scans again while open.

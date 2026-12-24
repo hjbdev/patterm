@@ -669,7 +669,7 @@ pub struct SettingsUiState {
     pub preset_editor: Option<PresetEditor>,
     /// Each harness's cached models (`GET /api/harnesses/models`).
     pub catalog: HarnessModelCatalog,
-    /// A "Discover models" request is in flight.
+    /// A "Rescan" request is in flight.
     pub models_refreshing: bool,
     models_loaded: bool,
 
@@ -2051,6 +2051,10 @@ impl AppState {
         if kind.starts_with("mcp") {
             self.mcp_on_reply(kind, ok, result, error);
             return;
+        }
+        if kind == "models_refresh" {
+            // The rescan comes before the model lists, so even a failed reply may have found, moved or lost a CLI.
+            self.settings_get("harnesses", "/api/harnesses");
         }
         if !ok {
             // Remote access shows its own empty state; its failure needn't mark every page.

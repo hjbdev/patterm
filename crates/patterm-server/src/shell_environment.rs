@@ -5,35 +5,54 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::OnceCell;
+use tokio::sync::RwLock;
 
 type Environment = Arc<HashMap<String, String>>;
 
-static RESOLVED: OnceCell<Environment> = OnceCell::const_new();
+static RESOLVED: RwLock<Option<Environment>> = RwLock::const_new(None);
 
-/// The environment read once at start-up: the server's own, with the
-/// shell's on top.
+/// The environment as last read: the server's own, with the shell's on top.
 pub async fn resolved() -> Environment {
-    RESOLVED.get_or_init(read).await.clone()
+    if let Some(environment) = RESOLVED.read().await.as_ref() {
+        return Arc::clone(environment);
+    }
+    let mut resolved = RESOLVED.write().await;
+    // Another caller may have read it while this one waited.
+    if let Some(environment) = resolved.as_ref() {
+        return Arc::clone(environment);
+    }
+    let (environment, _) = read().await;
+    Arc::clone(resolved.insert(environment))
 }
 
 /// Reads the shell's environment again, such as after the owner installed
-/// a CLI that added itself to PATH.
+/// a CLI that added itself to PATH. Later [`resolved`] calls see it too. A
+/// failed read keeps the last one.
 pub async fn fresh() -> Environment {
-    read().await
+    let (environment, complete) = read().await;
+    let mut resolved = RESOLVED.write().await;
+    if !complete && let Some(last) = resolved.as_ref() {
+        return Arc::clone(last);
+    }
+    Arc::clone(resolved.insert(environment))
 }
 
-async fn read() -> Environment {
+/// The environment, and whether the shell's part of it could be read.
+async fn read() -> (Environment, bool) {
     let mut environment = crate::hosts::child_environment();
-    match login::variables(&environment).await {
+    let complete = match login::variables(&environment).await {
         Ok(variables) => {
             for (name, value) in variables {
                 patterm_platform::environment::set(&mut environment, &name, value);
             }
+            true
         }
-        Err(error) => tracing::debug!(%error, "the user's environment could not be read"),
-    }
-    Arc::new(environment)
+        Err(error) => {
+            tracing::debug!(%error, "the user's environment could not be read");
+            false
+        }
+    };
+    (Arc::new(environment), complete)
 }
 
 /// Windows keeps the user's variables in the registry, not in a shell's
