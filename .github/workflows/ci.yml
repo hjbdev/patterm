@@ -364,7 +364,7 @@ jobs:
         with:
           name: macos-server
           rust-version: ${{ env.RUST_VERSION }}
-          components: clippy
+          components: ${{ matrix.arch == 'arm64' && 'clippy' || '' }}
       - id: ui-cache
         if: needs.changes.outputs.rust_ui == 'true'
         uses: ./.github/actions/rust-deps-restore
@@ -373,9 +373,10 @@ jobs:
           directory: ui
           rust-version: ${{ env.RUST_VERSION }}
       # Linux rust-server-lint/test covers the full cross-platform workspace.
-      # Here we lint and test the macOS-specific crates plus live launchd install/update.
+      # Here arm64 lints macOS-specific crates (x64 shares the same cfg(macos)
+      # code) and both architectures test macOS crates plus live launchd install/update.
       - name: Lint macOS crates
-        if: needs.changes.outputs.macos_server == 'true'
+        if: needs.changes.outputs.macos_server == 'true' && matrix.arch == 'arm64'
         run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -p patterm-terminal -- -D warnings
       - name: Test macOS crates
         if: needs.changes.outputs.macos_server == 'true'
