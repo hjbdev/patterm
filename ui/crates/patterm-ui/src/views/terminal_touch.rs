@@ -1,10 +1,17 @@
-//! Android's IME needs an editor. Keep composition local until the user sends
+//! A touch keyboard needs an editor. Keep composition local until the user sends
 //! the line, so corrections and partial composing spans never reach the PTY.
-use rune::{El, TextEdit, col, row, text};
+use rune::{Cx, El, TextEdit, col, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::ds::{self, r, ty};
+use crate::net::UploadFile;
 use crate::state::AppState;
+
+/// Whether terminals get the bar. A desktop app's touchscreen reports touch only until the mouse
+/// next moves, which would resize the terminal back and forth.
+pub(super) fn shown(cx: &Cx<AppState>) -> bool {
+    cfg!(target_os = "android") || (cfg!(any(target_arch = "wasm32", test)) && cx.touch_controls())
+}
 
 pub(super) fn bar(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
@@ -16,7 +23,15 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
         .spellcheck(false)
         .width(None)
         .on_input_paste(|st: &mut AppState, content, _| {
-            st.mcp_intercept_callback_paste(content.text())
+            if st.mcp_intercept_callback_paste(content.text()) {
+                return true;
+            }
+            let files = UploadFile::from_clipboard(content);
+            let uploads = !files.is_empty();
+            if uploads {
+                st.upload_to_terminal(files);
+            }
+            uploads
         })
         .on_edit(|st: &mut AppState| &mut st.terminal.ui.line)
         .on_submit(move |st: &mut AppState, _| {

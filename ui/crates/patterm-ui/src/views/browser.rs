@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption,
 use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
-use crate::state::browser::{placeholder, short_url};
+use crate::state::browser::{BROWSER_FRAME, placeholder, short_url};
 use crate::state::tiling::PinKind;
 use crate::views::message_text;
 
@@ -159,7 +159,7 @@ pub fn peek(
     } else {
         (window_w * 0.85).min(896.0)
     };
-    let panel = panel(s, k, mobile, true, layer)
+    let panel = panel(s, k, mobile, cx.touch_controls(), true, layer)
         .role("dialog")
         .label("Peek: browser")
         .w(width)
@@ -189,7 +189,14 @@ pub fn peek(
 }
 
 /// The browser itself, for the peek and for a tile, which has its own way to close.
-pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &mut Vec<El>) -> El {
+pub(super) fn panel(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    touch: bool,
+    closes: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let browser = &s.browser;
     let state = browser.state.as_ref();
@@ -302,7 +309,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
     let [fw, fh] = browser.frame_size;
     let frame = browser.frame.as_ref().filter(|_| sw > 0.0 && sh > 0.0).map(|image| {
         let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
-        el().key("browser-frame")
+        super::terminal::follow_typing(el(), BROWSER_FRAME)
             .role("img")
             .label("The agent's browser")
             .focusable(true)
@@ -343,7 +350,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 st.browser_input(input, true)
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
-                // Paste arrives as its own event, carrying the clipboard's text.
+                // The view's root hears the paste, with the clipboard's text.
                 if ev.is_command('v') {
                     return false;
                 }
@@ -356,7 +363,14 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 }
                 true
             })
-            .on_paste(|st: &mut AppState, pasted: &str, _tx: &mut Tx| st.browser_paste(pasted))
+            // Asks the browser Patterm runs in for native pastes and composed text. A touch
+            // screen would open its keyboard at every tap on the page.
+            .children(
+                (super::terminal::TAKES_IME
+                    && !touch
+                    && s.typing_into.as_deref() == Some(BROWSER_FRAME))
+                .then(|| el().key("browser-caret").w(1.0).h(1.0).ime_cursor()),
+            )
     });
     let showing = frame.is_some();
     let stage = col()

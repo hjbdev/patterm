@@ -5,7 +5,7 @@ pub mod protocol;
 mod screen;
 pub mod ui;
 
-pub use compositor::{TERM_SLOT, TerminalCompositor, cell_metrics_pt};
+pub use compositor::{PAD_X, PAD_Y, TERM_SLOT, TerminalCompositor, cell_metrics_pt};
 pub use protocol::{TermCell, TermCursor, TermCursorShape, TerminalGrid};
 pub use screen::{Terminal, TerminalFeeds, TerminalScreen};
 pub use ui::{CellPoint, TermMatch, TermSelection, TerminalSearch, TerminalUiState};

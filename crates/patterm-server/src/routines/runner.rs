@@ -578,7 +578,7 @@ impl Routines {
             },
         );
         let cwd = if workspace {
-            Some(self.workspace_directory(&app.db).await?)
+            Some(self.workspace_directory(app).await?)
         } else {
             None
         };
@@ -602,7 +602,7 @@ impl Routines {
 
     /// Workspace runs live in the assistant's internal project, made here
     /// if the assistant has never started.
-    async fn workspace_directory(&self, db: &Database) -> AppResult<String> {
+    pub(crate) async fn workspace_directory(&self, app: &App) -> AppResult<String> {
         let cwd = self.data_dir.join("routines");
         crate::util::create_private_dir(&cwd)?;
         let at = crate::time::now_iso();
@@ -614,7 +614,7 @@ impl Routines {
         .bind(self.data_dir.join("assistant").to_string_lossy().into_owned())
         .bind(&at)
         .bind(&at)
-        .execute(db.write())
+        .execute(app.db.write())
         .await?;
         Ok(cwd.to_string_lossy().into_owned())
     }

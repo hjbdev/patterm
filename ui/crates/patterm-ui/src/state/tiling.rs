@@ -1180,7 +1180,9 @@ impl AppState {
         let key = match tile.map(|t| &t.active) {
             None => COMPOSER_INPUT.to_owned(),
             Some(PinKind::Terminal(pty)) => pinned_terminal_key(pty),
-            Some(PinKind::Browser) if self.browser.showing() => "browser-frame".into(),
+            Some(PinKind::Browser) if self.browser.showing() => {
+                super::browser::BROWSER_FRAME.into()
+            }
             Some(_) => tile.map(|t| tile_key(&t.id)).unwrap_or_default(),
         };
         tx.focus_when_shown(key, false);
@@ -1429,7 +1431,7 @@ impl AppState {
     }
 }
 
-pub(super) const PINNED_TERMINAL: &str = "term-pin-";
+pub(crate) const PINNED_TERMINAL: &str = "term-pin-";
 
 /// The element key of a tile, and of a pinned terminal's canvas.
 pub fn tile_key(id: &str) -> String {

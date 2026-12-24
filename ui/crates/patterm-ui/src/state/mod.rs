@@ -33,7 +33,7 @@ pub mod routines;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
-mod shortcuts;
+pub(crate) mod shortcuts;
 pub mod sidebar_view;
 pub mod sidebar_width;
 pub mod task_drawer;
@@ -296,6 +296,11 @@ pub struct AppState {
     terminal_control_seen: bool,
     terminal_mouse: terminal::TerminalMouse,
     terminal_uploads: terminal::TerminalUploads,
+    /// The key of the terminal or agent's browser with keyboard focus.
+    pub typing_into: Option<std::rc::Rc<str>>,
+    /// Where a paste that holds files began, as [`AppState::typing_target`] names it: a browser
+    /// reads a pasted image later, when focus may have moved.
+    pub paste_began: Option<Option<String>>,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -503,6 +508,8 @@ impl AppState {
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
             terminal_uploads: Default::default(),
+            typing_into: None,
+            paste_began: None,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -820,6 +827,8 @@ impl AppState {
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
             terminal_uploads: Default::default(),
+            typing_into: None,
+            paste_began: None,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,

@@ -6,10 +6,13 @@ use patterm_protocol::socket::MouseReporting;
 use rune::{Mods, PointerButton};
 
 use super::AppState;
+use super::browser::BROWSER_FRAME;
 use super::conversation::{ATTACHMENT_TOO_LARGE, attachment_too_large, upload_path};
+use super::shortcuts::{DRAWER_CANVAS, PAGE_CANVAS};
+use super::tiling::PINNED_TERMINAL;
 use super::types::{ConnState, Tab};
 use crate::net::{NetCommand, UploadFile};
-use crate::terminal::{CellPoint, Terminal, TerminalProvider};
+use crate::terminal::{CellPoint, PAD_X, PAD_Y, Terminal, TerminalProvider};
 
 /// The open terminal's program and the mouse: what it asked to hear, and what it has heard.
 #[derive(Default)]
@@ -150,6 +153,7 @@ impl TerminalPane {
 #[derive(Clone, Copy)]
 pub struct TerminalLook<'a> {
     pub terminal: &'a Terminal,
+    pub controlling: bool,
     pub shared: bool,
     /// The program hears the middle and secondary buttons.
     pub takes_mouse: bool,
@@ -165,6 +169,7 @@ impl<'a> TerminalLook<'a> {
     ) -> Self {
         Self {
             terminal,
+            controlling,
             shared,
             takes_mouse: controlling && mouse.wanted(),
             hovered_link: mouse.hovered_link.as_deref(),
@@ -240,6 +245,22 @@ impl AppState {
         self.selected_pty_id = selected;
         self.pinned_terminals.insert(pty.to_owned(), pane);
         result
+    }
+
+    /// What the element with this key types into: a terminal's PTY, or the agent's browser.
+    pub(crate) fn typing_target(&self, key: &str) -> Option<String> {
+        match key {
+            DRAWER_CANVAS | PAGE_CANVAS => self.selected_pty_id.clone(),
+            BROWSER_FRAME => Some(key.to_owned()),
+            _ => key.strip_prefix(PINNED_TERMINAL).map(str::to_owned),
+        }
+    }
+
+    /// A browser's paste event that holds files has fired.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn paste_begins(&mut self) {
+        let target = self.typing_into.as_deref().and_then(|key| self.typing_target(key));
+        self.paste_began = Some(target);
     }
 
     /// Selects a terminal, taking its state from its tile if it has one. The one selected
@@ -506,8 +527,8 @@ impl AppState {
             return;
         };
         let (cell_w, cell_h) = crate::terminal::cell_metrics_pt(self.terminal_size(mobile));
-        let cols = ((width - 20.0) / cell_w).floor().max(10.0) as u16;
-        let rows = ((height - 16.0) / cell_h).floor().max(4.0) as u16;
+        let cols = ((width - 2.0 * PAD_X) / cell_w).floor().max(10.0) as u16;
+        let rows = ((height - 2.0 * PAD_Y) / cell_h).floor().max(4.0) as u16;
         self.update_terminal_layout(cols, rows);
     }
 
@@ -810,8 +831,8 @@ impl AppState {
         if cell_w <= 0.0 || cell_h <= 0.0 {
             return None;
         }
-        let col = ((x - 10.0) / cell_w).floor();
-        let row = ((y - 8.0) / cell_h).floor();
+        let col = ((x - PAD_X) / cell_w).floor();
+        let row = ((y - PAD_Y) / cell_h).floor();
         if col < 0.0 || row < 0.0 {
             return None;
         }
@@ -829,7 +850,7 @@ impl AppState {
             ((at / size).floor() as u16).min(count.saturating_sub(1))
         };
         let (cols, rows) = self.terminal.screen.size();
-        CellPoint::new(cell(y - 8.0, cell_h, rows), cell(x - 10.0, cell_w, cols))
+        CellPoint::new(cell(y - PAD_Y, cell_h, rows), cell(x - PAD_X, cell_w, cols))
     }
 
     /// Copies the current selection and returns it, clearing the highlight like the Vue
@@ -862,6 +883,75 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("term-canvas") && !e.exiting)
             .expect("terminal canvas");
         (canvas.target[0] + 60.0, canvas.target[1] + 60.0)
+    }
+
+    /// The terminal page, clicked. `touch` is a phone's or tablet's screen.
+    fn focused_page(touch: bool) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:1".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.tab = crate::state::Tab::Terminal;
+        state.conn = ConnState::Live;
+        state.terminal_controlling = true;
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let (x, y) = canvas(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.set_touch_controls(touch);
+        settle(&mut rt);
+        rt
+    }
+
+    fn shows(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements().iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    #[test]
+    fn a_focused_terminal_takes_composed_text_and_pasted_files() {
+        let mut rt = focused_page(false);
+        assert!(shows(&rt, "term-caret"), "it asks the browser for composed text");
+        assert!(!shows(&rt, "terminal-touch"));
+
+        // A paste event carries copied files, which upload; a sign-in callback goes no further.
+        rt.paste("http://localhost:61234/callback?state=s1&code=terminal-secret");
+        settle(&mut rt);
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        assert!(rt.state.terminal_uploads.sending.is_none());
+        let png = rune::ClipboardImage::from_rgba(1, 1, &[0; 4]).expect("png");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(png));
+        settle(&mut rt);
+        assert!(rt.state.terminal_uploads.sending.is_some());
+
+        // A browser reads a pasted image after the paste, by when another terminal may have focus.
+        rt.state.terminal_uploads = Default::default();
+        let png = rune::ClipboardImage::from_rgba(1, 1, &[0; 4]).expect("png");
+        let screenshot = rune::ClipboardContent::new("").with_image(png);
+        rt.update(|s, _| {
+            s.paste_began = Some(Some("another terminal".into()));
+        });
+        // Twice, as a repeated paste is read.
+        rt.paste_content(screenshot.clone());
+        rt.paste_content(screenshot.clone());
+        settle(&mut rt);
+        assert!(rt.state.terminal_uploads.sending.is_none(), "it was pasted elsewhere");
+        rt.update(|s, _| s.paste_begins());
+        rt.paste_content(screenshot);
+        settle(&mut rt);
+        assert!(rt.state.terminal_uploads.sending.is_some());
+
+        rt.update(|s, _| s.terminal_controlling = false);
+        settle(&mut rt);
+        assert!(!shows(&rt, "term-caret"), "someone else is in control");
+    }
+
+    #[test]
+    fn a_touch_screen_types_through_the_bar() {
+        let rt = focused_page(true);
+        assert!(shows(&rt, "terminal-touch"));
+        assert!(!shows(&rt, "term-caret"), "only the bar's line opens the keyboard");
     }
 
     #[test]

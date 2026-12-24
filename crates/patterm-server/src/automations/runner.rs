@@ -1569,9 +1569,16 @@ async fn dispatch_target(
             worktree_id,
             ..
         } => {
-            let project_id = match &row.project_id {
-                Some(pid) => pid.clone(),
-                None => ASSISTANT_PROJECT_ID.to_owned(),
+            let (project_id, cwd) = match &row.project_id {
+                Some(pid) => (pid.clone(), None),
+                None => {
+                    let cwd = app
+                        .routines
+                        .workspace_directory(app)
+                        .await
+                        .map_err(|err| TargetDispatchError::Failed(err.to_string()))?;
+                    (ASSISTANT_PROJECT_ID.to_owned(), Some(cwd))
+                }
             };
             let started = launch::start(
                 app,
@@ -1582,7 +1589,7 @@ async fn dispatch_target(
                     reasoning: reasoning.clone(),
                     service_tier: service_tier.clone(),
                     project_id,
-                    cwd: None,
+                    cwd,
                     worktree_id: worktree_id.clone(),
                     session_role: if row.project_id.is_none() {
                         "routine"

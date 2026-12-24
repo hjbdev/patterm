@@ -686,6 +686,7 @@ pub fn run_native() {
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
         .on_focus(app_on_focus)
+        .on_ime(views::terminal::on_ime)
         .on_key_capture(app_on_key_capture);
     // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
     // rubber-band. Touchscreens keep their momentum. Wheel notches keep Rune's glide, since a
@@ -721,6 +722,7 @@ pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
         .on_focus(app_on_focus)
+        .on_ime(views::terminal::on_ime)
         .on_key_capture(app_on_key_capture)
         .full_viewport();
     let handle = app.handle();
@@ -737,6 +739,10 @@ pub fn start() {
             tx.instant();
             st.open_link(&url);
         });
+    });
+    let paste_handle = handle.clone();
+    history::on_paste(move || {
+        paste_handle.update(|st, _| st.paste_begins());
     });
     wire_live_network(handle);
     app.run();

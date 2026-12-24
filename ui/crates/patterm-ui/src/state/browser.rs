@@ -93,6 +93,8 @@ const RETRY_S: f64 = 1.0;
 /// frame arrives, so this only bounds the rate if it answers at once, such as while the
 /// state still says running after Chrome went away.
 const EMPTY_GAP_S: f64 = 0.25;
+/// The key of the browser's picture, which takes its keyboard.
+pub(crate) const BROWSER_FRAME: &str = "browser-frame";
 /// Text pasted into the page at once, in UTF-16 units as the server counts.
 const MAX_PASTE_UNITS: usize = 10_000;
 

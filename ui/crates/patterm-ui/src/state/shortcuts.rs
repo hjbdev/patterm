@@ -6,8 +6,8 @@ use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
 use super::tiling::PINNED_TERMINAL;
 use super::{AppState, SessionEntry, Tab};
 
-const DRAWER_CANVAS: &str = "term-drawer-canvas";
-const PAGE_CANVAS: &str = "term-canvas";
+pub(crate) const DRAWER_CANVAS: &str = "term-drawer-canvas";
+pub(crate) const PAGE_CANVAS: &str = "term-canvas";
 /// Agent composers keep navigation mode's Ctrl+Space, as terminals do; other fields don't.
 const COMPOSERS: [&str; 2] = ["conv-composer-input-wrap", "bot-composer-input"];
 
