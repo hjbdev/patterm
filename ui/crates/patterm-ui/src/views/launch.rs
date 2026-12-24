@@ -35,13 +35,9 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .find(|p| p.id == target.project_id)
                 .map(|owner| s.display_project_name(owner).to_owned())
                 .unwrap_or_else(|| project_name.clone());
-            let machine = target.host.clone().unwrap_or_else(|| "This computer".into());
-            ComboboxOption::new(target.target_project_id, format!("{name} · {machine}")).detail(
-                match &target.host {
-                    Some(host) => format!("on {host}"),
-                    None => "This computer".into(),
-                },
-            )
+            let machine = target.host.as_deref().unwrap_or(s.this_host_label());
+            ComboboxOption::new(target.target_project_id, format!("{name} · {machine}"))
+                .detail(machine)
         })
         .collect();
     let choose_target = |st: &mut AppState, value: &str, _: &mut rune::Tx| {

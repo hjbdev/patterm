@@ -1592,7 +1592,8 @@ impl AppState {
         }
         if peer.link.state != patterm_protocol::hosts::PeerLinkState::Connected {
             return Err(format!(
-                "The paired host {name} is offline. Reconnect it or choose This host."
+                "The paired host {name} is offline. Reconnect it or choose {}.",
+                self.this_host_label()
             ));
         }
         Ok(PendingProjectCreate {

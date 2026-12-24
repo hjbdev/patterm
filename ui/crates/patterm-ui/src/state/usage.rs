@@ -694,12 +694,12 @@ mod tests {
         let opt = rune_kit::SelectOption::new;
         assert_eq!(
             labels(&s, None),
-            [opt("", "This host"), opt("mac-studio", "mac-studio")]
+            [opt("", "workstation"), opt("mac-studio", "mac-studio")]
         );
         assert_eq!(
             labels(&s, Some("travel-laptop")),
             [
-                opt("", "This host"),
+                opt("", "workstation"),
                 opt("mac-studio", "mac-studio"),
                 opt("travel-laptop", "travel-laptop (offline)")
             ]
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(
             labels(&s, Some("mac-studio")),
             [
-                opt("", "This host"),
+                opt("", "workstation"),
                 opt("mac-studio", "mac-studio (offline)")
             ]
         );

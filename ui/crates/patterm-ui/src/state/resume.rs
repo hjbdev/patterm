@@ -141,8 +141,8 @@ pub struct ResumeState {
     history_error_id: Option<String>,
 }
 
-fn resume_hint(source: &ResumeSource, c: &HistoryEntry, search: bool) -> String {
-    let mut parts = vec![source.label(), harness_label(&c.provider).to_owned()];
+fn resume_hint(source: &str, c: &HistoryEntry, search: bool) -> String {
+    let mut parts = vec![source.to_owned(), harness_label(&c.provider).to_owned()];
     if let Some(when) = history_activity_when(c) {
         let short = super::context::short_time(&when);
         if !short.is_empty() {
@@ -497,7 +497,7 @@ impl AppState {
                 state.recents_error.as_ref()
             };
             if let Some(error) = error.map(|e| e.trim()).filter(|e| !e.is_empty()) {
-                messages.push(format!("{}: {error}", source.label()));
+                messages.push(format!("{}: {error}", source.label(self.this_host_label())));
             }
         }
         (!messages.is_empty()).then(|| messages.join("\n"))
@@ -562,7 +562,7 @@ impl AppState {
                 .host_filter
                 .as_deref()
                 .and_then(|project| p.sources.iter().find(|source| source.project == project))
-                .map(ResumeSource::label)
+                .map(|source| source.label(self.this_host_label()))
                 .unwrap_or_else(|| "All hosts".into());
             rows.push(resume_row(
                 "page:conversation-hosts".into(),
@@ -583,7 +583,7 @@ impl AppState {
                 if !desired.is_empty() {
                     merged.retain(|item| {
                         p.sources.get(item.source_index).is_some_and(|source| {
-                            let label = source.label();
+                            let label = source.label(self.this_host_label());
                             history_local_matches(Some(&label), &item.entry, &desired)
                         })
                     });
@@ -600,7 +600,7 @@ impl AppState {
             let mut merged = self.resume_merged_recents(&visible);
             merged.retain(|item| {
                 p.sources.get(item.source_index).is_some_and(|source| {
-                    let label = source.label();
+                    let label = source.label(self.this_host_label());
                     history_local_matches(Some(&label), &item.entry, &desired)
                 })
             });
@@ -616,7 +616,11 @@ impl AppState {
             rows.push(resume_row(
                 row_id,
                 conversation.display_title(),
-                Some(resume_hint(source, conversation, searching)),
+                Some(resume_hint(
+                    &source.label(self.this_host_label()),
+                    conversation,
+                    searching,
+                )),
                 PaletteGlyph::History,
                 false,
                 false,
@@ -641,7 +645,7 @@ impl AppState {
             if let Some(error) = error.map(|e| e.trim()).filter(|e| !e.is_empty()) {
                 rows.push(resume_row(
                     format!("history:retry:{}", source.project),
-                    format!("Retry {}", source.label()),
+                    format!("Retry {}", source.label(self.this_host_label())),
                     Some(error.to_owned()),
                     PaletteGlyph::History,
                     false,
@@ -695,7 +699,7 @@ impl AppState {
             let current = p.host_filter.as_deref() == Some(source.project.as_str());
             rows.push(resume_row(
                 format!("history:host:{}", source.project),
-                source.label(),
+                source.label(self.this_host_label()),
                 None,
                 PaletteGlyph::Folder,
                 false,
@@ -1457,7 +1461,7 @@ impl AppState {
                 let message = if source.host.is_some() {
                     format!(
                         "{} changed before the conversation resumed. Refresh and try again.",
-                        source.label()
+                        source.label(self.this_host_label())
                     )
                 } else {
                     "The project changed before the conversation resumed. Refresh and try again."
@@ -1657,7 +1661,7 @@ mod tests {
             conversations[0]
                 .hint
                 .as_deref()
-                .is_some_and(|hint| hint.contains("This computer") && hint.contains("Codex"))
+                .is_some_and(|hint| hint.contains("This host") && hint.contains("Codex"))
         );
         assert!(
             conversations[1]
@@ -1933,12 +1937,13 @@ mod tests {
             matches!(&row.action, PaletteAction::RetryConversations(project) if project == "project_local")
                 && row.hint.as_deref() == Some("host down")
         }));
-        assert!(app
-            .nav
-            .palette
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("host down") && error.contains("This computer")));
+        assert!(
+            app.nav
+                .palette
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("host down") && error.contains("This host"))
+        );
 
         // A reply for an older query cannot overwrite the newly typed query.
         app.nav.palette.query = TextEdit::new("old");
