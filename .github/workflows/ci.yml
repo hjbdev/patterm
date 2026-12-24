@@ -54,7 +54,7 @@ jobs:
             if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|resources/js/api/generated/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
             rust_ui=false
             # Everything the client compiles in from outside ui/.
-            if changed '^(ui/|crates/patterm-protocol/|resources/js/assets/fonts/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
+            if changed '^(ui/|crates/patterm-protocol/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
             windows_rust=false
             if $rust_server || changed '^(scripts/release/(.*windows|install-rust\.ps1)|tests/windows)'; then windows_rust=true; fi
             macos_server=false
@@ -108,6 +108,21 @@ jobs:
             "pnpm run build:sidecar && pnpm run build:sidecar:release"
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
+
+  # The installers, the browser app's files and the licence notices.
+  scripts:
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs
+      # Fetches every platform's crates to read their licences, and compiles nothing.
+      - run: node scripts/third-party-notices.mjs --check
 
   # Rust server workspace formatting & Clippy (runs in parallel with rust-server-test).
   rust-server-lint:
