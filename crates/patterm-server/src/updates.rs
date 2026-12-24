@@ -309,13 +309,25 @@ pub fn parse_manifest(
     })
 }
 
-/// `linux-x64`, `macos-arm64` and the like.
+/// The manifest's name for a package. Electron's updater reads `macos-arm64`
+/// and `windows-x64` and can't install this server's packages, so those have
+/// keys it skips. It then says the release has no package for it.
+fn package_key(platform: &str, arch: &str) -> String {
+    match platform {
+        "macos" | "windows" => format!("{platform}-rust-{arch}"),
+        _ => format!("{platform}-{arch}"),
+    }
+}
+
+/// Whether [`package_key`] could have made this.
 fn is_package_key(key: &str) -> bool {
-    let Some((platform, arch)) = key.split_once('-') else {
+    let Some(arch) = ["linux-", "macos-rust-", "windows-rust-"]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+    else {
         return false;
     };
-    matches!(platform, "linux" | "macos" | "windows")
-        && !arch.is_empty()
+    !arch.is_empty()
         && arch
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
@@ -372,7 +384,7 @@ pub fn verify_signed_manifest(
     arch: &str,
 ) -> Result<VerifiedManifest, String> {
     let manifest = parse_manifest(public_key, manifest, signature, Some(expected_version))?;
-    let key = format!("{platform}-{arch}");
+    let key = package_key(platform, arch);
     let package = manifest
         .packages
         .get(&key)
@@ -840,7 +852,7 @@ impl Updates {
         let file = canonical_package(&manifest.version, install.platform, &install.arch).ok()?;
         manifest
             .packages
-            .get(&format!("{}-{}", install.platform, install.arch))
+            .get(&package_key(install.platform, &install.arch))
             .filter(|package| package.file == file)
     }
 
@@ -912,13 +924,12 @@ impl Updates {
                     .unwrap_or_else(|| "This install cannot update itself".to_owned()),
             ));
         }
-        let key = format!("{}-{}", install.platform, install.arch);
-        let package = signed
-            .manifest
-            .packages
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| AppError::refused(format!("This release has no {key} package.")))?;
+        let package = self.package_for(&signed.manifest).cloned().ok_or_else(|| {
+            AppError::refused(format!(
+                "This release has no package for {}-{}.",
+                install.platform, install.arch
+            ))
+        })?;
         if package.sha256 != sha256 {
             return Err(AppError::refused(format!(
                 "The Patterm {version} package has changed. Review it, then update again."
@@ -1281,6 +1292,57 @@ mod tests {
         assert_eq!(verified.file, file);
         assert_eq!(verified.archive, archive);
         assert_eq!(verified.sha256, hex::encode(Sha256::digest(archive)));
+    }
+
+    /// The Electron app reads `macos-arm64` and `windows-x64`, and can't
+    /// install these packages.
+    #[test]
+    fn macos_and_windows_packages_have_keys_of_their_own() {
+        let signer = Signer::new();
+        let archive = b"the archive bytes";
+        for (platform, arch) in [("macos", "arm64"), ("macos", "x64"), ("windows", "x64")] {
+            let file = format!("patterm-1.2.3-{platform}-{arch}.zip");
+            let check = |key: &str| {
+                let (manifest, signature) = release(&signer, "1.2.3", key, &file, archive);
+                verify(
+                    &signer,
+                    LocalRelease {
+                        manifest: &manifest,
+                        signature: &signature,
+                        approved_sha256: &sha(archive),
+                        archive_name: &file,
+                        archive: archive.to_vec(),
+                        expected_version: "1.2.3",
+                        platform,
+                        arch,
+                    },
+                )
+            };
+            let key = format!("{platform}-rust-{arch}");
+            assert_eq!(check(&key).expect("the package verifies").file, file);
+            assert_eq!(
+                check(&format!("{platform}-{arch}")).expect_err("Electron's key is refused"),
+                format!("The release has no {key} package")
+            );
+
+            let (manifest, signature) = release(&signer, "1.2.3", &key, &file, archive);
+            let manifest = parse_manifest(&signer.public_key(), &manifest, &signature, None)
+                .expect("a manifest");
+            let install = ReleaseInstall {
+                platform,
+                arch: arch.to_owned(),
+                root: PathBuf::new(),
+                version: "1.2.2".to_owned(),
+                public_key: signer.public_key(),
+            };
+            let updates = Updates::new(Some(install), true, Path::new(""));
+            assert_eq!(
+                updates
+                    .package_for(&manifest)
+                    .map(|package| package.file.as_str()),
+                Some(file.as_str())
+            );
+        }
     }
 
     #[test]

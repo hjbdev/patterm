@@ -300,6 +300,15 @@ impl OpenCodeSession {
         })
     }
 
+    /// Applies or clears Patterm Auto mode's session-scoped permission ruleset
+    /// via `PATCH /api/session/:id` without modifying OpenCode's user config.
+    pub async fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), OpenCodeError> {
+        let body = json!({ "permissions": super::launch::managed_permissions(enabled) });
+        self.native_api(Method::PATCH, &self.route(""), Some(body))
+            .await
+            .map(drop)
+    }
+
     /// Runs a slash command. Everything but the TUI's built-ins is a custom
     /// command the daemon runs.
     pub async fn command(&self, name: &str, text: &str) -> Result<Value, OpenCodeError> {

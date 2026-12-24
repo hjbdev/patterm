@@ -42,6 +42,27 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
             permission_card(s, k, first_perm, perms.len(), mobile),
             5.0,
         ));
+    } else if s.conversation.snapshot().is_some_and(|snap| snap.auto_reviewing == Some(true)) {
+        out.push(
+            row()
+                .key("conv-auto-reviewing")
+                .role("status")
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::SHIELD_CHECK, 12.0).color(ds::c().text_muted))
+                .child(
+                    text("Reviewing permission…")
+                        .font(ty::caption())
+                        .color(ds::c().text_muted)
+                        .single_line(),
+                ),
+        );
+    }
+    if let Some(approved_strip) = auto_approved_strip(s) {
+        out.push(approved_strip);
     }
     for request in s.conversation.questions() {
         out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
@@ -428,6 +449,89 @@ fn shown_resources(resources: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Subtle collapsible summary of permissions Patterm Auto mode approved
+/// automatically in this session (no chat spam, no notifications).
+fn auto_approved_strip(s: &AppState) -> Option<El> {
+    let entries = s
+        .conversation
+        .snapshot()
+        .map(|snap| snap.auto_approved.as_slice())
+        .filter(|items| !items.is_empty())?;
+    let c = ds::c();
+    let open = s.conversation.auto_approved_open;
+    let count = entries.len();
+    let label = format!("{count} auto-approved");
+    let mut strip = col().key("conv-auto-approved").w_full().min_w(0.0).px(4.0).child(
+        row()
+            .key("conv-auto-approved-toggle")
+            .role("button")
+            .focusable(true)
+            .label(label.clone())
+            .gap(4.0)
+            .py(2.0)
+            .center_y()
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.conversation.auto_approved_open = !st.conversation.auto_approved_open;
+            })
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(c.text_muted),
+            )
+            .child(icon(&icons::SHIELD_CHECK, 12.0).color(c.text_muted))
+            .child(text(label).font(ty::caption()).color(c.text_muted).single_line()),
+    );
+    if open {
+        strip = strip.child(
+            col()
+                .key("conv-auto-approved-list")
+                .w_full()
+                .min_w(0.0)
+                .mt(4.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(4.0)
+                .max_h(140.0)
+                .radius(r::LG)
+                .fill(c.muted.alpha(0.30))
+                .border(1.0, c.border.alpha(0.60))
+                .scroll(ScrollSpec::default())
+                .children(entries.iter().rev().take(20).map(|entry| {
+                    row()
+                        .key(format!("conv-auto-approved-{}", entry.request_id))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(entry.action.clone())
+                                .font(ty::caption())
+                                .color(c.text_soft)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(entry.reason.clone())
+                                .font(ty::caption())
+                                .color(c.text_muted)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                })),
+        );
+    }
+    Some(strip)
+}
+
 fn permission_card(
     s: &AppState,
     k: &Kit,
@@ -480,6 +584,11 @@ fn permission_card(
         .selectable(true),
     );
     // The detail sits right under the action (`mt-0.5`).
+    if let Some(auto_reason) = permission.auto_reason.as_ref().filter(|r| !r.trim().is_empty()) {
+        body.push(
+            caption("perm-auto-reason", format!("Auto mode asked you · {auto_reason}")).mt(2.0),
+        );
+    }
     if let Some(detail) = permission.detail.as_ref().filter(|d| !d.is_empty()) {
         body.push(caption("perm-detail", detail.clone()).mt(2.0));
     }

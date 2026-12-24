@@ -72,6 +72,10 @@ fn main() -> ExitCode {
             ("realtime_socket_start_error_releases_the_waiter", || {
                 Box::pin(realtime_socket_start_error_releases_the_waiter())
             }),
+            (
+                "auto_approval_managed_sets_user_reviewer_and_toggles_live",
+                || Box::pin(auto_approval_managed_sets_user_reviewer_and_toggles_live()),
+            ),
         ],
     )
 }
@@ -383,6 +387,30 @@ async fn snapshot_reads() {
     driver.stop().await;
     assert_eq!(&reads[..2], &[0, 0]);
     assert!(reads[2] > 0);
+}
+
+async fn auto_approval_managed_sets_user_reviewer_and_toggles_live() {
+    let scratch = Scratch::new("codex-auto-managed");
+    let mut cfg = launch(&scratch);
+    cfg.settings.auto_approval_managed = true;
+    let (driver, _events) = CodexDriver::start(cfg).await.unwrap();
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(scratch.0.join("argv.json")).unwrap())
+            .unwrap();
+    assert!(
+        argv.iter().any(|a| a == "approval_policy=\"on-request\""),
+        "managed Codex launch forces on-request approval_policy: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "approvals_reviewer=\"user\""),
+        "managed Codex launch forces user approvals_reviewer: {argv:?}"
+    );
+    assert!(driver.snapshot().settings.auto_approval_managed);
+    driver.configure(patterm_harness::codex::CodexSetting::AutoApprovalManaged(
+        false,
+    ));
+    assert!(!driver.snapshot().settings.auto_approval_managed);
+    driver.stop().await;
 }
 
 async fn starts_and_keeps_identity_off_argv() {

@@ -302,6 +302,7 @@ impl Fake {
             model: Some("anthropic/claude".into()),
             reasoning: Some("high".into()),
             reconnect_mcp: false,
+            auto_approval_managed: false,
         }
     }
 

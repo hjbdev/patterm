@@ -92,13 +92,11 @@ runs:
           target
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}
-    - name: Preserve unchanged Rust source freshness on an exact or partial cache hit
-      if: steps.main-cache.outputs.cache-hit == 'true' || steps.branch-cache.outputs.cache-hit == 'true' || steps.main-cache.outputs.cache-matched-key != '' || steps.branch-cache.outputs.cache-matched-key != ''
+    - name: Record sidecar hashes and preserve unchanged Rust source freshness
       shell: bash
-      # On an exact hit, rewind all sidecar + shim + protocol sources.
-      # On a partial hit (e.g. only patterm-protocol changed), rewind unchanged
-      # patterm-terminal/alacritty_terminal sources if their own hash matches
-      # the recorded sidecar hash so patterm-terminal doesn't recompile.
+      # Always seed target/.patterm-sidecar-hashes.json so main's post-save persists
+      # it even on cold or prefix builds. Only rewind mtimes when the exact cache
+      # matched or a group's own digest matches the restored archive's marker.
       env:
         EXACT_HIT: ${{ steps.main-cache.outputs.cache-hit == 'true' || steps.branch-cache.outputs.cache-hit == 'true' }}
       run: |

@@ -196,13 +196,19 @@ impl OpenCodeProjection {
             permissions: native
                 .permissions
                 .iter()
-                .filter_map(|request| views::permission(&subagent_request(request, false)))
+                .filter_map(|request| {
+                    let mut perm = views::permission(&request.request)?;
+                    if request.subagent {
+                        perm.action = format!("Subagent: {}", perm.action);
+                    }
+                    Some(perm)
+                })
                 .collect(),
             questions: Vec::new(),
             forms: native
                 .forms
                 .iter()
-                .filter_map(|request| views::form(&subagent_request(request, true)))
+                .filter_map(|request| views::form(&subagent_form(request)))
                 .collect(),
             usage: views::usage(&native.usage),
             tasks: native.tasks.iter().map(views::task).collect(),
@@ -212,6 +218,9 @@ impl OpenCodeProjection {
             last_turn_boundary_at: self.last_turn_boundary_at.clone(),
             mcp_failures: Vec::new(),
             history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         }
     }
 
@@ -468,18 +477,11 @@ fn content(
     Update::None
 }
 
-// A subagent's request says so: a permission in its action, a form in its
-// detail.
-fn subagent_request(request: &PendingRequest, form: bool) -> Value {
+// A subagent's form says so in its detail.
+fn subagent_form(request: &PendingRequest) -> Value {
     let mut row = request.request.clone();
     if let (true, Some(object)) = (request.subagent, row.as_object_mut()) {
-        if form {
-            object.insert("detail".into(), "Requested by a subagent".into());
-        } else {
-            let action =
-                present(object.get("action")).map_or_else(|| "Request".to_owned(), value_string);
-            object.insert("action".into(), format!("Subagent: {action}").into());
-        }
+        object.insert("detail".into(), "Requested by a subagent".into());
     }
     row
 }

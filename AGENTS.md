@@ -50,9 +50,9 @@ New work goes into the Rust server and the Rune client:
   its layout, motion rules, and known pitfalls.
 
 The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
-(`app/`) are deprecated, but still in use: browsers open Vue by default, and the
-macOS and Windows builds use Electron. Don't add features there, and don't break
-the endpoints they call. They need Node >=24 <27 and pnpm v11.
+(`app/`) are deprecated. Browsers still open Vue by default, but no release uses
+Electron or the TypeScript backend. Don't add features there, and don't break the
+endpoints they call. They need Node >=24 <27 and pnpm v11.
 
 ## Terminal Implementation
 
@@ -109,9 +109,11 @@ or runtime APIs. Never put secrets such as MCP server env values, tokens, or
 headers in harness arguments, where `ps` and the `processes` table show them;
 use the `patterm-mcp --mcp-exec`, `--mcp-headers`, and `--mcp-bridge` shims.
 
-Routines are durable schedules, separate from timers. They have no permission or
-approval setting, so unattended runs keep the harness's native prompts. Quit
-cancels timers but leaves routines, which activate only after runtime
+Routines are durable schedules, separate from timers. They have no per-routine
+permission or approval setting: when Patterm Auto mode is off, unattended runs
+keep the harness's native prompts; when Patterm Auto mode is enabled (with
+`include_routines` on by default), routine sessions participate in Auto mode.
+Quit cancels timers but leaves routines, which activate only after runtime
 reconciliation.
 
 ## Storage

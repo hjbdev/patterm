@@ -371,6 +371,7 @@ fn native_agent_tasks_carry_lineage_and_readability() {
             mcp_policy: McpPolicy::Allow,
             commands: Vec::new(),
             title: None,
+            auto_approval_managed: false,
         },
         pending: Vec::new(),
         tasks,

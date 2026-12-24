@@ -34,7 +34,17 @@ impl CodexDriver {
         if input.is_empty() {
             return Err(CodexError::Withdrawn);
         }
-        let mut params = json!({ "threadId": self.thread_id(), "input": input });
+        let reviewer = if settings.auto_approval_managed {
+            "user"
+        } else {
+            "auto_review"
+        };
+        let mut params = json!({
+            "threadId": self.thread_id(),
+            "input": input,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": reviewer,
+        });
         if let Some(model) = &settings.model {
             params["model"] = json!(model);
         }

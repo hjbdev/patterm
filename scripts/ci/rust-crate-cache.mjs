@@ -54,8 +54,8 @@ const UI_CRATES = {
 };
 
 const [, , command, workspaceArg = '.'] = process.argv;
-if (!['save', 'restore'].includes(command)) {
-  console.error('Usage: node scripts/ci/rust-crate-cache.mjs <save|restore> [workspaceDir]');
+if (!['hash', 'save', 'restore'].includes(command)) {
+  console.error('Usage: node scripts/ci/rust-crate-cache.mjs <hash|save|restore> [workspaceDir]');
   process.exit(1);
 }
 
@@ -119,7 +119,16 @@ function unitHasExecutable(unitDir) {
   return false;
 }
 
-if (command === 'save') {
+if (command === 'hash') {
+  const digest = createHash('sha256');
+  for (const name of Object.keys(crateInputs).sort()) {
+    digest.update(name);
+    digest.update('\0');
+    digest.update(hashFiles(collectFiles(crateInputs[name])));
+    digest.update('\0');
+  }
+  console.log(digest.digest('hex').slice(0, 16));
+} else if (command === 'save') {
   let removed = 0;
   const rm = (p) => {
     fs.rmSync(p, { recursive: true, force: true });

@@ -217,6 +217,10 @@ pub struct ClaudeLaunch {
     pub settings: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// When true, Patterm centrally owns permission approvals: force the
+    /// harness into ask-Patterm mode and disable native auto-approvers.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 /// One HTTP MCP server's header helper, before the host names the identity
@@ -262,6 +266,10 @@ pub struct CodexLaunch {
     /// The plan whose approval was last answered, so it isn't asked again.
     #[serde(default)]
     pub answered_plan: Option<String>,
+    /// When true, Patterm centrally owns permission approvals: force Codex
+    /// to route approval requests to `user` instead of `auto_review`.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +292,10 @@ pub struct AgyLaunch {
     pub mcp_servers: Vec<Value>,
     pub settings_directory: PathBuf,
     pub brain: PathBuf,
+    /// When true, Patterm centrally owns permission approvals: force ACP into
+    /// default ask mode and disable the host MCP auto-approve short-circuit.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 /// An OpenCode session. The first one a host starts also sets up its shared
@@ -305,6 +317,10 @@ pub struct OpenCodeLaunch {
     /// Accepted prompts the transcript hadn't shown when last saved.
     #[serde(default)]
     pub tracked: Vec<TrackedPrompt>,
+    /// When true, Patterm centrally owns permission approvals: apply a
+    /// session-scoped `*: ask` ruleset without editing OpenCode's config.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 /// An OpenCode prompt that was sent but not yet seen in the transcript.
@@ -480,6 +496,10 @@ pub enum Command {
     /// announce.
     RealtimeAppendText {
         text: String,
+    },
+    /// Toggle Patterm Auto mode's forced ask-Patterm state on a live session.
+    SetAutoApprovalManaged {
+        enabled: bool,
     },
 }
 

@@ -101,6 +101,9 @@ pub struct CodexSettings {
     /// app-server already has from its config.
     pub service_tier_explicit: bool,
     pub mode: CollaborationMode,
+    /// When true, route approval requests to `user` (Patterm) instead of
+    /// Codex's native `auto_review`.
+    pub auto_approval_managed: bool,
 }
 
 /// Plan mode is where Codex asks questions and proposes a plan before
@@ -212,6 +215,7 @@ pub enum CodexSetting {
     Effort(String),
     ServiceTier(String),
     Mode(CollaborationMode),
+    AutoApprovalManaged(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

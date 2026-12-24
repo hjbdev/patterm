@@ -60,7 +60,7 @@ The reviewed build passed 292 Rust tests. All 15 cases passed in both Vue and Ru
 - Kept conditional requests for static Rune assets. The local WASM exceeds 40 MiB. A matching ETag saves transfer and compression on reload. The server still reads and hashes the file. Session HTML stays private and uncached.
 - Kept the 2 MiB stack setting. Building from the UI directory picks up its Cargo configuration. The initial stack pointer was 2,097,152 in both the raw module and the wasm-bindgen output.
 - Kept HTTP contract coverage for the redirect, separate Vue root, session injection, missing assets, WASM type, empty 304 response and same-size asset replacement.
-- Out of scope for this beta are a permanent Rune build on every pull request and updating the dormant manual release-rust workflow. The local build covers the PR and the tag workflow builds Rune for both Linux packages. The manual workflow does not package Rune.
+- Out of scope for this beta are a permanent Rune build on every pull request. The local build covers the PR and the tag workflow builds Rune for both Linux packages.
 
 
 ## Rune command palette

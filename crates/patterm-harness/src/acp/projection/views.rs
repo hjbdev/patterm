@@ -313,13 +313,23 @@ pub(super) fn controls(state: &AcpControls, revision: u64) -> Controls {
     let selectors = state
         .config_options
         .iter()
-        .chain(std::iter::once(&mcp))
+        .chain((!state.auto_approval_managed).then_some(&mcp))
         .filter(|option| option.get("type").and_then(Value::as_str) == Some("select"))
         .map(|option| ControlSelector {
             id: string(option.get("id")),
             label: string(option.get("name")),
             value: string(option.get("currentValue")),
             options: crate::acp::start::option_entries(option)
+                .filter(|entry| {
+                    if state.auto_approval_managed && option["id"] == "mode" {
+                        !matches!(
+                            entry.get("value").and_then(Value::as_str),
+                            Some("auto" | "accept-edits")
+                        )
+                    } else {
+                        true
+                    }
+                })
                 .map(|entry| ControlOption {
                     value: string(entry.get("value")),
                     label: if option["id"] == "thought_level"
