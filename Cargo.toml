@@ -72,13 +72,19 @@ unimplemented = "warn"
 # worktree on a shared disk.
 debug = "line-tables-only"
 
-# scrypt at N = 2^15 takes seconds unoptimised, which stalls sign-in in
-# debug builds and tests.
+# Optimise third-party dependencies in dev and test builds: CI caches them
+# across runs, while unoptimised zstd, sqlite, and crypto stall tests.
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+# scrypt at N = 2^15 still benefits from full optimisation in sign-in tests.
 [profile.dev.package.scrypt]
 opt-level = 3
 [profile.dev.package.salsa20]
 opt-level = 3
 [profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zstd-sys]
 opt-level = 3
 
 # alacritty_terminal with a fix for final PTY output lost at child exit; see

@@ -1,12 +1,50 @@
 #!/usr/bin/env node
 // Run checks or a composed suite, preparing each build once and using Node's
 // process-isolated test runner for the independent smoke test files.
-import { execSync, spawnSync } from 'node:child_process';
+import { execSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const { scripts } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const preparation = new Set();
 const files = new Set();
+
+// Schedule the slowest smoke test files first (longest-processing-time-first)
+// so fast tests fill the other workers instead of leaving a long serial tail.
+const SLOW_FIRST = new Map([
+  'dist/tests/tests/openCodeServerSmoke.js',
+  'dist/tests/tests/acpProviderSmoke.js',
+  'dist/tests/tests/codexAppServerSmoke.js',
+  'dist/tests/tests/claudeReconnectSmoke.js',
+  'dist/tests/tests/webServerSmoke.js',
+  'dist/tests/tests/crossHostSmoke.js',
+  'dist/tests/tests/claudeStreamSmoke.js',
+  'dist/tests/tests/terminalSidecarControlsSmoke.js',
+  'tests/releaseInstallerSmoke.mjs',
+  'tests/nativeTypecheckSmoke.mjs',
+  'dist/tests/tests/workbenchReadSmoke.js',
+  'tests/tailscaleLauncherSmoke.mjs',
+  'dist/tests/tests/secretsSmoke.js',
+  'tests/macInstallerSmoke.mjs',
+  'dist/tests/tests/idleCompactionSmoke.js',
+  'dist/tests/tests/mcpServersSmoke.js',
+  'dist/tests/tests/agentResultsSmoke.js',
+].map((file, index) => [file, index]));
+
+// Independent preparation steps that can safely execute concurrently.
+const PARALLEL_PREP = new Set([
+  'pnpm run typecheck',
+  'pnpm run notices:check',
+  'tsc -p tsconfig.tests.json',
+  'pnpm run build:mcp',
+  'pnpm run build:sidecar',
+  'pnpm run test:terminal:core',
+]);
+
+// Cargo commands share target/ and its build lock, so chain them in one lane.
+const CARGO_PREP = new Set([
+  'pnpm run build:sidecar',
+  'pnpm run test:terminal:core',
+]);
 
 function collect(command) {
   for (const part of command.split(' && ')) {
@@ -29,6 +67,38 @@ function collect(command) {
   }
 }
 
+function runShellCommand(command) {
+  return new Promise((resolve) => {
+    const child = spawn(command, { shell: true, stdio: 'inherit' });
+    child.on('error', () => resolve(1));
+    child.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+  });
+}
+
+async function runPreparation(steps) {
+  if (!steps.length) return;
+  if (steps.length > 1 && steps.every((step) => PARALLEL_PREP.has(step))) {
+    const cargoLane = steps.filter((step) => CARGO_PREP.has(step));
+    const lanes = steps.filter((step) => !CARGO_PREP.has(step)).map((step) => [step]);
+    if (cargoLane.length) lanes.push(cargoLane);
+    const statuses = await Promise.all(lanes.map(async (lane) => {
+      for (const step of lane) {
+        const status = await runShellCommand(step);
+        if (status !== 0) return status;
+      }
+      return 0;
+    }));
+    const failed = statuses.find((status) => status !== 0);
+    if (failed !== undefined) process.exit(failed);
+    return;
+  }
+  try {
+    execSync(steps.join(' && '), { stdio: 'inherit' });
+  } catch (error) {
+    process.exit(error.status ?? 1);
+  }
+}
+
 const selected = process.argv[2] ?? 'check:all';
 if (!scripts[selected]) throw new Error(`Missing check script: ${selected}`);
 collect(scripts[selected]);
@@ -36,14 +106,16 @@ collect(scripts[selected]);
 // platform's crates. Linux CI does it once, so Windows CI need not.
 if (process.env.CI && process.platform === 'win32') preparation.delete('pnpm run notices:check');
 if (!files.size) throw new Error(`No smoke test files found in ${selected}`);
-try {
-  if (preparation.size) execSync([...preparation].join(' && '), { stdio: 'inherit' });
-} catch (error) {
-  process.exit(error.status ?? 1);
-}
+await runPreparation([...preparation]);
+
+const orderedFiles = [...files].sort((a, b) => {
+  const rankA = SLOW_FIRST.get(a) ?? Number.MAX_SAFE_INTEGER;
+  const rankB = SLOW_FIRST.get(b) ?? Number.MAX_SAFE_INTEGER;
+  return rankA - rankB;
+});
 // Hosted Windows runs did not improve with eight workers; keep its earlier cap.
 const workers = process.platform === 'win32' ? 4 : 8;
-console.log(`Running ${files.size} Node smoke test files with ${workers} workers.`);
-const result = spawnSync(process.execPath, ['--test', `--test-concurrency=${workers}`, '--test-reporter=spec', ...files], { stdio: 'inherit' });
+console.log(`Running ${orderedFiles.length} Node smoke test files with ${workers} workers.`);
+const result = spawnSync(process.execPath, ['--test', `--test-concurrency=${workers}`, '--test-reporter=spec', ...orderedFiles], { stdio: 'inherit' });
 if (result.error) throw result.error;
 process.exit(result.status ?? 1);

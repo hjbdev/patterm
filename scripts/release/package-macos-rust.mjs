@@ -76,7 +76,12 @@ fs.writeFileSync(path.join(stage, 'BUILD'), [
   ''
 ].join('\n'));
 
-run('ditto', '-c', '-k', '--norsrc', '--keepParent', stage, zip);
+if (profile === 'debug') {
+  // CI smoke packages debug binaries locally; store without deflate to save ~60-95s.
+  execFileSync('zip', ['-0', '-q', '-r', zip, name], { cwd: out, stdio: ['ignore', 'ignore', 'inherit'] });
+} else {
+  run('ditto', '-c', '-k', '--norsrc', '--keepParent', stage, zip);
+}
 fs.writeFileSync(`${zip}.sha256`, `${createHash('sha256').update(fs.readFileSync(zip)).digest('hex')}  ${path.basename(zip)}\n`);
 fs.rmSync(stage, { recursive: true, force: true });
 fs.writeFileSync(path.join(out, 'install-rust-macos.sh'), installer, { mode: 0o755 });
