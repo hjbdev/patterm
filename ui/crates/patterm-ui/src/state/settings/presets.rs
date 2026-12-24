@@ -184,8 +184,8 @@ impl AppState {
         self.settings.presets_loaded = true;
     }
 
-    /// Settings › Harnesses › Discover models: asks every installed CLI for its current list
-    /// (`POST /api/harnesses/models/refresh`) on the pinned host.
+    /// Settings › Harnesses › Rescan: finds the installed CLIs again and asks each for its
+    /// current models (`POST /api/harnesses/models/refresh`) on the pinned host.
     pub fn settings_refresh_models(&mut self) {
         if self.settings.models_refreshing {
             return;
@@ -195,7 +195,7 @@ impl AppState {
             return;
         }
         if self.conn != ConnState::Live || !self.settings_live() {
-            self.settings.error = Some("Reconnect before discovering models.".into());
+            self.settings.error = Some("Reconnect before rescanning.".into());
             return;
         }
         let pin = self.settings.host.pin();

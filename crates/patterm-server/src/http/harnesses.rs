@@ -42,15 +42,16 @@ async fn list(State(app): State<App>) -> AppResult<Json<HarnessList>> {
 }
 
 async fn discover(State(app): State<App>) -> AppResult<Json<Discovery>> {
-    let environment = crate::shell_environment::resolved().await;
-    Ok(Json(harnesses::discover(&app, &environment).await?))
+    Ok(Json(harnesses::rediscover(&app).await?))
 }
 
 async fn models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
     Ok(Json(models::read(&app.db).await?))
 }
 
+/// Finds the CLIs again before asking them, since one may have moved.
 async fn refresh_models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
+    harnesses::rediscover(&app).await?;
     Ok(Json(app.model_catalog.refresh(&app).await?))
 }
 

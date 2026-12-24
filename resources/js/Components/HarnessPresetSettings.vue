@@ -1,7 +1,7 @@
 <template>
   <SettingsPanel title="Harnesses" description="Each profile starts an agent CLI with its own model, reasoning effort and Codex speed. A CLI's default profile applies when none is chosen.">
     <template #actions>
-      <Button type="button" size="sm" variant="outline" :disabled="refreshBusy" @click="refreshModels">{{ refreshBusy ? 'Discovering…' : 'Discover models' }}</Button>
+      <Button type="button" size="sm" variant="outline" :disabled="refreshBusy" @click="refreshModels">{{ refreshBusy ? 'Rescanning…' : 'Rescan' }}</Button>
     </template>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
 
@@ -214,6 +214,8 @@ async function refreshModels(): Promise<void> {
     catalog.value = await (host
       ? harnessApi.refreshModels(host)
       : window.patterm.harnessModelsRefresh()) as ModelCatalog;
+    // The rescan may have found, moved or lost a CLI. The workbench reports this host's.
+    if (host) remoteHarnesses.value = (await harnessApi.list(host)).harnesses as HarnessInstallationRecord[];
     // Other views read the catalog again.
     if (!host) topicChanged('settings');
   } catch (caught) {

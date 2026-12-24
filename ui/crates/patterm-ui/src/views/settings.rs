@@ -611,9 +611,9 @@ fn panel(
             Some(
                 forms::compact_outline_button(
                     if s.settings.models_refreshing {
-                        "Discovering…"
+                        "Rescanning…"
                     } else {
-                        "Discover models"
+                        "Rescan"
                     },
                     s.settings.models_refreshing,
                     |st: &mut AppState| st.settings_refresh_models(),
