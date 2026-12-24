@@ -3999,10 +3999,12 @@ mod tests {
         assert_eq!(s.selected_project_id.as_deref(), Some("proj"));
         assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
         assert!(!s.sidebar_scope().iter().any(|x| x.id == "run"));
+        assert!(!s.threads_scope().iter().any(|x| x.id == "run"));
         assert!(!s.routine_sessions().iter().any(|x| x.id == "run"));
         // Its todo opens in its own project, and the project's own pages stay the project's.
         s.select_todo("todo");
         assert_eq!(s.context_project_id().as_deref(), Some("assistant"));
+        assert!(s.context_leaves_project(), "it could wait on another project's todos");
         s.open_tab(Tab::ProjectPages);
         assert_eq!(s.context_project_id().as_deref(), Some("proj"));
         s.open_tab(Tab::Conversation);

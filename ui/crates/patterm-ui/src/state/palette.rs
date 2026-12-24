@@ -719,8 +719,10 @@ pub struct SidebarViewState {
     pub all_agents: bool,
     /// Families whose subagent tree is folded.
     pub folded_families: HashSet<String>,
-    /// Day groups folded to their count.
-    pub folded_days: HashSet<String>,
+    /// Headings folded to their count.
+    pub folded_groups: HashSet<String>,
+    /// Needs you, Working and Idle under their own headings. Takes turns with Group by day.
+    pub group_by_status: bool,
     /// Threads splits its list by day of last activity (`groupByDay`).
     pub group_by_day: bool,
     /// "Then by project": each day split by project (`groupByProject`); off, a day's
@@ -730,6 +732,14 @@ pub struct SidebarViewState {
     pub hide_working: bool,
     /// Families with the most recent activity first (`sortByActivity`).
     pub sort_by_activity: bool,
+    /// List snoozed agents, under a heading of their own at the end.
+    pub show_snoozed: bool,
+    /// List agents that bots started, and those they started in turn.
+    pub show_bot_agents: bool,
+    /// Those agents' sessions.
+    pub(super) bot_started: HashSet<String>,
+    /// Each family's status group while the list groups by status.
+    pub(super) settled: HashMap<String, super::sidebar_view::SettledStatus>,
     /// The heading's view options menu is open.
     pub view_options_open: bool,
 }
@@ -740,11 +750,16 @@ impl Default for SidebarViewState {
             only_waiting: false,
             all_agents: false,
             folded_families: HashSet::new(),
-            folded_days: HashSet::new(),
+            folded_groups: HashSet::new(),
+            group_by_status: false,
             group_by_day: true,
             group_by_project: false,
             hide_working: false,
             sort_by_activity: true,
+            show_snoozed: false,
+            show_bot_agents: true,
+            bot_started: HashSet::new(),
+            settled: HashMap::new(),
             view_options_open: false,
         }
     }
@@ -753,10 +768,13 @@ impl Default for SidebarViewState {
 /// One option in the sidebar's view options menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarViewOption {
+    GroupByStatus,
     GroupByDay,
     GroupByProject,
     SortByActivity,
     HideWorking,
+    ShowSnoozed,
+    ShowBotAgents,
 }
 
 /// A run of sidebar families under one project sub-heading; `project_id` is `None` when
@@ -766,9 +784,9 @@ pub struct SidebarProjectGroup<'a> {
     pub roots: Vec<&'a SessionEntry>,
 }
 
-/// A day's families (or the whole list when `day` is `None`), possibly split by project.
+/// The families under one heading (none when `group` is `None`), possibly split by project.
 pub struct SidebarSection<'a> {
-    pub day: Option<DayGroup>,
+    pub group: Option<ListGroup>,
     pub groups: Vec<SidebarProjectGroup<'a>>,
 }
 
@@ -806,6 +824,8 @@ pub struct NavUiState {
     pub notifications_unread_only: bool,
     /// Mobile conversation header `⋯` actions sheet is open.
     pub agent_menu_open: bool,
+    /// Single keys move between agents until Escape (`shortcuts`).
+    pub navigating: bool,
 }
 
 impl NavUiState {
@@ -823,6 +843,7 @@ impl NavUiState {
             today_override: None,
             notifications_unread_only: false,
             agent_menu_open: false,
+            navigating: false,
         }
     }
 
@@ -833,6 +854,7 @@ impl NavUiState {
         s.worktree_stats.insert("wt_spike".into(), (96, 12));
         s.worktree_stats.insert("wt_main".into(), (31, 4));
         s.today_override = Some("2026-12-10".into());
+        s.sidebar.show_snoozed = true;
         s
     }
 
@@ -841,22 +863,32 @@ impl NavUiState {
     }
 }
 
-/// Day groups for All agents (`SidebarList.vue` day entries).
+/// The headings an agent list groups its families under: days in Threads, statuses, and
+/// Snoozed at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DayGroup {
+pub enum ListGroup {
     Today,
     Yesterday,
     Earlier,
+    NeedsYou,
+    Working,
+    Idle,
+    Snoozed,
 }
 
-impl DayGroup {
-    pub const ALL: [Self; 3] = [Self::Today, Self::Yesterday, Self::Earlier];
+impl ListGroup {
+    pub const DAYS: [Self; 3] = [Self::Today, Self::Yesterday, Self::Earlier];
+    pub const STATUSES: [Self; 3] = [Self::NeedsYou, Self::Working, Self::Idle];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::Yesterday => "Yesterday",
             Self::Earlier => "Earlier",
+            Self::NeedsYou => "Needs you",
+            Self::Working => "Working",
+            Self::Idle => "Idle",
+            Self::Snoozed => "Snoozed",
         }
     }
 
@@ -865,6 +897,10 @@ impl DayGroup {
             Self::Today => "today",
             Self::Yesterday => "yesterday",
             Self::Earlier => "earlier",
+            Self::NeedsYou => "needs-you",
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::Snoozed => "snoozed",
         }
     }
 }
@@ -3895,21 +3931,17 @@ impl AppState {
 
     // ── Sidebar view ───────────────────────────────────────────────────────
 
-    /// The sessions the sidebar lists: the selected project's, or every project's in All agents.
+    /// The sessions the sidebar lists: the selected project's, or every shown project's in
+    /// Threads.
     pub fn sidebar_scope(&self) -> Vec<&SessionEntry> {
+        if self.nav.sidebar.all_agents {
+            return self.threads_scope();
+        }
         let pid = self.selected_project_id.as_deref();
-        let hidden = self.closing_sessions();
+        let hidden = self.unlisted_sessions();
         self.sessions
             .iter()
-            .filter(|s| {
-                !hidden.contains(&s.id)
-                    && self.workspace_run.as_ref() != Some(&s.id)
-                    && if self.nav.sidebar.all_agents {
-                        !self.project_snoozed(&s.project_id)
-                    } else {
-                        pid.is_none_or(|p| s.project_id == p)
-                    }
-            })
+            .filter(|s| !hidden.contains(&s.id) && pid.is_none_or(|p| s.project_id == p))
             .collect()
     }
 
@@ -3969,23 +4001,38 @@ impl AppState {
     pub fn sidebar_view_option(&self, option: SidebarViewOption) -> bool {
         let v = &self.nav.sidebar;
         match option {
+            SidebarViewOption::GroupByStatus => v.group_by_status,
             SidebarViewOption::GroupByDay => v.group_by_day,
             SidebarViewOption::GroupByProject => v.group_by_project,
             SidebarViewOption::SortByActivity => v.sort_by_activity,
             SidebarViewOption::HideWorking => v.hide_working,
+            SidebarViewOption::ShowSnoozed => v.show_snoozed,
+            SidebarViewOption::ShowBotAgents => v.show_bot_agents,
         }
     }
 
     /// Flips one view option; the menu stays open, as Vue's `@select.prevent` keeps it.
     pub fn toggle_sidebar_view_option(&mut self, option: SidebarViewOption) {
+        let on = !self.sidebar_view_option(option);
         let v = &mut self.nav.sidebar;
         let slot = match option {
-            SidebarViewOption::GroupByDay => &mut v.group_by_day,
+            // One grouping at a time.
+            SidebarViewOption::GroupByStatus => {
+                v.group_by_day &= !on;
+                &mut v.group_by_status
+            }
+            SidebarViewOption::GroupByDay => {
+                v.group_by_status &= !on;
+                &mut v.group_by_day
+            }
             SidebarViewOption::GroupByProject => &mut v.group_by_project,
             SidebarViewOption::SortByActivity => &mut v.sort_by_activity,
             SidebarViewOption::HideWorking => &mut v.hide_working,
+            SidebarViewOption::ShowSnoozed => &mut v.show_snoozed,
+            SidebarViewOption::ShowBotAgents => &mut v.show_bot_agents,
         };
-        *slot = !*slot;
+        *slot = on;
+        self.save_sidebar_view();
     }
 
     /// Whether anyone in the family rooted at `root` is working (`familyStatus` ==
@@ -4015,10 +4062,9 @@ impl AppState {
     }
 
     /// The sidebar's families after "Needs you", Hide working and Sort by recent activity,
-    /// split into day sections (Threads with Group by day) and, with Then by project,
-    /// per-project groups in the projects' order (`groups` in `SidebarList.vue`).
-    /// `all` is whether the list is Threads (every project's agents), where day and
-    /// project grouping apply.
+    /// under their headings: days in Threads (`all`) with Group by day, each split by project
+    /// with Then by project, or statuses with Group by status. Snoozed families come last,
+    /// when shown (`groups` in `SidebarList.vue`).
     pub fn sidebar_sections<'a>(
         &'a self,
         scope: &[&'a SessionEntry],
@@ -4026,9 +4072,6 @@ impl AppState {
     ) -> Vec<SidebarSection<'a>> {
         let view = &self.nav.sidebar;
         let mut roots = Self::family_roots(scope);
-        if view.only_waiting {
-            roots.retain(|root| !root.is_snoozed() && Self::family_waiting(scope, root));
-        }
         if view.hide_working {
             roots.retain(|root| !Self::family_working(scope, root));
         }
@@ -4038,50 +4081,70 @@ impl AppState {
                 Self::family_activity_at(scope, b).cmp(Self::family_activity_at(scope, a))
             });
         }
-        if !(all && view.group_by_day) {
-            let groups = vec![SidebarProjectGroup {
+        let (mut snoozed, mut roots): (Vec<_>, Vec<_>) =
+            roots.into_iter().partition(|root| root.is_snoozed());
+        if view.only_waiting {
+            roots.retain(|root| Self::family_waiting(scope, root));
+        }
+        if view.only_waiting || !view.show_snoozed {
+            snoozed.clear();
+        }
+        let section = |group, roots| SidebarSection {
+            group,
+            groups: vec![SidebarProjectGroup {
                 project_id: None,
                 roots,
-            }];
-            return vec![SidebarSection { day: None, groups }];
-        }
-        let by_project = view.group_by_project;
-        DayGroup::ALL
-            .into_iter()
-            .filter_map(|day| {
-                let in_day: Vec<&SessionEntry> =
-                    roots.iter().copied().filter(|sess| self.session_day(sess) == day).collect();
-                if in_day.is_empty() {
-                    return None;
-                }
-                let groups = if by_project {
-                    let mut ids: Vec<&str> = Vec::new();
-                    for p in &self.projects {
-                        if in_day.iter().any(|x| x.project_id == p.id) {
-                            ids.push(&p.id);
+            }],
+        };
+        let mut sections: Vec<SidebarSection> = if all && view.group_by_day {
+            ListGroup::DAYS
+                .into_iter()
+                .map(|day| {
+                    let in_day =
+                        roots.iter().copied().filter(|s| self.session_day(s) == day).collect();
+                    if view.group_by_project {
+                        SidebarSection {
+                            group: Some(day),
+                            groups: self.by_project(in_day),
                         }
+                    } else {
+                        section(Some(day), in_day)
                     }
-                    for x in &in_day {
-                        if !ids.contains(&x.project_id.as_str()) {
-                            ids.push(&x.project_id);
-                        }
-                    }
-                    ids.into_iter()
-                        .map(|pid| SidebarProjectGroup {
-                            project_id: Some(pid.to_owned()),
-                            roots: in_day.iter().copied().filter(|x| x.project_id == pid).collect(),
-                        })
-                        .collect()
-                } else {
-                    vec![SidebarProjectGroup {
-                        project_id: None,
-                        roots: in_day,
-                    }]
-                };
-                Some(SidebarSection {
-                    day: Some(day),
-                    groups,
                 })
+                .collect()
+        } else if view.group_by_status {
+            ListGroup::STATUSES
+                .into_iter()
+                .map(|status| {
+                    let of = |root: &&SessionEntry| self.family_group(scope, root) == status;
+                    section(Some(status), roots.iter().copied().filter(of).collect())
+                })
+                .collect()
+        } else {
+            vec![section(None, roots)]
+        };
+        sections.push(section(Some(ListGroup::Snoozed), snoozed));
+        sections.retain(|section| !section.is_empty());
+        sections
+    }
+
+    /// Splits families by project, in the projects' order.
+    fn by_project<'a>(&self, roots: Vec<&'a SessionEntry>) -> Vec<SidebarProjectGroup<'a>> {
+        let mut ids: Vec<&str> = Vec::new();
+        for p in &self.projects {
+            if roots.iter().any(|x| x.project_id == p.id) {
+                ids.push(&p.id);
+            }
+        }
+        for x in &roots {
+            if !ids.contains(&x.project_id.as_str()) {
+                ids.push(&x.project_id);
+            }
+        }
+        ids.into_iter()
+            .map(|pid| SidebarProjectGroup {
+                project_id: Some(pid.to_owned()),
+                roots: roots.iter().copied().filter(|x| x.project_id == pid).collect(),
             })
             .collect()
     }
@@ -4097,21 +4160,21 @@ impl AppState {
         }
     }
 
-    pub fn toggle_day(&mut self, day: DayGroup) {
-        let folded = &mut self.nav.sidebar.folded_days;
-        if !folded.remove(day.id()) {
-            folded.insert(day.id().to_owned());
+    pub fn toggle_list_group(&mut self, group: ListGroup) {
+        let folded = &mut self.nav.sidebar.folded_groups;
+        if !folded.remove(group.id()) {
+            folded.insert(group.id().to_owned());
         }
     }
 
     /// Which day group a session falls in, from its last activity.
-    pub fn session_day(&self, sess: &SessionEntry) -> DayGroup {
+    pub fn session_day(&self, sess: &SessionEntry) -> ListGroup {
         let today = self.nav.today_override.as_deref().and_then(parse_day).or_else(today_days);
         match (today, sess.activity_at.as_deref().and_then(parse_day)) {
-            (Some(t), Some(d)) if d >= t => DayGroup::Today,
-            (Some(t), Some(d)) if d == t - 1 => DayGroup::Yesterday,
-            (None, _) => DayGroup::Today,
-            _ => DayGroup::Earlier,
+            (Some(t), Some(d)) if d >= t => ListGroup::Today,
+            (Some(t), Some(d)) if d == t - 1 => ListGroup::Yesterday,
+            (None, _) => ListGroup::Today,
+            _ => ListGroup::Earlier,
         }
     }
 
@@ -4541,6 +4604,119 @@ mod sidebar_view_tests {
         assert!(!v.group_by_project && !v.hide_working && !v.view_options_open);
     }
 
+    fn listed(s: &AppState) -> Vec<(Option<ListGroup>, Vec<String>)> {
+        let scope = s.sidebar_scope();
+        s.sidebar_sections(&scope, s.nav.sidebar.all_agents)
+            .iter()
+            .map(|section| (section.group, ids(section)))
+            .collect()
+    }
+
+    #[test]
+    fn grouping_by_status_takes_turns_with_grouping_by_day() {
+        let mut s = threads();
+        s.sessions[0].activity = "permission".into();
+        s.sessions[1].activity = "working".into();
+        s.toggle_sidebar_view_option(SidebarViewOption::GroupByStatus);
+        assert!(!s.nav.sidebar.group_by_day);
+        assert_eq!(
+            listed(&s),
+            [
+                (Some(ListGroup::NeedsYou), vec!["a1".to_owned()]),
+                (Some(ListGroup::Working), vec!["b1".to_owned()]),
+                (Some(ListGroup::Idle), vec!["a2".to_owned(), "b2".to_owned()]),
+            ]
+        );
+        // A project's own list has no days, but can be grouped by status.
+        s.nav.sidebar.all_agents = false;
+        s.selected_project_id = Some("beta".into());
+        assert_eq!(listed(&s).len(), 2);
+        s.toggle_sidebar_view_option(SidebarViewOption::GroupByDay);
+        assert!(!s.nav.sidebar.group_by_status);
+        assert_eq!(listed(&s)[0].0, None);
+    }
+
+    #[test]
+    fn snoozed_agents_are_hidden_until_shown_under_their_own_heading() {
+        let mut s = threads();
+        s.sessions[1].snooze = Some(patterm_protocol::snooze::AgentSnooze {
+            snoozed_at: Some("2026-12-10T11:30:00Z".into()),
+            reminder: None,
+        });
+        let all = |s: &AppState| listed(s).into_iter().flat_map(|(_, ids)| ids).collect::<Vec<_>>();
+        assert_eq!(all(&s), ["a2", "a1", "b2"]);
+        s.toggle_sidebar_view_option(SidebarViewOption::ShowSnoozed);
+        assert_eq!(
+            listed(&s).last(),
+            Some(&(Some(ListGroup::Snoozed), vec!["b1".to_owned()]))
+        );
+        s.nav.sidebar.only_waiting = true;
+        assert!(all(&s).is_empty(), "a sleeping agent doesn't need the user");
+        // An agent that has ended no longer sleeps.
+        s.nav.sidebar.only_waiting = false;
+        s.sessions[1].status = "exited".into();
+        assert!(listed(&s).iter().all(|(group, _)| *group != Some(ListGroup::Snoozed)));
+    }
+
+    #[test]
+    fn agents_bots_started_can_be_hidden_with_those_they_started() {
+        use patterm_protocol::workbench::WorkbenchRead;
+        let project = |id: &str, kind: &str, sessions: serde_json::Value| {
+            serde_json::json!({
+                "project": {
+                    "id": id, "name": id, "path": "/srv", "kind": kind,
+                    "snoozedUntil": null, "contextRevision": 0
+                },
+                "projectSessions": sessions, "processes": [], "worktrees": [], "timers": []
+            })
+        };
+        let agent = |id: &str, parent: Option<&str>| {
+            serde_json::json!({
+                "id": id, "parentId": null, "processId": format!("process_{id}"),
+                "parentProcessId": parent, "processStatus": "running", "sessionRole": "agent",
+                "resumeStatus": "resumable", "activity": "idle", "backgroundTasks": 0,
+                "startedAt": "2026-12-15T09:00:00Z", "exitedAt": null, "title": id,
+                "harness": "claude"
+            })
+        };
+        let projects = [
+            project("bots", "bots", serde_json::json!([agent("bot", None)])),
+            project(
+                "alpha",
+                "workspace",
+                serde_json::json!([
+                    agent("grandchild", Some("process_child")),
+                    agent("child", Some("process_bot")),
+                    agent("mine", None),
+                ]),
+            ),
+        ];
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "projects": projects, "harnesses": [], "sidebarState": {}, "terminalAvailable": false
+        }))
+        .unwrap();
+        let mut app = AppState::live();
+        let mut held = None;
+        crate::state::workbench::apply_read(
+            &mut held,
+            WorkbenchRead::Snapshot {
+                epoch: "e".into(),
+                version: 1,
+                snapshot,
+            },
+        );
+        app.held_workbench = held;
+        app.sync_from_held_workbench();
+        let shown = |app: &AppState| {
+            let mut ids: Vec<String> = app.threads_scope().iter().map(|s| s.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(shown(&app), ["child", "grandchild", "mine"]);
+        app.toggle_sidebar_view_option(SidebarViewOption::ShowBotAgents);
+        assert_eq!(shown(&app), ["mine"]);
+    }
+
     #[test]
     fn correctness_day_groups_use_the_viewers_midnight() {
         let stamp = "2026-12-08T23:30:00Z";
@@ -4558,11 +4734,11 @@ mod sidebar_view_tests {
         let scope = s.sidebar_scope();
         let sections = s.sidebar_sections(&scope, true);
         assert_eq!(sections.len(), 2);
-        assert_eq!(sections[0].day, Some(DayGroup::Today));
+        assert_eq!(sections[0].group, Some(ListGroup::Today));
         assert_eq!(sections[0].groups.len(), 1);
         assert_eq!(sections[0].groups[0].project_id, None);
         assert_eq!(ids(&sections[0]), ["b1", "a2", "a1"]);
-        assert_eq!(sections[1].day, Some(DayGroup::Yesterday));
+        assert_eq!(sections[1].group, Some(ListGroup::Yesterday));
         drop(sections);
         drop(scope);
 
@@ -4599,7 +4775,7 @@ mod sidebar_view_tests {
         let scope = s.sidebar_scope();
         let sections = s.sidebar_sections(&scope, true);
         assert_eq!(sections.len(), 1);
-        assert_eq!(sections[0].day, None);
+        assert_eq!(sections[0].group, None);
         assert_eq!(ids(&sections[0]), ["b1", "a2", "a1", "b2"]);
         drop(sections);
         drop(scope);
@@ -4613,7 +4789,7 @@ mod sidebar_view_tests {
         let scope2 = s2.sidebar_scope();
         let sections2 = s2.sidebar_sections(&scope2, false);
         assert_eq!(sections2.len(), 1);
-        assert_eq!(sections2[0].day, None);
+        assert_eq!(sections2[0].group, None);
     }
 
     #[test]

@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Set or clear an agent’s status label from its menu in Rune.
 - The command palette in Rune lists timers, with Pause, Resume, Cancel and Go to agent. Timers on a paired host only lead to their agent.
 - Edit an attached link’s type, URL, identifier and title in Rune.
+- Rune’s agent list can be grouped by status (Needs you, Working, Idle), can show snoozed agents under their own heading, and can leave out agents that bots started. Its view options are remembered on each device, or until the app closes on Android.
+- Rune has the web client’s keyboard shortcuts: Ctrl+N starts a conversation, Ctrl and the backtick key open the terminal drawer, Ctrl with + or - changes a focused terminal’s text size, and Ctrl+Space lets single keys move between agents until Escape. A focused terminal doesn’t also receive the ones Rune takes.
+- In Rune, todos can be deleted, assigned to any agent in the project, made to wait on other todos, and filtered by assignee.
+- In Rune, scratchpads can be deleted and copied as Markdown, and text copied from a terminal can be saved to a new one.
+- Rune shows the Get started checklist, on desktop and phones: install an agent, sign in, add a project and start an agent. Hide it at any time and reopen it from the dock, or from Library on a phone.
+
+### Changed
+
+- Rune hides snoozed agents unless you turn on Show snoozed in the list’s view options.
 
 ### Fixed
 

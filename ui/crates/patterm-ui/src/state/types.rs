@@ -158,6 +158,7 @@ pub struct SessionEntry {
 impl SessionEntry {
     pub fn is_snoozed(&self) -> bool {
         self.snooze.as_ref().is_some_and(|s| s.snoozed_at.is_some())
+            && !super::conversation::session_ended(&self.status)
     }
 
     /// Real native children of this session, in the order the workbench sends them.

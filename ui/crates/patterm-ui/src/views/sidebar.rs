@@ -16,7 +16,8 @@ use crate::components::status::WashSide;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::ProjectPageKind;
 use crate::state::harness_names::harness_label;
-use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
+use crate::state::onboarding::GetStartedPlacement;
+use crate::state::palette::{ListGroup, SidebarSection, SidebarViewOption, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
@@ -27,6 +28,7 @@ use crate::state::types::{
     native_task_activity, native_task_attention, native_task_holds_row, native_task_working,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
+use crate::views::get_started::{get_started, pointed_at};
 use crate::views::project_logo::{self, ProjectAgentState};
 
 pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
@@ -57,7 +59,12 @@ pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
             .child(scroll_list(agents_list(s))),
         SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
     };
-    panel.child(footer(s))
+    // Bots start no agents, so they don't show how to.
+    let checklist = (s.sidebar_mode() != SidebarMode::Bots)
+        .then(|| get_started(s, k, GetStartedPlacement::Docked))
+        .flatten()
+        .map(|card| row().w_full().pb(6.0).child(card));
+    panel.children(checklist).child(footer(s))
 }
 
 /// `WorkbenchSidebar.vue`'s resize handle on the sidebar's right edge: drag it, step it with
@@ -973,15 +980,7 @@ fn page_links(s: &AppState) -> El {
 fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let c = ds::c();
     let pressed = s.nav.sidebar.only_waiting;
-    let waiting = if s.nav.sidebar.all_agents {
-        let scope = visible_sidebar_scope(s);
-        AppState::family_roots(&scope)
-            .into_iter()
-            .filter(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root))
-            .count()
-    } else {
-        s.sidebar_waiting_count()
-    };
+    let waiting = s.sidebar_waiting_count();
 
     let mut needs = row()
         .key("sb-needs-you")
@@ -1032,12 +1031,11 @@ fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El
         .child(view_options(s, k, layer, title, "sb"))
         .child(spacer())
         .child(needs)
-        .child(ghost_btn(
-            "sb-new-agent",
-            &icons::PLUS,
-            "New conversation",
-            32.0,
-            |st| st.open_new_conversation(),
+        .child(pointed_at(
+            s,
+            ghost_btn("sb-new-agent", &icons::PLUS, "New conversation", 32.0, |st| {
+                st.open_new_conversation()
+            }),
         ))
 }
 
@@ -1156,7 +1154,13 @@ fn view_options_rows(s: &AppState, prefix: &'static str, mobile: bool) -> Vec<El
             .children(on.then(|| icon(&icons::CHECK, 14.0).color(c.primary)))
     };
     let threads = s.nav.sidebar.all_agents || (prefix == "m" && s.active_project().is_none());
-    let mut rows = Vec::new();
+    let mut rows = vec![item(
+        SidebarViewOption::GroupByStatus,
+        "status",
+        &icons::CIRCLE_DOT,
+        "Group by status",
+        false,
+    )];
     if threads {
         rows.push(item(
             SidebarViewOption::GroupByDay,
@@ -1189,6 +1193,20 @@ fn view_options_rows(s: &AppState, prefix: &'static str, mobile: bool) -> Vec<El
         "Hide working",
         false,
     ));
+    rows.push(item(
+        SidebarViewOption::ShowSnoozed,
+        "snoozed",
+        &icons::TIMER,
+        "Show snoozed",
+        false,
+    ));
+    rows.push(item(
+        SidebarViewOption::ShowBotAgents,
+        "bot-agents",
+        &icons::BOT,
+        "Show agents started by bots",
+        false,
+    ));
     rows
 }
 
@@ -1204,7 +1222,7 @@ pub(super) fn view_options_sheet(s: &AppState, bottom_pad: f32) -> El {
 }
 
 /// A project sub-heading inside a day (Then by project): compact logo and name.
-fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
+fn project_subheading(s: &AppState, day: ListGroup, project_id: &str, count: usize) -> El {
     let c = ds::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
     let name =
@@ -2423,25 +2441,25 @@ fn agent_row(
         )
 }
 
-/// A day heading in All agents (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,
+/// A group's heading (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,
 /// it shows who needs you and its count.
-fn day_heading(
+fn group_heading(
     s: &AppState,
     scope: &[&SessionEntry],
-    day: DayGroup,
+    group: ListGroup,
     sessions: &[&SessionEntry],
     first: bool,
 ) -> El {
     let c = ds::c();
-    let open = !s.nav.sidebar.folded_days.contains(day.id());
+    let open = !s.nav.sidebar.folded_groups.contains(group.id());
     let waiting = sessions
         .iter()
         .filter(|x| !x.is_snoozed() && AppState::family_waiting(scope, x))
         .count();
     row()
-        .key(format!("sb-day-{}", day.id()))
+        .key(format!("sb-day-{}", group.id()))
         .role("button")
-        .label(format!("{}, {} agents", day.label(), sessions.len()))
+        .label(format!("{}, {} agents", group.label(), sessions.len()))
         .focusable(true)
         .w_full()
         .h(32.0)
@@ -2454,7 +2472,7 @@ fn day_heading(
         .hover_fill(c.muted.alpha(0.5))
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
-            st.toggle_day(day);
+            st.toggle_list_group(group);
         })
         .child(
             icon(
@@ -2468,7 +2486,7 @@ fn day_heading(
             .color(c.text_muted),
         )
         .child(
-            text(day.label())
+            text(group.label())
                 .font(ty::day_heading())
                 .color(if open {
                     c.primary.alpha(0.90)
@@ -2507,17 +2525,17 @@ pub(crate) struct AgentListOrder {
 fn list_rows(s: &AppState, scope: &[&SessionEntry], all: bool) -> Vec<String> {
     let mut rows = Vec::new();
     for section in s.sidebar_sections(scope, all) {
-        let Some(day) = section.day else {
+        let Some(heading) = section.group else {
             rows.extend(section.roots().map(|x| format!("fam:{}", x.id)));
             continue;
         };
-        rows.push(format!("day:{}", day.id()));
-        if s.nav.sidebar.folded_days.contains(day.id()) {
+        rows.push(format!("day:{}", heading.id()));
+        if s.nav.sidebar.folded_groups.contains(heading.id()) {
             continue;
         }
         for group in &section.groups {
             if let Some(pid) = group.project_id.as_deref() {
-                rows.push(format!("proj:{}:{pid}", day.id()));
+                rows.push(format!("proj:{}:{pid}", heading.id()));
             }
             rows.extend(group.roots.iter().map(|x| format!("fam:{}", x.id)));
         }
@@ -2526,22 +2544,12 @@ fn list_rows(s: &AppState, scope: &[&SessionEntry], all: bool) -> Vec<String> {
 }
 
 pub(crate) fn agent_list_order(s: &AppState) -> AgentListOrder {
-    let desktop = list_rows(s, &visible_sidebar_scope(s), s.nav.sidebar.all_agents);
+    let desktop = list_rows(s, &s.sidebar_scope(), s.nav.sidebar.all_agents);
     // `mobile::threads_section`: with no project open the phone lists every project's agents.
     let phone = if s.nav.sidebar.all_agents || s.active_project().is_some() {
         Vec::new()
     } else {
-        let hidden = s.closing_sessions();
-        let scope: Vec<&SessionEntry> = s
-            .sessions
-            .iter()
-            .filter(|x| {
-                !hidden.contains(&x.id)
-                    && !s.project_snoozed(&x.project_id)
-                    && s.project_shown_in_threads(&x.project_id)
-            })
-            .collect();
-        list_rows(s, &scope, true)
+        list_rows(s, &s.threads_scope(), true)
     };
     AgentListOrder {
         context: (s.selected_project_id.clone(), s.nav.sidebar.all_agents),
@@ -2581,19 +2589,10 @@ pub(crate) fn animate_agent_reorder(
 
 /// The Agents list: project families, or All agents by day; "Needs you" narrows it to the
 /// families waiting on the user (leaving out snoozed ones), each with its tree.
-/// The sessions the sidebar lists, leaving out projects switched off in Threads.
-fn visible_sidebar_scope(s: &AppState) -> Vec<&SessionEntry> {
-    let mut scope = s.sidebar_scope();
-    if s.nav.sidebar.all_agents {
-        scope.retain(|sess| s.project_shown_in_threads(&sess.project_id));
-    }
-    scope
-}
-
 fn agents_list(s: &AppState) -> El {
     let c = ds::c();
     let view = &s.nav.sidebar;
-    let scope = visible_sidebar_scope(s);
+    let scope = s.sidebar_scope();
 
     let mut list = col()
         .key("sb-sessions")
@@ -2629,19 +2628,19 @@ fn agents_list(s: &AppState) -> El {
 
     let mut first = true;
     for section in &sections {
-        let Some(day) = section.day else {
+        let Some(heading) = section.group else {
             list = list.children(section.roots().map(|sess| family(s, &scope, sess)));
             continue;
         };
-        let in_day: Vec<&SessionEntry> = section.roots().collect();
-        list = list.child(day_heading(s, &scope, day, &in_day, first));
+        let roots: Vec<&SessionEntry> = section.roots().collect();
+        list = list.child(group_heading(s, &scope, heading, &roots, first));
         first = false;
-        if view.folded_days.contains(day.id()) {
+        if view.folded_groups.contains(heading.id()) {
             continue;
         }
         for group in &section.groups {
             if let Some(pid) = group.project_id.as_deref() {
-                list = list.child(project_subheading(s, day, pid, group.roots.len()));
+                list = list.child(project_subheading(s, heading, pid, group.roots.len()));
             }
             list = list.children(group.roots.iter().map(|sess| family(s, &scope, sess)));
         }
@@ -3405,6 +3404,8 @@ mod tests {
             state.shell.sidebar_mode = SidebarMode::Projects;
             state.nav.sidebar.all_agents = false;
             state.nav.sidebar.sort_by_activity = true;
+            // Snoozed families stay last whatever their activity.
+            state.sessions.iter_mut().for_each(|x| x.snooze = None);
             let mut rt =
                 Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
             settle(&mut rt);
@@ -4369,7 +4370,7 @@ pub(super) fn sidebar_menu_actions(
             let foldable = if menu.drawer {
                 *members
             } else {
-                let scope = visible_sidebar_scope(s);
+                let scope = s.sidebar_scope();
                 members_of(s, &scope, session_id, selected_path(s).as_deref()).idle
             };
             if foldable > 0 {

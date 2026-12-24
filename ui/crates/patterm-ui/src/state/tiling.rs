@@ -1429,7 +1429,7 @@ impl AppState {
     }
 }
 
-const PINNED_TERMINAL: &str = "term-pin-";
+pub(super) const PINNED_TERMINAL: &str = "term-pin-";
 
 /// The element key of a tile, and of a pinned terminal's canvas.
 pub fn tile_key(id: &str) -> String {

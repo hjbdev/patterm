@@ -11,6 +11,7 @@ pub mod diff;
 pub mod figure;
 pub mod figures;
 pub mod gallery;
+pub mod get_started;
 pub mod host_edit;
 pub mod host_picker;
 pub mod launch;
@@ -33,6 +34,7 @@ pub mod terminal_drawer;
 #[cfg(target_os = "android")]
 mod terminal_touch;
 mod tiling;
+mod todo_relations;
 pub mod transcript;
 pub mod usage;
 
@@ -209,6 +211,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Some((Feedback::ImportFailed(notice), _)) | Some((Feedback::ActionFailed(notice), _)) => {
             Some((notice.as_str(), &icons::ALERT_TRIANGLE))
         }
+        Some((Feedback::GetStartedHidden(notice), _)) => Some((*notice, &icons::CHECK)),
         Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some(("Saved", &icons::CHECK)),
         _ => None,
     };
@@ -218,8 +221,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s.shell.feedback,
             Some((Feedback::ImportFailed(_) | Feedback::ActionFailed(_), _))
         );
+        let undo = matches!(s.shell.feedback, Some((Feedback::GetStartedHidden(_), _)));
+        let toast = row();
         layer.push(motion::reveal(
-            row()
+            if undo { toast } else { toast.inert() }
                 .key(format!("feedback-{label}"))
                 .pin(
                     None,
@@ -229,7 +234,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 )
                 .role(if failed { "alert" } else { "status" })
                 .label(label.to_owned())
-                .inert()
                 .radius(if failed { r::LG } else { r::FULL })
                 .fill(c.popover)
                 .border(1.0, c.border)
@@ -242,11 +246,28 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .child(icon(glyph, 14.0).color(c.primary))
                 .child(
                     text(label.to_owned()).font(ty::compact()).color(c.primary).min_w(0.0).wrap(),
-                ),
+                )
+                .children(undo.then(|| {
+                    components::forms::xs_ghost_button(
+                        "Undo",
+                        |st: &mut AppState| {
+                            st.shell.feedback = None;
+                            st.restore_get_started();
+                        },
+                        kit,
+                    )
+                    .key("feedback-undo")
+                })),
             -3.0,
         ));
     }
-    let root = root.on_any_press(crate::state::telemetry::observe_press);
+    if s.nav.navigating {
+        layer.push(navigation_hint(cx.safe_area()[2]));
+    }
+    let root = root.on_any_press(|st: &mut AppState, button, press, tx: &mut rune::Tx| {
+        st.nav.navigating = false;
+        crate::state::telemetry::observe_press(st, button, press, tx);
+    });
     if let Some(url) = &s.link_menu {
         layer.push(message_text::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
@@ -257,6 +278,40 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         st.pins_key(ev, tx) || palette::handle_key(st, ev, tx)
     };
     rune_kit::root(root.on_key_preview(keys), layer)
+}
+
+/// What the keys do while Ctrl+Space's navigation mode is on.
+fn navigation_hint(bottom_inset: f32) -> El {
+    let c = ds::c();
+    let hint = |keys: &'static str, does: &'static str| {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(text(keys).font(ty::mono_xs()).color(c.primary).single_line())
+            .child(text(does).font(ty::caption()).color(c.text_muted).single_line())
+    };
+    row()
+        .key("navigation-hint")
+        .role("status")
+        .label("Navigation mode. A and D move between agents, W and S between subagents, 1 to 9 jump, Escape is done.")
+        .pin(Some(0.0), None, Some(0.0), Some(bottom_inset + 20.0))
+        .justify_center()
+        .inert()
+        .child(
+            row()
+                .h(36.0)
+                .px(16.0)
+                .gap(16.0)
+                .center_y()
+                .radius(r::FULL)
+                .fill(c.popover)
+                .border(1.0, c.border)
+                .child(text("Navigate").font(ty::compact()).color(c.primary).single_line())
+                .child(hint("A D", "agents"))
+                .child(hint("W S", "subagents"))
+                .child(hint("1–9", "jump"))
+                .child(hint("Esc", "done")),
+        )
 }
 
 /// Keep a full-window layout inside the host's safe area, with the software keyboard's overlap
@@ -456,6 +511,15 @@ fn mode_rail(s: &AppState) -> El {
                 .items_center()
                 .pt(8.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+                .children(s.onboarding.dismissed().then(|| {
+                    utility_btn(
+                        "rail-get-started",
+                        &icons::LIST_CHECKS,
+                        "Reopen Get started",
+                        false,
+                        AppState::restore_get_started,
+                    )
+                }))
                 .children(s.shell.sidebar_collapsed.then(|| {
                     utility_btn(
                         "rail-show-sidebar",

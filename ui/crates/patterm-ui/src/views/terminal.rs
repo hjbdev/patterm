@@ -343,7 +343,49 @@ pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -
                 handle_terminal_key(st, ev, tx, typed.as_deref())
             })
         });
-    pointer(s, canvas, target, mobile)
+    let shown = pty.or(s.selected_pty_id.as_deref());
+    let offered = s.context.capture.as_ref().is_some_and(|c| Some(c.pty.as_str()) == shown);
+    pointer(s, canvas, target, mobile).children(offered.then(capture_offer))
+}
+
+/// Saves the text just copied from this terminal to a scratchpad.
+fn capture_offer() -> El {
+    let c = ds::c();
+    row()
+        .key("term-capture")
+        .pin(None, None, Some(12.0), Some(12.0))
+        .h(32.0)
+        .pr(2.0)
+        .center_y()
+        .radius(r::MD)
+        .fill(c.popover)
+        .border(1.0, c.border)
+        .child(
+            row()
+                .key("term-capture-save")
+                .role("button")
+                .label("Save selection to scratchpad")
+                .focusable(true)
+                .h_full()
+                .px(12.0)
+                .center_y()
+                .radius(r::MD)
+                .hover_fill(c.muted)
+                .on_press(|st: &mut AppState| st.save_terminal_capture())
+                .child(
+                    text("Save selection to scratchpad")
+                        .font(ty::caption())
+                        .color(c.primary)
+                        .single_line(),
+                ),
+        )
+        .child(components::icon_button(
+            "term-capture-dismiss",
+            &icons::CLOSE,
+            "Dismiss",
+            28.0,
+            |st: &mut AppState| st.dismiss_terminal_capture(),
+        ))
 }
 
 /// Canvas keyboard: copy, paste, find, then the VT encoder. The
@@ -369,6 +411,7 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
         || (ev.mods.cmd && !ev.mods.ctrl && ev.mods.shift && !ev.mods.alt);
     if copy_chord && is_key(ev, 'c') {
         if let Some(text) = st.take_terminal_selection() {
+            st.offer_terminal_capture(&text);
             tx.copy(text);
         }
         tx.instant();
@@ -382,6 +425,7 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
         && is_key(ev, 'c')
         && let Some(text) = st.take_terminal_selection()
     {
+        st.offer_terminal_capture(&text);
         tx.copy(text);
         tx.instant();
         return true;
@@ -556,6 +600,7 @@ fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile:
         Phase::Up => {
             st.terminal.extend_selection(point.row, point.col);
             if let Some(text) = st.take_terminal_selection() {
+                st.offer_terminal_capture(&text);
                 tx.copy(text);
             } else {
                 st.terminal.collapse_empty_selection();

@@ -47,6 +47,17 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.drawer_open = false;
         s.project_menu_open = false;
     }),
+    ("get-started", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Home;
+        s.shell.mobile_section = MobileSection::Threads;
+        s.drawer_open = false;
+        s.demo_get_started();
+    }),
+    ("navigation", |s| {
+        s.tab = Tab::Conversation;
+        s.nav.navigating = true;
+    }),
     ("mobile", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Detail;
@@ -489,10 +500,19 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     }
 }
 
-/// Window-wide shortcut observer for opt-in usage telemetry. Never consumes the key.
-fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+/// Counts shortcuts for opt-in usage telemetry, then takes the app's own before the focused
+/// control sees them.
+pub(crate) fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     crate::state::telemetry::observe_key(s, ev);
-    false
+    s.shortcut_key(ev, tx)
+}
+
+fn app_on_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
+    s.notifications_on_focus(focused, tx);
+    s.onboarding_on_focus(focused);
+    if !focused {
+        s.nav.navigating = false;
+    }
 }
 
 /// Window keys unhandled by the focused control: moving between pinned panels, and the palette
@@ -665,7 +685,7 @@ pub fn run_native() {
     };
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
-        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_focus(app_on_focus)
         .on_key_capture(app_on_key_capture);
     // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
     // rubber-band. Touchscreens keep their momentum. Wheel notches keep Rune's glide, since a
@@ -700,7 +720,7 @@ pub fn run_native() {
 pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
-        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_focus(app_on_focus)
         .on_key_capture(app_on_key_capture)
         .full_viewport();
     let handle = app.handle();

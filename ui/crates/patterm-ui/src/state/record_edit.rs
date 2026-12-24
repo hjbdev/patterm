@@ -225,6 +225,15 @@ impl RecordEdit {
         None
     }
 
+    /// The record was deleted, unsaved text and all.
+    pub fn forget(&mut self, id: &str) {
+        self.answered(id);
+        self.drafts.remove(id);
+        if self.opened.take_if(|opened| opened.id == id).is_some() {
+            self.close();
+        }
+    }
+
     /// The connection dropped, so an unanswered save may never be answered.
     pub fn disconnected(&mut self) {
         self.saving = None;

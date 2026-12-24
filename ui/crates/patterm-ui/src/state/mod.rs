@@ -8,6 +8,7 @@ mod cached;
 pub mod chat_row;
 pub mod context;
 pub mod conversation;
+mod device_store;
 pub mod diff;
 pub mod figures;
 pub mod gallery;
@@ -18,18 +19,22 @@ pub mod hosts;
 pub mod images;
 pub mod import_notices;
 pub mod launch_targets;
+pub mod onboarding;
 pub mod palette;
 pub mod patterm_tool_view;
 mod patterm_tools;
 #[cfg(target_arch = "wasm32")]
 mod preview;
 pub mod project_folders;
+pub mod record_actions;
 pub mod record_edit;
 pub mod resume;
 pub mod routines;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
+mod shortcuts;
+pub mod sidebar_view;
 pub mod sidebar_width;
 pub mod task_drawer;
 pub mod telemetry;
@@ -237,10 +242,13 @@ pub struct AppState {
     pub gallery: gallery::Gallery,
     pub browser: browser::BrowserPeek,
     pub secrets: secrets::SecretsState,
-    pub context: context::ContextState,
+    /// Boxed, as it's large and debug builds copy the whole state between stack frames.
+    pub context: Box<context::ContextState>,
     pub resume: resume::ResumeState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
+    /// The Get started checklist.
+    pub onboarding: onboarding::OnboardingUi,
     /// Boxed, as the state is moved by value and test threads have small stacks.
     pub settings: Box<settings::SettingsUiState>,
     pub routines: routines::RoutinesUiState,
@@ -460,8 +468,9 @@ impl AppState {
             browser: browser::BrowserPeek::default(),
             secrets: secrets::SecretsState::default(),
             resume: Default::default(),
-            context: context::ContextState::live(),
+            context: Box::new(context::ContextState::live()),
             nav: palette::NavUiState::live(),
+            onboarding: onboarding::OnboardingUi::default(),
             settings: Box::new(settings::SettingsUiState::live()),
             routines: routines::RoutinesUiState::live(),
             ui_build: ui_build::UiBuild::default(),
@@ -776,8 +785,9 @@ impl AppState {
             browser: browser::BrowserPeek::default(),
             secrets: secrets::SecretsState::default(),
             resume: Default::default(),
-            context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
+            context: Box::new(context::ContextState::demo("proj_patterm", "sess_rune_spike")),
             nav: palette::NavUiState::demo(),
+            onboarding: onboarding::OnboardingUi::default(),
             settings: Box::new(settings::SettingsUiState::demo()),
             routines: routines::RoutinesUiState::demo(),
             ui_build: ui_build::UiBuild::default(),
@@ -866,6 +876,11 @@ impl AppState {
         } else {
             format!("Connecting to {}...", self.server_url)
         };
+        // A live app keeps its state through the first connection, so its choices load here.
+        if self.live_hydrated {
+            self.load_sidebar_view();
+            self.reset_onboarding();
+        }
     }
 
     pub(super) fn can_mutate(&self) -> bool {
@@ -982,6 +997,9 @@ impl AppState {
         changed |= self.browser_poll(now, tx);
         changed |= self.follow_terminal_output();
         changed |= self.pins_poll(now, tx);
+        changed |= self.sidebar_status_poll(now, tx);
+        changed |= self.onboarding_poll(now, tx);
+        changed |= self.terminal_capture_poll(now, tx);
         changed |= self.secrets_follow();
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
@@ -1742,6 +1760,7 @@ impl AppState {
                 self.ui_build_on_connected();
                 self.ensure_mention_host_data();
                 self.bots_on_connected();
+                self.onboarding_on_connected();
                 self.routines.loaded = false;
                 self.usage.loaded_days = None;
                 match self.tab {
@@ -1960,6 +1979,10 @@ impl AppState {
                 }
                 if id.starts_with("secrets:") {
                     self.secrets_on_net_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("onboarding:") {
+                    self.onboarding_on_net_reply(&id, ok, result);
                     return;
                 }
                 if id.starts_with("browser:") {
@@ -2305,6 +2328,7 @@ impl AppState {
                     self.settings_on_data_changed(&payload);
                     self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
+                    self.onboarding_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
                     self.secrets_on_data_changed(&payload);
                 }
@@ -2369,6 +2393,8 @@ impl AppState {
         self.usage_telemetry.reset();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
+        self.load_sidebar_view();
+        self.reset_onboarding();
         self.clear_terminal();
         self.terminal_feeds.close_all();
         self.pinned_terminals.clear();
@@ -2439,6 +2465,7 @@ impl AppState {
         self.peers = peers;
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
         let shell_bots = workbench::project_bots(&held.snapshot);
+        let bot_started = sidebar_view::bot_started(&held.snapshot);
         self.shell.project_snoozes = held
             .snapshot
             .projects
@@ -2461,6 +2488,7 @@ impl AppState {
         }
         self.projects = projects;
         self.sessions = sessions;
+        self.nav.sidebar.bot_started = bot_started;
         self.reconcile_pending_closes();
         #[cfg(target_os = "android")]
         if self.conn == ConnState::Live {

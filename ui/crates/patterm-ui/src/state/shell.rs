@@ -27,6 +27,7 @@ use patterm_protocol::automations::AutomationRunRecord;
 
 use super::hosts::{self, HostScope};
 use super::project_folders::ProjectFolders;
+use super::record_actions::RecordKind;
 use super::settings::SettingsSection;
 use super::tiling::PinKind;
 use super::types::{
@@ -337,6 +338,12 @@ pub enum ConfirmAction {
         host_id: Option<String>,
         label: String,
     },
+    DeleteRecord {
+        kind: RecordKind,
+        project_id: String,
+        id: String,
+        revision: i64,
+    },
 }
 
 /// One confirmed session close whose write is still in flight. The authoritative
@@ -607,6 +614,8 @@ pub enum Feedback {
     ImportFailed(String),
     /// A sidebar row action was refused or its delivery is unknown.
     ActionFailed(String),
+    /// Get started was hidden, which can be undone.
+    GetStartedHidden(&'static str),
 }
 
 impl Feedback {
@@ -614,6 +623,7 @@ impl Feedback {
     pub fn seconds(&self) -> f64 {
         match self {
             Self::ImportFailed(_) | Self::ActionFailed(_) => 8.0,
+            Self::GetStartedHidden(_) => 6.0,
             Self::Notice(_) => 4.0,
             _ => 1.3,
         }
@@ -3259,6 +3269,15 @@ impl AppState {
         }
         let mut optimistic: Option<(String, String)> = None;
         let process_id = match dialog.action {
+            ConfirmAction::DeleteRecord {
+                kind,
+                project_id,
+                id,
+                revision,
+            } => {
+                self.delete_record(kind, &project_id, &id, revision);
+                return;
+            }
             ConfirmAction::CloseSession {
                 session_id,
                 process_id,
@@ -4273,16 +4292,7 @@ impl AppState {
 
     /// Families waiting on the user across shown projects (the Threads rail badge).
     pub fn threads_waiting_count(&self) -> usize {
-        let hidden = self.closing_sessions();
-        let scope: Vec<&SessionEntry> = self
-            .sessions
-            .iter()
-            .filter(|sess| {
-                !hidden.contains(&sess.id)
-                    && !self.project_snoozed(&sess.project_id)
-                    && self.project_shown_in_threads(&sess.project_id)
-            })
-            .collect();
+        let scope = self.threads_scope();
         Self::family_roots(&scope)
             .into_iter()
             .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))

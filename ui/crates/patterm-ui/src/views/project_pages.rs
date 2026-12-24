@@ -25,9 +25,11 @@ use crate::state::context::{
     todo_status_label,
 };
 use crate::state::harness_names::harness_label;
+use crate::state::record_actions::RecordKind;
+use crate::state::shell::Feedback;
 use crate::state::{AppState, ConnState};
-use crate::views::message_text;
 use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::views::{message_text, todo_relations};
 
 /// `max-w-[960px]` Todos column.
 pub const TODOS_MAX_W: f32 = 960.0;
@@ -41,6 +43,7 @@ pub const WORKTREES_MAX_W: f32 = 1152.0;
 pub const HISTORY_LIST_W: f32 = 320.0;
 /// `sm:max-w-2xl` todo dialog.
 const TODO_DIALOG_W: f32 = 672.0;
+const COPY_KEY: &str = "scratch-doc-copy";
 /// `FieldMetrics::padding_x` in the Patterm kit: a plain field's text starts this far in, so
 /// plain fields pull left by it to line their text up with the labels around them.
 const FIELD_PAD_X: f32 = 12.0;
@@ -218,8 +221,14 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .then(|| text("Enter").font(ty::meta_11()).color(c.text_muted).single_line()),
         );
 
-    let top = row().key("todos-top").w_full().gap(8.0).center_y().child(quick_add).children(
-        (!mobile).then(|| {
+    let top = row()
+        .key("todos-top")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(quick_add)
+        .child(todo_relations::assignee_filter(s, k, mobile, layer))
+        .children((!mobile).then(|| {
             search_field(
                 &s.context.todo_query,
                 "Search todos",
@@ -228,13 +237,13 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 |st| &mut st.context.todo_query,
                 k,
             )
-        }),
-    );
+        }));
 
     let groups = s.context.todo_groups();
     let mut column = col().w_full().child(top);
     if groups.is_empty() {
-        let filtered = !s.context.todo_query.text.trim().is_empty();
+        let filtered =
+            !s.context.todo_query.text.trim().is_empty() || s.context.todo_assignee.is_some();
         column = column.child(
             text(if filtered {
                 "No matching todos."
@@ -322,11 +331,15 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
 /// `TODO_STATUSES` / `TODO_BLOCKED` icon and colour.
 fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
-    let c = ds::c();
     if todo.blocked && todo.status != TodoStatus::Completed {
-        return (&icons::CIRCLE_SLASH, c.warning);
+        return (&icons::CIRCLE_SLASH, ds::c().warning);
     }
-    match todo.status {
+    todo_status_icon(todo.status)
+}
+
+pub(super) fn todo_status_icon(status: TodoStatus) -> (&'static Icon, Color) {
+    let c = ds::c();
+    match status {
         TodoStatus::Backlog => (&icons::CIRCLE_DASHED, c.text_muted),
         TodoStatus::Open => (&icons::CIRCLE, c.text_muted),
         TodoStatus::InProgress => (&icons::CIRCLE_DOT, c.primary),
@@ -334,7 +347,7 @@ fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
     }
 }
 
-fn assignee_name(s: &AppState, id: &str) -> String {
+pub(super) fn assignee_name(s: &AppState, id: &str) -> String {
     if id == "user" {
         return "You".into();
     }
@@ -342,6 +355,10 @@ fn assignee_name(s: &AppState, id: &str) -> String {
         .iter()
         .find(|sess| sess.id == id)
         .map(|sess| sess.title.clone())
+        .or_else(|| {
+            let mut closed = s.closed_todo_assignees().into_iter();
+            closed.find(|(closed, _)| *closed == id).map(|(_, title)| title)
+        })
         .unwrap_or_else(|| id.to_owned())
 }
 
@@ -558,7 +575,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let priority = components::forms::radio_group(row(), "Priority").gap(2.0).children(
+    let priority = components::forms::radio_group(row(), "Priority").gap(2.0).flex_wrap().children(
         [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
             let target = id.clone();
             property_option(
@@ -570,35 +587,10 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let assignees = if todo.assignments.is_empty() {
-        text("Unassigned").font(ty::ui_row()).color(c.text_muted).single_line()
-    } else {
-        text(
-            todo.assignments
-                .iter()
-                .map(|a| assignee_name(s, a))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-        .font(ty::ui_row())
-        .color(c.primary)
-        .grow(1.0)
-        .min_w(0.0)
-        .truncate()
-    };
-
-    let waiting: Vec<El> = todo
-        .blockers
-        .iter()
-        .filter(|b| b.status != TodoStatus::Completed)
-        .map(|b| {
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::CIRCLE_SLASH, 14.0).color(c.warning))
-                .child(text(b.title.clone()).font(ty::ui_row()).color(c.primary).truncate())
-        })
-        .collect();
+    // The pickers open above the dialog.
+    let mut pickers = Vec::new();
+    let assignees = todo_relations::assignees(s, todo, k, mobile, &mut pickers);
+    let blockers = todo_relations::blockers(s, todo, k, mobile, &mut pickers);
 
     let loaded = s.context.todo_edit.opened().is_some();
     let title_style = TextStyle::new(20.0, 600.0).lh(27.5);
@@ -647,7 +639,8 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .gap(4.0)
                 .child(property("Status", status))
                 .child(property("Priority", priority))
-                .child(property("Assignees", assignees)),
+                .child(property("Assignees", assignees))
+                .child(property("Waiting on", blockers)),
         )
         .child(if loaded {
             TextArea::new(&s.context.todo_edit.body)
@@ -660,15 +653,6 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         } else {
             text("Loading…").font(ty::ui_row()).color(c.text_muted)
         });
-    if !waiting.is_empty() {
-        body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text("Waiting on").font(ty::caption_medium()).color(c.text_muted))
-                .children(waiting),
-        );
-    }
     let edit = &s.context.todo_edit;
     body = body
         .children(error_line(s))
@@ -713,10 +697,24 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .scroll(ScrollSpec::default())
                 .on_any_press(crate::state::telemetry::observe_press)
                 .child(body)
-                .child(row().w_full().child(spacer()).child(footer)),
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(components::icon_button(
+                            "todo-detail-delete",
+                            &icons::TRASH_2,
+                            "Delete todo",
+                            sz::BTN_SM,
+                            |st: &mut AppState| st.ask_delete_record(RecordKind::Todo),
+                        ))
+                        .child(spacer())
+                        .child(footer),
+                ),
         );
     dlg = dlg.description("Edit this todo.");
     dlg.build(k, layer);
+    layer.append(&mut pickers);
 }
 
 /// `.property-value`: a quiet `h-7` option chip, `bg-muted/60` when chosen.
@@ -984,6 +982,19 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
         )
 }
 
+fn back_to_scratchpads(st: &mut AppState) {
+    let archived = st
+        .context
+        .selected_scratchpad_record()
+        .is_some_and(|p| p.status == ScratchpadStatus::Archived);
+    st.context.scratch_tab = if archived {
+        ScratchTab::Archived
+    } else {
+        ScratchTab::Active
+    };
+    st.close_scratchpad();
+}
+
 /// The scratchpad as a `max-w-[72ch]` document: back, title, meta, then the Markdown body,
 /// which turns into an editor on Edit.
 fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -1014,27 +1025,26 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
         .h(sz::BTN_SM)
         .gap(4.0)
         .center_y()
-        .child(
+        .child(if mobile {
+            // Room for what unsaved changes add.
+            components::icon_button(
+                "scratch-back",
+                &icons::CHEVRON_LEFT,
+                "Scratchpads",
+                sz::BTN_SM,
+                back_to_scratchpads,
+            )
+            .ml(-8.0)
+        } else {
             Button::new("Scratchpads")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::CHEVRON_LEFT)
-                .on_press(|st: &mut AppState| {
-                    let archived = st
-                        .context
-                        .selected_scratchpad_record()
-                        .is_some_and(|p| p.status == ScratchpadStatus::Archived);
-                    st.context.scratch_tab = if archived {
-                        ScratchTab::Archived
-                    } else {
-                        ScratchTab::Active
-                    };
-                    st.close_scratchpad();
-                })
+                .on_press(back_to_scratchpads)
                 .build(k)
                 .key("scratch-back")
-                .ml(-8.0),
-        )
+                .ml(-8.0)
+        })
         .child(spacer())
         .children(edit.can_discard().then(|| {
             components::forms::xs_ghost_button(
@@ -1062,6 +1072,13 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 k,
             )
         })
+        .children(loaded.then(|| {
+            // Unsaved text too, so a refused save can be kept elsewhere.
+            let markdown = format!("# {}\n\n{body_text}", edit.title.text);
+            let copied =
+                matches!(&s.shell.feedback, Some((Feedback::Copied(key), _)) if key == COPY_KEY);
+            transcript::copy_icon(copied, COPY_KEY.into(), markdown, "Copy as Markdown")
+        }))
         .child(components::icon_button(
             "scratch-doc-archive",
             if archived {
@@ -1072,6 +1089,13 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             if archived { "Restore" } else { "Archive" },
             sz::BTN_XS,
             move |st: &mut AppState| st.set_scratchpad_archived(&id, !archived),
+        ))
+        .child(components::icon_button(
+            "scratch-doc-delete",
+            &icons::TRASH_2,
+            "Delete scratchpad",
+            sz::BTN_XS,
+            |st: &mut AppState| st.ask_delete_record(RecordKind::Scratchpad),
         ))
         .child(components::forms::xs_secondary_button(
             if edit.saving() { "Saving…" } else { "Save" },

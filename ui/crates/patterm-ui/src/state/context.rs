@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::worktrees::{Worktree, WorktreeList};
 use rune::TextEdit;
-use rune_kit::SelectState;
+use rune_kit::{ComboboxState, SelectState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,6 +24,7 @@ use super::history_source::{
     HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_host_of,
     history_local_matches, history_provider_matches, merge_history_recents, merge_history_search,
 };
+use super::record_actions::TerminalCapture;
 use super::record_edit::{RecordEdit, Version};
 use super::types::{ChatRow, ConnState, RowSender};
 use super::{AppState, url_encode_component};
@@ -416,6 +417,14 @@ pub struct ContextState {
     /// The attached link being edited (`LinkEditPopover.vue`).
     pub link_edit: Option<Box<LinkEdit>>,
     pub todo_filter: TodoFilter,
+    /// Only the todos of this agent, or the user's, are listed.
+    pub todo_assignee: Option<String>,
+    pub todo_assignee_combo: ComboboxState,
+    /// The open todo's pickers for another assignee, and another todo to wait on.
+    pub todo_assign_combo: ComboboxState,
+    pub todo_blocker_combo: ComboboxState,
+    /// Text just copied from a terminal, offered for saving to a scratchpad.
+    pub capture: Option<TerminalCapture>,
     pub scratch_tab: ScratchTab,
     pub todo_query: TextEdit,
     pub scratch_query: TextEdit,
@@ -513,6 +522,11 @@ impl ContextState {
             link_form_open: false,
             link_edit: None,
             todo_filter: TodoFilter::All,
+            todo_assignee: None,
+            todo_assignee_combo: ComboboxState::default(),
+            todo_assign_combo: ComboboxState::default(),
+            todo_blocker_combo: ComboboxState::default(),
+            capture: None,
             scratch_tab: ScratchTab::Active,
             todo_query: TextEdit::new(""),
             scratch_query: TextEdit::new(""),
@@ -595,6 +609,8 @@ impl ContextState {
         self.session_references.clear();
         self.session_worktrees.clear();
         self.selected_todo = None;
+        self.todo_assignee = None;
+        self.capture = None;
         self.selected_scratchpad = None;
         self.scratch_editing = false;
         self.scratch_open = false;
@@ -741,6 +757,7 @@ impl ContextState {
                 TodoFilter::Open => t.status != TodoStatus::Completed,
                 TodoFilter::Done => t.status == TodoStatus::Completed,
             })
+            .filter(|t| self.todo_assignee.as_ref().is_none_or(|a| t.assignments.contains(a)))
             .filter(|t| {
                 query.is_empty()
                     || t.title.to_ascii_lowercase().contains(&query)
@@ -869,6 +886,11 @@ impl AppState {
         }
     }
 
+    /// Context is a bot's or such an automation's, so the selected project's records aren't its.
+    pub(super) fn context_leaves_project(&self) -> bool {
+        self.context_is_bots() || self.context_run().is_some()
+    }
+
     /// The open automation's agent that belongs to no project, while context is its own.
     fn context_run(&self) -> Option<&super::SessionEntry> {
         self.open_workspace_run()
@@ -938,6 +960,7 @@ impl AppState {
             self.context.scratchpads.clear();
             self.context.worktrees.clear();
             self.context.history.clear();
+            self.context.todo_assignee = None;
         }
         let key = (project_id.clone(), self.context_revision_for(&project_id));
         if self.context.loaded_key.as_ref() == Some(&key) {
@@ -1645,8 +1668,11 @@ impl AppState {
     pub fn select_todo(&mut self, id: &str) {
         self.context.selected_todo = Some(id.to_owned());
         self.context.todo_edit.close();
+        self.context.todo_assign_combo.close();
+        self.context.todo_blocker_combo.close();
         self.open_context_record(ProjectPageKind::Todos);
         self.ensure_context_loaded();
+        self.load_remaining_todos();
         if self.conn != ConnState::Demo {
             self.load_todo();
         } else if let Some(todo) = self.context.selected_todo_record().map(Version::from) {
@@ -3064,7 +3090,15 @@ impl AppState {
             op_name = op;
             let current = match kind {
                 "ctx"
-                    if !matches!(op, "mutate" | "todo_save" | "scratchpad_save" | "link_save") =>
+                    if !matches!(
+                        op,
+                        "mutate"
+                            | "todo_save"
+                            | "scratchpad_save"
+                            | "record_delete"
+                            | "capture"
+                            | "link_save"
+                    ) =>
                 {
                     Some(self.context.seq)
                 }
@@ -3077,6 +3111,26 @@ impl AppState {
             if kind == "ctx" && matches!(op, "todo_save" | "scratchpad_save") {
                 let record_id = after.split_once(':').map_or("", |(_, id)| id);
                 self.on_record_saved(op, record_id, ok, result, error);
+                return;
+            }
+            if let Some(project_id) = after.strip_prefix("capture:") {
+                self.on_terminal_captured(
+                    project_id,
+                    if ok {
+                        Ok(result.unwrap_or_default())
+                    } else {
+                        Err(error)
+                    },
+                );
+                return;
+            }
+            if let Some(record) = after.strip_prefix("record_delete:")
+                && ok
+            {
+                self.on_record_deleted(record);
+                self.context_bump();
+                self.ensure_context_loaded();
+                self.ensure_session_context_loaded();
                 return;
             }
             if kind == "ctx" && op == "link_save" {
@@ -3177,6 +3231,7 @@ impl AppState {
                         self.refresh_open_scratchpad();
                     } else {
                         self.refresh_open_todo();
+                        self.load_remaining_todos();
                     }
                 }
                 "worktrees" => {
