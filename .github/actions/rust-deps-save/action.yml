@@ -1,0 +1,29 @@
+name: Save pruned Rust dependency cache
+description: Prune workspace artefacts and save dependency-only Cargo caches on main.
+inputs:
+  directory:
+    description: Workspace directory containing target/.
+    default: '.'
+  cache-hit:
+    description: cache-hit output from rust-deps-restore.
+    required: true
+  key:
+    description: cache-primary-key output from rust-deps-restore.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Prune workspace artefacts before caching
+      if: github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
+      shell: bash
+      run: node "$GITHUB_WORKSPACE/scripts/ci/prune-rust-cache.mjs" "$GITHUB_WORKSPACE/${{ inputs.directory }}/target"
+    - name: Save dependency cache
+      if: github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          ${{ inputs.directory }}/target
+        key: ${{ inputs.key }}

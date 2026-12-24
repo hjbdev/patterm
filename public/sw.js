@@ -73,15 +73,20 @@ async function botAvatar(botId) {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const target = sameOriginPath(event.notification.data && event.notification.data.url);
+  // Only the Rune client has the feed.
+  const rune = target === '/feed' ? '/experimental' : '';
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
+    const existing = windows.find((client) => {
+      const url = new URL(client.url);
+      return url.origin === self.location.origin && url.pathname.startsWith(rune || '/');
+    });
     if (existing) {
       await existing.focus();
       existing.postMessage({ type: 'patterm:navigate', url: target });
       return;
     }
-    await self.clients.openWindow(target);
+    await self.clients.openWindow(rune + target);
   })());
 });
 

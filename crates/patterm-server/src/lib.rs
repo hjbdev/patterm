@@ -20,6 +20,7 @@ pub mod diffs;
 pub mod directories;
 pub mod error;
 pub mod events;
+pub mod feed;
 pub mod figures;
 pub mod git;
 pub mod harness;

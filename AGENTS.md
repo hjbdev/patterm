@@ -100,6 +100,7 @@ Browser paths are server paths; hide native directory browsing in browser mode.
 - Agents never control another host's agents; they message them. The one write
   across hosts is saving a routine, which the other host then owns and runs.
 - A child's `notify_user` and `request_close` go to its parent, not the user.
+- `feed_post` puts an update or question on the user's feed. Replies reach the agent as `[feed reply]` messages.
 
 Never edit a harness's own configuration (`~/.claude.json`,
 `~/.codex/config.toml`, OpenCode settings). Deliver Patterm's MCP servers

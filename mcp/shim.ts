@@ -276,6 +276,7 @@ const CORE_TOOLS = new Set([
   'send_message',
   'report_to_parent',
   'notify_user',
+  'feed_post',
   'request_close',
   'close_process',
   'get_conversation_output',

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Built-in Patterm Auto mode: opt-in central permission approver across Claude Code, Codex, Antigravity, and OpenCode sessions (including routines by default). Forces harnesses into per-action ask mode while managed, evaluates requests with deterministic fast-path/escalation rules and a configurable System One classifier, hides native "Always allow" on escalated cards, records a forward-only audit log with JSONL export, and adds Settings › Agents › Auto mode plus conversation status, review, and auto-approved strip UI in Rune.
+- Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 
 ### Fixed
 

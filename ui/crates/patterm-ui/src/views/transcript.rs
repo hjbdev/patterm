@@ -3236,8 +3236,23 @@ fn media_tile(
     mobile: bool,
     bounds: Option<(f32, f32)>,
 ) -> El {
+    media_tile_at(TRANSCRIPT_SCROLL, key, s, item, index, gallery, mobile, bounds)
+}
+
+/// An image tile in the scroller `root`, at most `bounds` in size when given.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn media_tile_at(
+    root: &'static str,
+    key: String,
+    s: &AppState,
+    item: &MediaItem,
+    index: usize,
+    gallery: &[MediaItem],
+    mobile: bool,
+    bounds: Option<(f32, f32)>,
+) -> El {
     let (w, h) = media_size(s, item, bounds, mobile);
-    let tile = media_frame(key.clone(), s, item, index, gallery, (w, h), bounds.is_some());
+    let tile = media_frame(root, key.clone(), s, item, index, gallery, (w, h), bounds.is_some());
     if bounds.is_none() {
         return tile;
     }
@@ -3249,7 +3264,9 @@ fn media_tile(
 /// How far outside the transcript's viewport a tile starts loading its image.
 const MEDIA_LOOKAHEAD: f32 = 600.0;
 
+#[allow(clippy::too_many_arguments)]
 fn media_frame(
+    root: &'static str,
     key: String,
     s: &AppState,
     item: &MediaItem,
@@ -3280,7 +3297,7 @@ fn media_frame(
     let mut frame = sized(el())
         .key(key)
         .on_intersection(
-            IntersectionSpec::new().root(TRANSCRIPT_SCROLL).root_margin([
+            IntersectionSpec::new().root(root).root_margin([
                 MEDIA_LOOKAHEAD,
                 0.0,
                 MEDIA_LOOKAHEAD,
