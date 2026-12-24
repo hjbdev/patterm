@@ -40,6 +40,9 @@ const ANNOUNCED_VERSIONS: usize = 20;
 /// A release package is far smaller than this; the bound also keeps a hostile
 /// response from filling memory before it is verified.
 const MAX_PACKAGE_BYTES: usize = 1 << 30;
+/// Ten releases, each with the longest notes GitHub allows and every asset's
+/// details, stay well under this.
+const MAX_LISTING_BYTES: usize = 4 << 20;
 const RESTART_DETAIL: &str = "The server restarts to install the update. Agents and commands keep running, and browsers reconnect.";
 
 impl Setting for UpdateSettings {
@@ -778,8 +781,14 @@ impl Updates {
             #[serde(default)]
             draft: Option<bool>,
         }
-        let url = format!("{}?per_page=30", self.api_url);
-        let body = request(http, &url, Some("application/vnd.github+json")).await?;
+        let url = format!("{}?per_page=10", self.api_url);
+        let body = request_bounded(
+            http,
+            &url,
+            Some("application/vnd.github+json"),
+            MAX_LISTING_BYTES,
+        )
+        .await?;
         let releases: Vec<Release> = serde_json::from_slice(&body)
             .map_err(|_| "the release manifest is malformed".to_owned())?;
         let newest = releases

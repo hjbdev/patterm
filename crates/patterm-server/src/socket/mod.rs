@@ -738,8 +738,8 @@ impl Sockets {
         self.disconnect(client);
     }
 
-    /// Runs a socket operation as `client`, through the same control gate
-    /// as a browser's request.
+    /// Runs a paired host's socket operation as `client`, through the same
+    /// control gate as a browser's request.
     pub async fn run(
         &self,
         app: &App,
@@ -768,6 +768,7 @@ impl Sockets {
             app: app.clone(),
             client,
             sockets: self.clone(),
+            relayed: true,
             membership: None,
         };
         (operation.handler)(caller, args).await

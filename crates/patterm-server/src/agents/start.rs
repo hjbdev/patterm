@@ -30,6 +30,8 @@ pub struct Request {
     pub bot_id: Option<String>,
     pub name: Option<String>,
     pub initial_prompt: Option<String>,
+    /// Whether the owner wrote the first prompt (`Resolved::from_owner`).
+    pub prompt_from_owner: bool,
     /// Uploads sent with the first prompt.
     pub initial_attachments: Vec<patterm_protocol::agents::AgentAttachment>,
     pub resume: Option<Resume>,
@@ -153,6 +155,7 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
                 Resolved {
                     text: prompt.to_owned(),
                     attachments,
+                    from_owner: request.prompt_from_owner,
                     ..Resolved::default()
                 },
             )
