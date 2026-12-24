@@ -8,7 +8,9 @@ pub mod classifier;
 pub mod path_policy;
 pub mod policy;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use axum::http::StatusCode;
 use base64::Engine as _;
@@ -40,10 +42,26 @@ impl Setting for AutoPermissionSettings {
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings, ChangeTopic::Workbench];
 }
 
+#[derive(Default)]
+struct ProcessReconcile {
+    running: bool,
+    dirty: bool,
+    applied: Option<bool>,
+}
+
+/// Server-owned per-process reconciler for `SetAutoApprovalManaged`. Keeps
+/// ordered harness reconciliation alive independently of HTTP request lifetimes
+/// so rapid saves converge in order and never block or time out `PUT`.
+#[derive(Default)]
+struct Reconciler {
+    processes: Mutex<HashMap<String, ProcessReconcile>>,
+}
+
 /// Top-level service held by [`crate::app::AppState`].
 pub struct AutoPermissions {
     vault: Vault,
     update_lock: tokio::sync::Mutex<()>,
+    reconciler: Reconciler,
     pub broker: PermissionBroker,
     pub classifier: DecisionClassifierClient,
 }
@@ -53,6 +71,7 @@ impl AutoPermissions {
         Self {
             vault: Vault::new(data_dir.join("secrets.key")),
             update_lock: tokio::sync::Mutex::new(()),
+            reconciler: Reconciler::default(),
             broker: PermissionBroker::default(),
             classifier: DecisionClassifierClient::default(),
         }
@@ -154,8 +173,10 @@ impl AutoPermissions {
         self.classifier.reset_circuit();
         self.broker.on_settings_changed(next.mode);
 
-        // Live-toggle running sessions whose managed state changed.
-        self.sync_running_sessions(app, &before, &next).await;
+        // Trigger server-owned per-process reconciliation off the HTTP request
+        // lifetime so PUT returns immediately and rapid toggles stay strictly
+        // ordered per running session.
+        self.sync_running_sessions(app).await;
 
         self.view(app).await
     }
@@ -259,12 +280,7 @@ impl AutoPermissions {
         }
     }
 
-    async fn sync_running_sessions(
-        &self,
-        app: &App,
-        before: &AutoPermissionSettings,
-        after: &AutoPermissionSettings,
-    ) {
+    async fn sync_running_sessions(&self, app: &App) {
         #[derive(sqlx::FromRow)]
         struct LiveSession {
             session_id: String,
@@ -282,57 +298,136 @@ impl AutoPermissions {
         .await
         .unwrap_or_default();
 
-        let mut toggles = tokio::task::JoinSet::new();
-        let mut to_refresh = Vec::new();
-        for row in rows {
-            if !app.agents.is_live(&row.process_id) || app.agents.is_hibernated(&row.process_id) {
-                continue;
-            }
-            let was_managed = before.manages_harness(&row.harness, &row.session_role);
-            let now_managed = after.manages_harness(&row.harness, &row.session_role);
-            if was_managed != now_managed {
-                let app_clone = app.clone();
-                let process_id = row.process_id.clone();
-                let harness = row.harness.clone();
-                // Apply managed-mode toggles concurrently and await them under `update_lock`
-                // before returning so successive saves can never apply harness PATCHes out of
-                // order, and key/model-only saves never wait on any harness command.
-                toggles.spawn(async move {
-                    if let Err(error) = app_clone
-                        .agents
-                        .command(
-                            &app_clone,
-                            &process_id,
-                            Command::SetAutoApprovalManaged {
-                                enabled: now_managed,
-                            },
-                        )
-                        .await
-                    {
-                        tracing::debug!(
-                            process = %process_id,
-                            harness = %harness,
-                            %error,
-                            "live auto-mode toggle did not apply to running agent"
-                        );
-                    }
-                });
-            }
-            to_refresh.push((row.process_id, row.session_id));
-        }
-        while toggles.join_next().await.is_some() {}
+        let live: Vec<LiveSession> = rows
+            .into_iter()
+            .filter(|row| {
+                app.agents.is_live(&row.process_id) && !app.agents.is_hibernated(&row.process_id)
+            })
+            .collect();
+        let live_ids: HashSet<&str> = live.iter().map(|r| r.process_id.as_str()).collect();
 
-        // Refresh snapshots asynchronously after toggles have settled so a stalled host
-        // snapshot never times out the settings PUT or blocks other agents.
-        for (process_id, session_id) in to_refresh {
+        let mut to_spawn = Vec::new();
+        {
+            let mut map = self
+                .reconciler
+                .processes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|pid, state| state.running || live_ids.contains(pid.as_str()));
+            for row in live {
+                let entry = map.entry(row.process_id.clone()).or_default();
+                entry.dirty = true;
+                if !entry.running {
+                    entry.running = true;
+                    to_spawn.push(row);
+                }
+            }
+        }
+
+        for row in to_spawn {
             let app_clone = app.clone();
             tokio::spawn(async move {
-                app_clone
-                    .agents
-                    .refresh_after_auto_escalation(&app_clone, &process_id, &session_id)
-                    .await;
+                reconcile_process(
+                    app_clone,
+                    row.session_id,
+                    row.process_id,
+                    row.harness,
+                    row.session_role,
+                )
+                .await;
             });
         }
+    }
+}
+
+/// Single server-owned worker per `process_id`: drains coalesced settings
+/// changes sequentially against the latest committed SQLite settings so rapid
+/// `Off -> On` toggles can never apply out of order or be cancelled by an HTTP
+/// timeout/disconnect.
+async fn reconcile_process(
+    app: App,
+    session_id: String,
+    process_id: String,
+    harness: String,
+    session_role: String,
+) {
+    loop {
+        let applied = {
+            let mut map = app
+                .auto_permissions
+                .reconciler
+                .processes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = map.get_mut(&process_id) else {
+                return;
+            };
+            if !entry.dirty {
+                entry.running = false;
+                return;
+            }
+            entry.dirty = false;
+            entry.applied
+        };
+
+        if !app.agents.is_live(&process_id) || app.agents.is_hibernated(&process_id) {
+            let mut map = app
+                .auto_permissions
+                .reconciler
+                .processes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&process_id);
+            return;
+        }
+
+        let Ok(cfg) = app.auto_permissions.settings(&app.db).await else {
+            continue;
+        };
+        let desired = cfg.manages_harness(&harness, &session_role);
+        if applied != Some(desired) {
+            match app
+                .agents
+                .command(
+                    &app,
+                    &process_id,
+                    Command::SetAutoApprovalManaged { enabled: desired },
+                )
+                .await
+            {
+                Ok(_) => {
+                    let mut map = app
+                        .auto_permissions
+                        .reconciler
+                        .processes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = map.get_mut(&process_id) {
+                        entry.applied = Some(desired);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        process = %process_id,
+                        harness = %harness,
+                        %error,
+                        "live auto-mode toggle did not apply to running agent"
+                    );
+                }
+            }
+        }
+
+        // Refresh snapshots asynchronously so a stalled host snapshot read
+        // never blocks subsequent mode toggles for this session either.
+        let app_refresh = app.clone();
+        let pid = process_id.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            app_refresh
+                .agents
+                .refresh_after_auto_escalation(&app_refresh, &pid, &sid)
+                .await;
+        });
     }
 }
 
