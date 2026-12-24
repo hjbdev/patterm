@@ -261,12 +261,7 @@ export function registerApplicationRoutes(ipcMain: RouteRegistrar, application: 
 
   ipcMain.handle('patterm:harness:models:get', () => application.modelCatalog.read());
 
-  ipcMain.handle('patterm:harness:models:refresh', async () => {
-    const catalog = await application.mcp.call('harness_models_refresh', {});
-    // The scan before it may have found, moved or lost a CLI.
-    application.notifyChanged(['workbench']);
-    return catalog;
-  });
+  ipcMain.handle('patterm:harness:models:refresh', () => application.modelCatalog.refresh());
 
   ipcMain.handle('patterm:settings:workspace-layout:get', () => application.settings.workspaceLayout());
 
