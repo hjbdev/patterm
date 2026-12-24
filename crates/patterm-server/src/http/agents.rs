@@ -154,6 +154,7 @@ async fn launch(
             session_role: "orchestrator".to_owned(),
             name: input.name.filter(|name| !name.trim().is_empty()),
             initial_prompt: input.initial_prompt,
+            prompt_from_owner: true,
             initial_attachments: input.initial_attachments,
             ..Request::default()
         },

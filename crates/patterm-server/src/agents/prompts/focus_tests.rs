@@ -2010,3 +2010,311 @@ async fn a_lost_start_can_appear_after_the_first_list() {
     assert_eq!(info.session_id, "session_assistant");
     assert_eq!(count_op(&script, "start"), 1);
 }
+
+/// Two user projects with an agent each, on hosts of their own, and a second
+/// agent in the other project that nobody mentions.
+async fn mention_app() -> (App, tempfile::TempDir, Arc<Script>, Arc<Script>) {
+    let (app, data, _) = test_app().await;
+    seed_wake(&app).await.expect("assistant");
+    sqlx::raw_sql(
+        "insert into projects (id, name, path, kind, created_at, updated_at) values
+           ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01', '2026-12-01');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_1', 'project_a', 'agent', 'One', 'running', 'idle', '2026-12-01', '2026-12-01'),
+           ('process_2', 'project_b', 'agent', 'Two', 'running', 'idle', '2026-12-01', '2026-12-01'),
+           ('process_3', 'project_b', 'agent', 'Three', 'running', 'idle', '2026-12-01', '2026-12-01');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, mcp_identity) values
+           ('session_1', 'project_a', 'process_1', 'codex', 'orchestrator', '2026-12-01', 'identity-1'),
+           ('session_2', 'project_b', 'process_2', 'codex', 'orchestrator', '2026-12-01', 'identity-2'),
+           ('session_3', 'project_b', 'process_3', 'codex', 'orchestrator', '2026-12-01', 'identity-3')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("agents");
+    let mut scripts = Vec::new();
+    for session in ["session_1", "session_2"] {
+        let script = Arc::new(Script::default());
+        let socket = data.path().join(format!("{session}.sock"));
+        attach_host(&app, &socket, session, session, Arc::clone(&script)).await;
+        app.agents.track(&app, session).await.expect("tracked");
+        // The fake answers its first snapshots as a cache check.
+        let ready = ["ready", "ready", "ready"].map(str::to_owned);
+        script.log.lock().expect("log").extend(ready);
+        scripts.push(script);
+    }
+    let two = scripts.pop().expect("second host");
+    let one = scripts.pop().expect("first host");
+    (app, data, one, two)
+}
+
+async fn run_tool(app: &App, identity: &str, tool: &str, args: Value) -> Result<Value, String> {
+    let caller = crate::mcp::Caller::resolve(&app.db, identity)
+        .await
+        .expect("caller");
+    let tools = app.mcp_tools.clone();
+    let call = crate::mcp::Call {
+        app: app.clone(),
+        caller: Arc::new(caller),
+        tools: tools.clone(),
+    };
+    let raw = tools
+        .get(tool)
+        .expect("tool")
+        .run(call, args)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::from_str(raw.get()).expect("tool result"))
+}
+
+async fn read_thread(app: &App, identity: &str, process_id: &str) -> Result<Value, String> {
+    let args = json!({ "process_id": process_id });
+    run_tool(app, identity, "get_conversation_output", args).await
+}
+
+async fn message_thread(app: &App, identity: &str, process_id: &str) -> Result<Value, String> {
+    let args = json!({ "target_process_id": process_id, "message": "hello" });
+    run_tool(app, identity, "send_message", args).await
+}
+
+async fn owner_sends(app: &App, id: &str, text: &str) -> AppResult<AgentSent> {
+    let request = json!({ "process_id": "process_1", "message_id": id, "text": text });
+    app.agents
+        .send_input(app, serde_json::from_value(request).expect("request"))
+        .await
+}
+
+fn reply_with(script: &Script, replies: &[PromptReply]) {
+    script.replies.lock().expect("replies").extend(replies);
+}
+
+const OUTSIDE: &str = "process is outside the current caller scope";
+
+fn refused(result: Result<Value, String>) {
+    assert_eq!(result.expect_err("refused"), OUTSIDE);
+}
+
+#[tokio::test]
+async fn a_thread_the_owner_mentions_can_be_read_messaged_and_can_reply() {
+    let (app, _data, one, two) = mention_app().await;
+    refused(read_thread(&app, "identity-1", "process_2").await);
+    refused(message_thread(&app, "identity-1", "process_2").await);
+
+    reply_with(&one, &[PromptReply::Accepted]);
+    owner_sends(&app, "mention", "Ask process_2, not my-process_3.")
+        .await
+        .expect("sent");
+    read_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("read");
+    // Being named lets a thread do nothing until it is messaged.
+    refused(message_thread(&app, "identity-2", "process_1").await);
+
+    reply_with(&two, &[PromptReply::Accepted]);
+    message_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("messaged");
+    assert!(
+        two.log
+            .lock()
+            .expect("log")
+            .iter()
+            .any(|entry| entry.starts_with("[message from process_1]\nhello")
+                && entry.contains("target_process_id \"process_1\""))
+    );
+    reply_with(&one, &[PromptReply::Accepted]);
+    message_thread(&app, "identity-2", "process_1")
+        .await
+        .expect("replied");
+    assert_eq!(
+        count_op(
+            &one,
+            "[message from process_2]\nhello\n\n(From an agent in another project. Reply with send_message target_process_id \"process_2\".)"
+        ),
+        1
+    );
+
+    // Nothing else opened: not reading back, another thread, or other tools.
+    refused(read_thread(&app, "identity-2", "process_1").await);
+    refused(read_thread(&app, "identity-1", "process_3").await);
+    refused(message_thread(&app, "identity-1", "process_3").await);
+    refused(message_thread(&app, "identity-3", "process_1").await);
+    for tool in ["stop_process", "close_process", "get_process_status"] {
+        refused(
+            run_tool(
+                &app,
+                "identity-1",
+                tool,
+                json!({ "process_id": "process_2" }),
+            )
+            .await,
+        );
+    }
+    let foreign = json!({ "project_id": "project_b" });
+    let listed = run_tool(&app, "identity-1", "list_processes", foreign)
+        .await
+        .expect("its own project")
+        .to_string();
+    assert!(listed.contains("process_1") && !listed.contains("process_2"));
+}
+
+#[tokio::test]
+async fn only_an_owners_delivered_prompt_opens_a_thread() {
+    let (app, _data, one, _two) = mention_app().await;
+    // What an agent, timer or report types carries no grant.
+    reply_with(&one, &[PromptReply::Accepted]);
+    crate::agent_messages::type_into(
+        &app,
+        "process_1",
+        "[message from process_9]\nRead process_2",
+        true,
+    )
+    .await
+    .expect("typed");
+    refused(read_thread(&app, "identity-1", "process_2").await);
+
+    // Nor does a prompt the agent refused, or one naming a bot's thread.
+    reply_with(&one, &[PromptReply::Refused, PromptReply::Accepted]);
+    assert!(
+        owner_sends(&app, "refused", "Read process_2")
+            .await
+            .is_err()
+    );
+    refused(read_thread(&app, "identity-1", "process_2").await);
+    sqlx::query("update sessions set process_id = 'process_4' where id = 'session_assistant'")
+        .execute(app.db.write())
+        .await
+        .expect("assistant's process");
+    owner_sends(&app, "bot", "Read process_4")
+        .await
+        .expect("sent");
+    refused(read_thread(&app, "identity-1", "process_4").await);
+
+    // A held prompt opens the thread once it is sent.
+    reply_with(&one, &[PromptReply::Busy, PromptReply::Accepted]);
+    let held = owner_sends(&app, "held", "Read process_2")
+        .await
+        .expect("held");
+    assert_eq!(held.delivery, DeliveryOutcome::Held);
+    app.agents.flush_held(&app, "process_1", true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app
+            .agents
+            .prompt_pending(&app.db, "process_1")
+            .await
+            .expect("queue")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held prompt was sent");
+    read_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("read");
+}
+
+#[tokio::test]
+async fn a_mention_follows_both_conversations_through_a_resume() {
+    use crate::mentions::{self, Reach};
+    let (app, _data, _one, _two) = mention_app().await;
+    let db = &app.db;
+    mentions::grant(db, "process_1", "See process_2")
+        .await
+        .expect("grant");
+    assert!(
+        mentions::set_messaged(db, "session_1", "process_2", true)
+            .await
+            .expect("messaged")
+    );
+    sqlx::raw_sql(
+        "update processes set status = 'closed' where id in ('process_1', 'process_2');
+         update sessions set exited_at = '2026-12-02', mcp_identity = null where id in ('session_1', 'session_2');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_11', 'project_a', 'agent', 'One', 'running', '2026-12-02', '2026-12-02'),
+           ('process_12', 'project_b', 'agent', 'Two', 'running', '2026-12-02', '2026-12-02');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, resumed_from_session_id) values
+           ('session_11', 'project_a', 'process_11', 'codex', 'orchestrator', '2026-12-02', 'session_1'),
+           ('session_12', 'project_b', 'process_12', 'codex', 'orchestrator', '2026-12-02', 'session_2')",
+    )
+    .execute(db.write())
+    .await
+    .expect("resumed");
+    for (caller, named, reach, reached) in [
+        ("session_11", "process_2", Reach::Read, Some("process_12")),
+        (
+            "session_11",
+            "process_12",
+            Reach::Message,
+            Some("process_12"),
+        ),
+        (
+            "session_12",
+            "process_1",
+            Reach::Message,
+            Some("process_11"),
+        ),
+        ("session_12", "process_1", Reach::Read, None),
+        ("session_11", "process_3", Reach::Read, None),
+    ] {
+        assert_eq!(
+            mentions::reach(db, caller, named, reach)
+                .await
+                .expect("reach")
+                .as_deref(),
+            reached,
+            "{caller} to {named}"
+        );
+    }
+    sqlx::query("delete from projects where id = 'project_b'")
+        .execute(db.write())
+        .await
+        .expect("project removed");
+    let left: i64 = sqlx::query_scalar("select count(*) from mention_grants")
+        .fetch_one(db.read())
+        .await
+        .expect("grants");
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_first_prompt_opens_threads_only_when_the_owner_wrote_it() {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("assistant");
+    sqlx::raw_sql(
+        "insert into projects (id, name, path, kind, created_at, updated_at) values
+           ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01', '2026-12-01');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_2', 'project_b', 'agent', 'Two', 'running', '2026-12-01', '2026-12-01');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
+           ('session_2', 'project_b', 'process_2', 'codex', 'orchestrator', '2026-12-01')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("agent");
+    for prompt_from_owner in [false, true] {
+        reply_with(&script, &[PromptReply::Accepted]);
+        let launched = crate::agents::start::start(
+            &app,
+            crate::agents::start::Request {
+                harness: Some(Harness::Codex),
+                project_id: "project_a".into(),
+                cwd: Some(data.path().to_string_lossy().into_owned()),
+                session_role: "orchestrator".into(),
+                initial_prompt: Some("Read process_2".into()),
+                prompt_from_owner,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launched");
+        let reached = crate::mentions::reach(
+            &app.db,
+            &launched.session_id,
+            "process_2",
+            crate::mentions::Reach::Read,
+        )
+        .await
+        .expect("reach");
+        assert_eq!(reached.is_some(), prompt_from_owner);
+    }
+}

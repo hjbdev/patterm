@@ -1080,7 +1080,9 @@ pub(crate) fn mount_mention_popup(
         .iter()
         .map(|entry| {
             let (glyph, tint) = match &entry.kind {
-                MentionKind::Agent(harness) | MentionKind::Bot(harness) => {
+                MentionKind::Agent(harness)
+                | MentionKind::Bot(harness)
+                | MentionKind::OtherProject(harness) => {
                     (icons::harness_icon(harness), c.text_muted)
                 }
                 MentionKind::Process => (&icons::SQUARE_TERMINAL, c.text_muted),
@@ -2759,6 +2761,80 @@ mod tests {
                 .any(|t| { t.replace(['\u{2068}', '\u{2069}'], "") == shown }),
             "the sent bubble shows named pills"
         );
+    }
+
+    #[test]
+    fn the_mention_menu_offers_other_projects_agents_last() {
+        use crate::state::conversation::{ChipTone, MentionKind, outgoing_text};
+        let mut rt = desk();
+        rt.update(|s, _| {
+            let mut other = s.projects[0].clone();
+            other.id = "proj_site".into();
+            other.name = "website".into();
+            s.projects.push(other);
+            let agent = |id: &str, title: &str, project: &str| {
+                let mut session = s.sessions[1].clone();
+                session.id = format!("sess_{id}");
+                session.process_id = format!("process_{id}");
+                session.title = title.into();
+                session.project_id = project.into();
+                session.parent_id = None;
+                session
+            };
+            let mut ended = agent("22", "Review ended", "proj_site");
+            ended.status = "exited".into();
+            let mut paired = agent("23", "Review paired", "proj_site");
+            paired.host = Some("mac-studio".into());
+            // A bot's hidden project isn't in the project list.
+            let hidden = agent("24", "Review hidden", "proj_bots");
+            let elsewhere = agent("21", "Review", "proj_site");
+            s.sessions.splice(0..0, [elsewhere, ended, paired, hidden]);
+        });
+        draft(&mut rt, "@");
+        let all = rt.state.mention_candidates();
+        let others: Vec<_> =
+            all.iter().filter(|c| matches!(c.kind, MentionKind::OtherProject(_))).collect();
+        assert_eq!(others.len(), 1, "{others:?}");
+        assert_eq!(others[0].detail.as_deref(), Some("website"));
+        assert_eq!(all.last(), Some(others[0]));
+        assert!(all.iter().all(|c| !c.name.contains("hidden") && !c.name.contains("ended")));
+
+        // An exact match elsewhere still ranks below this project's weaker one.
+        draft(&mut rt, "@review");
+        let names: Vec<_> = rt.state.mention_candidates().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["Review: palette keyboard", "Review"]);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        assert_eq!(outgoing_text(&rt.state.composer), "process_21");
+        assert_eq!(rt.state.pill_styles(&rt.state.composer).len(), 1);
+        let shown = rt.state.mention_display("Ask process_21");
+        assert_eq!(shown.text, "Ask Review");
+        assert_eq!(shown.chips[0].1.tone, ChipTone::Live);
+
+        // The new-conversation composer offers it too, unless it launches on a paired host.
+        let offered = |s: &mut AppState| {
+            s.shell.launch_prompt = rune::TextEdit::new("@review");
+            s.shell.launch_prompt.anchor = 7;
+            s.shell.launch_prompt.focus = 7;
+            s.mention_candidates().iter().any(|c| c.token == "process_21")
+        };
+        rt.update(|s, _| {
+            s.tab = Tab::NewConversation;
+            assert!(offered(s));
+            assert!(s.mention_chip("process_21").is_some());
+            s.selected_project_id = Some("proj_rune".into());
+            assert!(!offered(s));
+        });
+        // Nor is it offered to an agent on a paired host.
+        rt.update(|s, _| {
+            s.tab = Tab::Conversation;
+            s.select_session("sess_mobile");
+            s.composer = rune::TextEdit::new("@review");
+            s.composer.anchor = 7;
+            s.composer.focus = 7;
+            assert!(s.mention_candidates().iter().all(|c| c.token != "process_21"));
+        });
     }
 
     #[test]

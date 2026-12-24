@@ -425,6 +425,7 @@ impl Agents {
                     message_id: Some(request.message_id),
                     references,
                     attachments,
+                    from_owner: true,
                     ..Resolved::default()
                 },
             )

@@ -20,6 +20,7 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::callers::bot_purview;
 use crate::mcp::{Availability, Call, Caller, Registry};
+use crate::mentions::{self, Reach};
 use crate::notifications::{self, Dedupe, Raise, Selection};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -33,10 +34,11 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "send_message",
             "cli.coordination",
-            "Send a message to another visible process, the user's global assistant, or a bot that works in your project.",
+            "Send a message to another visible process, the user's global assistant, a bot that works in your project, or an agent the user mentions from another project.",
         )
         .usage(&[
             "target_process_id is a process ID, \"parent\" for your parent agent, \"assistant\" for the user's global assistant, or host:process for an agent on a paired host, as list_processes shows it.",
+            "Once the user names an agent of another project in a message to you, you can message it, and it can reply to you. No other tool but get_conversation_output works on it.",
             "Messages to the assistant or a bot are limited to 8 KB and a few per minute. One to another host waits while that host is offline.",
             "For another host, status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message. On this host, delivery appears only when the message is queued or uncertain.",
             "Message a running child only with new task information or to cancel at the user's request, never to check on it or hurry it.",
@@ -297,6 +299,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     // aliases and bot lookup; a paired host's address was handled above.
     let target = crate::cross_host::local_process_id(&call.app.db, &args.target_process_id).await?;
     let target = target.as_str();
+    let mut mentioned = false;
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
             return Err(AppError::refused(
@@ -333,7 +336,11 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
         if target == "parent" {
             named
         } else {
-            sender.process_for(&call.app.db, target).await?
+            let (thread, outside) = sender
+                .thread_for(&call.app.db, target, Reach::Message)
+                .await?;
+            mentioned = outside;
+            thread
         }
     };
     if assistant.as_deref() == Some(target_id.as_str()) {
@@ -345,7 +352,6 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
         return to_bot(&call.app, sender, ASSISTANT_BOT_ID, &args.message).await;
     }
 
-    let hint = if sender_is_assistant { REPLY_HINT } else { "" };
     // Reports the target makes from now on answer the sender's report
     // timers. Noted before dispatch: a fast reply may land before the
     // acknowledgement, and an uncertain delivery may still have started work.
@@ -354,8 +360,24 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     }
     let clears_notice = parent_of(&call.app.db, &target_id).await? == sender.process_id;
     let from = sender.process_id.as_deref().unwrap_or("unknown");
+    let hint = if sender_is_assistant {
+        REPLY_HINT.to_owned()
+    } else if mentioned {
+        format!(
+            "\n\n(From an agent in another project. Reply with send_message target_process_id \"{from}\".)"
+        )
+    } else {
+        String::new()
+    };
     let text = format!("[message from {from}]\n{}{hint}", args.message);
-    match agent_messages::type_into(&call.app, &target_id, &text, !clears_notice).await? {
+    // Before dispatch, so a fast reply isn't refused.
+    let opened = mentioned
+        && mentions::set_messaged(&call.app.db, &sender.session_id, &target_id, true).await?;
+    let typed = agent_messages::type_into(&call.app, &target_id, &text, !clears_notice).await;
+    if typed.is_err() && opened {
+        mentions::set_messaged(&call.app.db, &sender.session_id, &target_id, false).await?;
+    }
+    match typed? {
         // It may or may not have arrived: never resent, and it doesn't
         // count as answering the agent.
         Typed::Uncertain => Ok(json!({
