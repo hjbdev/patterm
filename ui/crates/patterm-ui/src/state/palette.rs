@@ -12,6 +12,8 @@ use patterm_protocol::context::SessionWorktree;
 use patterm_protocol::conversation::Task;
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::NotificationUrgency;
+use patterm_protocol::timers::{Timer, TimerKind, TimerStatus};
+use patterm_protocol::workbench::ProjectWorkbench;
 use rune::{Key, KeyEvent, TextEdit};
 use rune_kit::ComboboxState;
 use serde::Deserialize;
@@ -19,6 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
 use super::harness_names::harness_label;
+use super::settings::access::now_ms;
 use super::shell::{MobileSection, session_attention, session_awaiting_input};
 use super::tiling::PinKind;
 use super::types::{SessionEntry, native_task_attention, native_task_working};
@@ -159,6 +162,8 @@ pub enum PaletteGlyph {
     Usage,
     Routines,
     Timer,
+    Pause,
+    Resume,
     Restart,
     /// Plain choices, such as models, leave out the icon column.
     None,
@@ -204,6 +209,8 @@ pub enum PaletteAction {
     RenameAgent,
     /// Drill into the open agent's subagents.
     OpenSubagents,
+    /// Drill into every project's timers.
+    OpenTimers,
     /// Copy text, such as the process ID, to the clipboard.
     Copy(String),
     /// Open the close confirmation for a session.
@@ -410,6 +417,8 @@ pub enum PalettePage {
     Rename,
     /// The open agent's direct subagents.
     Subagents,
+    /// Every project's timers, soonest first.
+    Timers,
     /// `Launch agent…`: the launch and the settings it uses.
     Launch,
     /// One launch setting's choices.
@@ -434,6 +443,7 @@ impl PalettePage {
             Self::Selector { label, .. } => label,
             Self::Rename => "Rename agent",
             Self::Subagents => "Go to subagent",
+            Self::Timers => "Timers",
             Self::Launch => "Launch agent",
             Self::LaunchField(field) => field.title(),
             Self::Conversations => "Resume conversation",
@@ -534,6 +544,8 @@ pub struct PaletteState {
     pending_renames: Vec<PendingRename>,
     /// In-flight typed owner commands for paired palette rows.
     paired_commands: paired_commands::PairedCommandState,
+    /// The second the timer countdowns last showed.
+    timers_drawn: Option<i64>,
     search: search::PaletteSearch,
 }
 
@@ -557,6 +569,7 @@ impl PaletteState {
             rename_seq: 0,
             pending_renames: Vec::new(),
             paired_commands: paired_commands::PairedCommandState::default(),
+            timers_drawn: None,
             search: search::PaletteSearch::default(),
         }
     }
@@ -1101,6 +1114,42 @@ fn describe_duration(seconds: f64) -> String {
         .join(" ")
 }
 
+/// `timerLabel`: its own label, else what it waits for.
+fn timer_label(timer: &Timer) -> String {
+    timer.label.clone().unwrap_or_else(|| {
+        match timer.kind {
+            TimerKind::Delay => "Timer",
+            TimerKind::IdleAny => "When any is idle",
+            TimerKind::IdleAll => "When all are idle",
+            TimerKind::ReportAny => "When any reports",
+            TimerKind::ReportAll => "When all report",
+            TimerKind::Output => "Watching output",
+        }
+        .into()
+    })
+}
+
+/// `timerRemaining`. A watch timer's deadline is only its rescue timeout, so it reads as an
+/// upper bound.
+fn timer_remaining(timer: &Timer, now_ms: i64) -> Option<String> {
+    if timer.status == TimerStatus::Paused {
+        return Some("Paused".into());
+    }
+    let left = timer.fires_at_unix_ms?.saturating_sub(now_ms).max(0);
+    let seconds = (left + 999) / 1000;
+    let minutes = seconds / 60;
+    let text = match (minutes / 60, minutes) {
+        (0, 0) => format!("{seconds}s"),
+        (0, _) => format!("{minutes}m {}s", seconds % 60),
+        (hours, _) => format!("{hours}h {}m", minutes % 60),
+    };
+    Some(if timer.kind == TimerKind::Delay {
+        text
+    } else {
+        format!("≤ {text}")
+    })
+}
+
 /// The text of a copy action (`rendererAction: 'copy'`).
 fn copy_text(cmd: &ServerCommand) -> Option<String> {
     let result = cmd.result.as_ref()?;
@@ -1139,8 +1188,16 @@ fn server_glyph(cmd: &ServerCommand) -> PaletteGlyph {
         PaletteGlyph::Stop
     } else if id.starts_with("process:restart") || id.starts_with("integrated:restart") {
         PaletteGlyph::Restart
+    } else if id.starts_with("timer:pause:") {
+        PaletteGlyph::Pause
+    } else if id.starts_with("timer:resume:") {
+        PaletteGlyph::Resume
+    } else if id.starts_with("timer:cancel:") {
+        PaletteGlyph::Close
     } else if id.starts_with("timer:") {
         PaletteGlyph::Timer
+    } else if id.starts_with("goto:") {
+        PaletteGlyph::GoTo
     } else if id.starts_with("worktree:") {
         PaletteGlyph::Worktree
     } else if id.starts_with("history:") {
@@ -2078,6 +2135,31 @@ impl AppState {
                 ));
             }
         }
+        let timers = self.palette_timers();
+        if !timers.is_empty() {
+            let mut page = row(
+                "page:timers".into(),
+                "Timers",
+                PaletteSection::Navigation,
+                PaletteGlyph::Timer,
+                PaletteAction::OpenTimers,
+            );
+            let count = match timers.len() {
+                1 => "1 timer".to_owned(),
+                n => format!("{n} timers"),
+            };
+            let next = timers
+                .iter()
+                .find(|(_, timer)| timer.status == TimerStatus::Pending)
+                .filter(|(_, timer)| timer.fires_at_unix_ms.is_some())
+                .and_then(|(_, timer)| timer_remaining(timer, now_ms()));
+            page.hint = Some(match next {
+                Some(next) => format!("{count} · next in {next}"),
+                None => count,
+            });
+            page.drills = true;
+            rows.push(page);
+        }
         rows.push(row(
             "renderer:usage".into(),
             "Usage",
@@ -2336,6 +2418,94 @@ impl AppState {
         rows
     }
 
+    /// Every project's timers, soonest first (`paletteTimers`).
+    fn palette_timers(&self) -> Vec<(&ProjectWorkbench, &Timer)> {
+        let projects = self.held_workbench.iter().flat_map(|held| &held.snapshot.projects);
+        let mut timers: Vec<_> = projects
+            .flat_map(|project| project.timers.iter().map(move |timer| (project, timer)))
+            .collect();
+        timers.sort_by_key(|(_, timer)| {
+            (timer.fires_at_unix_ms.unwrap_or(i64::MAX), timer.created_at_unix_ms)
+        });
+        timers
+    }
+
+    /// The timers as commands with their actions (`timerRows`). A paired host doesn't take
+    /// timer changes from here, so its timers only lead to their agent.
+    fn palette_timer_commands(&self) -> Vec<ServerCommand> {
+        let now = now_ms();
+        self.palette_timers()
+            .into_iter()
+            .map(|(project, timer)| {
+                let owner = timer.owner_process_id.as_deref();
+                let session = self.sessions.iter().find(|s| owner == Some(s.process_id.as_str()));
+                let owner_name = session
+                    .map(|s| s.title.as_str())
+                    .or_else(|| {
+                        self.processes
+                            .iter()
+                            .find(|p| owner == Some(p.id.as_str()))
+                            .map(|p| p.name.as_str())
+                    })
+                    .unwrap_or("Patterm");
+                let host = super::history_source::history_host_of(&timer.id);
+                let project = &project.project.project;
+                let hint = [
+                    timer_remaining(timer, now),
+                    Some(owner_name.to_owned()),
+                    (self.selected_project_id.as_deref() != Some(project.id.as_str()))
+                        .then(|| project.name.clone()),
+                    host.map(|host| format!("on {host}")),
+                ];
+                let label = timer_label(timer);
+                let action = |id: String, label: &str| ServerCommand {
+                    id,
+                    label: label.into(),
+                    ..ServerCommand::default()
+                };
+                let mut actions = Vec::new();
+                if host.is_none() {
+                    actions.push(if timer.status == TimerStatus::Paused {
+                        action(format!("timer:resume:{}", timer.id), "Resume timer")
+                    } else {
+                        action(format!("timer:pause:{}", timer.id), "Pause timer")
+                    });
+                }
+                if let Some(session) =
+                    session.filter(|s| !super::conversation::session_ended(&s.status))
+                {
+                    actions.push(action(format!("goto:{}", session.id), "Go to agent"));
+                }
+                if host.is_none() {
+                    actions.push(action(format!("timer:cancel:{}", timer.id), "Cancel timer"));
+                }
+                ServerCommand {
+                    id: format!("timer:{}", timer.id),
+                    label,
+                    hint: Some(hint.into_iter().flatten().collect::<Vec<_>>().join(" · ")),
+                    actions,
+                    ..ServerCommand::default()
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the open palette shows a countdown, and wakes for its next second.
+    pub(super) fn palette_timers_poll(&mut self, tx: &mut rune::Tx) -> bool {
+        let page = self.nav.palette.page();
+        if !self.nav.palette.open
+            || !matches!(page, PalettePage::Root | PalettePage::Timers)
+            || self.palette_timers().is_empty()
+        {
+            self.nav.palette.timers_drawn = None;
+            return false;
+        }
+        let now = now_ms();
+        let left = (1000 - now.rem_euclid(1000)).clamp(1, 1000);
+        tx.wake_after(std::time::Duration::from_millis(left as u64));
+        self.nav.palette.timers_drawn.replace(now / 1000) != Some(now / 1000)
+    }
+
     fn palette_current_session(&self) -> Option<&SessionEntry> {
         (self.tab == Tab::Conversation).then(|| self.active_session()).flatten()
     }
@@ -2430,13 +2600,42 @@ impl AppState {
                     })
                     .collect()
             }
+            PalettePage::Timers => self
+                .palette_timer_commands()
+                .into_iter()
+                .map(|timer| PaletteRow {
+                    hint_below: true,
+                    ..row(
+                        timer.id.clone(),
+                        timer.label.clone(),
+                        timer.hint,
+                        PaletteGlyph::Timer,
+                        false,
+                        PaletteAction::OpenActions {
+                            command: timer.id,
+                            title: timer.label,
+                        },
+                    )
+                })
+                .collect(),
             PalettePage::Launch => self.palette_launch_rows(),
             PalettePage::LaunchField(field) => self.palette_launch_field_rows(*field),
             PalettePage::Conversations => self.resume_palette_rows(),
             PalettePage::ConversationHosts => self.resume_conversation_host_rows(),
             PalettePage::Actions { command, .. } => {
-                let Some(opened) =
-                    self.nav.palette.server_commands.iter().find(|cmd| &cmd.id == command)
+                // A timer's actions follow it, so Pause becomes Resume once it is paused.
+                let timers = if command.starts_with("timer:") {
+                    self.palette_timer_commands()
+                } else {
+                    Vec::new()
+                };
+                let Some(opened) = self
+                    .nav
+                    .palette
+                    .server_commands
+                    .iter()
+                    .chain(&timers)
+                    .find(|cmd| &cmd.id == command)
                 else {
                     return Vec::new();
                 };
@@ -2456,13 +2655,18 @@ impl AppState {
                                     &action.id,
                                     &action.label,
                                 )),
-                                None => match copy_text(action) {
-                                    Some(text) => PaletteAction::Copy(text),
-                                    None => PaletteAction::Server {
-                                        id: action.id.clone(),
-                                        confirmation: action.confirmation.clone(),
-                                    },
-                                },
+                                None => {
+                                    match (copy_text(action), action.id.strip_prefix("goto:")) {
+                                        (Some(text), _) => PaletteAction::Copy(text),
+                                        (None, Some(session)) => {
+                                            PaletteAction::GotoSession(session.to_owned())
+                                        }
+                                        (None, None) => PaletteAction::Server {
+                                            id: action.id.clone(),
+                                            confirmation: action.confirmation.clone(),
+                                        },
+                                    }
+                                }
                             },
                         );
                         item.section = PaletteSection::from_group(&action.group);
@@ -3130,6 +3334,7 @@ impl AppState {
             PaletteAction::OpenSelector { .. }
             | PaletteAction::OpenRename
             | PaletteAction::OpenSubagents
+            | PaletteAction::OpenTimers
             | PaletteAction::OpenLaunch
             | PaletteAction::OpenLaunchField(_)
             | PaletteAction::ChooseTarget(_)
@@ -3162,6 +3367,7 @@ impl AppState {
                 self.palette_push(PalettePage::Rename)
             }
             PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
+            PaletteAction::OpenTimers => self.palette_push(PalettePage::Timers),
             PaletteAction::OpenLaunch => self.palette_push(PalettePage::Launch),
             PaletteAction::OpenLaunchField(field) => {
                 self.palette_push(PalettePage::LaunchField(*field))
@@ -4312,6 +4518,61 @@ mod sidebar_view_tests {
             remotes: Vec::new(),
             logo: None,
         }
+    }
+
+    #[test]
+    fn timers_list_soonest_first_and_a_paired_hosts_only_lead_to_their_agent() {
+        let mut s = threads();
+        let timer = |id: &str, owner: &str, status: &str, at: Value| {
+            json!({
+                "id": id, "kind": "delay", "status": status, "ownerProcessId": owner,
+                "watched": [], "body": "", "label": id, "firesAtUnixMs": at,
+                "pausedRemainingMs": null, "createdAtUnixMs": 1
+            })
+        };
+        let owner = s.sessions[0].process_id.clone();
+        s.sessions[1].process_id = "desk:process_9".into();
+        let project = json!({
+            "project": {
+                "id": "alpha", "name": "Alpha", "path": "/srv/alpha", "kind": "workspace",
+                "createdAt": "", "updatedAt": "", "contextRevision": 1
+            },
+            "projectSessions": [], "processes": [], "worktrees": [],
+            "timers": [
+                timer("paused", &owner, "paused", Value::Null),
+                timer("late", &owner, "pending", json!(now_ms() + 7_200_000)),
+                timer("desk:soon", "desk:process_9", "pending", json!(now_ms() + 90_000)),
+            ]
+        });
+        s.held_workbench = Some(crate::state::workbench::HeldWorkbench {
+            epoch: "e".into(),
+            version: 1,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(project).unwrap()],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: false,
+            },
+        });
+        let timers = s.palette_timer_commands();
+        let actions = |i: usize| -> Vec<&str> {
+            timers[i].actions.iter().map(|action| action.id.as_str()).collect()
+        };
+        assert_eq!(timers[0].id, "timer:desk:soon");
+        assert_eq!(actions(0), ["goto:b1"]);
+        assert_eq!(actions(1), ["timer:pause:late", "goto:a1", "timer:cancel:late"]);
+        assert_eq!(actions(2), ["timer:resume:paused", "goto:a1", "timer:cancel:paused"]);
+        assert!(timers[0].hint.as_deref().unwrap().starts_with("1m "));
+        assert!(timers[2].hint.as_deref().unwrap().starts_with("Paused · "));
+
+        s.open_palette();
+        s.palette_push(PalettePage::Actions {
+            command: timers[1].id.clone(),
+            title: "late".into(),
+        });
+        let rows = s.palette_visible();
+        assert_eq!(rows[1].action, PaletteAction::GotoSession("a1".into()));
+        assert_eq!(rows[2].cluster(), PaletteCluster::Danger);
     }
 
     /// Threads over two projects: three agents today across both, one yesterday.

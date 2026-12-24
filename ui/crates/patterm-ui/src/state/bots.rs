@@ -762,7 +762,7 @@ pub struct BotsState {
     pub control: BotControl,
     /// Numbers each bot subscription, so a reply to an older one can't set control.
     sub_seq: u64,
-    loaded: bool,
+    pub(super) loaded: bool,
     pub(crate) settings_in_flight: bool,
     states_in_flight: bool,
 }
@@ -2139,6 +2139,7 @@ impl AppState {
                     self.bots.apply_overview(wire);
                     self.bots.loaded = true;
                     self.bots_ensure_conversation();
+                    self.open_pending_link();
                     return;
                 }
                 self.bots.error = Some("Bots could not be read".into());

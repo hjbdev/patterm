@@ -147,10 +147,10 @@ impl AppState {
             .collect()
     }
 
-    /// The todos one in view can wait on: a bot's are in its own project, so only those its
-    /// session lists are known here.
+    /// The todos one in view can wait on. A bot's, or those of an automation that belongs to no
+    /// project, are in their own project, so only those its session lists are known here.
     pub fn todo_blocker_choices(&self) -> &[Todo] {
-        if self.context_is_bots() {
+        if self.context_leaves_project() {
             &self.context.session_todos
         } else {
             &self.context.todos
@@ -167,7 +167,7 @@ impl AppState {
     /// to choose what the open one waits on. Each page's reply asks again.
     pub(super) fn load_remaining_todos(&mut self) {
         let needed = self.context.todo_assignee.is_some() || self.context.selected_todo.is_some();
-        if needed && !self.context_is_bots() && self.context.more.contains("todo_list") {
+        if needed && !self.context_leaves_project() && self.context.more.contains("todo_list") {
             self.more_context("todo_list");
         }
     }

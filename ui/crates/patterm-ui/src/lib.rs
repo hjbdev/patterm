@@ -731,6 +731,13 @@ pub fn start() {
             st.handle_browser_popstate();
         });
     });
+    let link_handle = handle.clone();
+    history::on_link(move |url| {
+        link_handle.update(move |st, tx| {
+            tx.instant();
+            st.open_link(&url);
+        });
+    });
     wire_live_network(handle);
     app.run();
 }

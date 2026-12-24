@@ -138,7 +138,7 @@ pub fn mode_from_index(index: usize) -> Option<RemoteAccessMode> {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 

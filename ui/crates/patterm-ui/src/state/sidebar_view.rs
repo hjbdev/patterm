@@ -95,9 +95,11 @@ pub(super) fn bot_started(snapshot: &WorkbenchSnapshot) -> HashSet<String> {
 }
 
 impl AppState {
-    /// Sessions no agent list shows: those closing, and agents bots started while hidden.
+    /// Sessions no agent list shows: those closing, agents bots started while hidden, and the
+    /// agent of an automation that belongs to no project.
     pub(crate) fn unlisted_sessions(&self) -> HashSet<String> {
         let mut hidden = self.closing_sessions();
+        hidden.extend(self.workspace_run.clone());
         if !self.nav.sidebar.show_bot_agents {
             hidden.extend(self.nav.sidebar.bot_started.iter().cloned());
         }

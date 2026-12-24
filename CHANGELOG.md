@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
+- Rune in the browser has Patterm’s icon, can be installed as an app, shows a page when you are offline, and counts unread notifications in its title and on the installed app’s icon.
+- Rune opens the conversation of an automation that belongs to no project while its agent is running, so you can follow it and answer what it asks. When the agent stops, Rune goes back to Automations.
+- In Rune, a prompt waiting in OpenCode’s own queue shows as Queued or Steering, and Edit takes it back to the composer. One that left the queue without reaching the agent says Not delivered, with Send again and Dismiss.
+- Drop files onto a terminal in Rune, or paste an image: they upload to the terminal’s host and their paths are pasted. The desktop app also takes pasted files.
+- Set or clear an agent’s status label from its menu in Rune.
+- The command palette in Rune lists timers, with Pause, Resume, Cancel and Go to agent. Timers on a paired host only lead to their agent.
+- Edit an attached link’s type, URL, identifier and title in Rune.
 - Rune’s agent list can be grouped by status (Needs you, Working, Idle), can show snoozed agents under their own heading, and can leave out agents that bots started. Its view options are remembered on each device, or until the app closes on Android.
 - Rune has the web client’s keyboard shortcuts: Ctrl+N starts a conversation, Ctrl and the backtick key open the terminal drawer, Ctrl with + or - changes a focused terminal’s text size, and Ctrl+Space lets single keys move between agents until Escape. A focused terminal doesn’t also receive the ones Rune takes.
 - In Rune, todos can be deleted, assigned to any agent in the project, made to wait on other todos, and filtered by assignee.
@@ -18,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Rune hides snoozed agents unless you turn on Show snoozed in the list’s view options.
+
+### Fixed
+
+- Rune no longer takes the agent of an automation that belongs to no project for the assistant’s own conversation.
+- Opening a todo or scratchpad from a bot’s context in Rune reads it from the bot’s own project, instead of sometimes finding nothing.
+- Reopening Rune after the agent you were reading has closed shows another agent in the project, or Automations if it was an automation’s, instead of an empty conversation.
+- A prompt sent from Rune no longer disappears between the agent accepting it and listing it.
 
 ## [0.9.0-beta.13] - 2026-12-23
 

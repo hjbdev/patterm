@@ -231,6 +231,9 @@ pub struct AppState {
     pub worktrees: Vec<WorktreeEntry>,
 
     pub selected_project_id: Option<String>,
+    /// The open agent of an automation that belongs to no project. It is in `sessions` only
+    /// while it is open, since no list shows it (`RoutineRunDialog.vue`).
+    pub(crate) workspace_run: Option<String>,
     pub selected_session_id: Option<String>,
     pub selected_pty_id: Option<String>,
     pub selected_worktree_id: Option<String>,
@@ -246,7 +249,8 @@ pub struct AppState {
     pub nav: palette::NavUiState,
     /// The Get started checklist.
     pub onboarding: onboarding::OnboardingUi,
-    pub settings: settings::SettingsUiState,
+    /// Boxed, as the state is moved by value and test threads have small stacks.
+    pub settings: Box<settings::SettingsUiState>,
     pub routines: routines::RoutinesUiState,
     pub ui_build: ui_build::UiBuild,
     pub usage: usage::UsageUiState,
@@ -291,6 +295,7 @@ pub struct AppState {
     pub terminal_shared: bool,
     terminal_control_seen: bool,
     terminal_mouse: terminal::TerminalMouse,
+    terminal_uploads: terminal::TerminalUploads,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -454,6 +459,7 @@ impl AppState {
             processes: Vec::new(),
             worktrees: Vec::new(),
             selected_project_id: None,
+            workspace_run: None,
             selected_session_id: None,
             selected_pty_id: None,
             selected_worktree_id: None,
@@ -465,7 +471,7 @@ impl AppState {
             context: Box::new(context::ContextState::live()),
             nav: palette::NavUiState::live(),
             onboarding: onboarding::OnboardingUi::default(),
-            settings: settings::SettingsUiState::live(),
+            settings: Box::new(settings::SettingsUiState::live()),
             routines: routines::RoutinesUiState::live(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::live(),
@@ -496,6 +502,7 @@ impl AppState {
             terminal_shared: false,
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
+            terminal_uploads: Default::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -746,6 +753,7 @@ impl AppState {
         let messages = build_demo_messages();
 
         Self {
+            workspace_run: None,
             startup: PhoneStartup::default(),
             link_menu: None,
             sheet_bottom: Default::default(),
@@ -780,7 +788,7 @@ impl AppState {
             context: Box::new(context::ContextState::demo("proj_patterm", "sess_rune_spike")),
             nav: palette::NavUiState::demo(),
             onboarding: onboarding::OnboardingUi::default(),
-            settings: settings::SettingsUiState::demo(),
+            settings: Box::new(settings::SettingsUiState::demo()),
             routines: routines::RoutinesUiState::demo(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::demo(),
@@ -811,6 +819,7 @@ impl AppState {
             terminal_shared: false,
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
+            terminal_uploads: Default::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -1026,6 +1035,7 @@ impl AppState {
             tx.wake_after(std::time::Duration::from_secs_f64(RECONNECT_STUCK_S));
         }
         changed |= self.waiting_poll(now, tx);
+        changed |= self.palette_timers_poll(tx);
         changed
     }
 
@@ -1110,9 +1120,16 @@ impl AppState {
         if !self.projects.iter().any(|p| p.id == location.project) {
             return;
         }
-        let session = location.session.filter(|id| {
-            self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
+        let saved = location.session.is_some();
+        let mut session = location.session.filter(|id| {
+            self.hold_workspace_run(id)
+                || self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
         });
+        // The agent stopped while the app was closed, so do as if it had stopped on screen.
+        let run_ended = location.workspace_run && session.is_none();
+        if saved && session.is_none() {
+            session = self.default_session(&location.project);
+        }
         self.mobile_screen = location.screen;
         if self.passive_library() {
             self.release_visible_agent();
@@ -1148,6 +1165,14 @@ impl AppState {
         }
         if location.tab != Tab::Figure {
             self.open_tab(location.tab);
+        }
+        if run_ended {
+            self.leave_ended_run();
+        }
+        if location.tab == Tab::ProjectPages
+            && let Some(id) = location.record
+        {
+            self.open_project_record(&id, None);
         }
     }
 
@@ -1207,6 +1232,7 @@ impl AppState {
         }
         self.tab = tab;
         self.context.bot_records = false;
+        self.context.run_records = false;
         self.sync_gallery();
         self.shell.notification_tray_open = false;
         match tab {
@@ -1324,13 +1350,14 @@ impl AppState {
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
         self.sync_gallery();
+        let workspace_run = self.hold_workspace_run(session_id);
         let Some(project) =
             self.sessions.iter().find(|s| s.id == session_id).map(|s| s.project_id.clone())
         else {
             return;
         };
         self.enter_mobile_detail();
-        if self.selected_project_id.as_ref() != Some(&project) {
+        if !workspace_run && self.selected_project_id.as_ref() != Some(&project) {
             self.bind_project(&project, Some(session_id.to_owned()));
         } else {
             self.bind_session(session_id);
@@ -1457,9 +1484,80 @@ impl AppState {
             return None;
         }
         let id = self.selected_session_id.as_ref()?;
+        self.sessions.iter().find(|s| &s.id == id && self.in_view_scope(s))
+    }
+
+    /// Whether an agent can show in the selected project: it belongs there, or to no project.
+    fn in_view_scope(&self, s: &SessionEntry) -> bool {
+        Some(&s.project_id) == self.selected_project_id.as_ref()
+            || self.workspace_run.as_ref() == Some(&s.id)
+    }
+
+    /// The open agent, when it is an automation's that belongs to no project.
+    pub fn open_workspace_run(&self) -> Option<&SessionEntry> {
+        self.active_session().filter(|s| self.workspace_run.as_ref() == Some(&s.id))
+    }
+
+    /// Lists the agent of an automation that belongs to no project, so it can open. Returns
+    /// whether `session_id` is one.
+    fn hold_workspace_run(&mut self, session_id: &str) -> bool {
+        if self.workspace_run.as_deref() == Some(session_id) {
+            return true;
+        }
+        let Some(run) = self.held_workspace_run(|s| s.id == session_id) else {
+            return false;
+        };
+        // Leaving this agent, or opening another, takes it off the list again.
+        self.drop_workspace_run();
+        self.workspace_run = Some(run.id.clone());
+        self.sessions.push(run);
+        true
+    }
+
+    fn drop_workspace_run(&mut self) {
+        if let Some(id) = self.workspace_run.take() {
+            self.sessions.retain(|s| s.id != id);
+        }
+    }
+
+    /// A stopped run's report says how it went; another agent must not take its place.
+    fn leave_ended_run(&mut self) {
+        let phone_home =
+            self.startup.phone.get() == Some(true) && self.mobile_screen == MobileScreen::Home;
+        if self.tab == Tab::Conversation && !phone_home {
+            self.open_tab(Tab::Routines);
+        }
+    }
+
+    /// The agent to show in a project when none is chosen: a running one if there is one.
+    fn default_session(&self, project_id: &str) -> Option<String> {
+        let mut sessions = self.sessions.iter().filter(|s| s.project_id == project_id);
+        let first = sessions.clone().next();
+        sessions.find(|s| s.status == "running").or(first).map(|s| s.id.clone())
+    }
+
+    fn held_workspace_run(
+        &self,
+        matches: impl Fn(&patterm_protocol::workbench::SessionDto) -> bool,
+    ) -> Option<SessionEntry> {
+        workbench::workspace_run(&self.held_workbench.as_ref()?.snapshot, matches)
+    }
+
+    /// The session of an agent this window can open, by its process.
+    pub(crate) fn session_for_process(&self, process_id: &str) -> Option<String> {
         self.sessions
             .iter()
-            .find(|s| &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref())
+            .find(|s| s.process_id == process_id)
+            .map(|s| s.id.clone())
+            .or_else(|| {
+                self.held_workspace_run(|s| s.process_id.as_deref() == Some(process_id))
+                    .map(|s| s.id)
+            })
+    }
+
+    pub(crate) fn can_open_session(&self, session_id: &str) -> bool {
+        self.sessions.iter().any(|s| s.id == session_id)
+            || self.held_workspace_run(|s| s.id == session_id).is_some()
     }
 
     pub fn active_agent_process_id(&self) -> Option<&str> {
@@ -1912,6 +2010,10 @@ impl AppState {
                     self.bots_on_net_reply(&id, ok, result, error);
                     return;
                 }
+                if let Some(token) = id.strip_prefix("term_upload:") {
+                    self.on_terminal_upload(token, result.filter(|_| ok), error);
+                    return;
+                }
                 if let Some(attachment) = id.strip_prefix("upload:") {
                     self.on_upload_reply(attachment, ok, result, error);
                     return;
@@ -2082,6 +2184,16 @@ impl AppState {
                         Some("term_paste") => Some("Could not paste into the terminal"),
                         _ => None,
                     };
+                    if let Some(message_id) = id.strip_prefix("agent_queue:") {
+                        // The server says only this of a fault, such as losing the agent's host.
+                        if error.as_deref().is_some_and(|error| {
+                            error == "Server Error" || shell::delivery_unknown(error)
+                        }) {
+                            self.keep_unanswered_queued(Some(message_id));
+                        } else {
+                            self.on_agent_queue_reply(message_id, false);
+                        }
+                    }
                     if let Some(fallback) = refused {
                         self.action_failed(error, fallback);
                         // These show their result before the server answers, so put back
@@ -2103,11 +2215,15 @@ impl AppState {
                     self.on_agent_send_reply(message_id, result.as_ref());
                     return;
                 }
+                if let Some(message_id) = id.strip_prefix("agent_queue:") {
+                    self.on_agent_queue_reply(message_id, true);
+                    return;
+                }
                 let Some(val) = result else { return };
 
                 if let Some(mid) = id.strip_prefix("delivery:") {
                     if val["state"] == "accepted" {
-                        self.confirm_delivery(mid);
+                        self.accept_delivery(mid);
                     }
                 } else if let Some(rest) = id.strip_prefix("diff:") {
                     if let Ok(summary) = serde_json::from_value::<DiffSummary>(val) {
@@ -2232,6 +2348,7 @@ impl AppState {
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
             || self.secrets.form_open
+            || self.context.link_edit.is_some()
             || self.settings.has_modal_open()
             || self.routines.confirm_delete.is_some()
     }
@@ -2246,6 +2363,7 @@ impl AppState {
         self.reset_mention_presets();
         self.projects.clear();
         self.sessions.clear();
+        self.workspace_run = None;
         self.processes.clear();
         self.worktrees.clear();
         self.selected_project_id = None;
@@ -2322,8 +2440,14 @@ impl AppState {
             return;
         };
 
-        let (projects, sessions, processes, worktrees) =
+        let (projects, mut sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
+        let run = self
+            .workspace_run
+            .as_ref()
+            .and_then(|id| workbench::workspace_run(&held.snapshot, |s| s.id == *id));
+        let run_ended = run.is_none() && self.open_workspace_run().is_some();
+        sessions.extend(run);
         let peers = workbench::peer_ids(&held.snapshot);
         // A dropped link removes every project and session for a peer. That is
         // not an authoritative close. Pin only the open thread, never a new choice.
@@ -2420,24 +2544,14 @@ impl AppState {
         }
         if !waiting_for_peer
             && self.selected_session_id.as_ref().is_none_or(|id| {
-                !self.sessions.iter().any(|s| {
-                    &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref()
-                })
+                !self.sessions.iter().any(|s| &s.id == id && self.in_view_scope(s))
             })
         {
-            let session = self
-                .sessions
-                .iter()
-                .find(|s| {
-                    Some(&s.project_id) == self.selected_project_id.as_ref()
-                        && s.status == "running"
-                })
-                .or_else(|| {
-                    self.sessions
-                        .iter()
-                        .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref())
-                })
-                .map(|s| s.id.clone());
+            if run_ended {
+                self.leave_ended_run();
+            }
+            let session =
+                self.selected_project_id.as_deref().and_then(|id| self.default_session(id));
             self.switch_session(session);
         }
         if self.missing_terminal_host().is_none()
@@ -2483,9 +2597,13 @@ impl AppState {
 
         if !self.location_ready {
             self.location_ready = true;
+            let link = crate::history::take_link();
             if let Some(location) = crate::history::read_location() {
                 self.restore_location(location);
+            } else if link.is_some() {
+                self.shell.pending_link = link;
             }
+            self.open_pending_link();
         }
         if let Some(pending) = self.shell.pending_drawer_process.clone()
             && let Some(pty) = self
@@ -2988,9 +3106,41 @@ mod tests {
             bot: None,
             pty: None,
             worktree: None,
+            record: None,
+            workspace_run: false,
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[test]
+    fn a_reload_reopens_the_record_on_the_page() {
+        let mut app = AppState::demo();
+        let id = app.context.todos[0].id.clone();
+        let location = |app: &AppState| crate::history::Location {
+            project: app.selected_project_id.clone().unwrap(),
+            session: None,
+            tab: Tab::ProjectPages,
+            page: crate::ProjectPageKind::Todos,
+            section: MobileSection::Threads,
+            screen: MobileScreen::Detail,
+            all: false,
+            bot: None,
+            pty: None,
+            worktree: None,
+            record: Some(id.clone()),
+            workspace_run: false,
+        };
+        app.context.selected_todo = None;
+        app.restore_location(location(&app));
+        assert_eq!(app.open_record(), Some(&id));
+
+        app.context.todo_edit.title = TextEdit::new("unsaved");
+        app.restore_location(location(&app));
+        assert_eq!(app.context.todo_edit.title.text, "unsaved", "Back keeps the edit");
+
+        app.context.bot_records = true;
+        assert_eq!(app.open_record(), None, "a bot's record is in another project");
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

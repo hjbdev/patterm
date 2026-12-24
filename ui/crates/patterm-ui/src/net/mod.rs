@@ -133,6 +133,47 @@ pub enum UploadFile {
     Web(rune::WebFile),
 }
 
+impl UploadFile {
+    /// The files on a clipboard, if any. A browser lists a pasted image both as a file and as
+    /// an image, so files win.
+    pub fn from_clipboard(content: &rune::ClipboardContent) -> Vec<Self> {
+        if !content.web_files().is_empty() {
+            return content.web_files().iter().cloned().map(Self::Web).collect();
+        }
+        if !content.files().is_empty() {
+            return content
+                .files()
+                .iter()
+                .map(|path| Self::Handle(rune::FileHandle::from_path(path.clone())))
+                .collect();
+        }
+        content
+            .image()
+            .map(|image| {
+                Self::Handle(
+                    rune::FileHandle::from_bytes("image.png", image.png().to_vec())
+                        .with_mime("image/png"),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Handle(file) => file.name(),
+            Self::Web(file) => file.name(),
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        match self {
+            Self::Handle(file) => file.size(),
+            Self::Web(file) => Some(file.size()),
+        }
+    }
+}
+
 // Never carry input or commands across a socket boundary. Requests with
 // a waiting UI owner receive a definite rejection because nothing was sent.
 fn reject_unsent(cmd: NetCommand, sink: &EventSink) {

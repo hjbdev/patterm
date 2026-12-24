@@ -15,6 +15,7 @@ use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
 use patterm_protocol::snooze::{
     AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject,
 };
+use patterm_protocol::status_labels::{PinnedStatusLabel, StatusLabel, StatusLabelSettings};
 use patterm_protocol::timers::Timer;
 use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
@@ -29,12 +30,15 @@ use super::project_folders::ProjectFolders;
 use super::record_actions::RecordKind;
 use super::settings::SettingsSection;
 use super::tiling::PinKind;
-use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
+use super::types::{
+    BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry,
+};
 use super::{AppState, ConnState, Tab};
 use crate::activity::AgentActivity;
 use crate::net::NetCommand;
+use crate::state::context::ProjectPageKind;
 
-/// Request IDs for sidebar row actions (snooze, timer, wake) handled by
+/// Request IDs for sidebar row actions (snooze, timer, wake, status) handled by
 /// [`AppState::sidebar_action_on_reply`].
 pub const SIDEBAR_ACTION_ID: &str = "sidebar_action:";
 
@@ -176,6 +180,16 @@ pub enum NotificationTarget {
     },
     Project(String),
     Projects,
+    NewConversation(String),
+    /// A project page, and the todo, scratchpad or imported conversation open on it.
+    Page {
+        project: String,
+        page: ProjectPageKind,
+        record: Option<String>,
+        /// The message a history link points at.
+        message: Option<String>,
+    },
+    Usage,
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -202,7 +216,7 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Parse a notification's app-relative `url` into a page Rune can open.
+/// Parse a notification's or a link's app-relative `url` into a page Rune can open.
 pub fn notification_target(url: &str) -> Option<NotificationTarget> {
     if !url.starts_with('/') || url.starts_with("//") || url.contains('\\') {
         return None;
@@ -226,6 +240,12 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         .collect();
     let segments = segments?;
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let page = |project: &str, page, record: Option<&str>| NotificationTarget::Page {
+        project: project.to_owned(),
+        page,
+        record: record.map(str::to_owned),
+        message: None,
+    };
     Some(match segments.as_slice() {
         ["routines"] => NotificationTarget::Routines {
             host: param("host"),
@@ -236,8 +256,36 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["settings"] => NotificationTarget::Settings(param("tab")),
         ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
         ["projects"] => NotificationTarget::Projects,
-        ["projects", project] => NotificationTarget::Project((*project).to_owned()),
-        ["projects", project, "agents", session] => NotificationTarget::Agent {
+        ["usage"] => NotificationTarget::Usage,
+        // Automations show the log that used to have its own page.
+        ["routines", "log"] => NotificationTarget::Routines {
+            host: None,
+            report: None,
+            run: None,
+            automation: None,
+        },
+        ["projects", project] | ["projects", project, "library"] => {
+            NotificationTarget::Project((*project).to_owned())
+        }
+        ["projects", project, "new"] => NotificationTarget::NewConversation((*project).to_owned()),
+        ["projects", project, "worktrees"] => page(project, ProjectPageKind::Worktrees, None),
+        ["projects", project, "media"] => page(project, ProjectPageKind::Media, None),
+        ["projects", project, "todos", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Todos, record.first().copied())
+        }
+        ["projects", project, "scratchpads", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Scratchpads, record.first().copied())
+        }
+        ["projects", project, "history"] => NotificationTarget::Page {
+            project: (*project).to_owned(),
+            page: ProjectPageKind::History,
+            record: param("conversation"),
+            message: param("message"),
+        },
+        // A bot opens the same way beside any project.
+        ["projects", _, "bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
+        ["projects", project, "agents", session]
+        | ["projects", project, "agents", session, "diffs"] => NotificationTarget::Agent {
             project: (*project).to_owned(),
             session: (*session).to_owned(),
         },
@@ -321,8 +369,8 @@ struct CloseSelection {
     epoch: u64,
 }
 
-/// Whether a failed close reply leaves delivery unknown rather than a definite refusal.
-fn close_delivery_unknown(error: &str) -> bool {
+/// Whether a failed reply leaves delivery unknown rather than a definite refusal.
+pub(super) fn delivery_unknown(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("delivery unknown")
         || error.contains("connection lost")
@@ -422,6 +470,18 @@ pub struct SidebarContextMenu {
     pub target: SidebarMenuTarget,
     pub point: PointerPress,
     pub drawer: bool,
+    /// An agent menu's Status choices are showing.
+    pub status_open: bool,
+    /// The labels of the host the agent runs on.
+    pub labels: StatusLabels,
+}
+
+/// The status labels a menu offers (`StatusLabelMenu.vue`).
+#[derive(Clone, Debug)]
+pub enum StatusLabels {
+    Loading,
+    Ready(Vec<StatusLabel>),
+    Failed(String),
 }
 
 /// `Snooze <agent>` from a row's context menu. The optional reminder shows when it wakes.
@@ -453,6 +513,7 @@ enum SidebarRequestKind {
     Snooze,
     Timer,
     Wake,
+    Status,
 }
 
 impl SidebarRequestKind {
@@ -461,6 +522,7 @@ impl SidebarRequestKind {
             Self::Snooze => "snooze",
             Self::Timer => "timer",
             Self::Wake => "wake",
+            Self::Status => "status",
         }
     }
 
@@ -469,6 +531,7 @@ impl SidebarRequestKind {
             "snooze" => Some(Self::Snooze),
             "timer" => Some(Self::Timer),
             "wake" => Some(Self::Wake),
+            "status" => Some(Self::Status),
             _ => None,
         }
     }
@@ -637,6 +700,8 @@ pub struct ShellUiState {
     pub project_action: Option<ProjectAction>,
     /// The open sidebar row context menu or phone bottom drawer.
     pub sidebar_menu: Option<SidebarContextMenu>,
+    /// The read of an agent menu's labels that counts.
+    sidebar_labels_read: u64,
     /// Projects switched off in Threads from a project menu or row context menu.
     /// Local to this UI, like Vue's `allAgents.hidden` preference.
     pub projects_hidden_in_threads: HashSet<String>,
@@ -670,6 +735,8 @@ pub struct ShellUiState {
     pub last_workbench_tab: Tab,
     /// A shell the drawer just asked for, opened once the workbench lists it.
     pub pending_drawer_process: Option<String>,
+    /// A link waiting for the workspace, or the bots, to load.
+    pub pending_link: Option<String>,
 }
 
 impl ShellUiState {
@@ -716,6 +783,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -731,6 +799,7 @@ impl ShellUiState {
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
         }
     }
 
@@ -860,6 +929,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -875,6 +945,7 @@ impl ShellUiState {
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
         }
     }
 
@@ -918,6 +989,7 @@ impl ShellUiState {
         self.terminal_drawer_open = false;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
+        self.pending_link = None;
     }
 
     /// Unread rows for a process (`unreadUrgency` keys): the server's counts once read,
@@ -2192,7 +2264,10 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
+        self.load_sidebar_labels();
         true
     }
 
@@ -2218,6 +2293,8 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
         true
     }
@@ -2247,6 +2324,8 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
         true
     }
@@ -2488,6 +2567,9 @@ impl AppState {
                 SidebarRequestKind::Wake => {
                     "Delivery unknown. Check whether the agent woke after reconnecting."
                 }
+                SidebarRequestKind::Status => {
+                    "Delivery unknown. Check the agent's status after reconnecting."
+                }
             };
             if !messages.contains(&message) {
                 messages.push(message);
@@ -2517,6 +2599,10 @@ impl AppState {
         let Some((tag, token)) = rest.split_once(':') else {
             return;
         };
+        if tag == "labels" {
+            self.on_sidebar_labels(token, result.filter(|_| ok), error);
+            return;
+        }
         let Some(kind) = SidebarRequestKind::parse(tag) else {
             return;
         };
@@ -2530,7 +2616,7 @@ impl AppState {
             return;
         }
         let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
         let target_valid = self.sidebar_target_valid(&pending.target);
         let refusal = error
             .as_deref()
@@ -2538,6 +2624,37 @@ impl AppState {
             .filter(|message| !message.is_empty())
             .map(str::to_owned);
         match pending.kind {
+            SidebarRequestKind::Status => {
+                let pinned = result
+                    .filter(|_| ok)
+                    .and_then(|value| serde_json::from_value::<PinnedStatusLabel>(value).ok());
+                match pinned {
+                    Some(pinned) if target_valid => {
+                        if let SidebarMenuTarget::Session { session_id, .. } = &pending.target
+                            && let Some(sess) =
+                                self.sessions.iter_mut().find(|s| &s.id == session_id)
+                        {
+                            sess.status_label = pinned.label.map(|label| StatusLabelEntry {
+                                name: label.name,
+                                color: label.color,
+                            });
+                        }
+                    }
+                    _ => {
+                        let message = if !target_valid {
+                            self.sidebar_stale_reply_message(&pending.target)
+                        } else if ok || unknown {
+                            "Delivery unknown. Check the agent's status before trying again.".into()
+                        } else {
+                            refusal.unwrap_or_else(|| "Could not set the status.".into())
+                        };
+                        self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                    }
+                }
+                if self.conn == ConnState::Live {
+                    self.request_workbench_sync(false);
+                }
+            }
             SidebarRequestKind::Wake => {
                 if ok {
                     let confirmed = result
@@ -2607,7 +2724,7 @@ impl AppState {
                                     timer.owner_process_id.as_deref() == Some(expected)
                                 })
                         }
-                        SidebarRequestKind::Wake => false,
+                        SidebarRequestKind::Wake | SidebarRequestKind::Status => false,
                     };
                     if confirmed && target_valid {
                         if pending.kind == SidebarRequestKind::Snooze
@@ -2645,7 +2762,7 @@ impl AppState {
                                 SidebarRequestKind::Timer => {
                                     "Timer set, but the server's answer was unexpected. Refresh before trying again."
                                 }
-                                SidebarRequestKind::Wake => "",
+                                SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                             }
                             .into()
                         };
@@ -2667,14 +2784,16 @@ impl AppState {
                             SidebarRequestKind::Timer => {
                                 "Delivery unknown. Check whether the timer was set before trying again."
                             }
-                            SidebarRequestKind::Wake => "",
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                         }
                         .into()
                     } else {
                         refusal.unwrap_or_else(|| match pending.kind {
                             SidebarRequestKind::Snooze => "Could not snooze the agent.".into(),
                             SidebarRequestKind::Timer => "Could not set the timer.".into(),
-                            SidebarRequestKind::Wake => "Could not wake the agent.".into(),
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => {
+                                "Could not change the agent.".into()
+                            }
                         })
                     };
                     if unknown {
@@ -2762,6 +2881,94 @@ impl AppState {
             _ => return false,
         }
         true
+    }
+
+    /// Reads the labels of the open agent menu's host.
+    fn load_sidebar_labels(&mut self) {
+        if self.conn == ConnState::Demo {
+            let labels = StatusLabels::Ready(self.settings.labels.clone());
+            if let Some(menu) = &mut self.shell.sidebar_menu {
+                menu.labels = labels;
+            }
+            return;
+        }
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_labels_read = token;
+        let Some(net) = self.net.as_ref().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        let host = self.shell.sidebar_menu.as_ref().and_then(|menu| menu.target.host());
+        let query = host
+            .map(|host| format!("?host={}", super::url_encode_component(host)))
+            .unwrap_or_default();
+        net.send(NetCommand::HttpGet {
+            id: format!("{SIDEBAR_ACTION_ID}labels:{token}"),
+            path: format!("/api/settings/status-labels{query}"),
+        });
+    }
+
+    fn on_sidebar_labels(&mut self, token: &str, result: Option<Value>, error: Option<String>) {
+        if self.shell.sidebar_labels_read.to_string() != token {
+            return;
+        }
+        if let Some(menu) = &mut self.shell.sidebar_menu {
+            menu.labels = match result
+                .and_then(|value| serde_json::from_value::<StatusLabelSettings>(value).ok())
+            {
+                Some(settings) => StatusLabels::Ready(settings.labels),
+                None => {
+                    StatusLabels::Failed(error.unwrap_or_else(|| "Could not load labels.".into()))
+                }
+            };
+        }
+    }
+
+    /// Pins a status label on a running agent, or clears the one it has.
+    pub fn set_sidebar_status(&mut self, target: &SidebarMenuTarget, label: Option<&StatusLabel>) {
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            ended,
+            ..
+        } = target
+        else {
+            return;
+        };
+        if process_id.is_empty()
+            || *ended
+            || !self.sidebar_target_valid(target)
+            || self.sidebar_action_in_flight(SidebarRequestKind::Status, target)
+            || !self.can_change()
+        {
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status_label = label.map(|label| StatusLabelEntry {
+                    name: label.name.clone(),
+                    color: label.color,
+                });
+            }
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_pending.insert(
+            token,
+            PendingSidebarAction {
+                kind: SidebarRequestKind::Status,
+                target: target.clone(),
+                reminder: None,
+            },
+        );
+        net.send(NetCommand::HttpPut {
+            id: Self::sidebar_action_id(SidebarRequestKind::Status, token),
+            path: format!(
+                "/api/processes/{}/status-label",
+                super::url_encode_component(process_id)
+            ),
+            body: Some(serde_json::json!({ "label": label.map(|label| &label.id) })),
+        });
     }
 
     /// Open `Snooze <agent>` for a captured session row.
@@ -3257,7 +3464,7 @@ impl AppState {
     /// read. The write is never retried here, but the user can close it again.
     pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
         let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
         if !ok {
             self.action_failed(error, "Could not close it");
         }
@@ -3599,9 +3806,7 @@ impl AppState {
         let Some(process_id) = process_id else {
             return;
         };
-        if let Some(session_id) =
-            self.sessions.iter().find(|s| s.process_id == process_id).map(|s| s.id.clone())
-        {
+        if let Some(session_id) = self.session_for_process(process_id) {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
             self.select_session(&session_id);
@@ -3655,11 +3860,39 @@ impl AppState {
         });
     }
 
+    /// Opens a link from the address bar, a push notification or an installed app's shortcut.
+    /// It waits for the workspace, and for the bots when it may name one.
+    pub fn open_link(&mut self, url: &str) {
+        self.shell.pending_link = None;
+        let Some(target) = notification_target(url) else {
+            return;
+        };
+        let bots = match &target {
+            NotificationTarget::Bot(_) => true,
+            NotificationTarget::Agent { session, .. } => !self.can_open_session(session),
+            _ => false,
+        };
+        if !self.location_ready || (bots && !self.bots.loaded) {
+            self.shell.pending_link = Some(url.to_owned());
+            self.ensure_bots_loaded();
+            return;
+        }
+        self.open_notification_page(target);
+    }
+
+    /// Opens a link that was waiting for what has now loaded.
+    pub(super) fn open_pending_link(&mut self) {
+        if let Some(url) = self.shell.pending_link.take() {
+            self.open_link(&url);
+        }
+    }
+
     /// The routes `notification_url` makes, opened the way Rune shows them.
     pub fn open_notification_page(&mut self, target: NotificationTarget) {
+        self.leave_phone_bots();
         match target {
             NotificationTarget::Agent { project, session } => {
-                if self.sessions.iter().any(|s| s.id == session) {
+                if self.can_open_session(&session) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some(bot) = self
@@ -3675,9 +3908,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Process { project, process } => {
-                if let Some(session) =
-                    self.sessions.iter().find(|s| s.process_id == process).map(|s| s.id.clone())
-                {
+                if let Some(session) = self.session_for_process(&process) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some((owner, pty)) = self
@@ -3696,6 +3927,28 @@ impl AppState {
                 }
             }
             NotificationTarget::Project(project) => self.open_notification_project(&project),
+            NotificationTarget::NewConversation(project) => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.open_new_conversation();
+                }
+            }
+            NotificationTarget::Page {
+                project,
+                page,
+                record,
+                message,
+            } => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.context.page = page;
+                    self.open_mobile_tab(Tab::ProjectPages);
+                    if let Some(id) = record {
+                        self.open_project_record(&id, message.as_deref());
+                    }
+                }
+            }
+            NotificationTarget::Usage => self.open_mobile_tab(Tab::Usage),
             // The desktop has no projects page: the tray just closes.
             NotificationTarget::Projects => {
                 if self.startup.phone.get() == Some(true) {
@@ -3727,7 +3980,7 @@ impl AppState {
                 self.open_tab(Tab::Routines);
                 self.shell.notif.report = None;
                 // A paired host's link opens that host's automations (`?host=`).
-                let switched = self.select_routines_host(host.clone());
+                self.select_routines_host(host.clone());
                 if let Some(report) = report {
                     match self.notification_run(|r| r.id == report).filter(|_| host.is_none()) {
                         Some(run) => self.open_routine_report(run),
@@ -3736,13 +3989,10 @@ impl AppState {
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
                         Some(run) => self.open_routine_report(run),
-                        None => self.open_routines_list(),
+                        None => self.await_routine_process(&run),
                     }
-                } else if let Some(automation) = automation.filter(|id| {
-                    // The new host's list is still loading; its reports load by id.
-                    switched || self.routines.routines.iter().any(|r| r.record.id == *id)
-                }) {
-                    self.open_routine(&automation);
+                } else if let Some(automation) = automation {
+                    self.open_linked_routine(&automation);
                 } else {
                     self.open_routines_list();
                 }
@@ -3809,6 +4059,8 @@ impl AppState {
     /// Each frame's notification upkeep, called from `poll`.
     pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let changed = self.settings_notifications_poll_push();
+        #[cfg(target_arch = "wasm32")]
+        crate::history::show_unread(self.shell.unread_total());
         let visible = tx.window_visible();
         if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
@@ -5600,6 +5852,33 @@ mod project_tests {
         );
         assert_eq!(notification_target("/projects/p"), Some(T::Project("p".into())));
         assert_eq!(notification_target("/projects"), Some(T::Projects));
+        assert_eq!(notification_target("/usage"), Some(T::Usage));
+        assert_eq!(
+            notification_target("/projects/p/new"),
+            Some(T::NewConversation("p".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/bots/work%3Ab"),
+            Some(T::Bot("work:b".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/todos/t"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::Todos,
+                record: Some("t".into()),
+                message: None
+            })
+        );
+        assert_eq!(
+            notification_target("/projects/p/history?conversation=c&message=m"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::History,
+                record: Some("c".into()),
+                message: Some("m".into())
+            })
+        );
         for refused in [
             "https://example.test/",
             "//example.test/x",
@@ -5609,6 +5888,75 @@ mod project_tests {
         ] {
             assert_eq!(notification_target(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_link_waits_for_the_workspace_and_its_bots() {
+        let mut state = AppState::demo();
+        state.location_ready = false;
+        state.open_link("/usage");
+        assert_ne!(state.tab, Tab::Usage);
+        state.location_ready = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Usage);
+        assert_eq!(state.shell.pending_link, None);
+
+        let bot = state.bots.bots[0].id.clone();
+        state.bots.loaded = false;
+        state.open_link(&format!("/bots/{bot}"));
+        assert_eq!(state.tab, Tab::Usage);
+        state.bots.loaded = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Bots);
+        assert_eq!(state.bots.selected_bot_id, Some(bot));
+
+        state.open_link("https://example.test/");
+        assert_eq!(state.tab, Tab::Bots, "only the app's own pages open");
+
+        // A phone's bot chat makes way for the page.
+        state.startup.phone.set(Some(true));
+        assert_eq!(state.shell.mobile_section, MobileSection::Bots);
+        state.open_link("/usage");
+        assert_eq!(state.shell.mobile_section, MobileSection::Threads);
+    }
+
+    #[test]
+    fn an_automation_link_outlasts_the_page_s_first_read() {
+        let mut state = AppState::demo();
+        state.conn = ConnState::Live;
+        state.location_ready = true;
+        let list = json!({ "automations": state.routines.routines.iter()
+            .map(|r| serde_json::to_value(&r.record).unwrap()).collect::<Vec<_>>() });
+        // Not the one the page would open on by itself.
+        let id = state.routines.routines.last().unwrap().record.id.clone();
+        state.routines.routines.clear();
+        state.routines.runs.clear();
+        state.routines.loaded = false;
+        state.open_link(&format!("/routines?automation={id}"));
+        let list_id = state.routines.host.fence("routines:list");
+        state.on_routines_reply(&list_id, true, Some(list), None);
+        assert_eq!(state.routines.selected_routine.as_deref(), Some(id.as_str()));
+
+        state.open_link("/routines?run=process_9");
+        assert_eq!(state.routines.selected_run, None);
+        let run = json!({
+            "id": "run_9", "automation_id": id, "scheduled_for": "2026-12-01T10:00:00Z",
+            "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+            "status": "reported", "outcome": null, "output": null, "state_changed": false,
+            "report_status": null, "needs_you": false, "excerpt": null, "report": "done",
+            "live": false, "session_id": null, "process_id": "process_9", "project_id": null,
+        });
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [run] })), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_9"));
+
+        // A run older than the log opens the agent it is still using.
+        let agent = state.sessions[0].clone();
+        state.open_link(&format!("/routines?run={}", agent.process_id));
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [] })), None);
+        assert_eq!(state.selected_session_id.as_deref(), Some(agent.id.as_str()));
+        assert_ne!(state.tab, Tab::Routines);
     }
 
     #[test]
@@ -6266,9 +6614,9 @@ mod close_tests {
         assert!(
             matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
         );
-        assert!(close_delivery_unknown(lost));
-        assert!(close_delivery_unknown("workstation did not answer in time."));
-        assert!(!close_delivery_unknown("workstation is not connected."));
+        assert!(delivery_unknown(lost));
+        assert!(delivery_unknown("workstation did not answer in time."));
+        assert!(!delivery_unknown("workstation is not connected."));
     }
 
     #[test]
@@ -6388,6 +6736,64 @@ mod sidebar_action_tests {
         let target = state.shell.sidebar_menu.clone().unwrap().target;
         state.close_sidebar_menu();
         target
+    }
+
+    #[test]
+    fn a_status_label_follows_the_servers_answer_and_a_refusal_keeps_the_old_one() {
+        let mut state = live_demo();
+        let point = PointerPress { x: 10.0, y: 10.0 };
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let first = state.shell.sidebar_labels_read;
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let read = |state: &mut AppState, token: u64, name: &str| {
+            let labels = json!({ "labels": [{ "id": "label_1", "name": name, "color": "teal" }] });
+            let id = format!("{SIDEBAR_ACTION_ID}labels:{token}");
+            state.sidebar_action_on_reply(&id, true, Some(labels), None);
+        };
+        read(&mut state, first, "Stale");
+        assert!(matches!(
+            state.shell.sidebar_menu.as_ref().unwrap().labels,
+            StatusLabels::Loading
+        ));
+        let current = state.shell.sidebar_labels_read;
+        read(&mut state, current, "In review");
+        let menu = state.shell.sidebar_menu.clone().unwrap();
+        let StatusLabels::Ready(labels) = &menu.labels else {
+            panic!("labels loaded")
+        };
+
+        let answer = |state: &mut AppState, ok: bool, label: Value| {
+            let token = *state.shell.sidebar_pending.keys().next().expect("one request");
+            state.sidebar_action_on_reply(
+                &format!("{SIDEBAR_ACTION_ID}status:{token}"),
+                ok,
+                ok.then(|| json!({ "label": label })),
+                (!ok).then(|| "The agent has stopped".into()),
+            );
+        };
+        let shown = |state: &AppState| {
+            let session = state.sessions.iter().find(|s| s.id == "sess_rune_spike").unwrap();
+            session.status_label.as_ref().map(|label| label.name.clone())
+        };
+        state.set_sidebar_status(&menu.target, Some(&labels[0]));
+        state.set_sidebar_status(&menu.target, None);
+        assert_eq!(state.shell.sidebar_pending.len(), 1, "one change at a time");
+        answer(
+            &mut state,
+            true,
+            json!({ "id": "label_1", "name": "In review", "color": "teal" }),
+        );
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, false, Value::Null);
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        assert!(matches!(
+            &state.shell.feedback,
+            Some((Feedback::ActionFailed(message), _)) if message == "The agent has stopped"
+        ));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, true, Value::Null);
+        assert_eq!(shown(&state), None);
     }
 
     fn form_attempt(state: &AppState) -> u64 {
