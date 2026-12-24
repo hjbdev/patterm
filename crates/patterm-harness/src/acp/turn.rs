@@ -211,6 +211,16 @@ impl State {
             }
         }
         self.save_settings();
+        if self.pending_auto_mode_sync
+            && self.loaded
+            && !self.busy()
+            && !self.configuring
+            && !self.failed
+            && !self.stopping
+        {
+            self.pending_auto_mode_sync = false;
+            self.sync_auto_mode();
+        }
     }
 
     // A session's own files appear with its first input; once a turn has

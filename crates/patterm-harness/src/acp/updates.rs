@@ -62,7 +62,8 @@ impl State {
     // The MCP policy covers the whole session, including work agy does after
     // a prompt ends, so it never depends on whether a turn is running.
     pub(super) fn allows_mcp(&self, request: &RequestPermissionRequest) -> bool {
-        if self.cancelling
+        if self.auto_approval_managed
+            || self.cancelling
             || self.mcp_policy != McpPolicy::Allow
             || self.option("mode").and_then(current_value) != Some("auto")
         {

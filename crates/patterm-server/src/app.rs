@@ -16,6 +16,7 @@ use crate::agents::compaction::IdleCompaction;
 use crate::agents::files::WorktreeFiles;
 use crate::agents::requests::ParentRequests;
 use crate::agents::restart::Restarts;
+use crate::auto_permissions::AutoPermissions;
 use crate::auto_summaries::AutoSummaries;
 use crate::automations::Automations;
 use crate::bots::Bots;
@@ -83,6 +84,7 @@ pub struct AppState {
     pub harnesses: Harnesses,
     pub agents: Agents,
     pub approvals: Approvals,
+    pub auto_permissions: AutoPermissions,
     pub parent_requests: ParentRequests,
     pub restarts: Restarts,
     pub compaction: IdleCompaction,
@@ -164,6 +166,7 @@ impl AppState {
             harnesses: Harnesses::default(),
             agents: Agents::default(),
             approvals: Approvals::default(),
+            auto_permissions: AutoPermissions::new(&config.data_dir),
             parent_requests: ParentRequests::default(),
             restarts: Restarts::default(),
             compaction: IdleCompaction::default(),

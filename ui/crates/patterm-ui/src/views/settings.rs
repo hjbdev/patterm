@@ -34,6 +34,7 @@ use crate::state::settings::{
 use crate::state::{AppState, ConnState};
 
 mod access;
+mod auto_mode;
 mod bots;
 mod mcp;
 mod notifications;
@@ -366,6 +367,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Terminal => &icons::SQUARE_TERMINAL,
         SettingsSection::Harnesses => &icons::CPU,
         SettingsSection::Bots => &icons::BOT,
+        SettingsSection::AutoMode => &icons::SHIELD_CHECK,
         SettingsSection::AutoSummaries => &icons::SCROLL_TEXT,
         SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
         SettingsSection::StatusLabels => &icons::TAG,
@@ -574,6 +576,12 @@ fn panel(
             TERMINAL_DESCRIPTION,
             None,
             terminal_sections(s, k, fit, layer),
+        ),
+        SettingsSection::AutoMode => (
+            "Auto mode",
+            "Built-in central permission approver across Claude Code, Codex, Antigravity, OpenCode, and code-mode MCP tools.",
+            None,
+            auto_mode::auto_mode_sections(s, k, fit),
         ),
         SettingsSection::AutoSummaries => (
             "Auto-summaries",

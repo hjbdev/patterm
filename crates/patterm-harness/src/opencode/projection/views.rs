@@ -85,6 +85,7 @@ pub(super) fn permission(row: &Value) -> Option<Permission> {
         patch: patch.map(str::to_owned),
         plan: string(&row["plan"]).map(str::to_owned),
         feedback: Some(true),
+        auto_reason: None,
     })
 }
 

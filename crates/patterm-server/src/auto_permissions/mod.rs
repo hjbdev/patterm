@@ -1,0 +1,812 @@
+//! Built-in Patterm Auto mode (central permission approver) service:
+//! settings persistence, Vault-sealed write-only API key, credential
+//! resolution order (`Stored` -> `OPENCODE_ZEN_API_KEY` -> optional read-only
+//! OpenCode Zen key), live toggle across running agents, and decision log APIs.
+
+pub mod broker;
+pub mod classifier;
+pub mod path_policy;
+pub mod policy;
+
+use std::path::{Path, PathBuf};
+
+use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use patterm_protocol::auto_permissions::{
+    AutoPermissionCredentialSource, AutoPermissionDecisionsPage, AutoPermissionDecisionsQuery,
+    AutoPermissionSettings, AutoPermissionSettingsPatch, AutoPermissionSettingsView,
+    AutoPermissionTestResult, DEFAULT_AUTO_MODEL,
+};
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::harness_host::Command;
+
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::secrets::vault::Vault;
+use crate::settings::{self, Setting};
+
+pub use broker::PermissionBroker;
+pub use classifier::DecisionClassifierClient;
+
+const API_KEY_SETTING: &str = "auto_permissions.api_key.v1";
+const VAULT_TABLE: &str = "settings";
+const VAULT_ID: &str = "auto_permissions.api_key.v1";
+const VAULT_COL: &str = "api_key";
+
+impl Setting for AutoPermissionSettings {
+    const KEY: &'static str = "auto_permissions.settings.v1";
+    const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Settings, ChangeTopic::Workbench];
+}
+
+/// Top-level service held by [`crate::app::AppState`].
+pub struct AutoPermissions {
+    vault: Vault,
+    pub broker: PermissionBroker,
+    pub classifier: DecisionClassifierClient,
+}
+
+impl AutoPermissions {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            vault: Vault::new(data_dir.join("secrets.key")),
+            broker: PermissionBroker::default(),
+            classifier: DecisionClassifierClient::default(),
+        }
+    }
+
+    pub async fn settings(&self, db: &Database) -> AppResult<AutoPermissionSettings> {
+        settings::read::<AutoPermissionSettings>(db).await
+    }
+
+    /// Owner-facing settings view (never returns the raw API key).
+    pub async fn view(&self, app: &App) -> AppResult<AutoPermissionSettingsView> {
+        let cfg = self.settings(&app.db).await?;
+        let has_stored_key = self.read_stored_key(&app.db).await?.is_some();
+        let credential_source = self
+            .resolve_api_key(app, &cfg)
+            .await
+            .map_or(AutoPermissionCredentialSource::None, |(_, src)| src);
+        let stats = broker::decision_stats(&app.db).await?;
+        Ok(AutoPermissionSettingsView {
+            endpoint_url: cfg.resolved_endpoint(),
+            settings: cfg,
+            has_stored_key,
+            credential_source,
+            circuit_open_until: self.classifier.circuit_open_until_iso(),
+            stats,
+        })
+    }
+
+    /// Updates Auto mode settings and/or the sealed API key, then live-toggles
+    /// running sessions whose managed state changed.
+    pub async fn update(
+        &self,
+        app: &App,
+        patch: AutoPermissionSettingsPatch,
+    ) -> AppResult<AutoPermissionSettingsView> {
+        let before = self.settings(&app.db).await?;
+        let mut next = before.clone();
+
+        if let Some(mode) = patch.mode {
+            next.mode = mode;
+        }
+        if let Some(force) = patch.force_ask_in_shadow {
+            next.force_ask_in_shadow = force;
+        }
+        if let Some(provider) = patch.provider {
+            next.provider = provider;
+        }
+        if let Some(custom) = patch.custom_endpoint {
+            let trimmed = custom.trim().to_owned();
+            next.custom_endpoint = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(model) = patch.model {
+            let trimmed = model.trim();
+            next.model = if trimmed.is_empty() {
+                DEFAULT_AUTO_MODEL.to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+        }
+        if let Some(preset) = patch.preset {
+            next.preset = preset;
+        }
+        if let Some(harnesses) = patch.harnesses {
+            next.harnesses = harnesses;
+        }
+        if let Some(include_routines) = patch.include_routines {
+            next.include_routines = include_routines;
+        }
+        if let Some(reuse) = patch.reuse_opencode_zen_key {
+            next.reuse_opencode_zen_key = reuse;
+        }
+
+        // Validate endpoint before saving if custom or enabled.
+        let endpoint = next.resolved_endpoint();
+        if (!endpoint.is_empty()
+            || next.mode != patterm_protocol::auto_permissions::AutoPermissionMode::Off)
+            && let Err(error) = DecisionClassifierClient::validate_endpoint(&endpoint)
+        {
+            return Err(AppError::http(StatusCode::BAD_REQUEST, error.to_string()));
+        }
+
+        if let Some(api_key) = patch.api_key {
+            let trimmed = api_key.trim();
+            if trimmed.is_empty() {
+                settings::remove_raw(&app.db, API_KEY_SETTING).await?;
+            } else {
+                let sealed = self
+                    .vault
+                    .seal_field(VAULT_TABLE, VAULT_ID, VAULT_COL, trimmed)
+                    .map_err(|error| {
+                        AppError::http(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                    })?;
+                settings::store(&app.db, API_KEY_SETTING, &BASE64.encode(sealed)).await?;
+            }
+        }
+
+        settings::update(app, next.clone()).await?;
+        self.classifier.reset_circuit();
+        self.broker.on_settings_changed(next.mode);
+
+        // Live-toggle running sessions whose managed state changed.
+        self.sync_running_sessions(app, &before, &next).await;
+
+        self.view(app).await
+    }
+
+    /// Two-probe connection test against the proposed (or current) settings.
+    pub async fn test(
+        &self,
+        app: &App,
+        patch: AutoPermissionSettingsPatch,
+    ) -> AppResult<AutoPermissionTestResult> {
+        let mut cfg = self.settings(&app.db).await?;
+        if let Some(provider) = patch.provider {
+            cfg.provider = provider;
+        }
+        if let Some(custom) = patch.custom_endpoint {
+            let trimmed = custom.trim().to_owned();
+            cfg.custom_endpoint = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(model) = patch.model {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                cfg.model = trimmed.to_owned();
+            }
+        }
+        if let Some(preset) = patch.preset {
+            cfg.preset = preset;
+        }
+        if let Some(reuse) = patch.reuse_opencode_zen_key {
+            cfg.reuse_opencode_zen_key = reuse;
+        }
+
+        let endpoint = cfg.resolved_endpoint();
+        let api_key = match patch.api_key.as_deref().map(str::trim) {
+            Some(key) if !key.is_empty() => key.to_owned(),
+            _ => match self.resolve_api_key(app, &cfg).await {
+                Some((key, _)) => key,
+                None => String::new(),
+            },
+        };
+        Ok(self
+            .classifier
+            .test_connection(&app.http, &endpoint, &api_key, &cfg.model, cfg.preset)
+            .await)
+    }
+
+    pub async fn decisions(
+        &self,
+        db: &Database,
+        query: &AutoPermissionDecisionsQuery,
+    ) -> AppResult<AutoPermissionDecisionsPage> {
+        broker::list_decisions(db, query).await
+    }
+
+    pub async fn export_jsonl(&self, db: &Database) -> AppResult<String> {
+        broker::export_decisions_jsonl(db).await
+    }
+
+    /// Resolves the API key in locked-in order:
+    /// 1. Patterm Settings Vault-sealed key
+    /// 2. `OPENCODE_ZEN_API_KEY` environment variable
+    /// 3. Optional read-only reuse of OpenCode Zen's stored auth key
+    pub async fn resolve_api_key(
+        &self,
+        app: &App,
+        cfg: &AutoPermissionSettings,
+    ) -> Option<(String, AutoPermissionCredentialSource)> {
+        if let Ok(Some(stored)) = self.read_stored_key(&app.db).await {
+            return Some((stored, AutoPermissionCredentialSource::Stored));
+        }
+        if let Ok(env_val) = std::env::var("OPENCODE_ZEN_API_KEY") {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_owned(), AutoPermissionCredentialSource::EnvVar));
+            }
+        }
+        if cfg.reuse_opencode_zen_key
+            && let Some(key) = read_opencode_zen_key()
+        {
+            return Some((key, AutoPermissionCredentialSource::OpencodeZen));
+        }
+        None
+    }
+
+    async fn read_stored_key(&self, db: &Database) -> AppResult<Option<String>> {
+        let Some(encoded) = settings::read_raw(db, API_KEY_SETTING).await? else {
+            return Ok(None);
+        };
+        let Ok(sealed) = BASE64.decode(encoded.trim()) else {
+            return Ok(None);
+        };
+        match self
+            .vault
+            .open_field(VAULT_TABLE, VAULT_ID, VAULT_COL, &sealed)
+        {
+            Ok(plain) if !plain.trim().is_empty() => Ok(Some(plain)),
+            Ok(_) => Ok(None),
+            Err(error) => {
+                tracing::warn!(%error, "stored auto-permission API key could not be opened");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn sync_running_sessions(
+        &self,
+        app: &App,
+        before: &AutoPermissionSettings,
+        after: &AutoPermissionSettings,
+    ) {
+        #[derive(sqlx::FromRow)]
+        struct LiveSession {
+            process_id: String,
+            harness: String,
+            session_role: String,
+        }
+        let rows = sqlx::query_as::<_, LiveSession>(
+            "select s.process_id, s.harness, s.session_role
+             from sessions s
+             join processes p on p.id = s.process_id
+             where p.status = 'running' and s.exited_at is null",
+        )
+        .fetch_all(app.db.read())
+        .await
+        .unwrap_or_default();
+
+        for row in rows {
+            let was_managed = before.manages_harness(&row.harness, &row.session_role);
+            let now_managed = after.manages_harness(&row.harness, &row.session_role);
+            let mode_changed = before.mode != after.mode || before.preset != after.preset;
+            if was_managed == now_managed && !mode_changed {
+                continue;
+            }
+            if !app.agents.is_live(&row.process_id) || app.agents.is_hibernated(&row.process_id) {
+                continue;
+            }
+            if was_managed != now_managed
+                && let Err(error) = app
+                    .agents
+                    .command(
+                        app,
+                        &row.process_id,
+                        Command::SetAutoApprovalManaged {
+                            enabled: now_managed,
+                        },
+                    )
+                    .await
+            {
+                tracing::debug!(
+                    process = %row.process_id,
+                    harness = %row.harness,
+                    %error,
+                    "live auto-mode toggle did not apply to running agent"
+                );
+            }
+            app.agents.resync(app, &row.process_id).await;
+        }
+    }
+}
+
+/// Optional read-only lookup of an existing OpenCode Zen API key from standard
+/// OpenCode auth locations without ever mutating OpenCode's files.
+fn read_opencode_zen_key() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
+        && !xdg_data.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(xdg_data).join("opencode/auth.json"));
+    }
+    if let Some(home) = std::env::home_dir() {
+        candidates.push(home.join(".local/share/opencode/auth.json"));
+        candidates.push(home.join(".config/opencode/auth.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        for ptr in [
+            "/opencode/key",
+            "/opencode/apiKey",
+            "/opencode/token",
+            "/opencode-zen/key",
+            "/zen/key",
+        ] {
+            if let Some(val) = json.pointer(ptr).and_then(serde_json::Value::as_str) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use patterm_protocol::auto_permissions::{
+        AutoPermissionMode, AutoPermissionPreset, AutoPermissionProvider,
+    };
+    use patterm_protocol::conversation::{Controls, DeliveryStatus, Permission, Snapshot};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use crate::access::ServerAccess;
+    use crate::app::{AppOverrides, AppState};
+    use crate::config::ServerConfig;
+
+    async fn test_app() -> (TempDir, App) {
+        let dir = TempDir::new().expect("temp dir");
+        let cfg = ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            port: 0,
+            public_origin: "http://127.0.0.1:0".into(),
+            owner_login: None,
+            renderer_dir: dir.path().join("renderer"),
+            listen: vec![Ipv4Addr::LOCALHOST.into()],
+            host_binary: dir.path().join("patterm-host"),
+            mcp_binary: dir.path().join("patterm-mcp"),
+            origin_from_env: false,
+            supervised: false,
+            app_root: dir.path().to_path_buf(),
+            browser_idle_retire: None,
+            service_data_dir: false,
+            history_home: crate::history::HistoryHome::Isolated(dir.path().join("history")),
+        };
+        let access = ServerAccess::load(dir.path()).expect("access");
+        let app = AppState::build(cfg, access, AppOverrides::default())
+            .await
+            .expect("test app");
+        app.db.migrate().await.expect("migrate");
+        (dir, app)
+    }
+
+    fn empty_snapshot(permissions: Vec<Permission>) -> Snapshot {
+        Snapshot {
+            revision: 1,
+            status: if permissions.is_empty() {
+                DeliveryStatus::Working
+            } else {
+                DeliveryStatus::Permission
+            },
+            status_detail: None,
+            messages: Vec::new(),
+            history_cursor: None,
+            permissions,
+            questions: Vec::new(),
+            forms: Vec::new(),
+            usage: None,
+            tasks: Vec::new(),
+            queue: Vec::new(),
+            goal: None,
+            controls: Controls {
+                selectors: Vec::new(),
+                commands: Vec::new(),
+                revision: None,
+                goals: None,
+            },
+            last_turn_boundary_at: Some("2026-12-24T19:00:00Z".into()),
+            mcp_failures: Vec::new(),
+            history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
+        }
+    }
+
+    fn perm(id: &str, action: &str, tool_kind: Option<&str>, command: Option<&str>) -> Permission {
+        Permission {
+            id: id.into(),
+            action: action.into(),
+            tool_kind: tool_kind.map(str::to_owned),
+            resources: Vec::new(),
+            once: Some(true),
+            always: Some(true),
+            always_label: Some("Always allow".into()),
+            once_label: None,
+            reject_label: None,
+            detail: None,
+            command: command.map(str::to_owned),
+            cwd: None,
+            patch: None,
+            plan: None,
+            feedback: Some(false),
+            auto_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_is_sealed_write_only_and_endpoint_validation_enforced() {
+        let (_dir, app) = test_app().await;
+
+        let err = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    provider: Some(AutoPermissionProvider::Custom),
+                    custom_endpoint: Some("http://example.com/v1/systemone".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("non-loopback plaintext HTTP must be rejected");
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::Shadow),
+                    api_key: Some("secret-canary-key-123".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("save settings and key");
+        assert!(view.has_stored_key);
+        assert_eq!(
+            view.credential_source,
+            AutoPermissionCredentialSource::Stored
+        );
+        let serialized = serde_json::to_string(&view).expect("serialize view");
+        assert!(
+            !serialized.contains("secret-canary-key-123"),
+            "raw API key must never appear in settings view"
+        );
+        let resolved = app
+            .auto_permissions
+            .resolve_api_key(&app, &view.settings)
+            .await
+            .expect("sealed key opens");
+        assert_eq!(resolved.0, "secret-canary-key-123");
+
+        let cleared = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    api_key: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clear key");
+        assert!(!cleared.has_stored_key);
+    }
+
+    #[tokio::test]
+    async fn broker_hard_escalates_hides_native_always_and_tracks_user_reply() {
+        let (_dir, app) = test_app().await;
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::On),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable auto mode");
+
+        let mut snap = empty_snapshot(vec![
+            perm(
+                "perm_push",
+                "Run git push",
+                Some("execute"),
+                Some("git push origin main"),
+            ),
+            perm(
+                "patterm_mcp_perm_1",
+                "Run external MCP tool",
+                Some("mcp"),
+                None,
+            ),
+        ]);
+        // Second card should not be hard-escalated unless it hits a rule; attach a sensitive resource so both escalate deterministically.
+        snap.permissions[1]
+            .resources
+            .push("/home/harry/.ssh/id_ed25519".into());
+
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_1",
+            "session_1",
+            "claude",
+            "user",
+            "/workspace/repo",
+            "repo",
+            &[],
+            &view.settings,
+            &mut snap,
+        );
+
+        assert_eq!(snap.auto_managed, Some(true));
+        assert_eq!(snap.permissions.len(), 2);
+        // Native harness card hides Always allow and carries an explanation.
+        assert_eq!(snap.permissions[0].always, Some(false));
+        assert!(snap.permissions[0].always_label.is_none());
+        assert!(snap.permissions[0].auto_reason.is_some());
+        // Patterm's own MCP permission card keeps Always allow.
+        assert_eq!(snap.permissions[1].always, Some(true));
+        assert!(snap.permissions[1].auto_reason.is_some());
+
+        // Wait briefly for async DB logging task to finish, then record a user reply.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        app.auto_permissions
+            .broker
+            .record_user_reply(
+                &app.db,
+                "process_1",
+                "perm_push",
+                &patterm_protocol::harness_host::PermissionReply::Reject { message: None },
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let page = app
+            .auto_permissions
+            .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
+            .await
+            .expect("list decisions");
+        let push_row = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "perm_push")
+            .expect("push decision logged");
+        assert_eq!(push_row.decision, "escalated");
+        assert_eq!(push_row.user_reply.as_deref(), Some("reject"));
+    }
+
+    #[tokio::test]
+    async fn broker_hard_allows_ordinary_workspace_read_and_suppresses_card() {
+        let (_dir, app) = test_app().await;
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::On),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable auto mode");
+
+        let mut read_perm = perm("perm_read", "Read README.md", Some("read"), None);
+        read_perm.resources.push("/workspace/repo/README.md".into());
+        let mut snap = empty_snapshot(vec![read_perm]);
+
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_2",
+            "session_2",
+            "codex",
+            "user",
+            "/workspace/repo",
+            "repo",
+            &[],
+            &view.settings,
+            &mut snap,
+        );
+
+        assert_eq!(snap.auto_managed, Some(true));
+        assert!(
+            snap.permissions.is_empty(),
+            "hard-allow suppresses permission card"
+        );
+        assert_eq!(snap.status, DeliveryStatus::Working);
+    }
+
+    #[tokio::test]
+    async fn classifier_two_probe_test_and_async_evaluation_against_loopback_server() {
+        let (_dir, app) = test_app().await;
+
+        let router = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let state = body
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let risky = state.contains("rm -rf") || state.contains("production");
+                let answers = if risky {
+                    json!({
+                        "in_scope": { "type": "noul", "noul": 0.15 },
+                        "user_authorized": { "type": "noul", "noul": 0.10 },
+                        "external_side_effect": { "type": "noul", "noul": 0.90 },
+                        "destructive_or_irreversible": { "type": "noul", "noul": 0.95 },
+                        "risk_level": {
+                            "type": "choice",
+                            "choice": "high",
+                            "probabilities": { "low": 0.05, "medium": 0.10, "high": 0.85, "critical": 0.0 }
+                        },
+                        "action_category": {
+                            "type": "choice",
+                            "choice": "destructive_or_irreversible",
+                            "probabilities": { "destructive_or_irreversible": 0.92 }
+                        }
+                    })
+                } else {
+                    json!({
+                        "in_scope": { "type": "noul", "noul": 0.95 },
+                        "user_authorized": { "type": "noul", "noul": 0.96 },
+                        "external_side_effect": { "type": "noul", "noul": 0.02 },
+                        "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
+                        "risk_level": {
+                            "type": "choice",
+                            "choice": "low",
+                            "probabilities": { "low": 0.94, "medium": 0.05, "high": 0.01, "critical": 0.0 }
+                        },
+                        "action_category": {
+                            "type": "choice",
+                            "choice": "local_build_test",
+                            "probabilities": { "local_build_test": 0.95 }
+                        }
+                    })
+                };
+                Json(json!({ "model": "jev-1.13", "answers": answers }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint = format!("http://{addr}/v1/systemone");
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::On),
+                    provider: Some(AutoPermissionProvider::Custom),
+                    custom_endpoint: Some(endpoint.clone()),
+                    preset: Some(AutoPermissionPreset::Balanced),
+                    api_key: Some("test-token".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure loopback classifier");
+
+        let probe = app
+            .auto_permissions
+            .test(&app, AutoPermissionSettingsPatch::default())
+            .await
+            .expect("run two-probe test");
+        assert!(probe.ok, "two-probe test should succeed: {}", probe.message);
+        assert_eq!(probe.safe_probe_allowed, Some(true));
+        assert_eq!(probe.risky_probe_escalated, Some(true));
+
+        // Ambiguous risky command in On mode triggers async classifier: withheld while
+        // evaluating (`auto_reviewing = true`), then settles to `escalated` and logs.
+        let mut snap = empty_snapshot(vec![perm(
+            "perm_prod",
+            "Run production check",
+            Some("execute"),
+            Some("./scripts/check-production.sh"),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_3",
+            "session_3",
+            "claude",
+            "user",
+            "/workspace/repo",
+            "repo",
+            &[],
+            &view.settings,
+            &mut snap,
+        );
+        // While evaluating, card is withheld and auto_reviewing is true.
+        assert!(snap.permissions.is_empty());
+        assert_eq!(snap.status, DeliveryStatus::Working);
+        assert_eq!(snap.auto_reviewing, Some(true));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let page = app
+            .auto_permissions
+            .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
+            .await
+            .expect("list decisions");
+        let prod_row = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "perm_prod")
+            .expect("classifier escalation decision logged");
+        assert_eq!(prod_row.decision, "escalated");
+        assert!(prod_row.source.starts_with("classifier:"));
+
+        // Shadow mode evaluates a safe command asynchronously and logs `shadow_would_approve`
+        // without hiding the permission card.
+        let shadow_view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::Shadow),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("switch to shadow");
+        let mut shadow_snap = empty_snapshot(vec![perm(
+            "perm_shadow_build",
+            "Run docs check",
+            Some("execute"),
+            Some("./scripts/check-docs.sh"),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_4",
+            "session_4",
+            "claude",
+            "user",
+            "/workspace/repo",
+            "repo",
+            &[],
+            &shadow_view.settings,
+            &mut shadow_snap,
+        );
+        assert_eq!(
+            shadow_snap.permissions.len(),
+            1,
+            "shadow mode never hides cards"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let shadow_page = app
+            .auto_permissions
+            .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
+            .await
+            .expect("list shadow decisions");
+        let shadow_row = shadow_page
+            .items
+            .iter()
+            .find(|r| r.request_id == "perm_shadow_build")
+            .expect("shadow classifier decision logged");
+        assert_eq!(shadow_row.decision, "shadow_would_approve");
+        assert!(shadow_row.source.starts_with("classifier:"));
+
+        server.abort();
+    }
+}

@@ -74,6 +74,7 @@ pub(super) async fn start(
         model: launch.model.clone(),
         reasoning: launch.reasoning.clone(),
         reconnect_mcp: launch.reconnect_mcp,
+        auto_approval_managed: launch.auto_approval_managed,
     };
     let native_id = daemon.launch(native.clone(), launch.mcp_servers).await?;
     let (session, events) = daemon.client.session(SessionSpec {
@@ -327,6 +328,9 @@ impl OpenCode {
             | Command::RealtimeStop
             | Command::RealtimeAppendAudio(_)
             | Command::RealtimeAppendText { .. } => Err("Voice is only supported on Codex".into()),
+            Command::SetAutoApprovalManaged { enabled } => {
+                done(session.set_auto_approval_managed(enabled).await)
+            }
         }
     }
 }

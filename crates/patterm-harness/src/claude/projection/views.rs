@@ -487,14 +487,22 @@ fn effort_selector(state: &ClaudeControls, current: Option<&Value>) -> Option<Co
     Some(selector("effort", "Effort", value, options))
 }
 
-// Claude Code marks the models that can run in auto mode.
+// Claude Code marks the models that can run in auto mode. When Patterm Auto
+// mode manages approvals, hide native auto-approval modes (`auto`,
+// `acceptEdits`, `dontAsk`) so Claude only runs in `manual` or `plan`.
 fn mode_selector(state: &ClaudeControls, current: Option<&Value>) -> ControlSelector {
-    let auto = current
-        .is_none_or(|model| model.get("supportsAutoMode") == Some(&Value::Bool(true)))
-        || state.mode == "auto";
+    let auto = !state.auto_approval_managed
+        && (current.is_none_or(|model| model.get("supportsAutoMode") == Some(&Value::Bool(true)))
+            || state.mode == "auto");
     let options = MODES
         .iter()
-        .filter(|(value, _)| *value != "auto" || auto)
+        .filter(|(value, _)| {
+            if state.auto_approval_managed {
+                matches!(*value, "manual" | "plan")
+            } else {
+                *value != "auto" || auto
+            }
+        })
         .map(|(value, label)| option(value, label))
         .collect();
     selector("mode", "Mode", &state.mode, options)
@@ -510,6 +518,7 @@ fn revision(state: &ClaudeControls, salt: Uuid) -> String {
         state.mode,
         state.effort,
         state.applied_effort,
+        state.auto_approval_managed,
         state.models,
         state.commands
     ]);

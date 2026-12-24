@@ -6,6 +6,12 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::{HeaderValue, header};
+use axum::response::IntoResponse;
+use patterm_protocol::auto_permissions::{
+    AutoPermissionDecisionsPage, AutoPermissionDecisionsQuery, AutoPermissionSettingsPatch,
+    AutoPermissionSettingsView, AutoPermissionTestResult,
+};
 use patterm_protocol::auto_summaries::{
     AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
 };
@@ -56,6 +62,62 @@ pub fn routes() -> ApiRouter {
             "/api/settings/auto-summaries/control",
             control_auto_summaries,
         )
+        // Built-in Patterm Auto mode (central permission approver).
+        .get("/api/settings/auto-permissions", auto_permissions)
+        .put("/api/settings/auto-permissions", update_auto_permissions)
+        .post("/api/settings/auto-permissions/test", test_auto_permissions)
+        .get(
+            "/api/settings/auto-permissions/decisions",
+            auto_permission_decisions,
+        )
+        .get(
+            "/api/settings/auto-permissions/decisions/export",
+            export_auto_permission_decisions,
+        )
+}
+
+async fn auto_permissions(State(app): State<App>) -> AppResult<Json<AutoPermissionSettingsView>> {
+    Ok(Json(app.auto_permissions.view(&app).await?))
+}
+
+async fn update_auto_permissions(
+    State(app): State<App>,
+    ApiJson(patch): ApiJson<AutoPermissionSettingsPatch>,
+) -> AppResult<Json<AutoPermissionSettingsView>> {
+    Ok(Json(app.auto_permissions.update(&app, patch).await?))
+}
+
+async fn test_auto_permissions(
+    State(app): State<App>,
+    ApiJson(patch): ApiJson<AutoPermissionSettingsPatch>,
+) -> AppResult<Json<AutoPermissionTestResult>> {
+    Ok(Json(app.auto_permissions.test(&app, patch).await?))
+}
+
+async fn auto_permission_decisions(
+    State(app): State<App>,
+    ApiQuery(query): ApiQuery<AutoPermissionDecisionsQuery>,
+) -> AppResult<Json<AutoPermissionDecisionsPage>> {
+    Ok(Json(app.auto_permissions.decisions(&app.db, &query).await?))
+}
+
+async fn export_auto_permission_decisions(State(app): State<App>) -> AppResult<impl IntoResponse> {
+    let body = app.auto_permissions.export_jsonl(&app.db).await?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static(
+                    "attachment; filename=\"patterm-auto-permission-decisions.jsonl\"",
+                ),
+            ),
+        ],
+        body,
+    ))
 }
 
 async fn auto_summaries(State(app): State<App>) -> AppResult<Json<AutoSummaryStatus>> {

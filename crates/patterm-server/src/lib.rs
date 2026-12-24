@@ -5,6 +5,7 @@ pub mod access;
 pub mod agent_messages;
 pub mod agents;
 pub mod app;
+pub mod auto_permissions;
 pub mod auto_summaries;
 pub mod automations;
 pub mod backup;

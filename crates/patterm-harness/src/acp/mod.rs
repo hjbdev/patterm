@@ -80,6 +80,7 @@ pub struct AcpLaunch {
     pub settings_directory: PathBuf,
     /// agy's private session store, `~/.gemini/antigravity-cli/brain`.
     pub brain: PathBuf,
+    pub auto_approval_managed: bool,
     pub capture: Option<Capture>,
 }
 
@@ -189,6 +190,7 @@ pub struct AcpControls {
     pub mcp_policy: McpPolicy,
     pub commands: Vec<Value>,
     pub title: Option<String>,
+    pub auto_approval_managed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +415,8 @@ struct State {
     available_commands: Vec<Value>,
     title: Option<String>,
     mcp_policy: McpPolicy,
+    auto_approval_managed: bool,
+    pending_auto_mode_sync: bool,
     cancelling: bool,
     configuring: bool,
     saved: Option<SavedControls>,
@@ -482,6 +486,8 @@ impl AcpDriver {
                 available_commands: Vec::new(),
                 title: None,
                 mcp_policy: McpPolicy::Allow,
+                auto_approval_managed: launch.auto_approval_managed,
+                pending_auto_mode_sync: false,
                 cancelling: false,
                 configuring: false,
                 saved: None,
@@ -660,6 +666,9 @@ impl AcpDriver {
             }
             let (id, value) = match setting {
                 AcpSetting::McpPolicy(policy) => {
+                    if state.auto_approval_managed {
+                        return Err(AcpError::UnknownSetting);
+                    }
                     // Commit the policy only once it is saved, so a failed save
                     // never enables approvals the UI still shows as Ask.
                     if let Err(error) = state.remember_settings(policy) {
@@ -670,7 +679,15 @@ impl AcpDriver {
                     state.emit(AcpEvent::Controls);
                     return Ok(());
                 }
-                AcpSetting::Option { id, value } => (id, value),
+                AcpSetting::Option { id, value } => {
+                    if state.auto_approval_managed
+                        && id == "mode"
+                        && matches!(value.as_str(), "auto" | "accept-edits")
+                    {
+                        return Err(AcpError::UnknownValue);
+                    }
+                    (id, value)
+                }
             };
             let option = state.option(&id).ok_or(AcpError::UnknownSetting)?;
             if !option_values(option).any(|entry| entry == value) {
@@ -693,6 +710,27 @@ impl AcpDriver {
             receiver
         };
         applied.await.unwrap_or(Err(AcpError::SettingUnconfirmed))
+    }
+
+    /// Toggles Patterm Auto mode on a live ACP session. Immediately disables
+    /// `allows_mcp()` short-circuiting when enabled; applies `mode` switch now
+    /// if idle, or queues it until `end_turn()` if busy. Never overwrites the
+    /// user's saved `mode` or `mcp_policy` on disk while managed.
+    pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), AcpError> {
+        let mut state = lock(&self.state);
+        state.auto_approval_managed = enabled;
+        state.emit(AcpEvent::Controls);
+        if state.loaded && !state.failed && !state.stopping {
+            if state.busy() || state.configuring {
+                state.pending_auto_mode_sync = true;
+            } else {
+                state.pending_auto_mode_sync = false;
+                state.sync_auto_mode();
+            }
+        } else {
+            state.pending_auto_mode_sync = true;
+        }
+        Ok(())
     }
 
     /// Closes the session if agy supports it, then ends the CLI.
@@ -759,6 +797,7 @@ impl State {
                 mcp_policy: self.mcp_policy,
                 commands: self.available_commands.clone(),
                 title: self.title.clone(),
+                auto_approval_managed: self.auto_approval_managed,
             },
             pending: self
                 .pending

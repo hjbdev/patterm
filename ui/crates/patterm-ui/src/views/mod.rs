@@ -5544,4 +5544,136 @@ module.exports = {
             "an idle project has no bar"
         );
     }
+
+    #[test]
+    fn auto_mode_settings_and_conversation_surfaces_render_and_reset_cleanly() {
+        use patterm_protocol::auto_permissions::AutoPermissionMode;
+        use patterm_protocol::conversation::{AutoApprovedEntry, DeliveryStatus, Permission};
+
+        // Desktop + phone Settings > Agents > Auto mode
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = demo_rt(vw, vh);
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.update(|s, _| {
+                s.tab = Tab::Settings;
+                s.settings.section = crate::SettingsSection::AutoMode;
+                s.settings.mobile_list_open = false;
+            });
+            settle(&mut rt);
+
+            let selector =
+                find_live(&rt, "settings-auto-mode-selector").expect("mode selector renders");
+            assert_within_width(&selector, vw, "settings-auto-mode-selector");
+            let test_btn =
+                find_live(&rt, "settings-auto-mode-test").expect("test connection button renders");
+            assert_within_width(&test_btn, vw, "settings-auto-mode-test");
+            let export_btn =
+                find_live(&rt, "settings-auto-mode-export").expect("export button renders");
+            assert_within_width(&export_btn, vw, "settings-auto-mode-export");
+
+            // Offline test connection and JSONL export work.
+            rt.update(|s, _| s.settings_auto_mode_test());
+            settle(&mut rt);
+            assert!(
+                find_live(&rt, "settings-auto-mode-test-result").is_some(),
+                "connection test result renders"
+            );
+            let mut exported = None;
+            rt.update(|s, tx| {
+                if let Some(lines) = s.settings_auto_mode_export_jsonl() {
+                    tx.copy(lines.clone());
+                    exported = Some(lines);
+                }
+            });
+            settle(&mut rt);
+            let copied = clipboard.text().unwrap_or_default();
+            assert!(
+                exported.is_some()
+                    && copied.contains("auto_demo_1")
+                    && copied.contains("auto_demo_2"),
+                "JSONL export copies demo decisions"
+            );
+        }
+
+        // Live constructor starts with zero demo Auto mode data.
+        let mut live = AppState::live();
+        assert_eq!(live.settings.auto_mode.view.settings.mode, AutoPermissionMode::Off);
+        assert!(live.settings.auto_mode.decisions.is_empty());
+        assert!(!live.settings.auto_mode.view.has_stored_key);
+        // Demo -> live reset clears every Auto mode demo fixture.
+        *live.settings = crate::state::settings::SettingsUiState::demo();
+        assert!(!live.settings.auto_mode.decisions.is_empty());
+        live.settings.reset_for_live();
+        assert!(live.settings.auto_mode.decisions.is_empty());
+        assert_eq!(live.settings.auto_mode.view.settings.mode, AutoPermissionMode::Off);
+
+        // Conversation Auto pill, reviewing indicator, escalated reason, and collapsible strip.
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| {
+            s.tab = Tab::Conversation;
+            s.conversation = crate::state::conversation::ConversationUiState::demo_interactive();
+            let snap = s.conversation.snapshot.as_mut().expect("demo snapshot");
+            snap.auto_managed = Some(true);
+            snap.auto_reviewing = Some(true);
+            snap.permissions.clear();
+            snap.status = DeliveryStatus::Working;
+            snap.auto_approved = vec![AutoApprovedEntry {
+                request_id: "req_auto_1".into(),
+                action: "Read crates/patterm-server/src/app.rs".into(),
+                reason: "Workspace file read".into(),
+                at: "2026-12-24T19:00:00Z".into(),
+            }];
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "conv-auto-pill").is_some(), "Auto pill renders");
+        assert!(
+            find_live(&rt, "conv-auto-reviewing").is_some(),
+            "Reviewing permission… indicator renders while evaluating"
+        );
+        assert!(
+            find_live(&rt, "conv-auto-approved").is_some(),
+            "Auto-approved strip renders"
+        );
+        assert!(
+            find_live(&rt, "conv-auto-approved-list").is_none(),
+            "Auto-approved list starts collapsed"
+        );
+        click(&mut rt, "conv-auto-approved-toggle");
+        assert!(
+            find_live(&rt, "conv-auto-approved-list").is_some(),
+            "Clicking strip expands auto-approved rows"
+        );
+
+        // Escalated permission card shows reason and respects hidden Always allow.
+        rt.update(|s, _| {
+            if let Some(snap) = s.conversation.snapshot.as_mut() {
+                snap.auto_reviewing = Some(false);
+                snap.status = DeliveryStatus::Permission;
+                snap.permissions = vec![Permission {
+                    id: "perm_esc_1".into(),
+                    action: "git push origin main".into(),
+                    tool_kind: Some("execute".into()),
+                    resources: Vec::new(),
+                    once: Some(true),
+                    always: Some(false),
+                    always_label: None,
+                    once_label: None,
+                    reject_label: None,
+                    detail: None,
+                    command: Some("git push origin main".into()),
+                    cwd: None,
+                    patch: None,
+                    plan: None,
+                    feedback: Some(false),
+                    auto_reason: Some("Git push, hard reset, or force clean command".into()),
+                }];
+            }
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "perm-auto-reason").is_some(),
+            "Escalated card displays Auto mode reason"
+        );
+    }
 }

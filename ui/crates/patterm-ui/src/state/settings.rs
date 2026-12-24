@@ -39,6 +39,7 @@ use rune_kit::{ComboboxOption, ComboboxState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub mod auto_mode;
 mod presets;
 mod summaries;
 
@@ -97,6 +98,7 @@ pub enum SettingsSection {
     Terminal,
     Harnesses,
     Bots,
+    AutoMode,
     AutoSummaries,
     IdleCompaction,
     StatusLabels,
@@ -112,12 +114,13 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
         Self::Harnesses,
         Self::Bots,
+        Self::AutoMode,
         Self::AutoSummaries,
         Self::IdleCompaction,
         Self::StatusLabels,
@@ -139,6 +142,7 @@ impl SettingsSection {
             Self::Terminal => "Terminal",
             Self::Harnesses => "Harnesses",
             Self::Bots => "Bots",
+            Self::AutoMode => "Auto mode",
             Self::AutoSummaries => "Auto-summaries",
             Self::IdleCompaction => "Idle compaction",
             Self::StatusLabels => "Status labels",
@@ -160,6 +164,7 @@ impl SettingsSection {
             Self::LookAndFeel | Self::Conversations | Self::Terminal => "Workspace",
             Self::Harnesses
             | Self::Bots
+            | Self::AutoMode
             | Self::AutoSummaries
             | Self::IdleCompaction
             | Self::StatusLabels
@@ -177,6 +182,7 @@ impl SettingsSection {
             Self::Terminal => "terminal",
             Self::Harnesses => "harnesses",
             Self::Bots => "bots",
+            Self::AutoMode => "auto-mode",
             Self::AutoSummaries => "summaries",
             Self::IdleCompaction => "compaction",
             Self::StatusLabels => "status-labels",
@@ -209,6 +215,9 @@ impl SettingsSection {
                 "profiles presets models reasoning add profile installed path cli claude codex opencode antigravity default"
             }
             Self::Bots => "assistant voice add bot avatar model digests focus requests discord",
+            Self::AutoMode => {
+                "auto mode permission approver classifier jev systemone opencode zen typesafe shadow conservative balanced routines"
+            }
             Self::AutoSummaries => {
                 "titles summaries summary recap enable provider model reasoning interval summariser"
             }
@@ -695,6 +704,9 @@ pub struct SettingsUiState {
     // Conversation history
     pub history: history::HistorySettingsState,
 
+    // Auto mode (central permission approver)
+    pub auto_mode: auto_mode::AutoModeUiState,
+
     // Auto-summaries
     pub auto_summaries: AutoSummarySettings,
     pub summary_providers: Vec<SummaryProviderState>,
@@ -773,6 +785,7 @@ impl SettingsUiState {
             notifications: NotificationSettings::default(),
             history: history::HistorySettingsState::live(),
             notifications_ui: notifications::NotificationsUiState::default(),
+            auto_mode: auto_mode::AutoModeUiState::live(),
             auto_summaries: AutoSummarySettings::default(),
             summary_providers: Vec::new(),
             summary_last_error: None,
@@ -1010,6 +1023,7 @@ impl SettingsUiState {
         st.notifications_loaded = true;
         st.auto_summaries_loaded = true;
         st.idle_compaction_loaded = true;
+        st.auto_mode = auto_mode::AutoModeUiState::demo();
         st.history = history::HistorySettingsState::demo();
         st.mobile_list_open = false;
         st.appearance.ui_font.preset = UiFontPreset::Custom;
@@ -1616,6 +1630,7 @@ impl AppState {
         self.settings_summary_drop_host();
         self.settings_presets_reset_pending();
         self.settings.updates.reset();
+        self.settings.auto_mode.reset();
         self.settings.telemetry.reset();
         let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
         self.settings_bots_drop_host_data();
@@ -1643,6 +1658,7 @@ impl AppState {
         self.host_edit_cancel_unlink();
         self.mcp_on_leave();
         self.settings.updates.reset();
+        self.settings.auto_mode.reset();
         self.settings.telemetry.reset();
         self.settings_usage_on_leave();
         self.access_on_leave();
@@ -1791,6 +1807,7 @@ impl AppState {
             || st.ui_font_custom.focused
             || st.terminal_font_custom.focused
             || st.summary_model.focused
+            || st.auto_mode.text_focused()
             || st.telemetry.api_key.focused
             || st.telemetry.note.focused
             || st.usage.any_focused()
@@ -1838,6 +1855,7 @@ impl AppState {
         self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
+        self.settings_load_auto_mode();
         self.settings_figures_read();
     }
 
@@ -1852,6 +1870,7 @@ impl AppState {
         self.settings_presets_reset_pending();
         self.host_edit_on_connected();
         self.settings.updates.reset();
+        self.settings.auto_mode.reset();
         self.settings.telemetry.reset();
         self.access_on_connected();
         self.usage_telemetry_reset();
@@ -2017,6 +2036,9 @@ impl AppState {
             return;
         }
         if self.settings_summary_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if self.settings_auto_mode_on_reply(kind, ok, result.as_ref(), error.as_deref()) {
             return;
         }
         if self.settings_presets_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
@@ -4337,12 +4359,16 @@ mod tests {
             vec![
                 S::Harnesses,
                 S::Bots,
+                S::AutoMode,
                 S::AutoSummaries,
                 S::IdleCompaction,
                 S::StatusLabels,
                 S::Figures
             ]
         );
+        assert_eq!(S::AutoMode.label(), "Auto mode");
+        assert_eq!(S::AutoMode.slug(), "auto-mode");
+        assert!(!S::AutoMode.follows_host());
         assert_eq!(group("Activity"), vec![S::Notifications, S::History, S::Usage]);
         assert_eq!(group("Connections"), vec![S::McpServers, S::Hosts, S::RemoteAccess]);
         assert_eq!(group("System"), vec![S::About, S::Telemetry]);

@@ -34,7 +34,7 @@ use axum::http::StatusCode;
 use patterm_protocol::agents::ConversationEvents;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, Task, TaskStatus};
-use patterm_protocol::harness_host::{Command, SessionInfo, Subscribed};
+use patterm_protocol::harness_host::{Command, PermissionReply, SessionInfo, Subscribed};
 use patterm_protocol::socket::ServerEvent;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -45,6 +45,7 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, ActivityChanged, PendingChanged};
 use crate::harness::{Incoming, Update};
 use crate::hosts::HostError;
+use crate::mcp::permissions::Approvals;
 use crate::time::now_iso;
 use crate::util::lock;
 /// One live session the server follows.
@@ -409,7 +410,30 @@ impl Agents {
             .get(session_id)
             .map(|followed| followed.epoch.clone())
             .unwrap_or_default();
-        self.forward(app, &process_id, &epoch, &events);
+        let auto_on = self.auto_on_for_session(app, session_id).await;
+        if auto_on {
+            // Suppress raw `Permission` status flicker on the wire until the
+            // central broker decides whether to auto-approve or escalate.
+            let filtered: Vec<Event> = events
+                .iter()
+                .map(|event| match &event.change {
+                    Change::Status {
+                        status: DeliveryStatus::Permission,
+                        ..
+                    } => Event {
+                        revision: event.revision,
+                        change: Change::Status {
+                            status: DeliveryStatus::Working,
+                            detail: None,
+                        },
+                    },
+                    _ => event.clone(),
+                })
+                .collect();
+            self.forward(app, &process_id, &epoch, &filtered);
+        } else {
+            self.forward(app, &process_id, &epoch, &events);
+        }
         self.apply(app, session_id, &process_id, &events).await
     }
 
@@ -438,6 +462,7 @@ impl Agents {
         events: &[Event],
     ) -> AppResult<()> {
         let mut reread = false;
+        let auto_on = self.auto_on_for_session(app, session_id).await;
         for event in events {
             crate::notifications::triage::observe(process_id, &event.change);
             app.bots.observe_change(app, process_id, &event.change);
@@ -446,13 +471,18 @@ impl Agents {
                     if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
                         followed.status_revision = event.revision;
                     }
-                    if *status != DeliveryStatus::Unknown {
+                    if *status == DeliveryStatus::Permission && auto_on {
+                        // Let `mark_snapshot` run the broker first so
+                        // auto-approved requests never fire notifications or
+                        // parent escalation.
+                        reread = true;
+                    } else if *status != DeliveryStatus::Unknown {
                         // A code-mode call waiting on Patterm's approval keeps
                         // the turn open while the harness reports it working.
                         let gated =
                             matches!(status, DeliveryStatus::Working | DeliveryStatus::Idle)
                                 && !app.approvals.pending_for(process_id).is_empty();
-                        let now = if gated {
+                        let now = if gated && !auto_on {
                             "permission"
                         } else {
                             activity(*status)
@@ -486,6 +516,7 @@ impl Agents {
                     reread = true;
                 }
                 Change::TurnBoundary => {
+                    app.auto_permissions.broker.on_turn_boundary(session_id);
                     crate::notifications::activity::turn_boundary(&app.db, process_id, None)
                         .await?;
                 }
@@ -524,6 +555,8 @@ impl Agents {
         let native = snapshot;
         let mut snapshot = snapshot.clone();
         self.with_approvals(app, process_id, &mut snapshot).await;
+        self.apply_auto_broker(app, process_id, session_id, &mut snapshot)
+            .await;
         let snapshot = &snapshot;
         let newer = lock(&self.sessions)
             .get(session_id)
@@ -567,7 +600,7 @@ impl Agents {
         self.mark_asking(app, process_id, asking::pending_ask(snapshot).as_deref())
             .await?;
         self.record_snapshot_limits(app, session_id, native).await;
-        self.pending_changed(app, process_id, native).await;
+        self.pending_changed(app, process_id, snapshot).await;
         Ok(())
     }
 
@@ -595,19 +628,16 @@ impl Agents {
         }
     }
 
-    /// What the agent waits on, for a subagent's parent: the harness's own
-    /// requests and Patterm's approvals, as the TypeScript observer routed
-    /// them.
-    async fn pending_changed(&self, app: &App, process_id: &str, native: &Snapshot) {
-        let mut permissions = native.permissions.clone();
-        permissions.extend(app.approvals.pending_for(process_id));
+    /// What the agent waits on, for a subagent's parent: already filtered by
+    /// Patterm Auto mode (which runs before `ParentRequests`).
+    async fn pending_changed(&self, app: &App, process_id: &str, filtered: &Snapshot) {
         events::dispatch(
             app,
             PendingChanged {
                 process_id: process_id.to_owned(),
-                permissions,
-                questions: native.questions.clone(),
-                forms: native.forms.clone(),
+                permissions: filtered.permissions.clone(),
+                questions: filtered.questions.clone(),
+                forms: filtered.forms.clone(),
             },
         )
         .await;
@@ -791,6 +821,9 @@ impl Agents {
             tracing::debug!(%error, "an ended agent's todo leases could not be released");
         }
         app.approvals.cancel_for(app, process_id);
+        app.auto_permissions
+            .broker
+            .cancel_process(process_id, Some(session_id));
         if let Err(error) = app.parent_requests.clear(app, process_id).await {
             tracing::debug!(%error, "an agent's routed requests could not be cleared");
         }
@@ -816,6 +849,10 @@ impl Agents {
             crate::notifications::triage::forget(&followed.process_id);
             self.forget_hibernation(&followed.process_id);
         }
+    }
+
+    pub fn is_live(&self, process_id: &str) -> bool {
+        lock(&self.processes).contains_key(process_id)
     }
 
     /// The live session behind an agent process.
@@ -1044,6 +1081,9 @@ impl Agents {
         let session_id = self.live(process_id)?;
         if matches!(command, Command::Interrupt) {
             app.bots.mark_interrupted(process_id);
+            app.auto_permissions
+                .broker
+                .cancel_process(process_id, Some(&session_id));
         }
         if matches!(
             command,
@@ -1083,10 +1123,23 @@ impl Agents {
         snapshot.permissions.extend(approvals);
     }
 
-    /// An approval was asked for or answered. An answered one resumes the
-    /// call, as a native one does: the agent works again, and its next
-    /// approval is a new prompt with its own notice.
+    /// An approval was asked for or answered. Routes through the central
+    /// Auto mode broker first so `patterm_mcp_perm_*` cards share the exact
+    /// same pipeline and flicker suppression as native harness permissions.
     pub async fn approvals_changed(&self, app: &App, process_id: &str) {
+        if let Some(session_id) = self.session_of(process_id)
+            && !self.is_hibernated(process_id)
+            && let Ok(subscribed) = app.harnesses.snapshot(&session_id).await
+        {
+            if let Err(error) = self
+                .mark_snapshot(app, process_id, &session_id, &subscribed.snapshot)
+                .await
+            {
+                tracing::debug!(%error, process = process_id, "an agent's approvals could not be marked");
+            }
+            self.resync(app, process_id).await;
+            return;
+        }
         let approvals = app.approvals.pending_for(process_id);
         let marked = match approvals.first() {
             Some(first) => {
@@ -1124,6 +1177,128 @@ impl Agents {
             && let Ok(subscribed) = self.snapshot(app, process_id).await
         {
             self.pending_changed(app, process_id, &subscribed.snapshot)
+                .await;
+        }
+        self.resync(app, process_id).await;
+    }
+
+    /// Runs the central Auto mode permission broker over `snapshot`.
+    pub(crate) async fn apply_auto_broker(
+        &self,
+        app: &App,
+        process_id: &str,
+        session_id: &str,
+        snapshot: &mut Snapshot,
+    ) {
+        let Ok(settings) = app.auto_permissions.settings(&app.db).await else {
+            return;
+        };
+        #[derive(sqlx::FromRow)]
+        struct SessionMeta {
+            harness: String,
+            session_role: String,
+            cwd: Option<String>,
+            project_name: Option<String>,
+        }
+        let meta = sqlx::query_as::<_, SessionMeta>(
+            "select s.harness, s.session_role, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
+             from sessions s
+             left join processes p on p.id = s.process_id
+             left join projects pr on pr.id = s.project_id
+             where s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten();
+        let Some(meta) = meta else {
+            return;
+        };
+        let worktrees: Vec<String> = sqlx::query_scalar(
+            "select w.path from session_worktrees sw
+             join worktrees w on w.id = sw.worktree_id
+             where sw.session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_all(app.db.read())
+        .await
+        .unwrap_or_default();
+        app.auto_permissions.broker.process_snapshot(
+            app,
+            process_id,
+            session_id,
+            &meta.harness,
+            &meta.session_role,
+            meta.cwd.as_deref().unwrap_or_default(),
+            meta.project_name.as_deref().unwrap_or_default(),
+            &worktrees,
+            &settings,
+            snapshot,
+        );
+    }
+
+    async fn auto_on_for_session(&self, app: &App, session_id: &str) -> bool {
+        let Ok(settings) = app.auto_permissions.settings(&app.db).await else {
+            return false;
+        };
+        if settings.mode != patterm_protocol::auto_permissions::AutoPermissionMode::On {
+            return false;
+        }
+        let row: Option<(String, String)> =
+            sqlx::query_as("select harness, session_role from sessions where id = ?")
+                .bind(session_id)
+                .fetch_optional(app.db.read())
+                .await
+                .ok()
+                .flatten();
+        row.is_some_and(|(harness, role)| settings.evaluates_harness(&harness, &role))
+    }
+
+    /// Sends an automatic one-time (`Once`) approval reply from the central
+    /// broker without recording it as a user click.
+    pub(crate) async fn reply_permission_auto(
+        &self,
+        app: &App,
+        process_id: &str,
+        request_id: &str,
+    ) -> AppResult<()> {
+        if Approvals::handles(request_id) {
+            if !app
+                .approvals
+                .reply(app, process_id, request_id, &PermissionReply::Once)
+                .await?
+            {
+                return Err(AppError::http(
+                    StatusCode::CONFLICT,
+                    "This MCP tool permission request is no longer pending",
+                ));
+            }
+            return Ok(());
+        }
+        self.command(
+            app,
+            process_id,
+            Command::Permission {
+                request_id: request_id.to_owned(),
+                reply: PermissionReply::Once,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Re-runs snapshot marking and notifies subscribers once the broker
+    /// escalates a previously withheld permission to the user.
+    pub(crate) async fn refresh_after_auto_escalation(
+        &self,
+        app: &App,
+        process_id: &str,
+        session_id: &str,
+    ) {
+        if let Ok(subscribed) = app.harnesses.snapshot(session_id).await {
+            let _ = self
+                .mark_snapshot(app, process_id, session_id, &subscribed.snapshot)
                 .await;
         }
         self.resync(app, process_id).await;

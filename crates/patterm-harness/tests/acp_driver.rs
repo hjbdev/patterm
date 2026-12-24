@@ -51,6 +51,10 @@ fn main() -> ExitCode {
             ("resume_migrates_legacy_per_session_settings", || {
                 Box::pin(resume_migrates_legacy_per_session_settings())
             }),
+            (
+                "auto_approval_managed_forces_default_and_disables_mcp_auto_allow",
+                || Box::pin(auto_approval_managed_forces_default_and_disables_mcp_auto_allow()),
+            ),
         ],
     )
 }
@@ -75,6 +79,7 @@ fn launch(scratch: &Scratch, resume_id: Option<&str>) -> AcpLaunch {
         mcp_servers: Vec::new(),
         settings_directory: scratch.0.join("settings"),
         brain,
+        auto_approval_managed: false,
         capture: None,
     }
 }
@@ -378,6 +383,29 @@ async fn resume_migrates_legacy_per_session_settings() {
     resumed.model = None;
     resumed.reasoning = None;
     let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
+}
+
+async fn auto_approval_managed_forces_default_and_disables_mcp_auto_allow() {
+    let scratch = Scratch::new("acp-auto-managed");
+    let mut cfg = launch(&scratch, None);
+    cfg.auto_approval_managed = true;
+    let (driver, _events) = start(cfg).await;
+    let snap = driver.snapshot();
+    assert!(snap.controls.auto_approval_managed);
+    assert_eq!(
+        snap.controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "mode")
+            .and_then(|o| o["currentValue"].as_str()),
+        Some("default"),
+        "managed ACP session forces default mode"
+    );
+    // Toggle off restores unmanaged state without corrupting saved policy.
+    driver.set_auto_approval_managed(false).unwrap();
+    assert!(!driver.snapshot().controls.auto_approval_managed);
     assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
     driver.stop().await;
 }

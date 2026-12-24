@@ -74,11 +74,22 @@ impl State {
 
     pub(super) fn remember_settings(&mut self, policy: McpPolicy) -> std::io::Result<()> {
         let value = |id: &str| self.option(id).and_then(current_value).map(str::to_owned);
+        let (mode, mcp_policy) = if self.auto_approval_managed {
+            // Preserve the user's saved native mode and MCP policy on disk
+            // while Patterm Auto mode manages approvals.
+            let prev = self.saved.as_ref();
+            (
+                prev.and_then(|saved| saved.mode.clone()),
+                prev.and_then(|saved| saved.mcp_policy).or(Some(policy)),
+            )
+        } else {
+            (value("mode"), Some(policy))
+        };
         let controls = SavedControls {
             model: Some(value("model").or(self.model.clone())),
             reasoning: Some(value("thought_level")),
-            mode: value("mode"),
-            mcp_policy: Some(policy),
+            mode,
+            mcp_policy,
         };
         if self.saved.as_ref() == Some(&controls) {
             return Ok(());
@@ -98,6 +109,53 @@ impl State {
             .map(|code| code.to_string())
             .or_else(|| Some(format!("{:?}", error.kind())));
         self.emit(AcpEvent::Notice(AcpNotice::SettingsNotSaved { code }));
+    }
+
+    /// Sends a `session/set_config_option` for `mode` to align the live ACP
+    /// session with `auto_approval_managed`, without overwriting the user's
+    /// saved mode on disk.
+    pub(super) fn sync_auto_mode(&mut self) {
+        let current = self
+            .option("mode")
+            .and_then(current_value)
+            .map(str::to_owned);
+        let wanted = if self.auto_approval_managed {
+            if current.as_deref() == Some("plan") {
+                "plan".to_owned()
+            } else {
+                "default".to_owned()
+            }
+        } else {
+            self.saved
+                .as_ref()
+                .and_then(|saved| saved.mode.clone())
+                .unwrap_or_else(|| "auto".to_owned())
+        };
+        let offered = self
+            .option("mode")
+            .is_some_and(|option| option_values(option).any(|value| value == wanted));
+        if !offered || current.as_deref() == Some(wanted.as_str()) {
+            return;
+        }
+        self.configuring = true;
+        let params = json!({
+            "sessionId": self.session_id,
+            "configId": "mode",
+            "value": wanted,
+        });
+        let apply = move |state: &mut State, result: Result<Value, RpcFailure>| {
+            state.configuring = false;
+            if let Ok(result) = result {
+                state.take_options(&result);
+                state.emit(AcpEvent::Controls);
+            }
+        };
+        self.send_request(
+            "session/set_config_option",
+            &params,
+            Some(CONFIGURE_TIMEOUT),
+            Waiter::Apply(Box::new(apply)),
+        );
     }
 
     pub(super) fn save_settings(&mut self) {
@@ -309,7 +367,16 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             }
         }
     }
-    let wanted_mode = saved.mode.clone().unwrap_or_else(|| "auto".into());
+    let managed = lock(shared).auto_approval_managed;
+    let wanted_mode = if managed {
+        if saved.mode.as_deref() == Some("plan") {
+            "plan".to_owned()
+        } else {
+            "default".to_owned()
+        }
+    } else {
+        saved.mode.clone().unwrap_or_else(|| "auto".into())
+    };
     let (current, offered) = {
         let state = lock(shared);
         let option = state.option("mode");
@@ -342,6 +409,10 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
     state.drain_tracker();
     state.loaded = true;
     state.block = None;
+    if state.pending_auto_mode_sync {
+        state.pending_auto_mode_sync = false;
+        state.sync_auto_mode();
+    }
     state.emit(AcpEvent::Controls);
     state.update_status();
     Ok(())
