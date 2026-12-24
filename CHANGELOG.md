@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.14] - 2026-12-24
+
 ### Added
 
 - Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
