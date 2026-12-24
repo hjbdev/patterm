@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
+
+### Fixed
+
+- Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
+- Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
+
 ## [0.9.0-beta.15] - 2026-12-24
 
 ### Added
@@ -15,15 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
 - Rune calls the computer it is connected to by its host name, as set in Settings, instead of “This computer” or “This host”.
 - Claude Code, Codex and Antigravity agents, including those a routine starts, are told at launch which MCP servers they can reach through Patterm's `help` and `execute`.
 
 ### Fixed
 
-- Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
-- Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
-- A first install on Windows that fails part-way can be run again, and the Windows and macOS installers stop before changing anything if another program has Patterm’s port.
 - Checking for updates with prereleases on works again on Linux. It failed once GitHub's list of releases passed 1 MB.
 - A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.
 

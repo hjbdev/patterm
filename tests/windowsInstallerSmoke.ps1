@@ -82,7 +82,7 @@ function Test-RustReleases {
         # The Start menu fails after the switch, which has to be undone.
         $blocked = Join-Path $fixture 'not a directory'
         Set-Content -LiteralPath $blocked -Value 'blocked'
-        Assert-Refused '' '0.0.1' $blocked
+        Assert-Refused 'not a directory' '0.0.1' $blocked
         Assert (-not (Test-Path -LiteralPath $current)) 'A failed install stayed selected.'
         Assert ((Get-FileHash -LiteralPath $launcher).Hash -eq $launcherHash) 'A failed install changed the earlier command.'
         Assert ((Get-FileHash -LiteralPath $link).Hash -eq $linkHash) 'A failed install changed the earlier shortcut.'
