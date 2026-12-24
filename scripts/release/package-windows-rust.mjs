@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brandWindowsExecutable } from './brand-windows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
@@ -52,6 +53,10 @@ fs.mkdirSync(path.join(stage, 'target', 'release'), { recursive: true });
 fs.mkdirSync(path.join(stage, 'scripts'));
 fs.cpSync(renderer, path.join(stage, 'dist', 'renderer'), { recursive: true });
 for (const [file, directory] of Object.entries(BINARIES)) fs.copyFileSync(path.join(ROOT, directory, file), path.join(stage, 'target', 'release', file));
+// Rust links no icon or version. Explorer, the taskbar and the Start menu show them.
+const app = path.join(stage, 'target', 'release', 'patterm-ui.exe');
+fs.writeFileSync(app, brandWindowsExecutable(fs.readFileSync(app),
+  fs.readFileSync(path.join(ROOT, 'public', 'icons', 'icon.ico')), options.version, 'patterm-ui.exe'));
 for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.copyFileSync(path.join(ROOT, file), path.join(stage, file));
 
 // The installed copy carries the key and installer later updates trust.
