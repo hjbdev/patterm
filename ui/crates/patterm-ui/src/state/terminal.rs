@@ -1,11 +1,14 @@
 //! PTY subscription, resize sequencing, control ownership, and input forwarding.
 
+use std::collections::VecDeque;
+
 use patterm_protocol::socket::MouseReporting;
 use rune::{Mods, PointerButton};
 
 use super::AppState;
+use super::conversation::{ATTACHMENT_TOO_LARGE, attachment_too_large, upload_path};
 use super::types::{ConnState, Tab};
-use crate::net::NetCommand;
+use crate::net::{NetCommand, UploadFile};
 use crate::terminal::{CellPoint, Terminal, TerminalProvider};
 
 /// The open terminal's program and the mouse: what it asked to hear, and what it has heard.
@@ -88,6 +91,14 @@ impl TerminalMouse {
             "meta": mods.logo,
         }))
     }
+}
+
+/// Files on their way to a terminal's host, one at a time so their paths paste in order.
+#[derive(Default)]
+pub struct TerminalUploads {
+    seq: u64,
+    sending: Option<(u64, String)>,
+    waiting: VecDeque<(String, UploadFile)>,
 }
 
 /// A button's `MouseEvent.button` number and its bit in `buttons`.
@@ -570,6 +581,77 @@ impl AppState {
         });
     }
 
+    /// Uploads pasted or dropped files to the terminal's host, one at a time in order, and
+    /// pastes each stored path (`TerminalPane.vue` `uploadFiles`).
+    pub fn upload_to_terminal(&mut self, files: Vec<UploadFile>) {
+        if files.is_empty() || !self.terminal_controlling || self.conn != ConnState::Live {
+            return;
+        }
+        let Some(pty) = self.selected_pty_id.clone() else {
+            return;
+        };
+        if files.iter().any(|file| attachment_too_large(file.size())) {
+            self.action_failed(Some(ATTACHMENT_TOO_LARGE.into()), "");
+            return;
+        }
+        self.terminal_uploads
+            .waiting
+            .extend(files.into_iter().map(|file| (pty.clone(), file)));
+        self.send_terminal_upload();
+    }
+
+    fn send_terminal_upload(&mut self) {
+        let uploads = &mut self.terminal_uploads;
+        if uploads.sending.is_some() {
+            return;
+        }
+        let (Some(net), Some((pty, file))) = (&self.net, uploads.waiting.pop_front()) else {
+            return;
+        };
+        uploads.seq += 1;
+        net.send(NetCommand::HttpUpload {
+            id: format!("term_upload:{}", uploads.seq),
+            path: upload_path(file.name(), Some(&pty)),
+            file,
+        });
+        uploads.sending = Some((uploads.seq, pty));
+    }
+
+    /// Pastes an uploaded file's path if its terminal is still open and controlled here. A
+    /// failure drops the rest of that terminal's files.
+    pub(super) fn on_terminal_upload(
+        &mut self,
+        token: &str,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let Some((_, pty)) =
+            self.terminal_uploads.sending.take_if(|(seq, _)| seq.to_string() == token)
+        else {
+            return;
+        };
+        let stored = result.as_ref().and_then(|result| result["path"].as_str());
+        let mut pasted = false;
+        if let Some(path) = stored {
+            let quoted = format!("'{}' ", path.replace('\'', "'\\''"));
+            self.on_open_terminal(&pty, |s| {
+                pasted = s.terminal_controlling && s.conn == ConnState::Live;
+                s.send_terminal_paste(&quoted);
+            });
+        }
+        if !pasted {
+            self.terminal_uploads.waiting.retain(|(waiting, _)| *waiting != pty);
+            let error = match stored {
+                Some(_) => {
+                    Some("Terminal changed during upload. File retained on the server.".into())
+                }
+                None => error,
+            };
+            self.action_failed(error, "Could not upload the file");
+        }
+        self.send_terminal_upload();
+    }
+
     /// Forwards a wheel gesture exactly as `TerminalPane.vue`'s `handleWheel` does: the host
     /// decides between scrollback and the program's mouse/alternate scroll mode.
     pub fn send_terminal_wheel(&mut self, lines: i64, col: u16, row: u16) -> bool {
@@ -780,6 +862,44 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("term-canvas") && !e.exiting)
             .expect("terminal canvas");
         (canvas.target[0] + 60.0, canvas.target[1] + 60.0)
+    }
+
+    #[test]
+    fn uploaded_files_paste_in_order_and_only_into_a_terminal_still_controlled() {
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let file =
+            |name: &str| UploadFile::Handle(rune::FileHandle::from_bytes(name.to_owned(), vec![1]));
+        let pty = state.selected_pty_id.clone().unwrap();
+        state.conn = ConnState::Live;
+        state.terminal_controlling = false;
+        state.upload_to_terminal(vec![file("a.png")]);
+        assert!(state.terminal_uploads.sending.is_none(), "someone else is in control");
+
+        state.terminal_controlling = true;
+        state.upload_to_terminal(vec![file("a.png"), file("b.png"), file("c.png")]);
+        assert_eq!(state.terminal_uploads.sending, Some((1, pty.clone())));
+        assert_eq!(state.terminal_uploads.waiting.len(), 2);
+        let stored = || Some(json!({ "path": "/uploads/it's.png" }));
+        state.on_terminal_upload("7", stored(), None);
+        assert_eq!(state.terminal_uploads.waiting.len(), 2, "another upload's answer");
+        state.on_terminal_upload("1", stored(), None);
+        assert_eq!(state.terminal_uploads.sending, Some((2, pty)));
+        assert!(state.shell.feedback.is_none());
+
+        // Losing control drops the rest and says where the file went.
+        state.terminal_controlling = false;
+        state.on_terminal_upload("2", stored(), None);
+        assert!(state.terminal_uploads.sending.is_none());
+        assert!(state.terminal_uploads.waiting.is_empty());
+        assert!(matches!(
+            &state.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("retained on the server")
+        ));
     }
 
     #[test]

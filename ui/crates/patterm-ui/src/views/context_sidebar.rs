@@ -8,12 +8,13 @@
 use patterm_protocol::context::{
     Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus,
 };
-use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
-use rune_kit::Kit;
+use rune::{Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text};
+use rune_kit::{Kit, TextInput};
 
 use crate::components;
-use crate::ds::{self, icons, r, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
+use crate::state::context::{LINK_KINDS, LinkEdit};
 use crate::views::message_text;
 
 /// `ROW` text: `text-[13px] leading-5`.
@@ -564,19 +565,22 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
         ))
 }
 
+/// A field the owner cleared is saved empty.
+fn filled(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.is_empty())
+}
+
 /// `linkLabel`: an issue or PR's identifier, else its title, else the URL's host.
 pub(crate) fn link_label(reference: &Reference) -> String {
-    reference
-        .identifier
-        .clone()
-        .or_else(|| reference.title.clone())
-        .unwrap_or_else(|| host_of(&reference.url))
+    filled(&reference.identifier)
+        .or(filled(&reference.title))
+        .map_or_else(|| host_of(&reference.url), str::to_owned)
 }
 
 /// `linkDetail`: the title beside an identifier, else the URL's host.
 fn link_detail(reference: &Reference) -> String {
-    match (&reference.identifier, &reference.title) {
-        (Some(_), Some(title)) => title.clone(),
+    match (filled(&reference.identifier), filled(&reference.title)) {
+        (Some(_), Some(title)) => title.to_owned(),
         _ => host_of(&reference.url),
     }
 }
@@ -586,6 +590,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
     let c = ds::c();
     let url = reference.url.clone();
     let detach_id = reference.id.clone();
+    let edit_id = reference.id.clone();
     let label = link_label(reference);
     row()
         .key(format!("{prefix}-{}", reference.id))
@@ -634,6 +639,14 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
                 ),
         )
         .child(row_action(
+            format!("{prefix}-edit-{}", reference.id),
+            &icons::PENCIL,
+            format!("Edit {label}"),
+            "Edit",
+            mobile,
+            move |st: &mut AppState| st.open_link_edit(&edit_id),
+        ))
+        .child(row_action(
             format!("{prefix}-detach-{}", reference.id),
             &icons::CLOSE,
             format!("Detach {label}"),
@@ -641,6 +654,90 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
             mobile,
             move |st: &mut AppState| st.detach_link(&detach_id),
         ))
+}
+
+/// An attached link's type, address, identifier and title (`LinkEditPopover.vue`).
+pub(crate) fn mount_link_edit(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
+    let Some(edit) = &s.context.link_edit else {
+        return;
+    };
+    let names: Vec<&str> = LINK_KINDS.iter().map(|(_, name)| *name).collect();
+    let saving = edit.saving.is_some();
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 key: &'static str,
+                 value: &TextEdit,
+                 edit: fn(&mut LinkEdit) -> &mut TextEdit| {
+        col().w_full().gap(6.0).child(components::forms::field_label(label)).child(
+            TextInput::new(value)
+                .placeholder(placeholder)
+                .label(label)
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit_opt(move |st: &mut AppState| st.context.link_edit.as_deref_mut().map(edit))
+                .on_submit(|st: &mut AppState, _| st.save_link_edit())
+                .build(k)
+                .key(key),
+        )
+    };
+    let body = col()
+        .w_full()
+        .gap(16.0)
+        .child(components::forms::segmented(
+            &names,
+            LINK_KINDS.iter().position(|(kind, _)| *kind == edit.kind),
+            "Link type",
+            saving,
+            |st: &mut AppState, picked, _| {
+                if let (Some(edit), Some((kind, _))) =
+                    (&mut st.context.link_edit, LINK_KINDS.get(picked))
+                {
+                    edit.kind = (*kind).to_owned();
+                }
+            },
+        ))
+        .child(field("URL", "https://…", "link-edit-url", &edit.url, |e| {
+            &mut e.url
+        }))
+        .child(field(
+            "Identifier",
+            "Such as PAT-1",
+            "link-edit-identifier",
+            &edit.identifier,
+            |e| &mut e.identifier,
+        ))
+        .child(field("Title", "Title", "link-edit-title", &edit.title, |e| {
+            &mut e.title
+        }))
+        .children(
+            edit.error
+                .clone()
+                .map(|error| components::error_line(error).key("link-edit-error")),
+        );
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::ghost_button(
+            "Cancel",
+            |st: &mut AppState| st.close_link_edit(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            if saving { "Saving…" } else { "Save" },
+            saving || edit.url.text.trim().is_empty(),
+            |st: &mut AppState| st.save_link_edit(),
+            k,
+        ));
+    components::modal_dialog(
+        "link-edit",
+        "Edit link",
+        None,
+        if mobile { 356.0 } else { 420.0 },
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_link_edit(),
+        k,
+        layer,
+    );
 }
 
 fn host_of(url: &str) -> String {

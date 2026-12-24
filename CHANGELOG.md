@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In Rune, a prompt waiting in OpenCode’s own queue shows as Queued or Steering, and Edit takes it back to the composer. One that left the queue without reaching the agent says Not delivered, with Send again and Dismiss.
+- Paste or drop images and files into a terminal in Rune: they upload to the terminal’s host and their paths are pasted.
+- Set or clear an agent’s status label from its menu in Rune.
+- The command palette in Rune lists timers, with Pause, Resume, Cancel and Go to agent. Timers on a paired host only lead to their agent.
+- Edit an attached link’s type, URL, identifier and title in Rune.
+
+### Fixed
+
+- A prompt sent from Rune no longer disappears between the agent accepting it and listing it.
+
 ## [0.9.0-beta.13] - 2026-12-23
 
 ### Added

@@ -40,6 +40,8 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::Selector(id) => selector_icon(id),
         PaletteGlyph::Rename => &icons::PENCIL,
         PaletteGlyph::Copy => &icons::COPY,
+        PaletteGlyph::Pause => &icons::PAUSE,
+        PaletteGlyph::Resume => &icons::PLAY,
         PaletteGlyph::Close => &icons::CLOSE,
         PaletteGlyph::Stop => &icons::CIRCLE_STOP,
         PaletteGlyph::NewConversation => &icons::MESSAGE_SQUARE_PLUS,

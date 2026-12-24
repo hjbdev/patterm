@@ -3,11 +3,12 @@
 use patterm_protocol::conversation::Task;
 use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::status_labels::StatusLabel;
 use rune::{
     Color, Cursor, Drag, El, LoopSpec, Orientation, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx,
     col, el, icon, row, spacer, text,
 };
-use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu};
+use rune_kit::{ComboboxOption, Kit, MenuEntry, MenuItem, Placement, TextInput, context_menu};
 
 use crate::activity::AgentActivity;
 use crate::components;
@@ -19,7 +20,7 @@ use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
-    ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, describe_project_wake,
+    ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, StatusLabels, describe_project_wake,
     next_workday_start, parse_timer_seconds, row_activity, session_attention, session_waiting,
 };
 use crate::state::types::{
@@ -2855,6 +2856,23 @@ mod tests {
         );
         assert_eq!(rt.state.selected_session_id, selected);
 
+        // Status opens its labels beside the menu, and picking one pins it.
+        right_click(&mut rt, "sess-sess_rune_spike");
+        tap(&mut rt, "sb-ctx-status");
+        let label = rt.state.settings.labels[1].clone();
+        let choice = format!("sb-ctx-status-{}", label.id);
+        for key in [choice.as_str(), "sb-ctx-status-clear"] {
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the submenu")).target;
+            assert!(inside(r, 1280.0, 800.0), "{key} inside the desktop viewport: {r:?}");
+        }
+        tap(&mut rt, &choice);
+        let pinned = |rt: &Runtime<AppState>| {
+            let session = rt.state.sessions.iter().find(|s| s.id == "sess_rune_spike").unwrap();
+            session.status_label.as_ref().map(|label| label.name.clone())
+        };
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        assert_eq!(pinned(&rt), Some(label.name));
+
         // Hide idle subagents folds the family without selecting it.
         right_click(&mut rt, "sess-sess_rune_spike");
         assert!(find(&rt, "sess-sess_review").is_some(), "family is open");
@@ -4235,6 +4253,7 @@ pub(super) enum SidebarMenuActionKind {
     Snooze,
     Wake,
     Timer,
+    Status,
     OpenFullPage,
     ToggleMembers,
     CopyProcessId,
@@ -4337,6 +4356,15 @@ pub(super) fn sidebar_menu_actions(
             );
             timer.disabled = process_id.is_empty() || *ended;
             actions.push(timer);
+            let mut status = sidebar_menu_action(
+                target,
+                "sb-ctx-status",
+                "Status",
+                &icons::TAG,
+                SidebarMenuActionKind::Status,
+            );
+            status.disabled = process_id.is_empty() || *ended;
+            actions.push(status);
             // The phone's drawer folds every subagent; the sidebar only the idle ones.
             let foldable = if menu.drawer {
                 *members
@@ -4537,6 +4565,8 @@ pub(super) fn apply_sidebar_menu_action(
         SidebarMenuActionKind::Timer => {
             st.open_sidebar_agent_timer(target);
         }
+        // Its choices show in the menu.
+        SidebarMenuActionKind::Status => {}
         SidebarMenuActionKind::OpenFullPage => {
             if let SidebarMenuTarget::Process { .. } = &target
                 && let Some(process) = st.sidebar_target_process(&target)
@@ -4643,6 +4673,43 @@ fn desktop_context_menu(
         if action.separator_before {
             built = built.separator();
         }
+        if action.kind == SidebarMenuActionKind::Status {
+            let mut entries: Vec<MenuEntry> = Vec::new();
+            let choices = match status_choices(s, menu) {
+                Ok(choices) => choices,
+                Err(message) => {
+                    entries.push(MenuEntry::item(MenuItem::new(message).disabled(true).wrap(true)));
+                    Vec::new()
+                }
+            };
+            entries.extend(choices.into_iter().map(|choice| {
+                let target = menu.target.clone();
+                let mut item = MenuItem::new(choice.name.clone())
+                    .key(choice.key.clone())
+                    .disabled(choice.disabled)
+                    .lead(status_choice_lead(&choice, 14.0));
+                if choice.label.is_some() {
+                    item = item.checked(choice.current);
+                }
+                MenuEntry::item(item.on_select_tx(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    pick_status(st, &target, choice.label.as_ref(), tx);
+                }))
+            }));
+            built = built.item(
+                MenuItem::new(action.label.clone())
+                    .key(action.key)
+                    .icon(action.icon)
+                    .disabled(action.disabled)
+                    .submenu(entries, menu.status_open)
+                    .submenu_min_width(208.0)
+                    .on_submenu(|st: &mut AppState, open| {
+                        if let Some(menu) = &mut st.shell.sidebar_menu {
+                            menu.status_open = open;
+                        }
+                    }),
+            );
+            continue;
+        }
         let picked = action.clone();
         built = built.item(
             MenuItem::new(action.label.clone())
@@ -4658,9 +4725,125 @@ fn desktop_context_menu(
     built.build(k, layer)
 }
 
-fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
+/// One line of an agent menu's Status choices: a label, or Clear status without one.
+struct StatusChoice {
+    key: String,
+    name: String,
+    label: Option<StatusLabel>,
+    current: bool,
+    disabled: bool,
+}
+
+/// The labels an agent can have, then Clear status (`StatusLabelMenu.vue`), or why there are
+/// none to show.
+fn status_choices(s: &AppState, menu: &SidebarContextMenu) -> Result<Vec<StatusChoice>, String> {
+    let current = s
+        .sidebar_target_session(&menu.target)
+        .and_then(|session| session.status_label.as_ref());
+    let labels = match &menu.labels {
+        StatusLabels::Loading => return Err("Loading labels…".into()),
+        StatusLabels::Failed(error) => return Err(error.clone()),
+        StatusLabels::Ready(labels) => labels,
+    };
+    if labels.is_empty() && current.is_none() {
+        return Err("No labels. Add them in Settings › Status labels.".into());
+    }
+    let mut choices: Vec<_> = labels
+        .iter()
+        .map(|label| StatusChoice {
+            key: format!("sb-ctx-status-{}", label.id),
+            name: label.name.clone(),
+            current: current.is_some_and(|current| current.name == label.name),
+            label: Some(label.clone()),
+            disabled: false,
+        })
+        .collect();
+    choices.push(StatusChoice {
+        key: "sb-ctx-status-clear".into(),
+        name: "Clear status".into(),
+        label: None,
+        current: false,
+        disabled: current.is_none(),
+    });
+    Ok(choices)
+}
+
+/// A label's coloured dot, or the cross beside Clear status, in the menu's icon column.
+fn status_choice_lead(choice: &StatusChoice, size: f32) -> El {
+    let lead = row().w(size).h(size).center();
+    match &choice.label {
+        Some(label) => lead
+            .child(el().w(8.0).h(8.0).radius(4.0).fill(ds::status_label_palette(label.color).dot)),
+        None => lead.child(icon(&icons::CLOSE, size).color(ds::c().text_muted)),
+    }
+}
+
+fn pick_status(
+    st: &mut AppState,
+    target: &SidebarMenuTarget,
+    label: Option<&StatusLabel>,
+    tx: &mut rune::Tx,
+) {
+    st.close_sidebar_menu();
+    tx.instant();
+    st.set_sidebar_status(target, label);
+}
+
+/// The phone drawer's Status choices, under their row.
+fn status_sheet_rows(s: &AppState, menu: &SidebarContextMenu) -> Vec<El> {
+    let c = ds::c();
+    let line = |key: String| {
+        row()
+            .key(key)
+            .w_full()
+            .min_h(sz::PHONE_ROW_H)
+            .pl(42.0)
+            .pr(12.0)
+            .gap(12.0)
+            .radius(r::LG)
+            .center_y()
+    };
+    let label =
+        |name: String| text(name).font(TextStyle::new(15.0, 400.0).lh(20.0)).grow(1.0).min_w(0.0);
+    match status_choices(s, menu) {
+        Err(message) => vec![
+            line("sb-ctx-status-none".into())
+                .child(label(message).color(c.text_muted).wrap_anywhere()),
+        ],
+        Ok(choices) => choices
+            .into_iter()
+            .map(|choice| {
+                let target = menu.target.clone();
+                let mut choice_row = line(choice.key.clone())
+                    .role("button")
+                    .label(choice.name.clone())
+                    .focusable(true)
+                    .fill(Color::TRANSPARENT)
+                    .press_fill(c.row_active)
+                    .child(status_choice_lead(&choice, 18.0))
+                    .child(label(choice.name.clone()).color(c.primary).truncate())
+                    .children(
+                        choice.current.then(|| icon(&icons::CHECK, 16.0).color(c.text_muted)),
+                    );
+                if choice.label.is_some() {
+                    choice_row = choice_row.checked(choice.current);
+                }
+                if choice.disabled {
+                    choice_row.disabled(true).opacity(0.5)
+                } else {
+                    choice_row.on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                        pick_status(st, &target, choice.label.as_ref(), tx);
+                    })
+                }
+            })
+            .collect(),
+    }
+}
+
+fn sidebar_menu_sheet_row(action: &SidebarMenuAction, status_open: bool) -> El {
     let c = ds::c();
     let tone = if action.danger { c.danger } else { c.primary };
+    let status = action.kind == SidebarMenuActionKind::Status;
     let mut row_el = row()
         .key(action.key)
         .role("button")
@@ -4688,8 +4871,22 @@ fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
+    if status {
+        let glyph = if status_open {
+            &icons::CHEVRON_UP
+        } else {
+            &icons::CHEVRON_DOWN
+        };
+        row_el = row_el.expanded(status_open).child(icon(glyph, 16.0).color(c.text_muted));
+    }
     if action.disabled {
         row_el = row_el.disabled(true).opacity(0.5);
+    } else if status {
+        row_el = row_el.on_press(|st: &mut AppState| {
+            if let Some(menu) = &mut st.shell.sidebar_menu {
+                menu.status_open = !menu.status_open;
+            }
+        });
     } else {
         let picked = action.clone();
         row_el = row_el.on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
@@ -4715,7 +4912,10 @@ pub(super) fn sidebar_menu_sheet(s: &AppState, bottom_pad: f32) -> Option<El> {
                     .a11y_hidden(),
             );
         }
-        rows.push(sidebar_menu_sheet_row(&action));
+        rows.push(sidebar_menu_sheet_row(&action, menu.status_open));
+        if action.kind == SidebarMenuActionKind::Status && menu.status_open {
+            rows.extend(status_sheet_rows(s, menu));
+        }
     }
     Some(components::bottom_sheet(
         "sb-ctx",

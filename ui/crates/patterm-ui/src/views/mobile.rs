@@ -2890,6 +2890,20 @@ mod tests {
             );
             assert!(r[3] >= 44.0, "{key} is a touch target: {r:?}");
         }
+
+        // Status unfolds its labels in place; Clear status unpins the agent's.
+        tap(&mut rt, "sb-ctx-status");
+        let clear = find(&rt, "sb-ctx-status-clear").expect("Clear status").target;
+        assert!(clear[3] >= 44.0 && clear[0] + clear[2] <= 390.5, "{clear:?}");
+        rt.click("sb-ctx-status-clear");
+        settle(&mut rt);
+        let labelled = |rt: &Runtime<AppState>| {
+            let session = rt.state.sessions.iter().find(|s| s.id == "sess_rune_spike").unwrap();
+            session.status_label.is_some()
+        };
+        assert!(!labelled(&rt) && rt.state.shell.sidebar_menu.is_none());
+        touch_hold(&mut rt, "m-thread-sess_rune_spike");
+
         tap(&mut rt, "sb-ctx-copy-id");
         assert_eq!(clipboard.text().unwrap().as_str(), "agent_1");
         assert!(

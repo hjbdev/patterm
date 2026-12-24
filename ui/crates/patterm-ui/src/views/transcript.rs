@@ -38,6 +38,17 @@ pub enum SendDelivery<'a> {
     Sent,
     Pending,
     Failed(&'a str),
+    /// Waiting in the agent's own queue, or joining the running turn.
+    Queued {
+        steering: bool,
+        can_edit: bool,
+    },
+    /// The agent took the prompt, but it left the queue without being read.
+    Undelivered {
+        files: bool,
+        can_resend: bool,
+        can_dismiss: bool,
+    },
 }
 
 /// Borrowed view of one row fed into [`render_grouped`].
@@ -2813,6 +2824,10 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         BUBBLE_MAX_W
     };
     let pending = item.send == SendDelivery::Pending;
+    let queued = matches!(
+        item.send,
+        SendDelivery::Queued { .. } | SendDelivery::Undelivered { .. }
+    );
     let failure = match item.send {
         SendDelivery::Failed(err) => Some(err.to_owned()),
         _ => None,
@@ -2826,7 +2841,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         .gap(8.0)
         .items_end()
         .opacity_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
-        .opacity(if pending {
+        .opacity(if pending || queued {
             0.50
         } else if ctx.hooks.bot_bubbles && failure.is_some() {
             0.60
@@ -2957,6 +2972,8 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 .child(spinner(12.0))
                 .child(text("Sending…").font(xs()).color(c.text_muted).single_line()),
         );
+    } else if queued {
+        stack = stack.child(queued_status(item, p, max_w));
     } else if !m.text.trim().is_empty() {
         stack = stack.child(
             footer(
@@ -2980,6 +2997,115 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         .hover_group()
         .arrives_whole()
         .child(stack)
+}
+
+/// The line under a prompt the agent's own queue lists: what it waits for, and taking it back
+/// or sending it again.
+fn queued_status(item: &TranscriptItem<'_>, p: &str, max_w: f32) -> El {
+    let c = ds::c();
+    let id = &item.row.id;
+    let line = row()
+        .key(format!("{p}send-queued-{id}"))
+        .max_w(max_w)
+        .min_w(0.0)
+        .wrap()
+        .justify_end()
+        .gap(8.0)
+        .center_y();
+    let action = |name: &str,
+                  label: &'static str,
+                  aria: &'static str,
+                  color: Color,
+                  enabled: bool,
+                  run: fn(&mut AppState, &str)| {
+        let id = id.clone();
+        link_button(
+            format!("{p}send-{name}-{id}"),
+            label,
+            aria,
+            color,
+            move |st: &mut AppState| run(st, &id),
+        )
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.5 })
+    };
+    match item.send {
+        SendDelivery::Undelivered {
+            files,
+            can_resend,
+            can_dismiss,
+        } => {
+            let line = line
+                .child(
+                    row()
+                        .role("status")
+                        .gap(6.0)
+                        .center_y()
+                        .help(
+                            "The agent accepted this message, but it left the queue without \
+                         reaching the agent.",
+                        )
+                        .child(icon(&icons::ALERT_TRIANGLE, 12.0).color(c.danger))
+                        .child(text("Not delivered").font(xs()).color(c.danger).single_line()),
+                )
+                .child(action(
+                    "again",
+                    "Send again",
+                    "Send this message again",
+                    c.danger,
+                    can_resend,
+                    AppState::resend_queued,
+                ))
+                .child(action(
+                    "dismiss",
+                    "Dismiss",
+                    "Dismiss this message",
+                    c.danger,
+                    can_dismiss,
+                    AppState::dismiss_queued,
+                ));
+            col()
+                .max_w(max_w)
+                .min_w(0.0)
+                .items_end()
+                .gap(4.0)
+                .child(line)
+                .children(files.then(|| {
+                    text("Sending again sends the text only; attach its files again.")
+                        .font(xs())
+                        .color(c.danger)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                }))
+        }
+        SendDelivery::Queued { steering, can_edit } => {
+            let (label, help) = if steering {
+                ("Steering", "Joins the running turn at its next step.")
+            } else {
+                ("Queued", "Sent when the running turn ends.")
+            };
+            line.child(
+                text(label)
+                    .font(xs())
+                    .color(c.text_muted)
+                    .single_line()
+                    .role("status")
+                    .help(help),
+            )
+            .child(
+                action(
+                    "edit",
+                    "Edit",
+                    "Take it back to the composer to edit",
+                    c.text_muted,
+                    can_edit,
+                    AppState::edit_queued,
+                )
+                .help("Take it back to the composer to edit"),
+            )
+        }
+        SendDelivery::Sent | SendDelivery::Pending | SendDelivery::Failed(_) => line,
+    }
 }
 
 /// `TranscriptImage.vue`'s filled square: the stored image cropped to a tile, with a quiet

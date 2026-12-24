@@ -15,6 +15,7 @@ use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
 use patterm_protocol::snooze::{
     AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject,
 };
+use patterm_protocol::status_labels::{PinnedStatusLabel, StatusLabel, StatusLabelSettings};
 use patterm_protocol::timers::Timer;
 use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
@@ -28,12 +29,14 @@ use super::hosts::{self, HostScope};
 use super::project_folders::ProjectFolders;
 use super::settings::SettingsSection;
 use super::tiling::PinKind;
-use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
+use super::types::{
+    BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry,
+};
 use super::{AppState, ConnState, Tab};
 use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 
-/// Request IDs for sidebar row actions (snooze, timer, wake) handled by
+/// Request IDs for sidebar row actions (snooze, timer, wake, status) handled by
 /// [`AppState::sidebar_action_on_reply`].
 pub const SIDEBAR_ACTION_ID: &str = "sidebar_action:";
 
@@ -415,6 +418,18 @@ pub struct SidebarContextMenu {
     pub target: SidebarMenuTarget,
     pub point: PointerPress,
     pub drawer: bool,
+    /// An agent menu's Status choices are showing.
+    pub status_open: bool,
+    /// The labels of the host the agent runs on.
+    pub labels: StatusLabels,
+}
+
+/// The status labels a menu offers (`StatusLabelMenu.vue`).
+#[derive(Clone, Debug)]
+pub enum StatusLabels {
+    Loading,
+    Ready(Vec<StatusLabel>),
+    Failed(String),
 }
 
 /// `Snooze <agent>` from a row's context menu. The optional reminder shows when it wakes.
@@ -446,6 +461,7 @@ enum SidebarRequestKind {
     Snooze,
     Timer,
     Wake,
+    Status,
 }
 
 impl SidebarRequestKind {
@@ -454,6 +470,7 @@ impl SidebarRequestKind {
             Self::Snooze => "snooze",
             Self::Timer => "timer",
             Self::Wake => "wake",
+            Self::Status => "status",
         }
     }
 
@@ -462,6 +479,7 @@ impl SidebarRequestKind {
             "snooze" => Some(Self::Snooze),
             "timer" => Some(Self::Timer),
             "wake" => Some(Self::Wake),
+            "status" => Some(Self::Status),
             _ => None,
         }
     }
@@ -627,6 +645,8 @@ pub struct ShellUiState {
     pub project_action: Option<ProjectAction>,
     /// The open sidebar row context menu or phone bottom drawer.
     pub sidebar_menu: Option<SidebarContextMenu>,
+    /// The read of an agent menu's labels that counts.
+    sidebar_labels_read: u64,
     /// Projects switched off in Threads from a project menu or row context menu.
     /// Local to this UI, like Vue's `allAgents.hidden` preference.
     pub projects_hidden_in_threads: HashSet<String>,
@@ -706,6 +726,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -850,6 +871,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -2182,7 +2204,10 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
+        self.load_sidebar_labels();
         true
     }
 
@@ -2208,6 +2233,8 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
         true
     }
@@ -2237,6 +2264,8 @@ impl AppState {
             target,
             point,
             drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
         });
         true
     }
@@ -2478,6 +2507,9 @@ impl AppState {
                 SidebarRequestKind::Wake => {
                     "Delivery unknown. Check whether the agent woke after reconnecting."
                 }
+                SidebarRequestKind::Status => {
+                    "Delivery unknown. Check the agent's status after reconnecting."
+                }
             };
             if !messages.contains(&message) {
                 messages.push(message);
@@ -2507,6 +2539,10 @@ impl AppState {
         let Some((tag, token)) = rest.split_once(':') else {
             return;
         };
+        if tag == "labels" {
+            self.on_sidebar_labels(token, result.filter(|_| ok), error);
+            return;
+        }
         let Some(kind) = SidebarRequestKind::parse(tag) else {
             return;
         };
@@ -2528,6 +2564,37 @@ impl AppState {
             .filter(|message| !message.is_empty())
             .map(str::to_owned);
         match pending.kind {
+            SidebarRequestKind::Status => {
+                let pinned = result
+                    .filter(|_| ok)
+                    .and_then(|value| serde_json::from_value::<PinnedStatusLabel>(value).ok());
+                match pinned {
+                    Some(pinned) if target_valid => {
+                        if let SidebarMenuTarget::Session { session_id, .. } = &pending.target
+                            && let Some(sess) =
+                                self.sessions.iter_mut().find(|s| &s.id == session_id)
+                        {
+                            sess.status_label = pinned.label.map(|label| StatusLabelEntry {
+                                name: label.name,
+                                color: label.color,
+                            });
+                        }
+                    }
+                    _ => {
+                        let message = if !target_valid {
+                            self.sidebar_stale_reply_message(&pending.target)
+                        } else if ok || unknown {
+                            "Delivery unknown. Check the agent's status before trying again.".into()
+                        } else {
+                            refusal.unwrap_or_else(|| "Could not set the status.".into())
+                        };
+                        self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                    }
+                }
+                if self.conn == ConnState::Live {
+                    self.request_workbench_sync(false);
+                }
+            }
             SidebarRequestKind::Wake => {
                 if ok {
                     let confirmed = result
@@ -2597,7 +2664,7 @@ impl AppState {
                                     timer.owner_process_id.as_deref() == Some(expected)
                                 })
                         }
-                        SidebarRequestKind::Wake => false,
+                        SidebarRequestKind::Wake | SidebarRequestKind::Status => false,
                     };
                     if confirmed && target_valid {
                         if pending.kind == SidebarRequestKind::Snooze
@@ -2635,7 +2702,7 @@ impl AppState {
                                 SidebarRequestKind::Timer => {
                                     "Timer set, but the server's answer was unexpected. Refresh before trying again."
                                 }
-                                SidebarRequestKind::Wake => "",
+                                SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                             }
                             .into()
                         };
@@ -2657,14 +2724,16 @@ impl AppState {
                             SidebarRequestKind::Timer => {
                                 "Delivery unknown. Check whether the timer was set before trying again."
                             }
-                            SidebarRequestKind::Wake => "",
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                         }
                         .into()
                     } else {
                         refusal.unwrap_or_else(|| match pending.kind {
                             SidebarRequestKind::Snooze => "Could not snooze the agent.".into(),
                             SidebarRequestKind::Timer => "Could not set the timer.".into(),
-                            SidebarRequestKind::Wake => "Could not wake the agent.".into(),
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => {
+                                "Could not change the agent.".into()
+                            }
                         })
                     };
                     if unknown {
@@ -2752,6 +2821,94 @@ impl AppState {
             _ => return false,
         }
         true
+    }
+
+    /// Reads the labels of the open agent menu's host.
+    fn load_sidebar_labels(&mut self) {
+        if self.conn == ConnState::Demo {
+            let labels = StatusLabels::Ready(self.settings.labels.clone());
+            if let Some(menu) = &mut self.shell.sidebar_menu {
+                menu.labels = labels;
+            }
+            return;
+        }
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_labels_read = token;
+        let Some(net) = self.net.as_ref().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        let host = self.shell.sidebar_menu.as_ref().and_then(|menu| menu.target.host());
+        let query = host
+            .map(|host| format!("?host={}", super::url_encode_component(host)))
+            .unwrap_or_default();
+        net.send(NetCommand::HttpGet {
+            id: format!("{SIDEBAR_ACTION_ID}labels:{token}"),
+            path: format!("/api/settings/status-labels{query}"),
+        });
+    }
+
+    fn on_sidebar_labels(&mut self, token: &str, result: Option<Value>, error: Option<String>) {
+        if self.shell.sidebar_labels_read.to_string() != token {
+            return;
+        }
+        if let Some(menu) = &mut self.shell.sidebar_menu {
+            menu.labels = match result
+                .and_then(|value| serde_json::from_value::<StatusLabelSettings>(value).ok())
+            {
+                Some(settings) => StatusLabels::Ready(settings.labels),
+                None => {
+                    StatusLabels::Failed(error.unwrap_or_else(|| "Could not load labels.".into()))
+                }
+            };
+        }
+    }
+
+    /// Pins a status label on a running agent, or clears the one it has.
+    pub fn set_sidebar_status(&mut self, target: &SidebarMenuTarget, label: Option<&StatusLabel>) {
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            ended,
+            ..
+        } = target
+        else {
+            return;
+        };
+        if process_id.is_empty()
+            || *ended
+            || !self.sidebar_target_valid(target)
+            || self.sidebar_action_in_flight(SidebarRequestKind::Status, target)
+            || !self.can_change()
+        {
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status_label = label.map(|label| StatusLabelEntry {
+                    name: label.name.clone(),
+                    color: label.color,
+                });
+            }
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_pending.insert(
+            token,
+            PendingSidebarAction {
+                kind: SidebarRequestKind::Status,
+                target: target.clone(),
+                reminder: None,
+            },
+        );
+        net.send(NetCommand::HttpPut {
+            id: Self::sidebar_action_id(SidebarRequestKind::Status, token),
+            path: format!(
+                "/api/processes/{}/status-label",
+                super::url_encode_component(process_id)
+            ),
+            body: Some(serde_json::json!({ "label": label.map(|label| &label.id) })),
+        });
     }
 
     /// Open `Snooze <agent>` for a captured session row.
@@ -6378,6 +6535,64 @@ mod sidebar_action_tests {
         let target = state.shell.sidebar_menu.clone().unwrap().target;
         state.close_sidebar_menu();
         target
+    }
+
+    #[test]
+    fn a_status_label_follows_the_servers_answer_and_a_refusal_keeps_the_old_one() {
+        let mut state = live_demo();
+        let point = PointerPress { x: 10.0, y: 10.0 };
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let first = state.shell.sidebar_labels_read;
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let read = |state: &mut AppState, token: u64, name: &str| {
+            let labels = json!({ "labels": [{ "id": "label_1", "name": name, "color": "teal" }] });
+            let id = format!("{SIDEBAR_ACTION_ID}labels:{token}");
+            state.sidebar_action_on_reply(&id, true, Some(labels), None);
+        };
+        read(&mut state, first, "Stale");
+        assert!(matches!(
+            state.shell.sidebar_menu.as_ref().unwrap().labels,
+            StatusLabels::Loading
+        ));
+        let current = state.shell.sidebar_labels_read;
+        read(&mut state, current, "In review");
+        let menu = state.shell.sidebar_menu.clone().unwrap();
+        let StatusLabels::Ready(labels) = &menu.labels else {
+            panic!("labels loaded")
+        };
+
+        let answer = |state: &mut AppState, ok: bool, label: Value| {
+            let token = *state.shell.sidebar_pending.keys().next().expect("one request");
+            state.sidebar_action_on_reply(
+                &format!("{SIDEBAR_ACTION_ID}status:{token}"),
+                ok,
+                ok.then(|| json!({ "label": label })),
+                (!ok).then(|| "The agent has stopped".into()),
+            );
+        };
+        let shown = |state: &AppState| {
+            let session = state.sessions.iter().find(|s| s.id == "sess_rune_spike").unwrap();
+            session.status_label.as_ref().map(|label| label.name.clone())
+        };
+        state.set_sidebar_status(&menu.target, Some(&labels[0]));
+        state.set_sidebar_status(&menu.target, None);
+        assert_eq!(state.shell.sidebar_pending.len(), 1, "one change at a time");
+        answer(
+            &mut state,
+            true,
+            json!({ "id": "label_1", "name": "In review", "color": "teal" }),
+        );
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, false, Value::Null);
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        assert!(matches!(
+            &state.shell.feedback,
+            Some((Feedback::ActionFailed(message), _)) if message == "The agent has stopped"
+        ));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, true, Value::Null);
+        assert_eq!(shown(&state), None);
     }
 
     fn form_attempt(state: &AppState) -> u64 {

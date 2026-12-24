@@ -1,6 +1,7 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
+use patterm_protocol::conversation::{QueueDelivery, QueuedMessage};
 use rune::{
     Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, col, el,
     icon, row, spacer, text,
@@ -30,6 +31,24 @@ const ROW_ESTIMATE: f32 = 80.0;
 /// `ConversationTranscript.vue`'s `px-4` on the reading column.
 const TRANSCRIPT_GUTTER: f32 = 16.0;
 
+/// How a prompt the agent's own queue lists stands (`integratedComposer.ts`
+/// `outgoingTranscript`).
+fn queued_delivery(s: &AppState, item: &QueuedMessage) -> SendDelivery<'static> {
+    let can_change = s.can_change_queued(&item.id);
+    if item.delivery == QueueDelivery::Undelivered {
+        SendDelivery::Undelivered {
+            files: item.files > 0,
+            can_resend: s.can_resend_queued(&item.id),
+            can_dismiss: can_change,
+        }
+    } else {
+        SendDelivery::Queued {
+            steering: item.delivery == QueueDelivery::Steer,
+            can_edit: can_change,
+        }
+    }
+}
+
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let header = header(s, k, mobile, layer);
@@ -41,8 +60,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .rows
         .iter()
         .chain(s.transcript_rows())
+        .chain(&s.conversation.queued_rows)
         .map(|row| {
-            let send = if let Some(err) = s.conversation.send_failure(&row.id) {
+            let send = if let Some(item) = s.conversation.queued(&row.id) {
+                queued_delivery(s, item)
+            } else if let Some(err) = s.conversation.send_failure(&row.id) {
                 SendDelivery::Failed(err)
             } else if s.conversation.is_send_pending(&row.id) {
                 SendDelivery::Pending

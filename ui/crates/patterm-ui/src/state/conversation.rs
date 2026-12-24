@@ -181,6 +181,7 @@ impl AppState {
                 || !ui.pending_interactions.is_empty()
                 || ui.command.is_some()
                 || ui.uncertain.is_some()
+                || !ui.queue_then.is_empty()
                 || ui.goal_mode
             {
                 // Don't retain the transcript, control snapshot or interaction cards.
@@ -198,6 +199,7 @@ impl AppState {
                         sent_attachments: std::mem::take(&mut ui.sent_attachments),
                         optimistic: std::mem::take(&mut ui.optimistic),
                         uncertain: ui.uncertain.take(),
+                        queue_then: std::mem::take(&mut ui.queue_then),
                         command: ui.command.take(),
                         pending_interactions: std::mem::take(&mut ui.pending_interactions),
                         goal_mode: ui.goal_mode,
@@ -238,6 +240,7 @@ impl AppState {
             }
             ui.responding.clear();
             ui.pending_interactions.clear();
+            ui.queue_then.clear();
             if let Some(command) = ui.command.take() {
                 ui.uncertain = Some(command.uncertain("Connection lost.".into()));
             }
@@ -350,6 +353,18 @@ impl AppState {
     }
 }
 
+/// Put text after any draft already there, as OpenCode's own clients do.
+fn append_draft(editor: &mut TextEdit, text: &str) {
+    let mut draft = std::mem::take(&mut editor.text);
+    if draft.trim().is_empty() {
+        draft.clear();
+    } else {
+        draft.push_str(if draft.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    draft.push_str(text);
+    *editor = TextEdit::new(draft);
+}
+
 /// The row a prompt shows as until the harness's own arrives. Its attachments leave out the
 /// upload paths, as the harness's do.
 fn sent_row(id: &str, text: &str, attachments: &Value) -> ChatRow {
@@ -415,6 +430,16 @@ pub struct ConversationUiState {
     pub close_feedback: TextEdit,
     /// Send outcomes by message id: `None` while in flight, `Some(error)` once it failed.
     pub optimistic: HashMap<String, Option<String>>,
+    /// Prompts the agent accepted that the server has not listed yet, by message id. Their
+    /// rows stay in the transcript until the native row arrives.
+    accepted: HashSet<String>,
+    /// This client's copies of prompts the queue lists. The queue shows those itself, so the
+    /// copies wait here in case a prompt leaves the queue before its native row arrives.
+    queued_copies: Vec<ChatRow>,
+    /// Prompts waiting in the agent's own queue, drawn after the transcript.
+    pub queued_rows: Vec<ChatRow>,
+    /// What follows once a queued prompt is taken back, by its queue id.
+    queue_then: HashMap<String, QueueThen>,
     /// Rows a live stream wrote since the last snapshot. With the snapshot's
     /// own rows these are everything the server sent; see [`Self::server_rows`].
     pub(super) streamed: HashSet<String>,
@@ -1006,6 +1031,20 @@ pub fn task_latest<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Option<Stri
     })
 }
 
+/// What happens to a queued prompt's text once the agent has given it up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueThen {
+    /// Back to the composer, after any draft already there.
+    Edit(String),
+    /// Sent again as a new prompt.
+    Resend(String),
+}
+
+/// The client's id for a queued prompt. OpenCode lists its own `msg_<client id>`.
+fn queued_client_id(id: &str) -> &str {
+    id.strip_prefix("msg_").unwrap_or(id)
+}
+
 /// Vue `queueLabel`: what a held or unconfirmed prompt is waiting on.
 pub fn queue_label(item: &QueuedMessage) -> &'static str {
     if item.delivery == QueueDelivery::Unconfirmed {
@@ -1073,6 +1112,29 @@ impl ConversationUiState {
             .iter()
             .filter(|q| matches!(q.delivery, QueueDelivery::Held | QueueDelivery::Unconfirmed))
             .collect()
+    }
+
+    /// The queue's entry for a transcript row the agent lists as queued or not delivered.
+    pub fn queued(&self, id: &str) -> Option<&QueuedMessage> {
+        self.queue().iter().find(|item| item.id == id)
+    }
+
+    /// Whether a queued prompt is being taken back.
+    pub fn taking_back(&self, id: &str) -> bool {
+        self.queue_then.contains_key(id)
+    }
+
+    /// Whether a row is this client's own copy, which the server has not listed.
+    fn is_local(&self, id: &str) -> bool {
+        self.optimistic.contains_key(id) || self.accepted.contains(id)
+    }
+
+    /// Forget this client's copy of a prompt that will not reach the agent.
+    fn discard_copy(&mut self, id: &str) {
+        let client = queued_client_id(id);
+        self.accepted.remove(client);
+        self.queued_copies.retain(|row| row.id != client);
+        self.queued_rows.retain(|row| row.id != id);
     }
 
     /// A prompt send is in flight (Vue `sending`).
@@ -1809,17 +1871,20 @@ impl AppState {
         self.composer = TextEdit::new("");
         self.ensure_mention_host_data();
 
+        self.push_prompt(&raw, attachments);
+    }
+
+    /// Send a prompt under a new id. Its row shows at once, pending until the harness
+    /// accepts it.
+    fn push_prompt(&mut self, text: &str, attachments: Value) {
         self.next_msg_seq += 1;
         let message_id = uuid::new_v4();
-
-        // The sent row shows at once, pending until the harness accepts it.
-        self.messages.push(sent_row(&message_id, &raw, &attachments));
-
+        self.messages.push(sent_row(&message_id, text, &attachments));
         self.conversation
             .sent_attachments
             .insert(message_id.clone(), attachments.clone());
         self.conversation.optimistic.insert(message_id.clone(), None);
-        if !self.send_prompt(&message_id, &raw, attachments) {
+        if !self.send_prompt(&message_id, text, attachments) {
             // Demo mode: there is no harness to answer, so accept it locally.
             self.conversation.optimistic.remove(&message_id);
         }
@@ -1890,14 +1955,7 @@ impl AppState {
         if !self.figures_can_answer() {
             return false;
         }
-        self.next_msg_seq += 1;
-        let message_id = uuid::new_v4();
-        let attachments = Value::Array(Vec::new());
-        self.messages.push(sent_row(&message_id, text, &attachments));
-        self.conversation.optimistic.insert(message_id.clone(), None);
-        if !self.send_prompt(&message_id, text, attachments) {
-            self.conversation.optimistic.remove(&message_id);
-        }
+        self.push_prompt(text, Value::Array(Vec::new()));
         true
     }
 
@@ -1928,7 +1986,7 @@ impl AppState {
         let sent = result.and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
         match sent.map(|sent| sent.delivery) {
             Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) => {
-                self.confirm_delivery(message_id);
+                self.accept_delivery(message_id);
             }
             Some(DeliveryOutcome::Dropped) => {
                 ui.optimistic
@@ -2473,6 +2531,14 @@ impl AppState {
         }
     }
 
+    /// The agent has a prompt. Its row stays in the open thread until the server lists it.
+    pub(super) fn accept_delivery(&mut self, mid: &str) {
+        if self.conversation.optimistic.contains_key(mid) {
+            self.conversation.accepted.insert(mid.to_owned());
+        }
+        self.confirm_delivery(mid);
+    }
+
     pub(super) fn confirm_delivery(&mut self, mid: &str) {
         let Some((ui, _)) = self.outgoing_owner(mid) else {
             return;
@@ -2517,15 +2583,7 @@ impl AppState {
             .unwrap_or_else(|| Value::Array(Vec::new()));
         self.conversation.optimistic.remove(&uncertain.message_id);
         self.messages.retain(|row| row.id != uncertain.message_id);
-        let message_id = uuid::new_v4();
-        self.messages.push(sent_row(&message_id, &uncertain.text, &attachments));
-        self.conversation.optimistic.insert(message_id.clone(), None);
-        self.conversation
-            .sent_attachments
-            .insert(message_id.clone(), attachments.clone());
-        if !self.send_prompt(&message_id, &uncertain.text, attachments) {
-            self.conversation.optimistic.remove(&message_id);
-        }
+        self.push_prompt(&uncertain.text, attachments);
     }
 
     /// A held prompt whose delivery is unconfirmed: reread the snapshot to see where it is.
@@ -2570,7 +2628,10 @@ impl AppState {
         );
         if let Some(snapshot) = &mut self.conversation.snapshot {
             match action {
-                QueueAction::Cancel => snapshot.queue.retain(|q| q.id != message_id),
+                QueueAction::Cancel => {
+                    snapshot.queue.retain(|q| q.id != message_id);
+                    self.conversation.discard_copy(message_id);
+                }
                 QueueAction::Steer => {
                     if let Some(entry) = snapshot.queue.iter_mut().find(|q| q.id == message_id) {
                         entry.delivery = QueueDelivery::Steer;
@@ -2578,6 +2639,96 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Whether a queued prompt can be taken back or dismissed (Vue `canCancel`).
+    pub fn can_change_queued(&self, message_id: &str) -> bool {
+        self.conversation_controlling()
+            && !self.conversation_ended()
+            && !self.conversation.taking_back(message_id)
+    }
+
+    /// Whether an undelivered prompt can go again (Vue `canRetry`).
+    pub fn can_resend_queued(&self, message_id: &str) -> bool {
+        self.can_change_queued(message_id) && !self.prompt_pending()
+    }
+
+    /// Take a queued prompt back to the composer. Text only: its files stay with the
+    /// cancelled prompt.
+    pub fn edit_queued(&mut self, message_id: &str) {
+        if self.can_change_queued(message_id) {
+            self.take_back(message_id, QueueThen::Edit);
+        }
+    }
+
+    /// Send a prompt that never reached the agent again, under a new id so the agent cannot
+    /// get it twice. The flagged copy is dismissed first.
+    pub fn resend_queued(&mut self, message_id: &str) {
+        if self.can_resend_queued(message_id) {
+            self.take_back(message_id, QueueThen::Resend);
+        }
+    }
+
+    /// Dismiss a prompt that never reached the agent.
+    pub fn dismiss_queued(&mut self, message_id: &str) {
+        if self.can_change_queued(message_id) {
+            self.update_queue(message_id, QueueAction::Cancel);
+            self.messages.retain(|row| row.id != message_id);
+        }
+    }
+
+    /// Cancel a queued prompt, then act on its text once the agent has given it up.
+    fn take_back(&mut self, message_id: &str, then: fn(String) -> QueueThen) {
+        if !self.can_change() {
+            return;
+        }
+        let Some(text) = self.conversation.queued(message_id).map(|item| item.text.clone()) else {
+            return;
+        };
+        self.conversation.queue_then.insert(message_id.to_owned(), then(text));
+        if !self.agent_rpc(
+            format!("agent_queue:{message_id}"),
+            "patterm:agent:queue",
+            serde_json::json!({ "message_id": message_id, "action": QueueAction::Cancel }),
+        ) {
+            // Demo mode has no agent to ask.
+            self.on_agent_queue_reply(message_id, true);
+        }
+    }
+
+    /// The agent answered a queue change. A refused one leaves the prompt in the queue.
+    pub(crate) fn on_agent_queue_reply(&mut self, message_id: &str, ok: bool) {
+        let Some(then) = self.conversation.queue_then.remove(message_id) else {
+            // The owner has since opened another thread: the text waits in this one's draft.
+            let draft = self.drafts.values_mut().find(|d| d.ui.queue_then.contains_key(message_id));
+            if let Some(draft) = draft
+                && let Some(QueueThen::Edit(text) | QueueThen::Resend(text)) =
+                    draft.ui.queue_then.remove(message_id)
+                && ok
+            {
+                let editor = draft.ui.goal_stash.as_mut().unwrap_or(&mut draft.editor);
+                append_draft(editor, &text);
+            }
+            return;
+        };
+        if !ok {
+            return;
+        }
+        if let Some(snapshot) = &mut self.conversation.snapshot {
+            snapshot.queue.retain(|item| item.id != message_id);
+        }
+        self.conversation.discard_copy(message_id);
+        self.messages.retain(|row| row.id != message_id);
+        match then {
+            QueueThen::Edit(text) => {
+                self.composer.finish_composition();
+                let editor = self.conversation.goal_stash.as_mut().unwrap_or(&mut self.composer);
+                append_draft(editor, &text);
+                self.ensure_mention_host_data();
+            }
+            QueueThen::Resend(text) => self.push_prompt(&text, Value::Array(Vec::new())),
+        }
+        self.refresh_conversation();
     }
 
     pub fn stop_task(&mut self, task_id: &str) {
@@ -2664,6 +2815,9 @@ impl AppState {
             ui.snapshot_owner = None;
             ui.epoch = None;
             ui.older = OlderRows::default();
+            ui.accepted.clear();
+            ui.queued_copies.clear();
+            ui.queued_rows.clear();
             self.messages.retain(|row| ui.optimistic.contains_key(&row.id));
         }
         self.conversation.control_seen = false;
@@ -2764,7 +2918,9 @@ impl AppState {
         let start = shown.iter().position(|row| row.id == first.id).unwrap_or(0);
         shown[..start]
             .iter()
-            .filter(|row| !self.conversation.optimistic.contains_key(&row.id))
+            .filter(|row| {
+                !self.conversation.is_local(&row.id) && self.conversation.queued(&row.id).is_none()
+            })
             .cloned()
             .collect()
     }
@@ -2792,6 +2948,10 @@ impl AppState {
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();
+        }
+        if self.conversation.epoch.as_ref().is_some_and(|epoch| *epoch != conv.epoch) {
+            // A restarted agent lists what it still has.
+            self.conversation.accepted.clear();
         }
         if !older.loaded {
             if older.cursor != conv.snapshot.history_cursor {
@@ -2822,21 +2982,25 @@ impl AppState {
             .iter()
             .filter_map(|m| m.client_message_id.clone())
             .collect();
-        let pending_rows: Vec<ChatRow> = self
-            .messages
-            .drain(..)
-            .filter(|row| {
-                self.conversation.optimistic.contains_key(&row.id)
-                    && !native_client_ids.contains(&row.id)
-            })
-            .collect();
+        let mut local = std::mem::take(&mut self.conversation.queued_copies);
+        local.append(&mut self.messages);
+        local.retain(|row| {
+            self.conversation.is_local(&row.id) && !native_client_ids.contains(&row.id)
+        });
         for id in &native_client_ids {
-            self.conversation.optimistic.remove(id);
-            self.conversation.sent_attachments.remove(id);
-            if self.conversation.uncertain.as_ref().is_some_and(|u| &u.message_id == id) {
-                self.conversation.uncertain = None;
-            }
+            self.confirm_delivery(id);
         }
+        // A queue entry proves the agent has the prompt.
+        for item in &conv.snapshot.queue {
+            self.accept_delivery(queued_client_id(&item.id));
+        }
+        let (queued_copies, pending_rows): (Vec<_>, Vec<_>) = local.into_iter().partition(|row| {
+            conv.snapshot.queue.iter().any(|item| queued_client_id(&item.id) == row.id)
+        });
+        self.conversation
+            .accepted
+            .retain(|id| queued_copies.iter().chain(&pending_rows).any(|row| &row.id == id));
+        self.conversation.queued_copies = queued_copies;
 
         self.conversation.notifies =
             conv.snapshot.messages.iter().filter_map(notify_request).collect();
@@ -2845,7 +3009,8 @@ impl AppState {
             &conv.snapshot.messages,
             conv.snapshot.status == DeliveryStatus::Working,
         );
-        // Prompts the harness hasn't echoed yet stay visible, still pending or failed.
+        self.place_queue(&conv.snapshot.queue);
+        // Prompts the harness hasn't echoed yet stay visible, accepted, pending or failed.
         self.messages.extend(pending_rows);
         self.hide_agy_timer_tails();
 
@@ -2857,6 +3022,48 @@ impl AppState {
         }
         #[cfg(target_os = "android")]
         self.mark_checkpoint();
+    }
+
+    /// Prompts in the agent's own queue follow the transcript; one that left it without
+    /// reaching the agent keeps its place there, flagged. Patterm's held prompts keep their
+    /// own list above the composer.
+    fn place_queue(&mut self, queue: &[QueuedMessage]) {
+        self.conversation.queued_rows.clear();
+        for item in queue {
+            let native = self.messages.iter().position(|row| row.id == item.id);
+            if item.delivery == QueueDelivery::Undelivered && native.is_some() {
+                continue;
+            }
+            let row = native.map(|at| self.messages.remove(at)).unwrap_or_else(|| {
+                let client = queued_client_id(&item.id);
+                let copy =
+                    self.conversation.queued_copies.iter().find(|row| row.id == client).cloned();
+                ChatRow {
+                    id: item.id.clone(),
+                    created_at: item.created_at.clone(),
+                    ..copy.unwrap_or_else(|| ChatRow {
+                        role: Role::User,
+                        kind: MessageKind::Text,
+                        text: item.text.clone(),
+                        ..ChatRow::default()
+                    })
+                }
+            });
+            match item.delivery {
+                QueueDelivery::Queue | QueueDelivery::Steer => {
+                    self.conversation.queued_rows.push(row);
+                }
+                QueueDelivery::Undelivered => {
+                    let at = item.created_at.as_ref().and_then(|created| {
+                        self.messages
+                            .iter()
+                            .position(|row| row.created_at.as_ref().is_some_and(|at| at > created))
+                    });
+                    self.messages.insert(at.unwrap_or(self.messages.len()), row);
+                }
+                QueueDelivery::Held | QueueDelivery::Unconfirmed => {}
+            }
+        }
     }
 
     pub(crate) fn apply_conversation_events(&mut self, events: ConversationEvents) {
@@ -2898,11 +3105,19 @@ impl AppState {
                     if let Some(client_id) = message.client_message_id.clone() {
                         self.messages.retain(|r| r.id != client_id);
                         self.confirm_delivery(&client_id);
+                        self.conversation.accepted.remove(&client_id);
+                        self.conversation.queued_copies.retain(|r| r.id != client_id);
                     }
                     self.conversation.track_notify(&message);
                     let row = chat_row_from_message(*message, false);
                     self.conversation.streamed.insert(row.id.clone());
-                    if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
+                    let ui = &mut self.conversation;
+                    if let Some(queued) = ui.queued_rows.iter_mut().find(|r| r.id == row.id) {
+                        // The next snapshot says whether it has left the queue.
+                        *queued = row;
+                        needs_snapshot = true;
+                    } else if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id)
+                    {
                         *existing = row;
                     } else {
                         self.messages.push(row);
@@ -2970,9 +3185,9 @@ impl AppState {
     /// Hides stray Antigravity timer prompt tails (`groupTranscriptMessages` with a provider).
     fn hide_agy_timer_tails(&mut self) {
         let provider = self.active_session().map(|s| s.harness.clone());
-        let optimistic = &self.conversation.optimistic;
+        let ui = &self.conversation;
         super::chat_row::hide_agy_timer_tails(&mut self.messages, provider.as_deref(), |row| {
-            !optimistic.contains_key(&row.id)
+            !ui.optimistic.contains_key(&row.id)
         });
     }
 }
@@ -4802,35 +5017,20 @@ impl AppState {
     /// paste inserts no text. Returns false for a text-only paste, which the field inserts.
     /// A browser lists a pasted image both as a file and as an image, so files win.
     pub fn paste_attachments(&mut self, content: &rune::ClipboardContent) -> bool {
-        let web = content.web_files();
-        if !web.is_empty() {
-            for file in web {
-                let mime = Some(file.mime().to_owned());
-                let upload = crate::net::UploadFile::Web(file.clone());
-                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload, None);
-            }
-            return true;
+        let files = crate::net::UploadFile::from_clipboard(content);
+        let any = !files.is_empty();
+        // A bare image's bytes are already here for its thumbnail.
+        let mut preview = (content.web_files().is_empty() && content.files().is_empty())
+            .then(|| content.image().map(|image| image.png().to_vec()))
+            .flatten();
+        for file in files {
+            let mime = match &file {
+                crate::net::UploadFile::Handle(file) => file.mime().map(str::to_owned),
+                crate::net::UploadFile::Web(file) => Some(file.mime().to_owned()),
+            };
+            self.add_upload(file.name().to_owned(), mime, file.size(), file, preview.take());
         }
-        if !content.files().is_empty() {
-            for path in content.files() {
-                self.add_attachment(FileHandle::from_path(path.clone()));
-            }
-            return true;
-        }
-        if let Some(image) = content.image() {
-            let bytes = image.png().to_vec();
-            let size = Some(bytes.len() as u64);
-            let file = FileHandle::from_bytes("image.png", bytes.clone()).with_mime("image/png");
-            self.add_upload(
-                "image.png".into(),
-                Some("image/png".into()),
-                size,
-                crate::net::UploadFile::Handle(file),
-                Some(bytes),
-            );
-            return true;
-        }
-        false
+        any
     }
 
     /// Whether the composer on screen accepts attachments now, as its paste, drop and picker
@@ -5606,6 +5806,152 @@ mod upload_tests {
         app.select_session(&a);
         assert!(app.conversation.optimistic.is_empty());
         assert_eq!(app.messages.iter().filter(|row| row.id == "m_demo_failed").count(), 1);
+    }
+
+    /// A live thread with a window of `messages` and the agent's own `queue`.
+    fn show_window(
+        app: &mut AppState,
+        revision: u64,
+        messages: Vec<Message>,
+        queue: &[(&str, QueueDelivery)],
+    ) {
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.revision = revision;
+        snapshot.messages = messages;
+        snapshot.queue = queue
+            .iter()
+            .map(|(id, delivery)| QueuedMessage {
+                id: (*id).into(),
+                text: "Check the phone".into(),
+                delivery: *delivery,
+                reason: None,
+                error: None,
+                created_at: Some("2026-12-08T17:03:00Z".into()),
+                files: 0,
+            })
+            .collect();
+        app.apply_conversation(AgentConversation {
+            process_id: app.active_agent_process_id().unwrap().to_owned(),
+            epoch: "e".into(),
+            harness: "opencode".into(),
+            snapshot,
+            capabilities: None,
+        });
+    }
+
+    fn message(id: &str, role: Role, at: &str) -> Message {
+        let mut message = Message::new(id, role, MessageKind::Text, id);
+        message.created_at = Some(at.into());
+        message
+    }
+
+    fn live_thread() -> AppState {
+        let mut app = AppState::demo();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.conversation = ConversationUiState::default();
+        app.messages.clear();
+        app.composer = TextEdit::new("");
+        app
+    }
+
+    #[test]
+    fn an_accepted_prompt_stays_until_its_native_row_or_queue_entry_replaces_it() {
+        let mut app = live_thread();
+        let first = || message("first", Role::Assistant, "2026-12-08T17:00:00Z");
+        show_window(&mut app, 1, vec![first()], &[]);
+        app.push_prompt("Check the phone", Value::Array(Vec::new()));
+        let id = app.messages.last().unwrap().id.clone();
+        app.on_agent_send_reply(&id, Some(&serde_json::json!({ "delivery": "accepted" })));
+        assert!(!app.conversation.sending());
+        show_window(&mut app, 2, vec![first()], &[]);
+        assert_eq!(app.messages.last().unwrap().id, id, "nothing lists it yet");
+
+        // The agent's own queue lists it, then admits it, with a read between the two.
+        let native = format!("msg_{id}");
+        show_window(&mut app, 3, vec![first()], &[(&native, QueueDelivery::Queue)]);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.conversation.queued_rows[0].id, native);
+        show_window(&mut app, 4, vec![first()], &[]);
+        assert_eq!(app.messages.last().unwrap().id, id, "it left the queue first");
+        assert!(app.conversation.queued_rows.is_empty());
+        let mut echo = message(&native, Role::User, "2026-12-08T17:04:00Z");
+        echo.client_message_id = Some(id.clone());
+        show_window(&mut app, 5, vec![first(), echo], &[]);
+        let ids: Vec<_> = app.messages.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["first", native.as_str()]);
+        assert!(app.conversation.accepted.is_empty() && app.conversation.queued_copies.is_empty());
+
+        // Patterm's held queue has its own list, so the transcript doesn't repeat it.
+        app.push_prompt("Check the phone", Value::Array(Vec::new()));
+        let held = app.messages.last().unwrap().id.clone();
+        app.on_agent_send_reply(&held, Some(&serde_json::json!({ "delivery": "held" })));
+        show_window(&mut app, 6, vec![first()], &[(&held, QueueDelivery::Held)]);
+        assert!(app.messages.iter().all(|row| row.id != held));
+        app.update_queue(&held, QueueAction::Cancel);
+        show_window(&mut app, 7, vec![first()], &[]);
+        assert!(app.messages.iter().all(|row| row.id != held), "cancelled for good");
+    }
+
+    #[test]
+    fn a_queued_prompt_is_taken_back_only_once_the_agent_gives_it_up() {
+        let mut app = live_thread();
+        let queue = [("msg_a", QueueDelivery::Queue)];
+        let window = || vec![message("first", Role::Assistant, "2026-12-08T17:00:00Z")];
+        show_window(&mut app, 1, window(), &queue);
+        app.conversation.observing = false;
+        app.composer = TextEdit::new("My draft");
+
+        app.edit_queued("msg_a");
+        assert!(app.conversation.taking_back("msg_a") && !app.can_change_queued("msg_a"));
+        app.on_agent_queue_reply("msg_a", false);
+        assert_eq!(app.composer.text, "My draft", "a refusal changes nothing");
+        assert_eq!(app.conversation.queued_rows.len(), 1);
+
+        app.edit_queued("msg_a");
+        app.on_agent_queue_reply("msg_a", true);
+        assert_eq!(app.composer.text, "My draft\n\nCheck the phone");
+        assert!(app.conversation.queued_rows.is_empty() && app.conversation.queue().is_empty());
+
+        // Answered after moving to another thread, the text waits in its own thread's draft.
+        show_window(&mut app, 2, window(), &queue);
+        app.composer = TextEdit::new("");
+        app.conversation.observing = false;
+        app.edit_queued("msg_a");
+        let own = app.selected_session_id.clone().unwrap();
+        let other = app.sessions.iter().find(|s| s.id != own).unwrap().id.clone();
+        app.switch_session(Some(other));
+        app.on_agent_queue_reply("msg_a", true);
+        assert_eq!(app.composer.text, "");
+        app.switch_session(Some(own));
+        assert_eq!(app.composer.text, "Check the phone");
+    }
+
+    #[test]
+    fn an_undelivered_prompt_keeps_its_place_and_goes_again_under_a_new_id() {
+        let mut app = live_thread();
+        let window = || {
+            vec![
+                message("before", Role::User, "2026-12-08T17:00:00Z"),
+                message("after", Role::Assistant, "2026-12-08T17:05:00Z"),
+            ]
+        };
+        let queue = [("msg_a", QueueDelivery::Undelivered)];
+        show_window(&mut app, 1, window(), &queue);
+        let ids: Vec<_> = app.messages.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["before", "msg_a", "after"]);
+
+        app.conversation.observing = false;
+        app.resend_queued("msg_a");
+        assert_eq!(app.messages.len(), 3, "the old copy is dismissed first");
+        app.on_agent_queue_reply("msg_a", true);
+        let sent = app.messages.last().unwrap();
+        assert_eq!(sent.text, "Check the phone");
+        assert!(sent.id != "msg_a" && app.conversation.is_send_pending(&sent.id));
+        assert!(app.messages.iter().all(|row| row.id != "msg_a"));
     }
 
     #[test]

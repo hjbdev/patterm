@@ -238,7 +238,8 @@ pub struct AppState {
     pub resume: resume::ResumeState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
-    pub settings: settings::SettingsUiState,
+    /// Boxed, as the state is moved by value and test threads have small stacks.
+    pub settings: Box<settings::SettingsUiState>,
     pub routines: routines::RoutinesUiState,
     pub ui_build: ui_build::UiBuild,
     pub usage: usage::UsageUiState,
@@ -283,6 +284,7 @@ pub struct AppState {
     pub terminal_shared: bool,
     terminal_control_seen: bool,
     terminal_mouse: terminal::TerminalMouse,
+    terminal_uploads: terminal::TerminalUploads,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -456,7 +458,7 @@ impl AppState {
             resume: Default::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
-            settings: settings::SettingsUiState::live(),
+            settings: Box::new(settings::SettingsUiState::live()),
             routines: routines::RoutinesUiState::live(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::live(),
@@ -487,6 +489,7 @@ impl AppState {
             terminal_shared: false,
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
+            terminal_uploads: Default::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -770,7 +773,7 @@ impl AppState {
             resume: Default::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
-            settings: settings::SettingsUiState::demo(),
+            settings: Box::new(settings::SettingsUiState::demo()),
             routines: routines::RoutinesUiState::demo(),
             ui_build: ui_build::UiBuild::default(),
             usage: usage::UsageUiState::demo(),
@@ -801,6 +804,7 @@ impl AppState {
             terminal_shared: false,
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
+            terminal_uploads: Default::default(),
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -1008,6 +1012,7 @@ impl AppState {
             tx.wake_after(std::time::Duration::from_secs_f64(RECONNECT_STUCK_S));
         }
         changed |= self.waiting_poll(now, tx);
+        changed |= self.palette_timers_poll(tx);
         changed
     }
 
@@ -1889,6 +1894,10 @@ impl AppState {
                     self.bots_on_net_reply(&id, ok, result, error);
                     return;
                 }
+                if let Some(token) = id.strip_prefix("term_upload:") {
+                    self.on_terminal_upload(token, result.filter(|_| ok), error);
+                    return;
+                }
                 if let Some(attachment) = id.strip_prefix("upload:") {
                     self.on_upload_reply(attachment, ok, result, error);
                     return;
@@ -2059,6 +2068,9 @@ impl AppState {
                         Some("term_paste") => Some("Could not paste into the terminal"),
                         _ => None,
                     };
+                    if let Some(message_id) = id.strip_prefix("agent_queue:") {
+                        self.on_agent_queue_reply(message_id, false);
+                    }
                     if let Some(fallback) = refused {
                         self.action_failed(error, fallback);
                         // These show their result before the server answers, so put back
@@ -2080,11 +2092,15 @@ impl AppState {
                     self.on_agent_send_reply(message_id, result.as_ref());
                     return;
                 }
+                if let Some(message_id) = id.strip_prefix("agent_queue:") {
+                    self.on_agent_queue_reply(message_id, true);
+                    return;
+                }
                 let Some(val) = result else { return };
 
                 if let Some(mid) = id.strip_prefix("delivery:") {
                     if val["state"] == "accepted" {
-                        self.confirm_delivery(mid);
+                        self.accept_delivery(mid);
                     }
                 } else if let Some(rest) = id.strip_prefix("diff:") {
                     if let Ok(summary) = serde_json::from_value::<DiffSummary>(val) {
@@ -2208,6 +2224,7 @@ impl AppState {
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
             || self.secrets.form_open
+            || self.context.link_edit.is_some()
             || self.settings.has_modal_open()
             || self.routines.confirm_delete.is_some()
     }
