@@ -58,7 +58,7 @@ jobs:
             windows_rust=false
             if $rust_server || changed '^(scripts/release/.*windows|tests/windows)'; then windows_rust=true; fi
             macos_server=false
-            if $rust_server || changed '^(scripts/release/.*macos|tests/mac)'; then macos_server=true; fi
+            if $rust_server || changed '^(scripts/release/.*macos|tests/mac|public/icons/icon-512\.png$)'; then macos_server=true; fi
             # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
             changed '^(\.github/|scripts/release/.*macos|tests/mac)' || macos="[$arm]"
             if $macos_server || $rust_ui; then
@@ -413,12 +413,17 @@ jobs:
           minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
           mkdir -p dist/renderer
           echo '<html><body>ok</body></html>' > dist/renderer/index.html
+          pids=()
           for version in 0.0.1 0.0.2 0.0.3; do
-            out="$RUNNER_TEMP/releases/$version"
-            node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile debug
-            node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
-            minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
+            (
+              out="$RUNNER_TEMP/releases/$version"
+              node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile debug
+              node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
+              minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
+            ) &
+            pids+=($!)
           done
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: Install and update
         if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
         run: |

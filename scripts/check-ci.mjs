@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Run checks or a composed suite, preparing each build once and using Node's
 // process-isolated test runner for the independent smoke test files.
-import { execSync, spawn, spawnSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { run } from 'node:test';
+import { spec } from 'node:test/reporters';
 
 const { scripts } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const preparation = new Set();
@@ -31,19 +33,22 @@ const SLOW_FIRST = new Map([
 ].map((file, index) => [file, index]));
 
 // Independent preparation steps that can safely execute concurrently.
+// collect() expands nested `pnpm run test:*` scripts, so include the expanded
+// terminal core test command directly from package.json.
+const TERMINAL_CORE_TEST = scripts['test:terminal:core'];
 const PARALLEL_PREP = new Set([
   'pnpm run typecheck',
   'pnpm run notices:check',
   'tsc -p tsconfig.tests.json',
   'pnpm run build:mcp',
   'pnpm run build:sidecar',
-  'pnpm run test:terminal:core',
+  ...(TERMINAL_CORE_TEST ? [TERMINAL_CORE_TEST] : []),
 ]);
 
 // Cargo commands share target/ and its build lock, so chain them in one lane.
 const CARGO_PREP = new Set([
   'pnpm run build:sidecar',
-  'pnpm run test:terminal:core',
+  ...(TERMINAL_CORE_TEST ? [TERMINAL_CORE_TEST] : []),
 ]);
 
 function collect(command) {
@@ -116,6 +121,18 @@ const orderedFiles = [...files].sort((a, b) => {
 // Hosted Windows runs did not improve with eight workers; keep its earlier cap.
 const workers = process.platform === 'win32' ? 4 : 8;
 console.log(`Running ${orderedFiles.length} Node smoke test files with ${workers} workers.`);
-const result = spawnSync(process.execPath, ['--test', `--test-concurrency=${workers}`, '--test-reporter=spec', ...orderedFiles], { stdio: 'inherit' });
-if (result.error) throw result.error;
-process.exit(result.status ?? 1);
+// Use node:test's programmatic runner so files execute in slow-first order
+// rather than being re-sorted alphabetically by `node --test`.
+let failed = false;
+const stream = run({ files: orderedFiles, concurrency: workers, execArgv: [] });
+stream.on('test:fail', () => {
+  failed = true;
+});
+const reporter = stream.compose(new spec());
+reporter.pipe(process.stdout);
+await new Promise((resolve, reject) => {
+  reporter.on('end', resolve);
+  reporter.on('error', reject);
+  stream.on('error', reject);
+});
+process.exitCode = failed ? 1 : 0;
