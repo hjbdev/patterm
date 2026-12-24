@@ -10,7 +10,7 @@ italics where available (Fira Code and Comic Mono have no italic faces).
 Licences and copyright notices are in scripts/third-party-licences/*.FONT-LICENSE
 and included by scripts/third-party-notices.mjs in the offline About notices.
 No fonts are fetched from an external service at runtime. Vite emits the assets
-for both Electron and the browser server; browsers download selected families.
+for the Vue client, and Rune compiles them in.
 
 JetBrains Mono Nerd Font is an installed-font option only. Nerd Fonts v3.5.1
 lists its embedded Font Logos set as unlicensed in its licence audit:

@@ -15,7 +15,7 @@ function figureFonts(): Plugin {
     apply: 'build',
     writeBundle(options) {
       for (const slug of BUNDLED_FIGURE_FONTS) {
-        cpSync(fileURLToPath(new URL(`./resources/js/assets/fonts/${slug}`, import.meta.url)), `${options.dir ?? 'dist/renderer'}/figure-fonts/${slug}`, {
+        cpSync(fileURLToPath(new URL(`./ui/assets/fonts/${slug}`, import.meta.url)), `${options.dir ?? 'dist/renderer'}/figure-fonts/${slug}`, {
           recursive: true,
           filter: (source) => !source.endsWith('.woff2') || /-latin(-ext)?-[4-7]00-normal\.woff2$/.test(source)
         });

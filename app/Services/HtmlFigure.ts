@@ -118,7 +118,7 @@ export const FIGURE_FONT_SUBSETS = {
 export type FigureFontSubset = keyof typeof FIGURE_FONT_SUBSETS;
 export const FIGURE_SANS_WEIGHTS = [400, 500, 600, 700] as const;
 export const FIGURE_MONO_WEIGHTS = [400, 700] as const;
-// Vendored under resources/js/assets/fonts/<slug>.
+// Vendored under ui/assets/fonts/<slug>.
 export const BUNDLED_FIGURE_FONTS = ['inter', 'geist', 'fira-sans', 'ibm-plex-sans', 'jetbrains-mono', 'geist-mono', 'fira-code', 'iosevka', 'ibm-plex-mono', 'source-code-pro', 'comic-mono'] as const;
 
 export interface FigureFont { name: string; slug: string; weights: readonly number[] }

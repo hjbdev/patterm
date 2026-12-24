@@ -71,7 +71,7 @@ test('pages use the user\'s typefaces: bundled ones inline, installed ones by na
   assert.doesNotMatch(ui.prepareFigureHtml('<p>x</p>'), /patterm-fonts/, 'no fonts, no empty style');
   assert.match(ui.prepareFigureHtml('<p>x</p>'), /preserveAspectRatio', 'xMidYMid meet'/, 'stretched drawings with text keep their shape');
   for (const slug of ui.BUNDLED_FIGURE_FONTS) {
-    assert.ok(fs.existsSync(path.join('resources/js/assets/fonts', ui.figureFontFile(slug, 'latin', 400))), `${slug} is vendored`);
+    assert.ok(fs.existsSync(path.join('ui/assets/fonts', ui.figureFontFile(slug, 'latin', 400))), `${slug} is vendored`);
   }
 });
 
