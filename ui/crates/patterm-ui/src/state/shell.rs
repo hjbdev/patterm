@@ -5788,6 +5788,14 @@ mod project_tests {
         let log_id = state.routines.host.fence("routines:log");
         state.on_routines_reply(&log_id, true, Some(json!({ "runs": [run] })), None);
         assert_eq!(state.routines.selected_run.as_deref(), Some("run_9"));
+
+        // A run older than the log opens the agent it is still using.
+        let agent = state.sessions[0].clone();
+        state.open_link(&format!("/routines?run={}", agent.process_id));
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [] })), None);
+        assert_eq!(state.selected_session_id.as_deref(), Some(agent.id.as_str()));
+        assert_ne!(state.tab, Tab::Routines);
     }
 
     #[test]

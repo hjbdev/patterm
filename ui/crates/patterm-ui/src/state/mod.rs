@@ -2999,6 +2999,9 @@ mod tests {
         app.context.todo_edit.title = TextEdit::new("unsaved");
         app.restore_location(location(&app));
         assert_eq!(app.context.todo_edit.title.text, "unsaved", "Back keeps the edit");
+
+        app.context.bot_records = true;
+        assert_eq!(app.open_record(), None, "a bot's record is in another project");
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

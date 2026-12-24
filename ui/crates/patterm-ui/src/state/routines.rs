@@ -1849,16 +1849,24 @@ impl AppState {
                     result.filter(|_| ok).map(serde_json::from_value::<AutomationRuns>)
                 {
                     let process = self.routines.awaiting_process.take();
-                    let linked = process.and_then(|process| {
-                        runs.runs
-                            .iter()
-                            .find(|r| r.process_id.as_deref() == Some(process.as_str()))
-                            .cloned()
+                    let linked = process.as_ref().and_then(|process| {
+                        runs.runs.iter().find(|r| r.process_id.as_ref() == Some(process)).cloned()
                     });
                     self.routines.merge_runs(runs.runs);
                     self.fill_run_strips();
                     if let Some(run) = linked {
                         self.open_routine_report(run);
+                    } else if self.tab == super::Tab::Routines {
+                        // The log holds only the newest runs. An older one's agent may still be open.
+                        let session = self
+                            .sessions
+                            .iter()
+                            .find(|s| Some(&s.process_id) == process.as_ref())
+                            .map(|s| s.id.clone());
+                        if let Some(id) = session {
+                            self.shell.mobile_section = super::shell::MobileSection::Threads;
+                            self.select_session(&id);
+                        }
                     }
                 }
             }

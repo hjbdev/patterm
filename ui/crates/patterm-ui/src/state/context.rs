@@ -1572,7 +1572,8 @@ impl AppState {
     /// The record open on the project page in view.
     pub(crate) fn open_record(&self) -> Option<&String> {
         match self.context.page {
-            _ if self.tab != super::Tab::ProjectPages => None,
+            // A bot's record belongs to its own project, not the one in the address.
+            _ if self.tab != super::Tab::ProjectPages || self.context.bot_records => None,
             ProjectPageKind::Todos => self.context.selected_todo.as_ref(),
             ProjectPageKind::Scratchpads => {
                 self.context.selected_scratchpad.as_ref().filter(|_| self.context.scratch_open)
