@@ -237,7 +237,10 @@ fn problem_view(_: &(), cx: &mut Cx<()>) -> El {
         ))
 }
 
-/// Names the window for the desktop entry's `StartupWMClass`.
+/// Names the window for the desktop entry's `StartupWMClass`, and gives it the icon that
+/// `scripts/release/package-windows-rust.mjs` puts in the Windows program.
 pub(crate) fn name_window() {
     rune::set_app_id(APP_ID);
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
 }

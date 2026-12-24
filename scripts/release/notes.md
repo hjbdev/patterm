@@ -40,11 +40,44 @@ conversations stay. Keep a matching backup if you might go back.
 - Checking for updates with prereleases on works again on Linux.
 - A past conversation reopened in Rune loads its earlier messages by itself.
 
-### Rust server on Windows and macOS
+### Windows and macOS
 
-The Rust server now runs on Windows and macOS, but it isn't in this prerelease's
-downloads yet. The Windows and macOS packages here still contain the TypeScript
-version.
+The Windows and macOS downloads are now the Rust server and Rune, as on Linux.
+Agents and terminals keep running when you close the app, Patterm starts when you
+sign in, and it updates itself from Settings › About. It is experimental: it has
+been tested in CI, but not yet by hand with agent CLIs.
+
+On macOS (Apple silicon or Intel):
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.15/install-macos.sh | bash -s -- --version 0.9.0-beta.15
+```
+
+On Windows 10 (1809 or later) or 11, in PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.15/install.ps1))) -Version 0.9.0-beta.15
+```
+
+If you use the earlier Electron app:
+
+- **Your projects, conversations and settings aren't carried over.** The new
+  version starts empty. The old data stays on disk, untouched, in
+  `~/Library/Application Support/patterm-desktop` or
+  `%LOCALAPPDATA%\patterm-desktop`.
+- It can't update itself to this version, and says the release has no package for
+  it. Quit it, then run the command above.
+- On macOS the old app becomes `Patterm (earlier version).app` in
+  `~/Applications`. A Dock icon you kept still opens it, so add the new one.
+- On Windows the Start menu entry and the `patterm` command open the new version.
+  A taskbar pin may open either, so pin the new one again. To open the old app, run
+  `%LOCALAPPDATA%\Patterm\versions\<old version>\Patterm.cmd`. It still shows
+  notifications, but the first one makes the Start menu entry open the old app
+  again. `patterm` keeps opening the new one.
+
+The new app has no desktop notifications, unread badge or voice calls on Windows
+and macOS yet. For notifications and voice, open `http://localhost:8787` in a
+browser.
 
 The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.15/CHANGELOG.md)
 lists every change.

@@ -12,9 +12,13 @@
 # first install has nothing to check it with unless minisign is on PATH: it
 # trusts GitHub over HTTPS for the manifest, whose SHA-256 checks the package.
 #
-# Usage: install-rust-macos.sh [--version VERSION] [--update] [--home DIR]
-#        install-rust-macos.sh --update --version VERSION --package FILE
-#                              --sha256 SHA256 --manifest FILE --signature FILE
+# The earlier, Electron-based Patterm keeps its app and data: this moves its app
+# aside if it is in the way and never reads its data directory.
+#
+# Releases publish this as install-macos.sh.
+# Usage: install-macos.sh [--version VERSION] [--update] [--home DIR]
+#        install-macos.sh --update --version VERSION --package FILE
+#                         --sha256 SHA256 --manifest FILE --signature FILE
 set -euo pipefail
 
 REPO="@PATTERM_REPO@"
@@ -23,12 +27,13 @@ PUBLIC_KEY="@MINISIGN_PUBLIC_KEY@"
 PATTERM_HOME="${PATTERM_HOME:-$HOME/.local/share/patterm}"
 BIN_DIR="$HOME/.local/bin"
 APP="$HOME/Applications/Patterm.app"
+EARLIER_APP="$HOME/Applications/Patterm (earlier version).app"
 VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 HEALTH_TIMEOUT=600
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'Usage: install-rust-macos.sh [--version VERSION] [--update] [--home DIR]\n\n--version  Install this version, such as 1.2.0, instead of the latest stable release.\n--update   Replace the running service and restart it.\n--home     Install here instead of ~/.local/share/patterm.\n'
+  printf 'Usage: install-macos.sh [--version VERSION] [--update] [--home DIR]\n\n--version  Install this version, such as 1.2.0, instead of the latest stable release.\n--update   Replace the running service and restart it.\n--home     Install here instead of ~/.local/share/patterm.\n'
 }
 
 VERSION="" UPDATE=false PACKAGE="" SHA256="" MANIFEST="" SIGNATURE=""
@@ -51,7 +56,7 @@ while (( $# )); do
 done
 [[ "$(uname -s)" == Darwin ]] || fail 'this installer requires macOS'
 case "$(uname -m)" in arm64) ARCH=arm64 ;; x86_64) ARCH=x64 ;; *) fail "no Patterm release for $(uname -m)" ;; esac
-[[ "$PUBLIC_KEY" != @* ]] || fail 'run the install-rust-macos.sh attached to a release'
+[[ "$PUBLIC_KEY" != @* ]] || fail 'run the install-macos.sh attached to a release'
 [[ -z "$VERSION" || "$VERSION" =~ $VERSION_PATTERN ]] || fail 'invalid requested version'
 IN_APP=false
 if [[ -n "$PACKAGE$SHA256$MANIFEST$SIGNATURE" ]]; then
@@ -67,7 +72,7 @@ SETTINGS="$PATTERM_HOME/patterm.env"
 LOCK="$PATTERM_HOME/.install.lock"
 /usr/bin/shlock -f "$LOCK" -p $$ || fail 'another Patterm installer is running; retry when it finishes'
 
-TEMP="" STAGING="" PREVIOUS="" STOPPED=false SWITCHED=false STARTED=false
+TEMP="" STAGING="" PREVIOUS="" STOPPED=false SWITCHED=false STARTED=false MOVED=false
 # The value of one line of a flat JSON file.
 manifest_value() { sed -n "s/^ *\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$MANIFEST" | head -n 1; }
 # install-service escapes \ " $ and ` with a backslash.
@@ -96,6 +101,7 @@ cleanup() {
       if [[ -n "$PREVIOUS" ]]; then set_current "$PREVIOUS"; else rm -f "$CURRENT"; fi
     fi
     if [[ -n "$TEMP" && -f "$TEMP/previous.env" ]]; then cp -p "$TEMP/previous.env" "$SETTINGS"; fi
+    if $MOVED; then rm -rf "$APP"; mv "$EARLIER_APP" "$APP"; fi
     if $STOPPED; then service start; fi
   fi
   [[ -z "$TEMP" ]] || rm -rf "$TEMP"
@@ -175,17 +181,27 @@ write_settings() {
   mv -f "$SETTINGS.new" "$SETTINGS"
 }
 
+earlier_app() { [[ -e "$1" && ! -f "$1/Contents/MacOS/patterm-ui" ]]; }
+# Electron's process has the app's name. This version's is patterm-ui.
+earlier_running() { pgrep -x Patterm >/dev/null; }
+
 # Spotlight and the Dock need a real bundle, not a link into the versions.
 install_app() {
   local applications
   applications="$(dirname "$APP")"
-  if [[ -e "$APP" && ! -f "$APP/Contents/MacOS/patterm-ui" ]]; then
+  # Only an update can find it running: a first install has already refused.
+  if earlier_app "$APP" && { earlier_running || [[ -e "$EARLIER_APP" ]]; }; then
     printf '%s is the earlier, Electron-based Patterm, so it was left alone. Run patterm to open this version.\n' "$APP"
     APP="$CURRENT/Patterm.app"
   else
     mkdir -p "$applications"
     rm -rf "$applications/.Patterm.new.app"
     ditto "$CURRENT/Patterm.app" "$applications/.Patterm.new.app"
+    if earlier_app "$APP"; then
+      mv "$APP" "$EARLIER_APP"
+      MOVED=true
+      printf 'The earlier, Electron-based Patterm is now %s.\n' "$EARLIER_APP"
+    fi
     rm -rf "$APP"
     mv "$applications/.Patterm.new.app" "$APP"
   fi
@@ -200,6 +216,18 @@ exec open $(printf %q "$APP") --args "\$@"
 EOF
   chmod 0755 "$BIN_DIR/patterm.new"
   mv -fh "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+}
+
+# The app opens port 8787 unless its own settings name another server. The Dock
+# doesn't pass it the shell's XDG_CONFIG_HOME, so both places it reads get one.
+point_app() {
+  local directory file
+  for directory in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/.config"; do
+    file="$directory/patterm-shell/config.json"
+    [[ ! -e "$file" ]] || continue
+    mkdir -p "$(dirname "$file")"
+    printf '{"server_url":"http://127.0.0.1:%s"}\n' "$PORT" > "$file"
+  done
 }
 
 wait_healthy() {
@@ -231,6 +259,20 @@ unset PATTERM_PUBLIC_ORIGIN PATTERM_APP_ROOT PATTERM_RENDERER_DIR PATTERM_DATA_D
 PORT="$(setting PATTERM_PORT)"
 PORT="${PORT:-${PATTERM_PORT:-8787}}"
 [[ "$DATA_DIR/" != "$PATTERM_HOME/"* ]] || fail "the data directory $DATA_DIR must be outside $PATTERM_HOME"
+if [[ -f "$DATA_DIR/app.db" && ! -f "$DATA_DIR/.patterm-rust" ]]; then
+  fail "$DATA_DIR holds the data of an earlier, TypeScript-based Patterm, which this version can't take over on macOS. Set PATTERM_DATA_DIR to another directory and retry."
+fi
+if [[ -z "$PREVIOUS" ]]; then
+  if earlier_running; then
+    fail 'the earlier Patterm is running. Quit it, which stops its agents, then rerun this installer. Its data stays where it is, but this version starts without it.'
+  fi
+  if earlier_app "$APP" && [[ -e "$EARLIER_APP" ]]; then
+    fail "both $APP and $EARLIER_APP hold an earlier Patterm. Move one away, then rerun this installer."
+  fi
+  if nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+    fail "another program is using port $PORT. Stop it, or set PATTERM_PORT to another port, then rerun this installer."
+  fi
+fi
 
 if ! $IN_APP; then
   if [[ -n "${PATTERM_RELEASE_URL:-}" ]]; then URL="${PATTERM_RELEASE_URL%/}"
@@ -246,8 +288,8 @@ if ! $IN_APP; then
   [[ "$FOUND" =~ $VERSION_PATTERN ]] || fail 'the release manifest has no valid version'
   [[ -z "$VERSION" || "$VERSION" == "$FOUND" ]] || fail "the manifest is for $FOUND, not $VERSION"
   VERSION="$FOUND"
-  SHA256="$(manifest_value "macos-$ARCH-sha256")"
-  PACKAGE="$TEMP/$(manifest_value "macos-$ARCH")"
+  SHA256="$(manifest_value "macos-rust-$ARCH-sha256")"
+  PACKAGE="$TEMP/$(manifest_value "macos-rust-$ARCH")"
 fi
 NAME="patterm-$VERSION-macos-$ARCH"
 [[ "$(basename "$PACKAGE")" == "$NAME.zip" && "$SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "Patterm $VERSION has no macos-$ARCH build"
@@ -319,6 +361,7 @@ SWITCHED=true
 write_settings "$TARGET"
 set_current "versions/$VERSION"
 install_app
+if [[ -z "$PREVIOUS" && "$PORT" != 8787 ]]; then point_app; fi
 
 # A start can migrate the databases, so nothing switches back after it.
 STARTED=true
@@ -340,6 +383,9 @@ for directory in "$PATTERM_HOME"/versions/*/; do
   fi
 done
 printf 'Patterm %s is installed in %s and running at http://127.0.0.1:%s/.\n' "$VERSION" "$TARGET" "$PORT"
+if earlier_app /Applications/Patterm.app; then
+  printf 'The earlier, Electron-based Patterm is still in /Applications. This version is %s.\n' "$APP"
+fi
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) printf 'Add %s to your PATH to run patterm by name.\n' "$BIN_DIR" ;;
