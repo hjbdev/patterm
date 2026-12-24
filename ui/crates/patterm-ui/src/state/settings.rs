@@ -1882,6 +1882,7 @@ impl AppState {
             // without Settings ever being opened.
             self.ensure_launch_profiles();
             self.settings_read_notifications();
+            self.ensure_hosts_loaded();
         }
         self.usage_telemetry_refresh();
     }
@@ -4251,6 +4252,7 @@ mod tests {
     #[test]
     fn live_replies_hydrate_each_page() {
         let mut s = AppState::live();
+        assert_eq!(s.this_host_label(), "This host", "before the name is known");
         s.settings_on_net_reply(
             "settings:labels",
             true,
@@ -4272,7 +4274,7 @@ mod tests {
             })),
             None,
         );
-        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "box");
+        assert_eq!(s.this_host_label(), "box");
 
         s.settings_on_net_reply(
             "settings:bots_save",
@@ -4403,7 +4405,9 @@ mod tests {
             tx,
         );
         assert!(!s.terminal_shared && s.shown_selected_terminal().is_some());
+        assert!(!s.hosts_requested);
         s.on_net_event(crate::net::NetEvent::Connected, tx);
+        assert!(s.hosts_requested, "connecting reads this host's name on any page");
         s.ensure_terminal_subscribed();
         assert_eq!(s.terminal.screen.with(|grid| grid.cells[0].ch), 'A');
         assert!(!s.terminal_shared);

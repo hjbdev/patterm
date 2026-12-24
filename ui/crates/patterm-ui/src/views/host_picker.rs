@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::state::hosts::{HostList, HostScope, THIS_HOST, host_from_value};
 
 /// A page's host picker (`SettingsChoice aria-label="Host"` on Vue's Usage, Routines and
-/// Settings pages): This host, each host `list` offers, and the chosen host marked offline.
+/// Settings pages): this host, each host `list` offers, and the chosen host marked offline.
 /// `None` when there is nothing to choose. `on_choose` gets the host (`None` is this host)
 /// only when it changes; the page then clears its data and reloads. On a phone, `sheet` is the
 /// bottom inset of the sheet that holds the hosts.

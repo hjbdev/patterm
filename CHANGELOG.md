@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Rune calls the computer it is connected to by its host name, as set in Settings, instead of “This computer” or “This host”.
+
 ## [0.9.0-beta.14] - 2026-12-24
 
 ### Added
