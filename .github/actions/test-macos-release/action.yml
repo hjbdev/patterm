@@ -25,12 +25,17 @@ runs:
         PATH="$tools:$PATH"
         # Ed25519, like the release key. minisign 2 would make another kind.
         minisign -G -E -W -f -p scripts/release/minisign.pub -s "$RUNNER_TEMP/key"
+        pids=()
         for version in 0.0.1 0.0.2 0.0.3; do
-          out="$RUNNER_TEMP/releases/$version"
-          node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile "$PROFILE"
-          node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
-          minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
+          (
+            out="$RUNNER_TEMP/releases/$version"
+            node scripts/release/package-macos-rust.mjs --version "$version" --repo hjbdev/patterm --out "$out" --profile "$PROFILE"
+            node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" "$out"/*.sha256 > "$out/manifest.json"
+            minisign -S -W -s "$RUNNER_TEMP/key" -m "$out/manifest.json" -t "patterm $version"
+          ) &
+          pids+=($!)
         done
+        for pid in "${pids[@]}"; do wait "$pid"; done
     - name: Install and update
       shell: bash
       env:

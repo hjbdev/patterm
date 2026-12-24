@@ -5,12 +5,16 @@
 // libraries the Linux desktop app loads, and source copied into the repository.
 // `--check` fails if the file is out of date or a dependency's licence needs
 // review.
-import { execFileSync, execSync } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = path.join(root, 'THIRD_PARTY_NOTICES.md');
@@ -222,13 +226,19 @@ function licenceTexts(dir) {
   return readdirSync(reuse).sort().map((name) => readText(path.join(reuse, name)));
 }
 
-function npmPackages() {
+async function npmPackages() {
   const options = { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 };
   // pnpm is a .cmd shim on Windows, which only a shell can start.
-  const pnpmJson = (args) => JSON.parse(process.platform === 'win32'
-    ? execSync(['pnpm', ...args].join(' '), options)
-    : execFileSync('pnpm', args, options));
-  const [tree] = pnpmJson(['list', '--depth', 'Infinity', '--json']);
+  const pnpmJson = async (args) => {
+    const { stdout } = process.platform === 'win32'
+      ? await execAsync(['pnpm', ...args].join(' '), options)
+      : await execFileAsync('pnpm', args, options);
+    return JSON.parse(stdout);
+  };
+  const [[tree], listed] = await Promise.all([
+    pnpmJson(['list', '--depth', 'Infinity', '--json']),
+    pnpmJson(['licenses', 'list', '--json']),
+  ]);
   // pnpm abbreviates repeated branches. Index every occurrence so a bundled
   // package still gets its full graph when an earlier build tool used it first.
   const byPath = new Map();
@@ -261,7 +271,6 @@ function npmPackages() {
     if (!entry) throw new Error(`Bundled dependency is missing: ${name}`);
     include(entry, true);
   }
-  const listed = pnpmJson(['licenses', 'list', '--json']);
   const packages = [];
   for (const entries of Object.values(listed)) {
     for (const entry of entries) {
@@ -292,7 +301,7 @@ function npmPackages() {
   return packages;
 }
 
-function crates() {
+async function crates() {
   const cargoEnv = { ...process.env, PATH: `${path.join(os.homedir(), '.cargo/bin')}:${process.env.PATH}` };
   const isProcMacro = (pkg) => pkg.targets.some((target) => target.kind.includes('proc-macro'));
   const shipped = new Map();
@@ -307,9 +316,12 @@ function crates() {
   builds.push(['aarch64-linux-android', 'ui/Cargo.toml']);
   // The Mac app ships only these two.
   for (const platform of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) builds.push([platform, 'Cargo.toml', ['patterm-terminal', 'patterm-mcp-shim']]);
-  for (const [platform, manifest, only] of builds) {
+  const resolved = await Promise.all(builds.map(async ([platform, manifest, only]) => {
     const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, manifest), '--filter-platform', platform];
-    const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
+    const { stdout } = await execFileAsync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 });
+    return { metadata: JSON.parse(stdout), only };
+  }));
+  for (const { metadata, only } of resolved) {
     const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
     const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
     // Follow normal dependencies only. Build scripts, dev dependencies, and
@@ -425,9 +437,10 @@ function bundled(entry, ecosystem) {
 }
 
 const byName = (a, b) => compareText(a.name, b.name) || compareVersion(a.version, b.version);
+const [npmList, crateList] = await Promise.all([npmPackages(), crates()]);
 const packages = [
-  ...npmPackages().map((pkg) => resolve(pkg, 'npm')),
-  ...crates().map((pkg) => resolve(pkg, 'Rust crate')),
+  ...npmList.map((pkg) => resolve(pkg, 'npm')),
+  ...crateList.map((pkg) => resolve(pkg, 'Rust crate')),
   bundled({ name: 'Kotlin standard library', version: '2.2.21', license: 'Apache-2.0', files: ['kotlin.LICENSE', 'kotlin.NOTICE'] }, 'Android runtime'),
   ...copied.map((entry) => bundled(entry, 'copied source')),
   bundled({ name: 'Rune Inter and IBM Plex Mono', license: 'OFL-1.1', files: ['rune-Inter.LICENSE', 'rune-IBMPlexMono.LICENSE'] }, 'font'),

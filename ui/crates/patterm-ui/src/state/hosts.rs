@@ -737,6 +737,7 @@ impl AppState {
         for scope in [&mut self.usage.host, &mut self.routines.host] {
             scope.observe(&peers);
         }
+        self.feed_on_hosts();
         self.mention_presets_observe_hosts();
         self.ensure_mention_host_data();
         self.refresh_launch_target_fence();
