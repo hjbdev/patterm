@@ -54,111 +54,91 @@ the existing desktop application and data paths so projects and history remain
 available. Remove any unrelated `/usr/local/bin/patterm` installation before using
 the new command. Stop the background service before reinstalling.
 
-## macOS
+## macOS and Windows
 
-Install or update the latest release without administrator access:
+Releases carry the Rust server and the Rune app for macOS (Apple silicon and
+Intel) and Windows 10 (1809 or later) and 11 on x64. They are experimental:
+automated checks pass, but hands-on testing with agent CLIs is still needed.
+No administrator access is needed. On macOS:
 
 ```sh
 curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash
 ```
 
-Quit Patterm and rerun the same command to update. The installer checks the
-archive checksum and app signature, installs in `~/Applications`, and keeps
-`Patterm.previous.app`. If Patterm is already in `/Applications`, it updates
-that copy instead; that directory must be writable. Set
-`PATTERM_MAC_APPLICATIONS_DIR` to choose another directory. It refuses updates
-while the installed app runs, accidental downgrades, and concurrent installs.
-A failed app switch restores the old app; app data stays separate. Use
-`--version` to select a release, and `--allow-downgrade` only with a matching
-pre-migration database backup. Gatekeeper approval may still be required.
-
-You can also download `patterm-<version>-macos-arm64.zip` for Apple Silicon or
-`patterm-<version>-macos-x64.zip` for Intel from the
-[release assets](https://github.com/hjbdev/patterm/releases). Each zip has a
-matching `.sha256` file. Unzip it, move `Patterm.app` to Applications, and open it.
-Install and sign into your agent CLIs separately.
-
-These experimental builds are ad-hoc signed, not signed with an Apple Developer
-ID or notarized. macOS may block opening a downloaded app; after attempting to
-open it, use **System Settings → Privacy & Security → Open Anyway** if you trust
-the build. Hands-on testing with agent CLIs is still needed before treating
-these builds as supported. The Linux service installer does not apply to macOS.
-
-CI uploads both architectures as `macos-arm64` and `macos-x64` artifacts on pull
-requests and pushes to main. Tagged releases attach the same app zip format.
-To package locally on a Mac of the target architecture:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run build:main
-pnpm run build:renderer
-pnpm run build:mcp
-pnpm run build:sidecar:release
-node scripts/release/package-macos.mjs --version 0.1.0 --sidecar target/release/patterm-terminal-core --out out/release
-MAC_PACKAGE_DIRECTORY=out/release node --test tests/macPackageSmoke.mjs
-```
-
-## Windows
-
-Windows desktop builds are experimental, including those attached to stable
-releases. Automated checks pass, but hands-on testing with agent CLIs is still
-needed before treating these builds as supported.
-
-Install the latest Windows x64 release from PowerShell (no administrator access needed):
+On Windows, from PowerShell:
 
 ```powershell
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
-patterm
 ```
 
-The installer checks the zip’s SHA-256 and installs under `%LOCALAPPDATA%\Patterm`,
-with a Patterm entry in your Start menu and a `patterm` command on your user PATH.
-Run the installer again to select the latest release; the Start menu shortcut
-follows the selected version. The installer refuses updates while the installed
-app runs; quit Patterm and rerun the same command. It blocks concurrent installs
-and accidental downgrades, and switches the launcher only after setup succeeds.
-If an update fails, the previous launcher remains usable; rerun to retry.
-App data and native CLI transcripts stay separate from the installed versions.
-For a specific release, download `install.ps1` and run it with `-Version 0.1.1`.
-Use `-AllowDowngrade` only with a matching pre-migration database backup.
+Until 0.9.0 is out, `latest` is 0.8.0, with the Electron app. For a beta, use the
+commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
 
-The desktop app runs natively on Windows 10 (1809 or later) and 11. To run from
-source instead, install Node 24 or later, pnpm 11, Rust with the MSVC toolchain,
-and Git for Windows, then run from PowerShell:
+The installer starts Patterm's service, which also starts when you sign in, and
+adds Patterm to `~/Applications` or the Start menu and a `patterm` command. The
+service listens on port 8787, or `PATTERM_PORT` if you set it for the first
+install; the installer stops if another program has the port. For another port it
+also writes the app's server to `~/.config/patterm-shell/config.json`, unless that
+file exists. If you change the port later, change it there too. Install and sign in
+to your agent CLIs separately.
+
+Update from Settings › About, or by hand:
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash -s -- --update
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1))) -Update
+```
+
+Add `--version 1.2.0` or `-Version 1.2.0` to choose a release. The installers
+refuse to go back to an older one.
+
+Releases aren't signed with an Apple Developer ID, notarised, or signed for
+Windows. Neither command marks its download as coming from the internet, so
+Gatekeeper and SmartScreen don't ask. They may if you download files in a
+browser. The zips need the installer: unpacking one doesn't install it.
+
+### Coming from the Electron app
+
+Releases up to 0.8 and the 0.9.0 prereleases to beta.15 had an Electron app on
+macOS and Windows. It doesn't update to this version: it says the release has no
+package for it. Quit it, then run the command above, which refuses to install
+while it runs. Its projects and conversations aren't carried over. Its data stays
+untouched in `~/Library/Application Support/patterm-desktop` or
+`%LOCALAPPDATA%\patterm-desktop`, and so does the app:
+
+- On macOS, `~/Applications/Patterm.app` becomes `Patterm (earlier version).app`
+  there. A copy in `/Applications` stays where it is.
+- On Windows it stays in `%LOCALAPPDATA%\Patterm\versions`; run `Patterm.cmd` in
+  its version's directory to open it. The Start menu entry and the `patterm`
+  command open the new version. Electron points that entry back at the old app
+  when it first shows a notification.
+
+### The Electron app from source
+
+It is deprecated and no longer released. To run it on Windows, install Node 24 or
+later, pnpm 11, Rust with the MSVC toolchain, and Git for Windows, then run from
+PowerShell:
 
 ```powershell
 pnpm install
 pnpm run dev
 ```
 
-Agents use Integrated hosts on Windows. Terminals and commands use PowerShell
-7 when it is installed, otherwise Windows PowerShell. Agent CLIs installed by
-npm or pnpm as `.cmd` shims are started through their Node scripts. Data lives
-in `%LOCALAPPDATA%\patterm-desktop` (`patterm-desktop-dev` for development
-builds).
-
-Terminals run in detached hosts, so they keep running when the app restarts.
-**Quit Patterm** stops every host. If the app crashes, its hosts keep their
-agents until the next start reconnects to them or a quit stops them.
-Integrated Codex agents talk to `codex app-server` over stdio on Windows.
-
-Some tests create symbolic links and skip those checks unless Windows allows
-it (Developer Mode or an elevated shell).
-
-Releases attach `patterm-<version>-windows-x64.zip`, and each CI run
-uploads the same build as an artifact. Unzip it anywhere and run `Patterm.cmd`.
-Build one locally after `pnpm run build:main`, `build:renderer`, `build:mcp`,
-and `build:sidecar:release`:
-
-```powershell
-node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar target/release/patterm-terminal-core.exe --out release
-```
+Terminals and commands use PowerShell 7 when it is installed, otherwise Windows
+PowerShell. Development data lives in `%LOCALAPPDATA%\patterm-desktop-dev`. Some
+tests create symbolic links and skip those checks unless Windows allows it
+(Developer Mode or an elevated shell).
 
 ## macOS and Windows: the Rust server
 
-The Rust releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip`
-and `-windows-x64.zip`, with the installers `install-rust-macos.sh` and
-`install-rust.ps1`. The server behaves as on Linux; only how the system is
+Releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip` and
+`-windows-x64.zip`, with the installers `install-macos.sh` and `install.ps1`,
+which are `install-rust-macos.sh` and `install-rust.ps1` in `scripts/release`.
+The signed manifest names the zips under `macos-rust-<arch>` and
+`windows-rust-<arch>`, which the Electron app doesn't read. The server behaves as on Linux; only how the system is
 asked differs:
 
 | Linux | macOS | Windows |
@@ -184,15 +164,16 @@ keep their logins in that session's keychain. If a host is killed outright, what
 had detached from its terminals keeps running: launchd doesn't reliably say
 which processes a dead job left. The releases are ad-hoc signed, so macOS may
 ask again after an update before agents can read Desktop, Documents or
-Downloads. Neither installer takes over the data of the earlier Electron app,
-which keeps working beside it. To uninstall on macOS, choose **Quit** in
-Patterm, then:
+Downloads. To uninstall on macOS, choose **Quit** in Patterm, then:
 
 ```sh
 ~/.local/share/patterm/current/target/release/patterm-service stop
 rm ~/Library/LaunchAgents/cloud.bayliss.patterm.*.plist ~/.local/bin/patterm
 rm -r ~/.local/share/patterm ~/Applications/Patterm.app
 ```
+
+To build and test every package a tag would publish, without publishing anything,
+run the **Release rehearsal** workflow (`release-rust.yml`) on your branch.
 
 Check either build from Linux with zig as the C compiler
 (`pip install ziglang cargo-zigbuild`):

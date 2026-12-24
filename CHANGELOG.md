@@ -11,8 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 
+### Changed
+
+- The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
+
 ### Fixed
 
+- Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
+- Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
 - Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart, except in the Electron app. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
 
 ## [0.9.0-beta.15] - 2026-12-24
