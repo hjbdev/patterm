@@ -31,7 +31,6 @@ pub mod sign_in;
 pub mod task_drawer;
 pub mod terminal;
 pub mod terminal_drawer;
-#[cfg(target_os = "android")]
 mod terminal_touch;
 mod tiling;
 mod todo_relations;
@@ -277,7 +276,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let keys = |st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
         st.pins_key(ev, tx) || palette::handle_key(st, ev, tx)
     };
-    rune_kit::root(root.on_key_preview(keys), layer)
+    // Only the outermost element hears a paste made outside a text field.
+    rune_kit::root(root.on_key_preview(keys), layer).on_paste_content(
+        |st: &mut AppState, content, tx: &mut rune::Tx| {
+            if tx.focused() == Some(crate::state::browser::BROWSER_FRAME) {
+                st.browser_paste(content.text());
+            } else {
+                terminal::paste_into_focused(st, content, tx);
+            }
+        },
+    )
 }
 
 /// What the keys do while Ctrl+Space's navigation mode is on.
@@ -780,7 +788,7 @@ pub(crate) fn workspace_card(
     let content = match s.tab {
         Tab::Conversation => conversation::view(s, k, cx, mobile, layer),
         Tab::Bots => bots::view(s, k, cx, mobile),
-        Tab::Terminal => terminal::view(s, k, mobile),
+        Tab::Terminal => terminal::view(s, k, mobile, terminal_touch::shown(cx)),
         Tab::Diff => diff::view(s, k, mobile, layer),
         Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view_layered(s, k, mobile, layer),
@@ -807,7 +815,7 @@ pub(crate) fn workspace_card(
                 .w_full()
                 .child(content),
         )
-        .children(drawer.then(|| terminal_drawer::view(s)));
+        .children(drawer.then(|| terminal_drawer::view(s, terminal_touch::shown(cx))));
     // The phone uses the same rounded outline as Projects, with only a top hairline.
     if mobile {
         return card_chrome(card, CardEdge::Top, c.border_shell);

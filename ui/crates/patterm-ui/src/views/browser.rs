@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption,
 use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
-use crate::state::browser::{placeholder, short_url};
+use crate::state::browser::{BROWSER_FRAME, placeholder, short_url};
 use crate::state::tiling::PinKind;
 use crate::views::message_text;
 
@@ -302,7 +302,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
     let [fw, fh] = browser.frame_size;
     let frame = browser.frame.as_ref().filter(|_| sw > 0.0 && sh > 0.0).map(|image| {
         let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
-        el().key("browser-frame")
+        el().key(BROWSER_FRAME)
             .role("img")
             .label("The agent's browser")
             .focusable(true)
@@ -343,7 +343,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 st.browser_input(input, true)
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
-                // Paste arrives as its own event, carrying the clipboard's text.
+                // The view's root hears the paste, with the clipboard's text.
                 if ev.is_command('v') {
                     return false;
                 }
@@ -356,7 +356,6 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 }
                 true
             })
-            .on_paste(|st: &mut AppState, pasted: &str, _tx: &mut Tx| st.browser_paste(pasted))
     });
     let showing = frame.is_some();
     let stage = col()

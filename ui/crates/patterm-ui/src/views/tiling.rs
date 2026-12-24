@@ -546,6 +546,7 @@ fn terminal(s: &AppState, k: &Kit, pty: &str) -> El {
             &pinned_terminal_key(pty),
             Some(pty),
             false,
+            false,
         ))
 }
 

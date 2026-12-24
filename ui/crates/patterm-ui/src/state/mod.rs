@@ -33,7 +33,7 @@ pub mod routines;
 pub mod secrets;
 pub mod settings;
 pub mod shell;
-mod shortcuts;
+pub(crate) mod shortcuts;
 pub mod sidebar_view;
 pub mod sidebar_width;
 pub mod task_drawer;
@@ -296,6 +296,8 @@ pub struct AppState {
     terminal_control_seen: bool,
     terminal_mouse: terminal::TerminalMouse,
     terminal_uploads: terminal::TerminalUploads,
+    /// The key of the terminal canvas with keyboard focus.
+    pub focused_terminal: Option<std::rc::Rc<str>>,
     pub terminal_subscribe_seq: u32,
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
@@ -503,6 +505,7 @@ impl AppState {
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
             terminal_uploads: Default::default(),
+            focused_terminal: None,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,
@@ -820,6 +823,7 @@ impl AppState {
             terminal_control_seen: false,
             terminal_mouse: terminal::TerminalMouse::default(),
             terminal_uploads: Default::default(),
+            focused_terminal: None,
             terminal_subscribe_seq: 0,
             conversation_read: 0,
             terminal_resize_seq: 1,

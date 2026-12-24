@@ -19,6 +19,10 @@ use crate::fonts::terminal_faces;
 /// `El::effect` slot mark reserving the terminal canvas rectangle.
 pub const TERM_SLOT: u32 = 1;
 
+/// The space in points between the canvas's edges and its cells.
+pub const PAD_X: f32 = 10.0;
+pub const PAD_Y: f32 = 8.0;
+
 const ATLAS_SIDE: u32 = 1024;
 
 pub fn cell_metrics_pt(font_pt: f32) -> (f32, f32) {
@@ -526,8 +530,8 @@ impl TerminalCompositor {
             .unwrap_or((font_px * 0.78, -font_px * 0.22));
         let top_pad = ((cell_h - (ascent - descent)) * 0.5).max(0.0);
 
-        let pad_x = (10.0 * scale).round();
-        let pad_y = (8.0 * scale).round();
+        let pad_x = (PAD_X * scale).round();
+        let pad_y = (PAD_Y * scale).round();
         let base_x = slot_rect[0] + pad_x;
         let base_y = slot_rect[1] + pad_y;
         let max_cols = ((slot_rect[2] - pad_x * 2.0) / cell_w).floor().max(1.0) as u16;

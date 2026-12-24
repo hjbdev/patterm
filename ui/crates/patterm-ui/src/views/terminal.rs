@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, El, Key, KeyEvent, Phase, PointerButton, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    ClipboardContent, Cursor, El, Ime, ImePurpose, Key, KeyEvent, Phase, PointerButton, Tx, col,
+    el, icon, row, spacer, text,
+};
 use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
 
 use crate::activity::AgentActivity;
@@ -10,12 +13,14 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::net::UploadFile;
 use crate::state::AppState;
+use crate::state::shortcuts::{DRAWER_CANVAS, PAGE_CANVAS};
 use crate::state::terminal::{MousePhase, terminal_tag};
-use crate::state::tiling::PinKind;
-use crate::terminal::{TERM_SLOT, Terminal, cell_metrics_pt};
+use crate::state::tiling::{PINNED_TERMINAL, PinKind};
+use crate::terminal::{PAD_X, PAD_Y, TERM_SLOT, Terminal, cell_metrics_pt};
 use crate::views::message_text;
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+/// `touch` shows the touch bar, whose line takes the typing instead of the terminal.
+pub fn view(s: &AppState, k: &Kit, mobile: bool, touch: bool) -> El {
     let c = ds::c();
     let active_pty = s.selected_pty_id.as_deref();
     let active_proc = s.processes.iter().find(|p| active_pty == Some(p.pty_process_id.as_str()));
@@ -157,9 +162,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .min_h(0.0)
         .w_full()
         .fill(c.surface)
-        .child(canvas(s, "term-canvas", None, mobile));
+        .child(canvas(s, PAGE_CANVAS, None, mobile, touch));
 
-    let pane = col()
+    col()
         .key("term-pane")
         .grow(1.0)
         .min_w(0.0)
@@ -172,13 +177,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .children(away.map(away_notice))
         .children(shared_banner)
         .children(search_open.then(|| search_bar(s, None, k)))
-        .child(canvas_frame);
-    #[cfg(target_os = "android")]
-    let pane = pane.children(
-        (s.terminal_controlling && active_pty.is_some() && !search_open)
-            .then(|| super::terminal_touch::bar(s, k)),
-    );
-    pane
+        .child(canvas_frame)
+        .children(
+            (touch && s.terminal_controlling && active_pty.is_some() && !search_open)
+                .then(|| super::terminal_touch::bar(s, k)),
+        )
 }
 
 /// Offers control of a terminal that another client controls. The terminal is the selected one,
@@ -315,8 +318,15 @@ pub(crate) fn toggle_search(st: &mut AppState, pty: Option<&str>, tx: &mut Tx) {
 }
 
 /// The GPU surface of the selected terminal, or of a pinned one by its PTY, with its keyboard
-/// and pointer.
-pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -> El {
+/// and pointer. `touch_bar` says a touch bar types into it.
+pub(super) fn canvas(
+    s: &AppState,
+    key: &str,
+    pty: Option<&str>,
+    mobile: bool,
+    touch_bar: bool,
+) -> El {
+    let focus_key: Rc<str> = key.into();
     let target: Option<Rc<str>> = pty.map(Into::into);
     let (laid_out, typed, dropped) = (target.clone(), target.clone(), target.clone());
     let canvas = el()
@@ -331,6 +341,13 @@ pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -
         .effect(TERM_SLOT)
         .effect_data([terminal_tag(pty), 0.0, 0.0, 0.0])
         .effect_fallback(ds::c().surface)
+        .on_focus_change(move |st: &mut AppState, focused, _| {
+            if focused {
+                st.focused_terminal = Some(focus_key.clone());
+            } else if st.focused_terminal.as_ref() == Some(&focus_key) {
+                st.focused_terminal = None;
+            }
+        })
         .on_layout(move |st: &mut AppState, rect| {
             st.on_terminal(laid_out.as_deref(), |st| st.fit_terminal(rect[2], rect[3], mobile));
         })
@@ -345,7 +362,80 @@ pub(super) fn canvas(s: &AppState, key: &str, pty: Option<&str>, mobile: bool) -
         });
     let shown = pty.or(s.selected_pty_id.as_deref());
     let offered = s.context.capture.as_ref().is_some_and(|c| Some(c.pty.as_str()) == shown);
-    pointer(s, canvas, target, mobile).children(offered.then(capture_offer))
+    let look = s.terminal_look(pty).filter(|look| {
+        TAKES_IME && !touch_bar && look.controlling && s.focused_terminal.as_deref() == Some(key)
+    });
+    pointer(s, canvas, target, mobile)
+        .children(look.map(|look| input_caret(s, look.terminal, mobile)))
+        .children(offered.then(capture_offer))
+}
+
+/// A browser hands over accents, composed text, a phone keyboard's typing and copied files only
+/// while a caret asks for them. The desktop apps read the keyboard and clipboard themselves.
+const TAKES_IME: bool = cfg!(any(target_arch = "wasm32", test));
+
+/// The invisible caret that asks for them, over the terminal's cursor.
+fn input_caret(s: &AppState, terminal: &Terminal, mobile: bool) -> El {
+    let (cell_w, cell_h) = cell_metrics_pt(s.terminal_size(mobile));
+    let cursor = terminal.screen.with(|grid| grid.cursor);
+    el().key("term-caret")
+        .pin(
+            Some(PAD_X + f32::from(cursor.col) * cell_w),
+            Some(PAD_Y + f32::from(cursor.row) * cell_h),
+            None,
+            None,
+        )
+        .w(1.0)
+        .h(cell_h)
+        .ime_cursor()
+        .ime_purpose(ImePurpose::Terminal)
+}
+
+/// Text from the input method, for the focused terminal.
+pub(crate) fn on_ime(st: &mut AppState, ime: &Ime, tx: &mut Tx) -> bool {
+    let Ime::Commit(typed) = ime else {
+        return false;
+    };
+    let Some(pty) = focused_terminal(tx) else {
+        return false;
+    };
+    st.on_terminal(pty.as_deref(), |st| {
+        st.send_terminal_bytes(&typed.replace('\n', "\r"))
+    });
+    true
+}
+
+/// The terminal with keyboard focus: the selected one as `None`, or a pinned one's PTY.
+fn focused_terminal(tx: &Tx) -> Option<Option<String>> {
+    match tx.focused()? {
+        PAGE_CANVAS | DRAWER_CANVAS => Some(None),
+        key => key.strip_prefix(PINNED_TERMINAL).map(|pty| Some(pty.to_owned())),
+    }
+}
+
+/// Pastes into the terminal with keyboard focus, if one has it.
+pub(super) fn paste_into_focused(st: &mut AppState, content: &ClipboardContent, tx: &mut Tx) {
+    if let Some(pty) = focused_terminal(tx) {
+        st.on_terminal(pty.as_deref(), |st| paste(st, content));
+        tx.instant();
+    }
+}
+
+/// Pastes plain text, or the stored paths of pasted files. An empty clipboard falls back to the
+/// terminal's own paste key (`\x16`).
+fn paste(st: &mut AppState, content: &ClipboardContent) {
+    let text = content.text();
+    if !st.terminal_controlling || st.mcp_intercept_callback_paste(text) {
+        return;
+    }
+    let files = UploadFile::from_clipboard(content);
+    if !files.is_empty() {
+        st.upload_to_terminal(files);
+    } else if !text.is_empty() {
+        st.send_terminal_paste(text);
+    } else {
+        st.send_terminal_bytes("\u{16}");
+    }
 }
 
 /// Saves the text just copied from this terminal to a scratchpad.
@@ -431,9 +521,8 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
         return true;
     }
 
-    // Ctrl/Cmd+V and Shift+Insert paste plain text, or the stored paths of pasted files. A
-    // browser offers this read a copied image but not copied files, which have to be dropped. An
-    // empty clipboard falls back to the terminal's own paste key (`\x16`).
+    // Ctrl/Cmd+V and Shift+Insert paste. A browser sends Ctrl/Cmd+V as a paste event instead,
+    // which `paste_into_focused` takes; this read would offer it no copied files.
     let paste_chord = (is_key(ev, 'v') && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt)
         || (ev.key == Key::Insert && ev.mods.shift && plain_shift);
     if paste_chord {
@@ -452,26 +541,10 @@ fn handle_terminal_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx, pty: Optio
                 return;
             }
             st.on_terminal(pinned.as_deref(), |st| {
-                if !st.terminal_controlling
-                    || st.terminal_subscribe_seq != subscription
-                    || st.selected_pty_id != selected
-                {
-                    return;
-                }
-                let text = content.text();
-                if st.mcp_intercept_callback_paste(text) {
+                if st.terminal_subscribe_seq == subscription && st.selected_pty_id == selected {
+                    paste(st, content);
                     tx.instant();
-                    return;
                 }
-                let files = UploadFile::from_clipboard(content);
-                if !files.is_empty() {
-                    st.upload_to_terminal(files);
-                } else if !text.is_empty() {
-                    st.send_terminal_paste(text);
-                } else {
-                    st.send_terminal_bytes("\u{16}");
-                }
-                tx.instant();
             });
         });
         return true;

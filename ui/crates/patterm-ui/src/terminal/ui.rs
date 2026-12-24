@@ -109,9 +109,8 @@ impl TerminalSearch {
 pub struct TerminalUiState {
     pub selection: Option<TermSelection>,
     pub search: TerminalSearch,
-    #[cfg(target_os = "android")]
+    /// The touch bar's line, kept here until it is sent.
     pub line: TextEdit,
-    #[cfg(target_os = "android")]
     pub mask_line: bool,
     revision: u64,
 }
@@ -121,9 +120,7 @@ impl Default for TerminalUiState {
         Self {
             selection: None,
             search: TerminalSearch::default(),
-            #[cfg(target_os = "android")]
             line: TextEdit::new(""),
-            #[cfg(target_os = "android")]
             mask_line: false,
             revision: 1,
         }
