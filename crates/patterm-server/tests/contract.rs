@@ -3008,10 +3008,19 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             )
         );
         // Prereleases come from the release listing: drafts and other tags
-        // don't count.
+        // don't count. GitHub allows 125,000 characters of notes each.
+        let mut listing = vec![
+            json!({ "tag_name": "v9.0.0", "draft": true }),
+            json!({ "tag_name": "nightly" }),
+            json!({ "tag_name": "v1.4.0-rc.1" }),
+        ];
+        listing.extend((0..7).map(|n| json!({ "tag_name": format!("v1.3.{n}") })));
+        for release in &mut listing {
+            release["body"] = json!("n".repeat(125_000));
+        }
         files.lock().expect("files").insert(
-            "https://api.test/releases?per_page=30".into(),
-            json!([{ "tag_name": "v9.0.0", "draft": true }, { "tag_name": "nightly" }, { "tag_name": "v1.4.0-rc.1" }, { "tag_name": "v1.3.1" }]).to_string().into_bytes(),
+            "https://api.test/releases?per_page=10".into(),
+            json!(listing).to_string().into_bytes(),
         );
         let state: serde_json::Value = send("POST", "/api/updates/check", None)
             .await
