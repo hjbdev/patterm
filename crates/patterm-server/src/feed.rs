@@ -25,6 +25,7 @@ use crate::figures::Roots;
 use crate::mcp::Caller;
 use crate::notifications::{self, Dedupe, Raise, Selection};
 use crate::settings;
+use crate::socket::{Access, Lane, Operations};
 use crate::time::now_iso;
 
 pub const BODY_LIMIT: usize = 600;
@@ -42,6 +43,18 @@ const QUOTE_LIMIT: usize = 200;
 /// Where posts' images are kept, for as long as the posts are.
 pub fn image_directory(data_dir: &Path) -> PathBuf {
     data_dir.join("feed-images")
+}
+
+/// A reply writes to an agent's session, so its client must control it.
+pub fn register(operations: &mut Operations) {
+    operations.add(
+        "patterm:feed:reply",
+        Lane::Interruptible,
+        Access::Controller,
+        async |caller: crate::socket::Caller, input: FeedReplyInput| {
+            reply(&caller.app, input).await
+        },
+    );
 }
 
 /// What an agent posts.
@@ -238,7 +251,7 @@ pub async fn page(db: &Database, limit: Option<u32>) -> AppResult<FeedPage> {
             id: row.id,
             project_id: row.project_id,
             project_name: row.project_name,
-            can_reply: author.as_ref().is_some_and(|a| a.process_id.is_some()),
+            process_id: author.as_ref().and_then(|author| author.process_id.clone()),
             session_id: author.map(|author| author.session_id),
             author_name: row.author_name,
             author_harness: row.author_harness,
@@ -260,7 +273,8 @@ pub async fn page(db: &Database, limit: Option<u32>) -> AppResult<FeedPage> {
 /// Sends the user's reply to the post's agent, then records it. A retry with
 /// the same `message_id` is answered from the prompt ledger, so the agent
 /// gets it once.
-pub async fn reply(app: &App, post_id: &str, input: FeedReplyInput) -> AppResult<FeedReplied> {
+async fn reply(app: &App, input: FeedReplyInput) -> AppResult<FeedReplied> {
+    let post_id = input.post_id.as_str();
     let text = input.text.trim();
     limit("text", text, REPLY_LIMIT)?;
     let message_id = uuid::Uuid::parse_str(&input.message_id)
@@ -285,6 +299,13 @@ pub async fn reply(app: &App, post_id: &str, input: FeedReplyInput) -> AppResult
             format!("{author_name} has stopped. Resume its conversation to reply."),
         )
     })?;
+    // The caller controls the process it named, which must be the author's.
+    if process_id != input.process_id {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!("{author_name} has restarted. Try again."),
+        ));
+    }
     // Never sent as the owner's own prompt: it quotes text an agent wrote,
     // whose mentions would open other projects' threads.
     let sent = app

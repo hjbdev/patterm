@@ -55,8 +55,8 @@ pub struct FeedPost {
     pub session_id: Option<String>,
     pub author_name: String,
     pub author_harness: Option<String>,
-    /// Whether the author is running, so a reply can reach it.
-    pub can_reply: bool,
+    /// The author's process while it runs, which a reply is sent to.
+    pub process_id: Option<String>,
     pub kind: FeedKind,
     pub label: Option<String>,
     pub body: String,
@@ -88,11 +88,14 @@ pub struct FeedQuery {
     pub limit: Option<u32>,
 }
 
-/// `POST /api/feed/{post}/replies`: sends the text to the post's agent.
+/// `patterm:feed:reply`: sends the text to the post's agent, from the client
+/// that controls it.
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(export_to = "feed.ts")]
 pub struct FeedReplyInput {
+    pub process_id: String,
+    pub post_id: String,
     /// A UUID the client makes, so a retry isn't sent twice.
     pub message_id: String,
     pub text: String,

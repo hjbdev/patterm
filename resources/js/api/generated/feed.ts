@@ -29,9 +29,9 @@ export type FeedPost = { id: string, project_id: string, project_name: string,
  */
 session_id: string | null, author_name: string, author_harness: string | null,
 /**
- * Whether the author is running, so a reply can reach it.
+ * The author's process while it runs, which a reply is sent to.
  */
-can_reply: boolean, kind: FeedKind, label: string | null, body: string, images: Array<FeedImage>,
+process_id: string | null, kind: FeedKind, label: string | null, body: string, images: Array<FeedImage>,
 /**
  * A question the user has neither answered nor dismissed.
  */
@@ -52,9 +52,10 @@ export type FeedReplied = { delivery: DeliveryOutcome, reply: FeedReply, };
 export type FeedReply = { id: string, author: FeedAuthor, body: string, images: Array<FeedImage>, created_at: string, };
 
 /**
- * `POST /api/feed/{post}/replies`: sends the text to the post's agent.
+ * `patterm:feed:reply`: sends the text to the post's agent, from the client
+ * that controls it.
  */
-export type FeedReplyInput = {
+export type FeedReplyInput = { process_id: string, post_id: string,
 /**
  * A UUID the client makes, so a retry isn't sent twice.
  */

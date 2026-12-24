@@ -268,7 +268,6 @@ pub const ROUTES: &[Route] = &[
     // The feed, reached by `?host=`. It has no TypeScript counterpart.
     route("GET", "/api/feed", "feed"),
     route("POST", "/api/feed/seen", "feed"),
-    route("POST", "/api/feed/{post}/replies", "feed"),
     route("POST", "/api/feed/{post}/dismiss", "feed"),
     // BROWSER_TOOLS: status labels.
     route(
@@ -409,6 +408,8 @@ pub const OPERATIONS: &[Operation] = &[
         "patterm:terminal:take-control",
     ),
     operation("patterm:terminal:input", "patterm:terminal:input"),
+    // It has no TypeScript counterpart.
+    operation("patterm:feed:reply", "feed"),
     operation("patterm:terminal:resize", "patterm:terminal:resize"),
     operation("patterm:terminal:configure", "patterm:terminal:configure"),
     operation("patterm:terminal:refresh", "patterm:terminal:refresh"),

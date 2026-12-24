@@ -180,6 +180,8 @@ fn filters(s: &AppState) -> El {
         .w_full()
         .min_w(0.0)
         .gap(6.0)
+        // Room for the focus ring, which the scroller clips.
+        .py(3.0)
         .scroll_x()
         .children(FeedFilter::ALL.into_iter().filter_map(|filter| {
             let count = s.feed.count(filter);
@@ -254,7 +256,7 @@ fn group_view(s: &AppState, group: &FeedGroup<'_>, mobile: bool) -> El {
 
 fn post_view(s: &AppState, key: &PostKey, post: &FeedPost, mobile: bool) -> El {
     let id = format!("feed-{}-{}", key.host, key.id);
-    let replying = post.can_reply && s.feed.replying.as_ref() == Some(key);
+    let replying = post.process_id.is_some() && s.feed.replying.as_ref() == Some(key);
     let mut title = row()
         .w_full()
         .min_w(0.0)
@@ -266,7 +268,7 @@ fn post_view(s: &AppState, key: &PostKey, post: &FeedPost, mobile: bool) -> El {
         .children((!key.host.is_empty()).then(|| muted(&key.host)))
         .child(muted(&ago_label(&post.created_at, s.feed.now())))
         .child(spacer());
-    if post.can_reply {
+    if post.process_id.is_some() {
         let key = key.clone();
         let field = format!("{id}-input");
         title = title.child(action(&id, "Reply", &icons::REPLY).expanded(replying).on_press(

@@ -13,7 +13,7 @@ use patterm_protocol::feed::{
 };
 use rune::TextEdit;
 use rune_kit::SelectState;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::context::day_label;
 use super::hosts::{HostList, on_host};
@@ -69,6 +69,7 @@ pub struct PostKey {
 
 /// A reply being sent. `message_id` stays the same when it is tried again.
 struct Sending {
+    process_id: String,
     message_id: String,
     text: String,
     in_flight: bool,
@@ -390,7 +391,11 @@ impl AppState {
         if text.is_empty() || self.feed.is_sending(key) {
             return;
         }
-        let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(process_id) = self.feed.post_mut(key).and_then(|post| post.process_id.clone())
+        else {
             return;
         };
         // The same words sent again are a retry, which the agent gets once.
@@ -403,17 +408,74 @@ impl AppState {
         self.feed.sending.insert(
             key.clone(),
             Sending {
-                message_id: message_id.clone(),
-                text: text.clone(),
+                process_id: process_id.clone(),
+                message_id,
+                text,
                 in_flight: true,
             },
         );
         self.feed.reply_errors.remove(key);
-        net.send(NetCommand::HttpPost {
-            id: self.feed.request_id("reply", &format!("{}/{}", key.host, key.id)),
-            path: post_path(key, "replies"),
-            body: serde_json::to_value(FeedReplyInput { message_id, text }).ok(),
+        // Only the client controlling an agent may write to it, so a reply
+        // joins the agent and takes control first, unless it is joined already.
+        if self.watching_agent(&process_id) {
+            self.feed_reply_step(key, "claim");
+        } else {
+            self.feed_reply_step(key, "join");
+        }
+    }
+
+    /// Whether the open conversation or bot is this process's, so its
+    /// subscription must outlive a reply.
+    fn watching_agent(&self, process_id: &str) -> bool {
+        self.subscribed_agent_process.as_deref() == Some(process_id)
+            || self.bots.subscribed_process.as_deref() == Some(process_id)
+    }
+
+    /// One request of a reply: `join`, then `claim`, then `reply`; `leave`
+    /// follows either outcome.
+    fn feed_reply_step(&self, key: &PostKey, step: &str) {
+        let (Some(net), Some(sending)) = (&self.net, self.feed.sending.get(key)) else {
+            return;
+        };
+        let process_id = &sending.process_id;
+        let (tool, arguments) = match step {
+            "join" => (
+                "patterm:agent:subscribe",
+                json!({ "process_id": process_id, "subscribed": true, "snapshot": false }),
+            ),
+            "claim" => ("patterm:terminal:take-control", json!({ "process_id": process_id })),
+            "reply" => (
+                "patterm:feed:reply",
+                json!(FeedReplyInput {
+                    process_id: process_id.clone(),
+                    post_id: key.id.clone(),
+                    message_id: sending.message_id.clone(),
+                    text: sending.text.clone(),
+                }),
+            ),
+            _ => (
+                "patterm:agent:subscribe",
+                json!({ "process_id": process_id, "subscribed": false }),
+            ),
+        };
+        net.send(NetCommand::Rpc {
+            id: self.feed.request_id(step, &format!("{}/{}", key.host, key.id)),
+            tool: tool.into(),
+            arguments,
         });
+    }
+
+    /// Stops receiving the agent's conversation, unless it is on screen or
+    /// another reply to the agent is on its way.
+    fn feed_reply_leave(&self, key: &PostKey) {
+        if let Some(sending) = self.feed.sending.get(key)
+            && !self.watching_agent(&sending.process_id)
+            && !self.feed.sending.iter().any(|(other, reply)| {
+                other != key && reply.in_flight && reply.process_id == sending.process_id
+            })
+        {
+            self.feed_reply_step(key, "leave");
+        }
     }
 
     pub fn dismiss_feed_question(&mut self, key: &PostKey) {
@@ -455,7 +517,10 @@ impl AppState {
             id: id.to_owned(),
         };
         match kind {
-            "reply" => {
+            "join" if ok => self.feed_reply_step(&key, "claim"),
+            "claim" if ok => self.feed_reply_step(&key, "reply"),
+            "join" | "claim" | "reply" => {
+                self.feed_reply_leave(&key);
                 let replied = result
                     .filter(|_| ok)
                     .and_then(|value| serde_json::from_value::<FeedReplied>(value).ok());
@@ -547,7 +612,7 @@ fn demo_page() -> FeedPage {
         session_id: Some("sess_rune_spike".into()),
         author_name: "Rune Frontend Spike".into(),
         author_harness: Some("claude".into()),
-        can_reply: true,
+        process_id: Some("proc_rune_spike".into()),
         kind,
         label: label.map(str::to_owned),
         body: body.into(),
@@ -594,7 +659,7 @@ fn demo_page() -> FeedPage {
         30,
         "Long menus no longer run off the bottom of the window.",
     ));
-    stopped.can_reply = false;
+    stopped.process_id = None;
     FeedPage {
         posts: vec![
             rune(post(

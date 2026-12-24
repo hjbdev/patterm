@@ -153,6 +153,7 @@ impl AppState {
             crate::browser::socket::register(&mut operations);
             crate::push::presence::register(&mut operations);
             crate::bots::socket::register(&mut operations);
+            crate::feed::register(&mut operations);
             Sockets::new(operations)
         });
 
