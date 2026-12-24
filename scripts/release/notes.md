@@ -1,9 +1,9 @@
-## Patterm 0.9.0-beta.13
+## Patterm 0.9.0-beta.14
 
-This prerelease brings tiling to Rune: keep terminals and panels open beside a
-conversation, several at once. It also fixes a crash when pairing hosts from the
-browser. Update the server and every Rune client together, including paired
-hosts. There is no beta.12: its Android build failed, so it was never published.
+This prerelease brings Rune, the new interface, close to the current web client:
+links and notifications open in it, it installs as an app, its terminals work
+from a phone browser, and most of the missing actions are there. Update the
+server and every Rune client together, including paired hosts.
 
 Updating from beta.10 or earlier removes saved memory: agents, bots and voice
 calls can no longer read or save memory notes. Copy any you still need into your
@@ -13,26 +13,33 @@ Updating from beta.9 or earlier also deletes the semantic history search index,
 and older versions can't open the history database afterwards. Your
 conversations stay. Keep a matching backup if you might go back.
 
-### Tiling in Rune
+### New in Rune
 
-- Pin todos, scratchpads, worktrees, links, servers, subagents, secrets, the
-  browser or a terminal beside a conversation, from its chip, the terminal
-  drawer or `+`, or by dragging it into place.
-- Drag tiles to rearrange them or group them as tabs, and drag the gaps to
-  resize.
-- Alt with H, J, K, L or an arrow moves between tiles. Add Shift to move a tile
-  or Ctrl to resize it. Alt+F is full screen, Alt+G groups and Alt+Q unpins.
-- Each agent keeps its own layout on the device you set it up on. The Android app
-  keeps them only until it closes.
+- Links to agents, terminals, bots, todos, scratchpads, settings and other pages
+  open in Rune. A push notification opens what it is about when Rune is already
+  open.
+- In the browser, Rune can be installed as an app, shows a page when you are
+  offline, and counts unread notifications.
+- Terminals take typing from phone and tablet browsers, accents and input
+  methods, and files you drop or paste.
+- Timers are in the command palette, with Pause, Resume, Cancel and Go to agent.
+- Set an agent's status label from its menu, and edit attached links.
+- Prompts waiting in OpenCode's queue show as Queued or Steering, and can be
+  edited or sent again.
+- Todos can be deleted, assigned, filtered by assignee and made to wait on each
+  other. Scratchpads can be deleted and copied as Markdown.
+- Group agents by status, and choose whether snoozed and bot-started agents show.
+  Snoozed agents are now hidden unless you turn on Show snoozed.
+- The web client's keyboard shortcuts work, and new installations get a Get
+  started checklist.
 
-### Fixes in Rune
+### Fixes
 
-- **Show pairing code** in Settings › Hosts no longer crashes the browser client.
-- Words dictated with a phone keyboard can be sent straight away, and are kept
-  when you leave the conversation.
-- Calls to Patterm's own tools open to a readable message and reply.
-- After you update from Settings › About, each window and browser tab offers to
-  move to the new version. This starts with the next update after this one.
+- An automation that belongs to no project opens in its own conversation, so you
+  can answer what it asks. It also runs if the assistant has never been opened.
+- Pasting into an agent's browser from Rune works again.
+- A prompt sent from Rune no longer disappears before the agent lists it.
+- Reopening Rune after an agent has closed no longer shows an empty conversation.
 
 ### Rust server on Windows and macOS
 
@@ -40,17 +47,17 @@ The Rust server now runs on Windows and macOS, but it isn't in this prerelease's
 downloads yet. The Windows and macOS packages here still contain the TypeScript
 version.
 
-The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/CHANGELOG.md)
+The [changelog](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.14/CHANGELOG.md)
 lists every change.
 
 ### Android
 
-`patterm-0.9.0-beta.13-android-arm64.apk` is signed with the same release key as
-beta.4 to beta.11, so it installs over any of them and keeps your data. If you still
+`patterm-0.9.0-beta.14-android-arm64.apk` is signed with the same release key as
+beta.4 to beta.13, so it installs over any of them and keeps your data. If you still
 have a development build (version code 15 or earlier), uninstall it first. That
 clears the saved server, sign-in, previews and settings on the device, and
 doesn't affect your server. See
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/ui/android/README.md).
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.14/ui/android/README.md).
 
 ### Install
 
@@ -61,7 +68,7 @@ changing versions. Run the command from a terminal outside Patterm, such as an
 SSH session, because it restarts Patterm's service.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.13/install.sh | bash -s -- --version 0.9.0-beta.13 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.14/install.sh | bash -s -- --version 0.9.0-beta.14 --update
 ```
 
 To try Rune in the browser, open `/experimental/` on the same origin. Return to
@@ -74,8 +81,8 @@ it. For installations still on the TypeScript server, follow the
 ### Known limits
 
 The Linux app still lacks voice calls and an unread badge on its icon.
-Terminal search in Rune covers visible cells. Use Vue for full
-scrollback search, video playback, HTML figures and one-off launch overrides.
+Terminal search in Rune covers visible cells. Use Vue for HTML figures,
+including any that play video.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.13/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.14/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
