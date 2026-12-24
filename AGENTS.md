@@ -55,9 +55,9 @@ at every old Vue address, and `public/sw.js` keeps its path and root scope: save
 links, installed apps and push subscriptions depend on them.
 
 The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
-(`app/`) are deprecated. The Rust server no longer serves Vue; only the macOS and
-Windows Electron builds and the TypeScript server use it. Don't add features there,
-and don't break the endpoints they call. They need Node >=24 <27 and pnpm v11.
+(`app/`) are deprecated. The Rust server no longer serves Vue, and no release uses
+Electron or the TypeScript backend. Don't add features there, and don't break the
+endpoints they call. They need Node >=24 <27 and pnpm v11.
 
 ## Terminal Implementation
 
@@ -107,6 +107,7 @@ Browser paths are server paths; hide native directory browsing in browser mode.
 - Agents never control another host's agents; they message them. The one write
   across hosts is saving a routine, which the other host then owns and runs.
 - A child's `notify_user` and `request_close` go to its parent, not the user.
+- `feed_post` puts an update or question on the user's feed. Replies reach the agent as `[feed reply]` messages.
 
 Never edit a harness's own configuration (`~/.claude.json`,
 `~/.codex/config.toml`, OpenCode settings). Deliver Patterm's MCP servers

@@ -22,13 +22,14 @@ pub enum Tab {
     Settings,
     Routines,
     Usage,
+    Feed,
 }
 
 impl Tab {
-    /// Settings, Usage and Routines open as full-screen pages without the rail or sidebar
-    /// (`WorkbenchLayout.vue` `showStandalonePage`).
+    /// Settings, Usage, Routines and the Feed open as full-screen pages without the rail or
+    /// sidebar (`WorkbenchLayout.vue` `showStandalonePage`); the Feed keeps the rail.
     pub fn is_standalone(self) -> bool {
-        matches!(self, Self::Settings | Self::Usage | Self::Routines)
+        matches!(self, Self::Settings | Self::Usage | Self::Routines | Self::Feed)
     }
 
     /// The standalone page's header title.
@@ -37,6 +38,7 @@ impl Tab {
             Self::Settings => "Settings",
             Self::Usage => "Usage",
             Self::Routines => "Automations",
+            Self::Feed => "Feed",
             _ => "",
         }
     }

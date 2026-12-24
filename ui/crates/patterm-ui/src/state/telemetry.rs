@@ -303,6 +303,7 @@ pub(super) fn page_name(s: &AppState) -> &'static str {
     match s.tab {
         Tab::Settings => "settings",
         Tab::Usage => "usage",
+        Tab::Feed => "feed",
         Tab::Routines => "routines",
         Tab::NewConversation => "newConversation",
         Tab::ProjectPages => match s.context.page {

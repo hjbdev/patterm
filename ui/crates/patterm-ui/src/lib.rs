@@ -438,6 +438,11 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.open_edit_routine("routine_audit");
         s.routines.draft.advanced = true;
     }),
+    ("feed", |s| {
+        s.tab = Tab::Feed;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+    }),
     ("usage", |s| {
         s.tab = Tab::Usage;
         s.mobile_screen = MobileScreen::Detail;
@@ -588,6 +593,11 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.routines_step_back() {
                 return true;
             }
+        }
+        // Escape closes a feed reply before it leaves the feed.
+        if !s.has_blocking_modal() && s.tab == Tab::Feed && s.feed.replying.take().is_some() {
+            tx.instant();
+            return true;
         }
         // Escape leaves a desktop standalone page (Settings, Usage, Automations) for the
         // workbench it opened from.

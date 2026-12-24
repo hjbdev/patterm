@@ -387,7 +387,12 @@ async fn the_web_client_revalidates_assets_and_keeps_session_html_private() {
     }
 
     // Every page, old Vue ones included, is Rune with this browser's session.
-    for path in ["/", "/projects/p/agents/a", "/projects/p/launches/l"] {
+    for path in [
+        "/",
+        "/feed",
+        "/projects/p/agents/a",
+        "/projects/p/launches/l",
+    ] {
         let page = app
             .get(path)
             .header("host", HOST)

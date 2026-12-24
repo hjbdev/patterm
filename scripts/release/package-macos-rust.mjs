@@ -81,7 +81,7 @@ fs.writeFileSync(path.join(stage, 'BUILD'), [
 run('ditto', '-c', '-k', '--norsrc', '--keepParent', stage, zip);
 fs.writeFileSync(`${zip}.sha256`, `${createHash('sha256').update(fs.readFileSync(zip)).digest('hex')}  ${path.basename(zip)}\n`);
 fs.rmSync(stage, { recursive: true, force: true });
-fs.writeFileSync(path.join(out, 'install-rust-macos.sh'), installer, { mode: 0o755 });
+fs.writeFileSync(path.join(out, 'install-macos.sh'), installer, { mode: 0o755 });
 console.log(zip);
 
 // Spotlight, the Dock and the app's windows need a bundle with a name and icon.

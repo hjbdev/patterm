@@ -171,10 +171,27 @@ Closing the browser stops nothing; agents, processes, timers and imports keep
 running. See [Linux server](https://patterm.com/docs/linux-server) and
 [Browser and phone access](https://patterm.com/docs/browser-and-phone).
 
-Experimental desktop builds for macOS (Apple Silicon and Intel) and Windows 10
-or 11 are attached to each [release](https://github.com/hjbdev/patterm/releases).
-They haven't had hands-on testing with agent CLIs yet, and have no background
-service.
+Patterm also runs on macOS (Apple silicon and Intel) and Windows 10 or 11, as an
+experiment: it hasn't had hands-on testing with agent CLIs there yet. The same
+background service starts when you sign in, and the Rune app opens it. On macOS:
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash
+```
+
+On Windows, from PowerShell:
+
+```powershell
+irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
+```
+
+Until 0.9.0 is out, these install 0.8.0's Electron app. For a beta, use the
+commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
+
+The app shows no desktop notifications on macOS or Windows yet. Turn them on in a
+browser at `http://localhost:8787` instead. If you have the earlier Electron app,
+quit it first. Its projects and conversations aren't carried over, and its files
+stay where they are; see [coming from the Electron app](docs/development.md#coming-from-the-electron-app).
 
 Agents can use `figure_render` to show sandboxed, interactive `@rune/ui` figures.
 Saved templates keep their original version when an agent publishes a new one.

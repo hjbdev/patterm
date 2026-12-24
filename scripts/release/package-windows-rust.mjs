@@ -5,30 +5,33 @@
 //   RUNE_WEB_OUT=dist/renderer bash ui/scripts/build-web.sh
 //   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
 //   cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
-// Usage: node scripts/release/package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR
+// Usage: node scripts/release/package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brandWindowsExecutable } from './brand-windows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR';
+const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
 // Shiki's GPL-3.0 grammars and theme must stay out of releases (see package.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
-const BINARIES = {
-  'patterm-server.exe': 'target/release',
-  'patterm-host.exe': 'target/release',
-  'patterm-mcp.exe': 'target/release',
-  'patterm-service.exe': 'target/release',
-  'patterm-ui.exe': 'ui/target/release'
-};
 
 const options = parseArgs(process.argv.slice(2));
+const profile = options.profile ?? 'release';
 if (process.platform !== 'win32') fail('package the Windows release on Windows, whose tar writes zip archives');
 if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(options.version ?? '')) fail('--version must be a semantic version without a leading v');
 if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(options.repo ?? '')) fail('--repo must be OWNER/NAME');
 if (!options.out) fail('--out is required');
+if (!['release', 'debug'].includes(profile)) fail('--profile must be release or debug');
+const BINARIES = {
+  'patterm-server.exe': `target/${profile}`,
+  'patterm-host.exe': `target/${profile}`,
+  'patterm-mcp.exe': `target/${profile}`,
+  'patterm-service.exe': `target/${profile}`,
+  'patterm-ui.exe': `ui/target/${profile}`
+};
 
 const renderer = path.join(ROOT, 'dist', 'renderer');
 for (const file of ['index.html', 'app_bg.wasm']) {
@@ -52,6 +55,10 @@ fs.mkdirSync(path.join(stage, 'target', 'release'), { recursive: true });
 fs.mkdirSync(path.join(stage, 'scripts'));
 fs.cpSync(renderer, path.join(stage, 'dist', 'renderer'), { recursive: true });
 for (const [file, directory] of Object.entries(BINARIES)) fs.copyFileSync(path.join(ROOT, directory, file), path.join(stage, 'target', 'release', file));
+// Rust links no icon or version. Explorer, the taskbar and the Start menu show them.
+const app = path.join(stage, 'target', 'release', 'patterm-ui.exe');
+fs.writeFileSync(app, brandWindowsExecutable(fs.readFileSync(app),
+  fs.readFileSync(path.join(ROOT, 'public', 'icons', 'icon.ico')), options.version, 'patterm-ui.exe'));
 for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.copyFileSync(path.join(ROOT, file), path.join(stage, file));
 
 // The installed copy carries the key and installer later updates trust.
@@ -75,7 +82,7 @@ fs.writeFileSync(path.join(stage, 'BUILD'), [
 execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-a', '-cf', zip, '-C', out, name], { stdio: 'inherit' });
 fs.writeFileSync(`${zip}.sha256`, `${createHash('sha256').update(fs.readFileSync(zip)).digest('hex')}  ${path.basename(zip)}\n`);
 fs.rmSync(stage, { recursive: true, force: true });
-fs.writeFileSync(path.join(out, 'install-rust.ps1'), installer);
+fs.writeFileSync(path.join(out, 'install.ps1'), installer);
 console.log(zip);
 
 // The machine field of a PE file's header.
@@ -91,7 +98,7 @@ function requireX64(file) {
 function parseArgs(args) {
   const parsed = {};
   for (let index = 0; index < args.length; index += 2) {
-    const key = { '--version': 'version', '--repo': 'repo', '--out': 'out' }[args[index]];
+    const key = { '--version': 'version', '--repo': 'repo', '--out': 'out', '--profile': 'profile' }[args[index]];
     if (!key || args[index + 1] === undefined) fail(USAGE);
     parsed[key] = args[index + 1];
   }

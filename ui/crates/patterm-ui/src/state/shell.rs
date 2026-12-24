@@ -190,6 +190,7 @@ pub enum NotificationTarget {
         message: Option<String>,
     },
     Usage,
+    Feed,
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -257,6 +258,7 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
         ["projects"] => NotificationTarget::Projects,
         ["usage"] => NotificationTarget::Usage,
+        ["feed"] => NotificationTarget::Feed,
         // Automations show the log that used to have its own page.
         ["routines", "log"] => NotificationTarget::Routines {
             host: param("host"),
@@ -3814,6 +3816,12 @@ impl AppState {
         }
     }
 
+    /// Open the conversation behind a feed post.
+    pub fn open_feed_session(&mut self, session_id: &str) {
+        self.shell.mobile_section = MobileSection::Threads;
+        self.select_session(session_id);
+    }
+
     fn open_notification_project(&mut self, project_id: &str) {
         if !self.projects.iter().any(|p| p.id == project_id) {
             return;
@@ -3950,6 +3958,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Usage => self.open_mobile_tab(Tab::Usage),
+            NotificationTarget::Feed => self.open_mobile_tab(Tab::Feed),
             // The desktop has no projects page: the tray just closes.
             NotificationTarget::Projects => {
                 if self.startup.phone.get() == Some(true) {

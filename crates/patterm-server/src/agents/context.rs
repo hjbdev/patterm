@@ -39,6 +39,11 @@ pub fn project(
         || "help gives a tool's usage notes.".to_owned(),
         code_mode_line,
     );
+    let feed_line = if child {
+        ""
+    } else {
+        "\n- When you finish something the user would notice, tell them with feed_post."
+    };
     let child_line = if child {
         "\n- Call report_to_parent when you finish, get blocked or fail, and after each follow-up."
     } else {
@@ -49,7 +54,7 @@ pub fn project(
 
 - Link your work to this session: worktree_attach for worktrees you made yourself, reference_attach for PRs, issues and preview URLs.
 - While waiting on a review, CI or the user, set a status_set label; clear it after.
-- Use secret_request for passwords and keys, browser_request_help for CAPTCHAs.{figure_line}
+- Use secret_request for passwords and keys, browser_request_help for CAPTCHAs.{feed_line}{figure_line}
 - {tool_line}
 - Call request_close when nothing is left to do.{child_line}"
     )

@@ -1380,7 +1380,12 @@ fn context_popover(
     .build(k, layer)
 }
 
-fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> Option<El> {
+pub(super) fn media_viewer(
+    s: &AppState,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+    mobile: bool,
+) -> Option<El> {
     let owner = s.active_agent_process_id().map(str::to_owned);
     let viewer = s.media_viewer(owner.as_deref())?;
     let item = viewer.items.get(viewer.index)?.clone();

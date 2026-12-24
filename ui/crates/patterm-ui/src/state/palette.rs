@@ -159,6 +159,7 @@ pub enum PaletteGlyph {
     Copy,
     Close,
     Settings,
+    Feed,
     Usage,
     Routines,
     Timer,
@@ -222,6 +223,7 @@ pub enum PaletteAction {
     },
     /// Open Settings, Usage, or Scheduled.
     OpenSettings,
+    OpenFeed,
     OpenUsage,
     OpenRoutines,
     /// Drill into the launch page and its harness, preset and worktree choices.
@@ -1204,6 +1206,8 @@ fn server_glyph(cmd: &ServerCommand) -> PaletteGlyph {
         PaletteGlyph::History
     } else if id.starts_with("renderer:settings") {
         PaletteGlyph::Settings
+    } else if id.starts_with("renderer:feed") {
+        PaletteGlyph::Feed
     } else if id.starts_with("renderer:usage") {
         PaletteGlyph::Usage
     } else if id.starts_with("renderer:routines") {
@@ -1477,6 +1481,7 @@ impl AppState {
             Tab::Settings => "settings",
             Tab::Routines => "routines",
             Tab::Usage => "usage",
+            Tab::Feed => "feed",
         }
     }
 
@@ -1933,6 +1938,7 @@ impl AppState {
             "settings" => self.open_settings(super::settings::SettingsSection::LookAndFeel),
             "routines" => self.open_routines_list(),
             "usage" => self.open_tab(Tab::Usage),
+            "feed" => self.open_tab(Tab::Feed),
             "bots" => self.open_tab(Tab::Bots),
             "agents" => self.open_tab(Tab::Conversation),
             "terminals" => self.open_tab(Tab::Terminal),
@@ -2160,6 +2166,13 @@ impl AppState {
             page.drills = true;
             rows.push(page);
         }
+        rows.push(row(
+            "renderer:feed".into(),
+            "Feed",
+            PaletteSection::Navigation,
+            PaletteGlyph::Feed,
+            PaletteAction::OpenFeed,
+        ));
         rows.push(row(
             "renderer:usage".into(),
             "Usage",
@@ -3317,6 +3330,7 @@ impl AppState {
             PaletteAction::OpenSettings => {
                 self.open_settings(super::settings::SettingsSection::LookAndFeel);
             }
+            PaletteAction::OpenFeed => self.open_tab(Tab::Feed),
             PaletteAction::OpenUsage => self.open_tab(Tab::Usage),
             PaletteAction::OpenRoutines => self.open_routines_list(),
             PaletteAction::LaunchAgent => self.palette_launch_agent(&text),

@@ -304,7 +304,8 @@ fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
         );
     }
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    // On the heap: Windows gives the main thread a 1 MB stack.
+    let mut buffer = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
         let read = file

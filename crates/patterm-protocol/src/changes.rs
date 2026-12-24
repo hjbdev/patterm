@@ -19,4 +19,5 @@ pub enum ChangeTopic {
     Browser,
     Secrets,
     Layout,
+    Feed,
 }

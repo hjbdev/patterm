@@ -8,6 +8,7 @@ pub mod control_drawer;
 pub mod conversation;
 pub mod conversation_cards;
 pub mod diff;
+pub mod feed;
 pub mod figure;
 pub mod figures;
 pub mod gallery;
@@ -121,6 +122,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut layer: Vec<El> = Vec::new();
     let root = if mobile {
         mobile::view(s, kit, cx, &mut layer)
+    } else if s.tab == Tab::Feed {
+        inset_page(feed_layout(s, kit, cx, &mut layer), cx)
     } else if s.tab.is_standalone() {
         inset_page(standalone_page(s, kit, cx, &mut layer), cx)
     } else {
@@ -373,6 +376,45 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
     root
 }
 
+/// The feed beside the rail. It covers every project, so no sidebar.
+fn feed_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
+    let c = ds::c();
+    let mut root = row()
+        .key("root-desktop")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
+        .child(mode_rail(s))
+        .child(
+            row()
+                .key("desktop-main-wrap")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h_full()
+                .py(8.0)
+                .pr(8.0)
+                .child(card_chrome(
+                    col()
+                        .key("workspace-card")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .h_full()
+                        .instant_changes()
+                        .fill(c.surface)
+                        .child(feed::view(s, k, cx, false, layer)),
+                    CardEdge::All,
+                    c.border_shell,
+                )),
+        );
+    if s.shell.notification_tray_open {
+        root = root.child(notifications::desktop_panel(s));
+    }
+    root
+}
+
 /// `WorkbenchLayout.vue` `showStandalonePage`: Settings, Usage and Routines take the whole
 /// window, without the rail or sidebar, under an `h-11` header with a back button.
 fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -468,7 +510,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
     root
 }
 
-/// `SidebarModeRail.vue`: the three sidebar modes, pinned bots, then Search, Notifications
+/// `SidebarModeRail.vue`: the three sidebar modes and the feed, pinned bots, then Search, Notifications
 /// and the app's own pages at the foot.
 fn mode_rail(s: &AppState) -> El {
     let c = ds::c();
@@ -504,7 +546,8 @@ fn mode_rail(s: &AppState) -> El {
                     &icons::BOT,
                     bots_dot.map(RailBadge::Dot),
                 ))
-                .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDERS, None)),
+                .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDERS, None))
+                .child(feed_btn(s)),
         )
         .children(pinned_bots(s))
         .child(spacer().key("rail-spacer"))
@@ -524,7 +567,7 @@ fn mode_rail(s: &AppState) -> El {
                         AppState::restore_get_started,
                     )
                 }))
-                .children(s.shell.sidebar_collapsed.then(|| {
+                .children((s.shell.sidebar_collapsed && s.tab != Tab::Feed).then(|| {
                     utility_btn(
                         "rail-show-sidebar",
                         &icons::PANEL_LEFT,
@@ -567,22 +610,53 @@ fn mode_rail(s: &AppState) -> El {
 }
 
 enum RailBadge {
-    /// Amber count of threads waiting on the user.
+    /// Amber count of threads or questions waiting on the user.
     Count(usize),
     /// A dot: amber when a bot waits on the user, primary for an unread reply.
     Dot(bool),
 }
 
-/// A 40×40 `rounded-xl` mode button; the active mode carries the `4×20` white bar.
 fn mode_btn(
     s: &AppState,
     mode: SidebarMode,
     glyph: &'static rune::Icon,
     badge: Option<RailBadge>,
 ) -> El {
+    let active = s.tab != Tab::Feed && s.sidebar_mode() == mode;
+    rail_btn(mode.label(), glyph, active, badge, move |st| {
+        // The feed has no sidebar to show the mode in.
+        if st.tab == Tab::Feed {
+            st.leave_standalone_page();
+        }
+        st.choose_sidebar_mode(mode);
+    })
+}
+
+/// The feed, with a count of the questions waiting there.
+fn feed_btn(s: &AppState) -> El {
+    let waiting = s.feed.waiting_count();
+    rail_btn(
+        "Feed",
+        &icons::ACTIVITY,
+        s.tab == Tab::Feed,
+        (waiting > 0).then_some(RailBadge::Count(waiting)),
+        |st| {
+            if st.tab != Tab::Feed {
+                st.open_tab(Tab::Feed);
+            }
+        },
+    )
+}
+
+/// A 40×40 `rounded-xl` mode button; the active one carries the `4×20` white bar.
+fn rail_btn(
+    label: &'static str,
+    glyph: &'static rune::Icon,
+    active: bool,
+    badge: Option<RailBadge>,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
     let c = ds::c();
-    let active = s.sidebar_mode() == mode;
-    let label = mode.label();
     let slug = label.to_lowercase();
     let mut wrap = row().key(format!("rail-mode-{slug}")).w_full().h(40.0).center();
 
@@ -643,7 +717,7 @@ fn mode_btn(
             .press_fill(if active { c.rail_active } else { c.chip_hover })
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
-                st.choose_sidebar_mode(mode);
+                on_press(st);
             })
             .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted }))
             .children(badge_el),
@@ -792,6 +866,7 @@ pub(crate) fn workspace_card(
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
         Tab::Routines => routines::view(s, k, mobile, layer),
         Tab::Usage => usage::view(s, k, mobile, layer),
+        Tab::Feed => feed::view(s, k, cx, mobile, layer),
     };
     let drawer = !mobile && s.shell.terminal_drawer_open && s.tab != Tab::Terminal;
     let card = col()
@@ -1668,6 +1743,7 @@ mod verification {
             (MobileSection::Terminals, Tab::Terminal),
             (MobileSection::Threads, Tab::Settings),
             (MobileSection::Threads, Tab::Usage),
+            (MobileSection::Threads, Tab::Feed),
             (MobileSection::Threads, Tab::Routines),
         ];
         for (section, tab) in hidden {
@@ -3208,12 +3284,13 @@ mod verification {
                 "Threads",
                 "Bots",
                 "Projects",
+                "Feed",
                 "Search or jump to",
                 "Automations",
                 "Usage",
                 "Settings"
             ],
-            "rail holds the three modes and Vue's foot utilities, in order"
+            "rail holds the three modes, the feed and Vue's foot utilities, in order"
         );
         for gone in [
             "Terminals",
@@ -3249,6 +3326,15 @@ mod verification {
             Tab::Conversation,
             "Bots mode keeps the open conversation"
         );
+
+        // The feed takes the sidebar's place; a mode brings it back.
+        click(&mut rt, "rail-mode-btn-feed");
+        assert_eq!(rt.state.tab, Tab::Feed);
+        assert!(find_live(&rt, "feed-page").is_some());
+        assert!(find_live(&rt, "sidebar-panel").is_none());
+        click(&mut rt, "rail-mode-btn-bots");
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        assert!(find_live(&rt, "sb-bots-header").is_some());
 
         // A mode unfolds a collapsed sidebar.
         click(&mut rt, "sb-collapse");

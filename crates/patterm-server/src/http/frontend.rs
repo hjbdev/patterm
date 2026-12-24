@@ -32,7 +32,7 @@ pub(crate) const FIGURE_FRAME_CSP: &str = "sandbox allow-scripts allow-forms; de
 /// Client pages, which all load `index.html`. Rune opens the page the address
 /// names, or home when it has none.
 static PAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^/(?:settings|usage|routines|bots|projects)(?:/|$)")
+    Regex::new(r"^/(?:settings|usage|feed|routines|bots|projects)(?:/|$)")
         .expect("the page pattern is valid")
 });
 
