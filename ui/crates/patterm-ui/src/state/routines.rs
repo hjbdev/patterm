@@ -3942,7 +3942,7 @@ mod tests {
     #[test]
     fn a_run_without_a_project_opens_until_its_agent_stops() {
         use crate::state::workbench::{project_bot_sessions, project_bots};
-        use crate::state::{HeldWorkbench, Tab};
+        use crate::state::{HeldWorkbench, MobileScreen, Tab};
         let session = |id: &str, process: &str, role: &str| {
             json!({
                 "id": id, "parentId": null, "parentProcessId": null, "processId": process,
@@ -4020,5 +4020,30 @@ mod tests {
         assert_eq!(s.tab, Tab::Routines, "another agent took its place");
         assert_eq!(selected(&s).as_deref(), Some("agent"));
         assert_eq!(s.session_for_process("process_3"), None);
+
+        // The same when it stopped while the app was closed.
+        let reopen = |session: &str, workspace_run: bool| {
+            let mut s = AppState::live();
+            s.conn = ConnState::Live;
+            s.held_workbench = Some(held(2, vec![main()]));
+            s.sync_from_held_workbench();
+            s.restore_location(crate::history::Location {
+                project: "proj".into(),
+                session: Some(session.into()),
+                tab: Tab::Conversation,
+                page: s.context.page,
+                section: s.shell.mobile_section,
+                screen: MobileScreen::Detail,
+                all: false,
+                bot: None,
+                pty: None,
+                worktree: None,
+                record: None,
+                workspace_run,
+            });
+            (s.tab, selected(&s))
+        };
+        assert_eq!(reopen("run", true), (Tab::Routines, Some("agent".into())));
+        assert_eq!(reopen("gone", false), (Tab::Conversation, Some("agent".into())));
     }
 }

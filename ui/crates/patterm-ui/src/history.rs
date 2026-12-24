@@ -174,6 +174,9 @@ pub(crate) struct Location {
     /// The todo, scratchpad or imported conversation open on the project page.
     #[serde(default)]
     pub record: Option<String>,
+    /// `session` is the agent of an automation that belongs to no project.
+    #[serde(default)]
+    pub workspace_run: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -209,6 +212,7 @@ pub(crate) fn sync_location(s: &crate::state::AppState) {
         pty: s.selected_pty_id.clone(),
         worktree: s.selected_worktree_id.clone(),
         record: s.open_record().cloned(),
+        workspace_run: s.open_workspace_run().is_some(),
     };
     let Ok(raw) = serde_json::to_string(&location) else {
         return;

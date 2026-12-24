@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rune no longer takes the agent of an automation that belongs to no project for the assistant’s own conversation.
 - Opening a todo or scratchpad from a bot’s context in Rune reads it from the bot’s own project, instead of sometimes finding nothing.
+- Reopening Rune after the agent you were reading has closed shows another agent in the project, or Automations if it was an automation’s, instead of an empty conversation.
 
 ## [0.9.0-beta.13] - 2026-12-23
 

@@ -1097,10 +1097,16 @@ impl AppState {
         if !self.projects.iter().any(|p| p.id == location.project) {
             return;
         }
-        let session = location.session.filter(|id| {
+        let saved = location.session.is_some();
+        let mut session = location.session.filter(|id| {
             self.hold_workspace_run(id)
                 || self.sessions.iter().any(|s| s.id == *id && s.project_id == location.project)
         });
+        // The agent stopped while the app was closed, so do as if it had stopped on screen.
+        let run_ended = location.workspace_run && session.is_none();
+        if saved && session.is_none() {
+            session = self.default_session(&location.project);
+        }
         self.mobile_screen = location.screen;
         if self.passive_library() {
             self.release_visible_agent();
@@ -1136,6 +1142,9 @@ impl AppState {
         }
         if location.tab != Tab::Figure {
             self.open_tab(location.tab);
+        }
+        if run_ended {
+            self.leave_ended_run();
         }
         if location.tab == Tab::ProjectPages
             && let Some(id) = location.record
@@ -1486,6 +1495,22 @@ impl AppState {
         if let Some(id) = self.workspace_run.take() {
             self.sessions.retain(|s| s.id != id);
         }
+    }
+
+    /// A stopped run's report says how it went; another agent must not take its place.
+    fn leave_ended_run(&mut self) {
+        let phone_home =
+            self.startup.phone.get() == Some(true) && self.mobile_screen == MobileScreen::Home;
+        if self.tab == Tab::Conversation && !phone_home {
+            self.open_tab(Tab::Routines);
+        }
+    }
+
+    /// The agent to show in a project when none is chosen: a running one if there is one.
+    fn default_session(&self, project_id: &str) -> Option<String> {
+        let mut sessions = self.sessions.iter().filter(|s| s.project_id == project_id);
+        let first = sessions.clone().next();
+        sessions.find(|s| s.status == "running").or(first).map(|s| s.id.clone())
     }
 
     fn held_workspace_run(
@@ -2371,7 +2396,6 @@ impl AppState {
             .workspace_run
             .as_ref()
             .and_then(|id| workbench::workspace_run(&held.snapshot, |s| s.id == *id));
-        // A stopped run's report says how it went; another agent must not take its place.
         let run_ended = run.is_none() && self.open_workspace_run().is_some();
         sessions.extend(run);
         let peers = workbench::peer_ids(&held.snapshot);
@@ -2471,26 +2495,11 @@ impl AppState {
                 !self.sessions.iter().any(|s| &s.id == id && self.in_view_scope(s))
             })
         {
-            if run_ended
-                && self.tab == Tab::Conversation
-                && !(self.startup.phone.get() == Some(true)
-                    && self.mobile_screen == MobileScreen::Home)
-            {
-                self.open_tab(Tab::Routines);
+            if run_ended {
+                self.leave_ended_run();
             }
-            let session = self
-                .sessions
-                .iter()
-                .find(|s| {
-                    Some(&s.project_id) == self.selected_project_id.as_ref()
-                        && s.status == "running"
-                })
-                .or_else(|| {
-                    self.sessions
-                        .iter()
-                        .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref())
-                })
-                .map(|s| s.id.clone());
+            let session =
+                self.selected_project_id.as_deref().and_then(|id| self.default_session(id));
             self.switch_session(session);
         }
         if self.missing_terminal_host().is_none()
@@ -3046,6 +3055,7 @@ mod tests {
             pty: None,
             worktree: None,
             record: None,
+            workspace_run: false,
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
@@ -3067,6 +3077,7 @@ mod tests {
             pty: None,
             worktree: None,
             record: Some(id.clone()),
+            workspace_run: false,
         };
         app.context.selected_todo = None;
         app.restore_location(location(&app));
