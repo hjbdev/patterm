@@ -1131,6 +1131,11 @@ impl AppState {
         if location.tab != Tab::Figure {
             self.open_tab(location.tab);
         }
+        if location.tab == Tab::ProjectPages
+            && let Some(id) = location.record
+        {
+            self.open_project_record(&id, None);
+        }
     }
 
     pub fn handle_browser_popstate(&mut self) {
@@ -2964,9 +2969,36 @@ mod tests {
             bot: None,
             pty: None,
             worktree: None,
+            record: None,
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[test]
+    fn a_reload_reopens_the_record_on_the_page() {
+        let mut app = AppState::demo();
+        let id = app.context.todos[0].id.clone();
+        let location = |app: &AppState| crate::history::Location {
+            project: app.selected_project_id.clone().unwrap(),
+            session: None,
+            tab: Tab::ProjectPages,
+            page: crate::ProjectPageKind::Todos,
+            section: MobileSection::Threads,
+            screen: MobileScreen::Detail,
+            all: false,
+            bot: None,
+            pty: None,
+            worktree: None,
+            record: Some(id.clone()),
+        };
+        app.context.selected_todo = None;
+        app.restore_location(location(&app));
+        assert_eq!(app.open_record(), Some(&id));
+
+        app.context.todo_edit.title = TextEdit::new("unsaved");
+        app.restore_location(location(&app));
+        assert_eq!(app.context.todo_edit.title.text, "unsaved", "Back keeps the edit");
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]

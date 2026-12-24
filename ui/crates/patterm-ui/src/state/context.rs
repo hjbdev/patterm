@@ -1569,6 +1569,32 @@ impl AppState {
         }
     }
 
+    /// The record open on the project page in view.
+    pub(crate) fn open_record(&self) -> Option<&String> {
+        match self.context.page {
+            _ if self.tab != super::Tab::ProjectPages => None,
+            ProjectPageKind::Todos => self.context.selected_todo.as_ref(),
+            ProjectPageKind::Scratchpads => {
+                self.context.selected_scratchpad.as_ref().filter(|_| self.context.scratch_open)
+            }
+            ProjectPageKind::History => self.context.history_open.as_ref(),
+            ProjectPageKind::Worktrees | ProjectPageKind::Media => None,
+        }
+    }
+
+    /// Opens a record on the project page in view, unless it is open already: its edits stay.
+    pub(super) fn open_project_record(&mut self, id: &str, message: Option<&str>) {
+        if message.is_none() && self.open_record().is_some_and(|open| open == id) {
+            return;
+        }
+        match self.context.page {
+            ProjectPageKind::Todos => self.select_todo(id),
+            ProjectPageKind::Scratchpads => self.select_scratchpad(id),
+            ProjectPageKind::History => self.open_history_at(id, message),
+            ProjectPageKind::Worktrees | ProjectPageKind::Media => {}
+        }
+    }
+
     pub fn select_todo(&mut self, id: &str) {
         self.context.selected_todo = Some(id.to_owned());
         self.context.todo_edit.close();

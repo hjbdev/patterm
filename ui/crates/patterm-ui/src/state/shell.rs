@@ -3717,6 +3717,7 @@ impl AppState {
 
     /// The routes `notification_url` makes, opened the way Rune shows them.
     pub fn open_notification_page(&mut self, target: NotificationTarget) {
+        self.leave_phone_bots();
         match target {
             NotificationTarget::Agent { project, session } => {
                 if self.sessions.iter().any(|s| s.id == session) {
@@ -3772,13 +3773,8 @@ impl AppState {
                     self.select_project(&project);
                     self.context.page = page;
                     self.open_mobile_tab(Tab::ProjectPages);
-                    match (page, record) {
-                        (ProjectPageKind::Todos, Some(id)) => self.select_todo(&id),
-                        (ProjectPageKind::Scratchpads, Some(id)) => self.select_scratchpad(&id),
-                        (ProjectPageKind::History, Some(id)) => {
-                            self.open_history_at(&id, message.as_deref());
-                        }
-                        _ => {}
+                    if let Some(id) = record {
+                        self.open_project_record(&id, message.as_deref());
                     }
                 }
             }
@@ -3814,7 +3810,7 @@ impl AppState {
                 self.open_tab(Tab::Routines);
                 self.shell.notif.report = None;
                 // A paired host's link opens that host's automations (`?host=`).
-                let switched = self.select_routines_host(host.clone());
+                self.select_routines_host(host.clone());
                 if let Some(report) = report {
                     match self.notification_run(|r| r.id == report).filter(|_| host.is_none()) {
                         Some(run) => self.open_routine_report(run),
@@ -3823,13 +3819,10 @@ impl AppState {
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
                         Some(run) => self.open_routine_report(run),
-                        None => self.open_routines_list(),
+                        None => self.await_routine_process(&run),
                     }
-                } else if let Some(automation) = automation.filter(|id| {
-                    // The new host's list is still loading; its reports load by id.
-                    switched || self.routines.routines.iter().any(|r| r.record.id == *id)
-                }) {
-                    self.open_routine(&automation);
+                } else if let Some(automation) = automation {
+                    self.open_linked_routine(&automation);
                 } else {
                     self.open_routines_list();
                 }
@@ -5758,6 +5751,43 @@ mod project_tests {
 
         state.open_link("https://example.test/");
         assert_eq!(state.tab, Tab::Bots, "only the app's own pages open");
+
+        // A phone's bot chat makes way for the page.
+        state.startup.phone.set(Some(true));
+        assert_eq!(state.shell.mobile_section, MobileSection::Bots);
+        state.open_link("/usage");
+        assert_eq!(state.shell.mobile_section, MobileSection::Threads);
+    }
+
+    #[test]
+    fn an_automation_link_outlasts_the_page_s_first_read() {
+        let mut state = AppState::demo();
+        state.conn = ConnState::Live;
+        state.location_ready = true;
+        let list = json!({ "automations": state.routines.routines.iter()
+            .map(|r| serde_json::to_value(&r.record).unwrap()).collect::<Vec<_>>() });
+        // Not the one the page would open on by itself.
+        let id = state.routines.routines.last().unwrap().record.id.clone();
+        state.routines.routines.clear();
+        state.routines.runs.clear();
+        state.routines.loaded = false;
+        state.open_link(&format!("/routines?automation={id}"));
+        let list_id = state.routines.host.fence("routines:list");
+        state.on_routines_reply(&list_id, true, Some(list), None);
+        assert_eq!(state.routines.selected_routine.as_deref(), Some(id.as_str()));
+
+        state.open_link("/routines?run=process_9");
+        assert_eq!(state.routines.selected_run, None);
+        let run = json!({
+            "id": "run_9", "automation_id": id, "scheduled_for": "2026-12-01T10:00:00Z",
+            "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+            "status": "reported", "outcome": null, "output": null, "state_changed": false,
+            "report_status": null, "needs_you": false, "excerpt": null, "report": "done",
+            "live": false, "session_id": null, "process_id": "process_9", "project_id": null,
+        });
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [run] })), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_9"));
     }
 
     #[test]

@@ -467,6 +467,8 @@ pub struct RoutinesUiState {
     /// (`openRequestedReport` in `RoutinesPage.vue`). Until it arrives nothing else shows,
     /// so no other report stands in for it.
     pub awaiting_run: Option<String>,
+    /// The agent of a run to open once the page has read the latest runs.
+    awaiting_process: Option<String>,
     /// That report could not be read. It stays until the user opens something else.
     pub report_missing: bool,
     /// The form is open in the automation's place.
@@ -506,6 +508,7 @@ impl RoutinesUiState {
             selected_routine: None,
             selected_run: None,
             awaiting_run: None,
+            awaiting_process: None,
             report_missing: false,
             editor_open: false,
             draft_kept: false,
@@ -1007,6 +1010,7 @@ impl AppState {
         r.selected_routine = None;
         r.selected_run = None;
         r.awaiting_run = None;
+        r.awaiting_process = None;
         r.report_missing = false;
         r.confirm_delete = None;
         r.confirm_pin = None;
@@ -1060,7 +1064,25 @@ impl AppState {
         r.selected_routine = None;
         r.selected_run = None;
         r.awaiting_run = None;
+        r.awaiting_process = None;
         r.report_missing = false;
+    }
+
+    /// Opens an automation a link names, which the page may not have read yet.
+    pub fn open_linked_routine(&mut self, id: &str) {
+        self.open_routine(id);
+        if self.routines.loaded && self.routines.routine(id).is_none() {
+            self.refresh_routines();
+        }
+    }
+
+    /// Opens the run an agent worked on, once the page has read it.
+    pub fn await_routine_process(&mut self, process: &str) {
+        self.open_routines_list();
+        self.routines.awaiting_process = Some(process.to_owned());
+        if self.routines.loaded {
+            self.refresh_routines();
+        }
     }
 
     /// Opens an automation on its newest run.
@@ -1096,6 +1118,7 @@ impl AppState {
         let r = &self.routines;
         let followed = r.routine(automation).and_then(|a| r.followed_run(a));
         let follow = followed.is_some_and(|r| r.id == run_id);
+        self.routines.awaiting_process = None;
         self.routines.selected_routine = Some(automation.to_owned());
         self.routines.selected_run = (!follow).then(|| run_id.to_owned());
     }
@@ -1825,8 +1848,18 @@ impl AppState {
                 if let Some(Ok(runs)) =
                     result.filter(|_| ok).map(serde_json::from_value::<AutomationRuns>)
                 {
+                    let process = self.routines.awaiting_process.take();
+                    let linked = process.and_then(|process| {
+                        runs.runs
+                            .iter()
+                            .find(|r| r.process_id.as_deref() == Some(process.as_str()))
+                            .cloned()
+                    });
                     self.routines.merge_runs(runs.runs);
                     self.fill_run_strips();
+                    if let Some(run) = linked {
+                        self.open_routine_report(run);
+                    }
                 }
             }
             _ => {
