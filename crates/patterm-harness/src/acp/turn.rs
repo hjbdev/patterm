@@ -42,6 +42,15 @@ impl State {
     }
 
     pub(super) fn update_status(&mut self) {
+        if self.loaded
+            && !self.busy()
+            && !self.configuring
+            && !self.failed
+            && !self.stopping
+            && let Some(target) = self.pending_auto_managed.take()
+        {
+            self.sync_auto_mode_to(target, None);
+        }
         let next = if self.failed {
             AcpStatus::Failed(self.status_detail.clone())
         } else if self
@@ -52,7 +61,10 @@ impl State {
             AcpStatus::Permission
         } else if !self.pending.is_empty() {
             AcpStatus::Question
-        } else if self.busy() {
+        } else if self.busy()
+            || self.auto_mode_syncing
+            || (self.configuring && self.pending_auto_managed.is_some())
+        {
             AcpStatus::Working(if self.cancelling {
                 Some(WorkingDetail::Stopping)
             } else if self.active {
@@ -204,22 +216,12 @@ impl State {
         }
         self.drain_tracker();
         self.check_session_layout();
+        self.save_settings();
         if !self.stopping && !matches!(self.status, AcpStatus::Failed(_)) {
             self.update_status();
             if !self.running.is_empty() {
                 self.emit(AcpEvent::Tasks);
             }
-        }
-        self.save_settings();
-        if self.pending_auto_mode_sync
-            && self.loaded
-            && !self.busy()
-            && !self.configuring
-            && !self.failed
-            && !self.stopping
-        {
-            self.pending_auto_mode_sync = false;
-            self.sync_auto_mode();
         }
     }
 

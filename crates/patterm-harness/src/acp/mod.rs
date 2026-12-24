@@ -416,7 +416,8 @@ struct State {
     title: Option<String>,
     mcp_policy: McpPolicy,
     auto_approval_managed: bool,
-    pending_auto_mode_sync: bool,
+    pending_auto_managed: Option<bool>,
+    auto_mode_syncing: bool,
     cancelling: bool,
     configuring: bool,
     saved: Option<SavedControls>,
@@ -487,7 +488,8 @@ impl AcpDriver {
                 title: None,
                 mcp_policy: McpPolicy::Allow,
                 auto_approval_managed: launch.auto_approval_managed,
-                pending_auto_mode_sync: false,
+                pending_auto_managed: None,
+                auto_mode_syncing: false,
                 cancelling: false,
                 configuring: false,
                 saved: None,
@@ -715,30 +717,41 @@ impl AcpDriver {
     /// Toggles Patterm Auto mode on a live ACP session. Immediately disables
     /// `allows_mcp()` short-circuiting when enabled; awaits native `mode`
     /// confirmation if idle (`Ok(true)` on confirmation, `Err` if rejected or
-    /// timed out), or queues it until `end_turn()` if busy (`Ok(false)`).
-    /// Never overwrites the user's saved `mode` or `mcp_policy` on disk while managed.
+    /// timed out), or queues it until idle if busy/configuring (`Ok(false)`).
+    /// Reversing a queued toggle while busy back to the already-confirmed state
+    /// cancels the pending change and returns `Ok(true)` immediately. Never
+    /// mutates `auto_approval_managed` or overwrites saved `mode`/`mcp_policy`
+    /// until native confirmation succeeds.
     pub async fn set_auto_approval_managed(&self, enabled: bool) -> Result<bool, AcpError> {
         let receiver = {
             let mut state = lock(&self.state);
-            let prev = state.auto_approval_managed;
-            if prev == enabled && !state.pending_auto_mode_sync {
-                return Ok(true);
+            if state.failed || state.stopping {
+                state.ready()?;
             }
-            state.auto_approval_managed = enabled;
-            state.emit(AcpEvent::Controls);
-            if state.loaded && !state.failed && !state.stopping {
-                if state.busy() || state.configuring {
-                    state.pending_auto_mode_sync = true;
-                    return Ok(false);
-                }
-                state.pending_auto_mode_sync = false;
-                let (sender, receiver) = oneshot::channel();
-                state.sync_auto_mode_with_notify(prev, Some(sender));
-                receiver
-            } else {
-                state.pending_auto_mode_sync = true;
+            if !state.loaded {
+                state.pending_auto_managed = Some(enabled);
                 return Ok(false);
             }
+            if state.configuring {
+                state.pending_auto_managed = Some(enabled);
+                state.update_status();
+                return Ok(false);
+            }
+            if state.busy() {
+                if state.auto_approval_managed == enabled {
+                    state.pending_auto_managed = None;
+                    return Ok(true);
+                }
+                state.pending_auto_managed = Some(enabled);
+                return Ok(false);
+            }
+            state.pending_auto_managed = None;
+            if !enabled && !state.auto_approval_managed {
+                return Ok(true);
+            }
+            let (sender, receiver) = oneshot::channel();
+            state.sync_auto_mode_to(enabled, Some(sender));
+            receiver
         };
         receiver.await.unwrap_or(Err(AcpError::SettingUnconfirmed))
     }

@@ -52,24 +52,29 @@ impl State {
         result: Result<Value, RpcFailure>,
     ) -> Result<(), AcpError> {
         self.configuring = false;
-        let result = result.map_err(|error| {
-            if error.transport {
+        let outcome = match result {
+            Ok(result) => {
+                self.take_options(&result);
+                if id == "model" {
+                    self.model = Some(value);
+                }
+                self.emit(AcpEvent::Controls);
+                let policy = self.mcp_policy;
+                if let Err(error) = self.remember_settings(policy) {
+                    self.warn_settings(&error);
+                    Err(AcpError::SettingNotSaved)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(if error.transport {
                 AcpError::SettingUnconfirmed
             } else {
                 AcpError::Rejected(error.message)
-            }
-        })?;
-        self.take_options(&result);
-        if id == "model" {
-            self.model = Some(value);
-        }
-        self.emit(AcpEvent::Controls);
-        let policy = self.mcp_policy;
-        if let Err(error) = self.remember_settings(policy) {
-            self.warn_settings(&error);
-            return Err(AcpError::SettingNotSaved);
-        }
-        Ok(())
+            }),
+        };
+        self.update_status();
+        outcome
     }
 
     pub(super) fn remember_settings(&mut self, policy: McpPolicy) -> std::io::Result<()> {
@@ -112,23 +117,18 @@ impl State {
     }
 
     /// Sends a `session/set_config_option` for `mode` to align the live ACP
-    /// session with `auto_approval_managed`, without overwriting the user's
-    /// saved mode on disk.
-    pub(super) fn sync_auto_mode(&mut self) {
-        let prev_managed = !self.auto_approval_managed;
-        self.sync_auto_mode_with_notify(prev_managed, None);
-    }
-
-    pub(super) fn sync_auto_mode_with_notify(
+    /// session with `target`, updating `auto_approval_managed` only once native
+    /// confirmation succeeds and without overwriting saved mode on disk.
+    pub(super) fn sync_auto_mode_to(
         &mut self,
-        prev_managed: bool,
+        target: bool,
         notify: Option<tokio::sync::oneshot::Sender<Result<bool, super::AcpError>>>,
     ) {
         let current = self
             .option("mode")
             .and_then(current_value)
             .map(str::to_owned);
-        let wanted = if self.auto_approval_managed {
+        let wanted = if target {
             if current.as_deref() == Some("plan") {
                 "plan".to_owned()
             } else {
@@ -141,6 +141,10 @@ impl State {
                 .unwrap_or_else(|| "auto".to_owned())
         };
         if current.as_deref() == Some(wanted.as_str()) {
+            if self.auto_approval_managed != target {
+                self.auto_approval_managed = target;
+                self.emit(AcpEvent::Controls);
+            }
             if let Some(tx) = notify {
                 let _ = tx.send(Ok(true));
             }
@@ -150,7 +154,6 @@ impl State {
             .option("mode")
             .is_some_and(|option| option_values(option).any(|value| value == wanted));
         if !offered {
-            self.auto_approval_managed = prev_managed;
             self.emit(AcpEvent::Controls);
             if let Some(tx) = notify {
                 let _ = tx.send(Err(super::AcpError::SettingUnconfirmed));
@@ -158,6 +161,9 @@ impl State {
             return;
         }
         self.configuring = true;
+        if notify.is_none() {
+            self.auto_mode_syncing = true;
+        }
         let params = json!({
             "sessionId": self.session_id,
             "configId": "mode",
@@ -166,6 +172,7 @@ impl State {
         let wanted_check = wanted;
         let apply = move |state: &mut State, result: Result<Value, RpcFailure>| {
             state.configuring = false;
+            state.auto_mode_syncing = false;
             match result {
                 Ok(result) => {
                     state.take_options(&result);
@@ -173,10 +180,11 @@ impl State {
                         .option("mode")
                         .and_then(current_value)
                         .is_some_and(|v| v == wanted_check);
-                    if !confirmed {
-                        state.auto_approval_managed = prev_managed;
+                    if confirmed {
+                        state.auto_approval_managed = target;
                     }
                     state.emit(AcpEvent::Controls);
+                    state.update_status();
                     if let Some(tx) = notify {
                         let _ = tx.send(if confirmed {
                             Ok(true)
@@ -186,8 +194,8 @@ impl State {
                     }
                 }
                 Err(_) => {
-                    state.auto_approval_managed = prev_managed;
                     state.emit(AcpEvent::Controls);
+                    state.update_status();
                     if let Some(tx) = notify {
                         let _ = tx.send(Err(super::AcpError::SettingUnconfirmed));
                     }
@@ -411,7 +419,13 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             }
         }
     }
-    let managed = lock(shared).auto_approval_managed;
+    let managed = {
+        let mut state = lock(shared);
+        state
+            .pending_auto_managed
+            .take()
+            .unwrap_or(state.auto_approval_managed)
+    };
     let wanted_mode = if managed {
         if saved.mode.as_deref() == Some("plan") {
             "plan".to_owned()
@@ -430,7 +444,11 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
         )
     };
     if !offered {
-        lock(shared).emit(AcpEvent::Notice(AcpNotice::ModeNotOffered(wanted_mode)));
+        let mut state = lock(shared);
+        if managed && current.as_deref() != Some(wanted_mode.as_str()) {
+            state.auto_approval_managed = false;
+        }
+        state.emit(AcpEvent::Notice(AcpNotice::ModeNotOffered(wanted_mode)));
     } else if current.as_deref() != Some(&wanted_mode) {
         let result = call(
             shared,
@@ -438,7 +456,19 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             json!({ "sessionId": session_id, "configId": "mode", "value": wanted_mode }),
         )
         .await?;
-        lock(shared).take_options(&result);
+        let mut state = lock(shared);
+        state.take_options(&result);
+        let confirmed = state
+            .option("mode")
+            .and_then(current_value)
+            .is_some_and(|v| v == wanted_mode);
+        if confirmed {
+            state.auto_approval_managed = managed;
+        } else if managed {
+            state.auto_approval_managed = false;
+        }
+    } else {
+        lock(shared).auto_approval_managed = managed;
     }
 
     let mut state = lock(shared);
@@ -453,10 +483,6 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
     state.drain_tracker();
     state.loaded = true;
     state.block = None;
-    if state.pending_auto_mode_sync {
-        state.pending_auto_mode_sync = false;
-        state.sync_auto_mode();
-    }
     state.emit(AcpEvent::Controls);
     state.update_status();
     Ok(())

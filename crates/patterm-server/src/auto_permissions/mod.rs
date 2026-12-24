@@ -54,6 +54,10 @@ struct ProcessReconcile {
     running: bool,
     dirty: bool,
     applied: Option<bool>,
+    /// Target managed state of an outstanding deferred toggle on the harness
+    /// (e.g. a busy Antigravity session). Kept separate from `applied` so
+    /// reversing back to `applied` still dispatches the superseding command.
+    pending_desired: Option<bool>,
     sync_status: SyncStatus,
     target_seq: u64,
     done_tx: tokio::sync::watch::Sender<u64>,
@@ -66,6 +70,7 @@ impl ProcessReconcile {
             running: false,
             dirty: false,
             applied: initial_applied,
+            pending_desired: None,
             sync_status: SyncStatus::Synced,
             target_seq: 0,
             done_tx,
@@ -161,6 +166,14 @@ impl AutoPermissions {
         if entry.sync_status != SyncStatus::Deferred {
             return;
         }
+        let Some(target) = entry.pending_desired else {
+            return;
+        };
+        let has_patterm_mcp = snapshot
+            .controls
+            .selectors
+            .iter()
+            .any(|s| s.id == "patterm_mcp");
         let mode_selector = snapshot.controls.selectors.iter().find(|s| s.id == "mode");
         let mode_current = mode_selector.map(|s| s.value.as_str());
         let offers_native_auto = mode_selector.is_some_and(|s| {
@@ -168,23 +181,32 @@ impl AutoPermissions {
                 .iter()
                 .any(|o| matches!(o.value.as_str(), "auto" | "accept-edits"))
         });
-        match entry.applied {
-            Some(false) | None => {
-                // Waiting for a deferred enable (`desired == true`, `applied` still `false`).
-                if matches!(mode_current, Some("default" | "plan")) && !offers_native_auto {
-                    entry.applied = Some(true);
-                    entry.sync_status = SyncStatus::Synced;
-                } else if offers_native_auto {
-                    // Driver rolled back `auto_approval_managed = false` after rejection/timeout.
-                    entry.sync_status = SyncStatus::RestartRequired;
-                }
+        if target {
+            // Waiting for a deferred enable (`pending_desired == Some(true)`).
+            if !has_patterm_mcp
+                && matches!(mode_current, Some("default" | "plan"))
+                && !offers_native_auto
+            {
+                entry.applied = Some(true);
+                entry.pending_desired = None;
+                entry.sync_status = SyncStatus::Synced;
+            } else {
+                // Deferred native enable was rejected, timed out, or mode was not offered.
+                entry.pending_desired = None;
+                entry.sync_status = SyncStatus::RestartRequired;
             }
-            Some(true) => {
-                // Waiting for a deferred disable (`desired == false`, `applied` still `true`).
-                if offers_native_auto {
-                    entry.applied = Some(false);
-                    entry.sync_status = SyncStatus::Synced;
-                }
+        } else {
+            // Waiting for a deferred disable (`pending_desired == Some(false)`).
+            // The ACP driver only clears `auto_approval_managed` (re-exposing
+            // `patterm_mcp`) after the deferred native restore confirms.
+            if has_patterm_mcp {
+                entry.applied = Some(false);
+                entry.pending_desired = None;
+                entry.sync_status = SyncStatus::Synced;
+            } else {
+                // Deferred native restore was rejected, timed out, or mode was not offered.
+                entry.pending_desired = None;
+                entry.sync_status = SyncStatus::RestartRequired;
             }
         }
     }
@@ -469,7 +491,8 @@ impl AutoPermissions {
                     .entry(row.process_id.clone())
                     .or_insert_with(|| ProcessReconcile::new(Some(was_managed)));
                 let mode_changed = was_managed != now_managed;
-                let needs_retry = entry.applied != Some(now_managed);
+                let needs_retry =
+                    entry.applied != Some(now_managed) || entry.pending_desired.is_some();
                 if mode_changed || needs_retry {
                     entry.target_seq = entry.target_seq.saturating_add(1);
                     let wait_seq = entry.target_seq;
@@ -535,7 +558,7 @@ async fn reconcile_process(
     session_role: String,
 ) {
     loop {
-        let (applied, target_seq, done_tx) = {
+        let (applied, pending_desired, target_seq, done_tx) = {
             let mut map = app
                 .auto_permissions
                 .reconciler
@@ -550,7 +573,12 @@ async fn reconcile_process(
                 return;
             }
             entry.dirty = false;
-            (entry.applied, entry.target_seq, entry.done_tx.clone())
+            (
+                entry.applied,
+                entry.pending_desired,
+                entry.target_seq,
+                entry.done_tx.clone(),
+            )
         };
 
         if !app.agents.is_live(&process_id) || app.agents.is_hibernated(&process_id) {
@@ -570,7 +598,7 @@ async fn reconcile_process(
             continue;
         };
         let desired = cfg.manages_harness(&harness, &session_role);
-        if applied != Some(desired) {
+        if applied != Some(desired) || pending_desired.is_some() {
             match app
                 .agents
                 .command(
@@ -593,12 +621,14 @@ async fn reconcile_process(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = map.get_mut(&process_id) {
                         if deferred {
-                            // Leave `entry.applied` at its previous confirmed state until
-                            // `observe_snapshot` confirms the native mode actually changed,
-                            // so a failed/rejected deferred toggle can be retried on save.
+                            // Keep `entry.applied` at its previous confirmed state and
+                            // track `pending_desired` separately so reversing back to
+                            // `applied` still dispatches the superseding command.
+                            entry.pending_desired = Some(desired);
                             entry.sync_status = SyncStatus::Deferred;
                         } else {
                             entry.applied = Some(desired);
+                            entry.pending_desired = None;
                             entry.sync_status = SyncStatus::Synced;
                         }
                     }
@@ -617,6 +647,8 @@ async fn reconcile_process(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = map.get_mut(&process_id) {
+                        entry.applied = None;
+                        entry.pending_desired = None;
                         entry.sync_status = SyncStatus::RestartRequired;
                     }
                 }
@@ -1545,5 +1577,96 @@ mod tests {
         assert!(shadow_row.source.starts_with("classifier:"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_toggle_tracks_pending_desired_and_requires_native_confirmation() {
+        use patterm_protocol::conversation::{ControlOption, ControlSelector};
+
+        let tmp = TempDir::new().expect("temp dir");
+        let ap = AutoPermissions::new(tmp.path());
+
+        let acp_snapshot = |status: DeliveryStatus, managed: bool, mode: &str| {
+            let mut snap = empty_snapshot(vec![]);
+            snap.status = status;
+            let mut mode_options = vec![ControlOption {
+                value: "default".into(),
+                label: "Default".into(),
+                description: None,
+            }];
+            if !managed {
+                mode_options.push(ControlOption {
+                    value: "auto".into(),
+                    label: "Auto".into(),
+                    description: None,
+                });
+            }
+            snap.controls.selectors.push(ControlSelector {
+                id: "mode".into(),
+                label: "Mode".into(),
+                value: mode.into(),
+                options: mode_options,
+            });
+            if !managed {
+                snap.controls.selectors.push(ControlSelector {
+                    id: "patterm_mcp".into(),
+                    label: "MCP in Auto".into(),
+                    value: "allow".into(),
+                    options: vec![],
+                });
+            }
+            snap
+        };
+
+        // Deferred disable (`applied = Some(true)`, `pending_desired = Some(false)`):
+        // stays Deferred while Working, marks RestartRequired if Idle arrives still managed,
+        // and marks Synced only when Idle arrives with `patterm_mcp` re-exposed.
+        {
+            let mut map = ap.reconciler.processes.lock().expect("reconciler lock");
+            let mut entry = ProcessReconcile::new(Some(true));
+            entry.pending_desired = Some(false);
+            entry.sync_status = SyncStatus::Deferred;
+            map.insert("proc_defer_off_ok".into(), entry);
+
+            let mut failed = ProcessReconcile::new(Some(true));
+            failed.pending_desired = Some(false);
+            failed.sync_status = SyncStatus::Deferred;
+            map.insert("proc_defer_off_fail".into(), failed);
+        }
+
+        // Working snapshot must never clear Deferred.
+        ap.observe_snapshot(
+            "proc_defer_off_ok",
+            &acp_snapshot(DeliveryStatus::Working, true, "default"),
+        );
+        assert!(ap.is_process_unapplied("proc_defer_off_ok"));
+
+        // Idle snapshot with native restore confirmed clears Deferred -> Synced and updates applied=false.
+        ap.observe_snapshot(
+            "proc_defer_off_ok",
+            &acp_snapshot(DeliveryStatus::Idle, false, "auto"),
+        );
+        assert!(!ap.is_process_unapplied("proc_defer_off_ok"));
+        {
+            let map = ap.reconciler.processes.lock().expect("reconciler lock");
+            let entry = &map["proc_defer_off_ok"];
+            assert_eq!(entry.applied, Some(false));
+            assert_eq!(entry.pending_desired, None);
+            assert_eq!(entry.sync_status, SyncStatus::Synced);
+        }
+
+        // Idle snapshot where native restore failed (still managed, no `patterm_mcp`) -> RestartRequired.
+        ap.observe_snapshot(
+            "proc_defer_off_fail",
+            &acp_snapshot(DeliveryStatus::Idle, true, "default"),
+        );
+        assert!(ap.is_process_unapplied("proc_defer_off_fail"));
+        {
+            let map = ap.reconciler.processes.lock().expect("reconciler lock");
+            let entry = &map["proc_defer_off_fail"];
+            assert_eq!(entry.applied, Some(true));
+            assert_eq!(entry.pending_desired, None);
+            assert_eq!(entry.sync_status, SyncStatus::RestartRequired);
+        }
     }
 }
