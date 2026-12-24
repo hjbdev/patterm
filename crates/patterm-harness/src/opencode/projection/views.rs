@@ -58,18 +58,49 @@ pub(super) fn permission(row: &Value) -> Option<Permission> {
             save[..save.len().min(3)].join(", ")
         )
     });
+    let action = match row.get("action") {
+        None | Some(Value::Null) => "Request".to_owned(),
+        Some(Value::String(action)) => action.clone(),
+        Some(other) => other.to_string(),
+    };
+    let resources: Vec<String> = row["resources"]
+        .as_array()
+        .map(|resources| resources.iter().map(super::value_string).collect())
+        .unwrap_or_default();
+    let action_lower = action.trim().to_ascii_lowercase();
+    let tool_kind =
+        string(&row["tool_kind"])
+            .map(str::to_owned)
+            .or_else(|| match action_lower.as_str() {
+                "bash" | "shell" => Some("execute".to_owned()),
+                "edit" | "write" | "patch" => Some("edit".to_owned()),
+                "delete" | "remove" => Some("delete".to_owned()),
+                "read" | "glob" | "grep" | "list" => Some("read".to_owned()),
+                _ => None,
+            });
+    let command = string(&row["command"])
+        .or_else(|| string(&row["metadata"]["command"]))
+        .map(str::to_owned)
+        .or_else(|| {
+            matches!(action_lower.as_str(), "bash" | "shell")
+                .then(|| {
+                    let joined: Vec<&str> = resources
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    (!joined.is_empty()).then(|| joined.join("\n"))
+                })
+                .flatten()
+        });
+    let cwd = string(&row["cwd"])
+        .or_else(|| string(&row["metadata"]["cwd"]))
+        .map(str::to_owned);
     Some(Permission {
         id: id.to_owned(),
-        action: match row.get("action") {
-            None | Some(Value::Null) => "Request".to_owned(),
-            Some(Value::String(action)) => action.clone(),
-            Some(other) => other.to_string(),
-        },
-        tool_kind: string(&row["tool_kind"]).map(str::to_owned),
-        resources: row["resources"]
-            .as_array()
-            .map(|resources| resources.iter().map(super::value_string).collect())
-            .unwrap_or_default(),
+        action,
+        tool_kind,
+        resources,
         once: row["once"].as_bool(),
         always: match &save {
             Some(save) if save.is_empty() => Some(false),
@@ -80,8 +111,8 @@ pub(super) fn permission(row: &Value) -> Option<Permission> {
         once_label: optional("once_label", "onceLabel"),
         reject_label: optional("reject_label", "rejectLabel"),
         detail: detail.map(str::to_owned),
-        command: string(&row["command"]).map(str::to_owned),
-        cwd: string(&row["cwd"]).map(str::to_owned),
+        command,
+        cwd,
         patch: patch.map(str::to_owned),
         plan: string(&row["plan"]).map(str::to_owned),
         feedback: Some(true),
@@ -322,5 +353,44 @@ fn option(choice: &super::super::Choice) -> ControlOption {
         value: choice.value.clone(),
         label: choice.label.clone(),
         description: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_opencode_bash_and_edit_requests_populate_tool_kind_and_command() {
+        let bash = permission(&json!({
+            "id": "perm_1",
+            "action": "bash",
+            "message": "Run shell command",
+            "resources": ["rm -rf /tmp/demo"],
+            "metadata": { "cwd": "/repo" },
+            "save": ["rm -rf *"],
+            "sessionID": "ses_1",
+            "source": "tool"
+        }))
+        .expect("bash permission");
+        assert_eq!(bash.tool_kind.as_deref(), Some("execute"));
+        assert_eq!(bash.command.as_deref(), Some("rm -rf /tmp/demo"));
+        assert_eq!(bash.cwd.as_deref(), Some("/repo"));
+
+        let edit = permission(&json!({
+            "id": "perm_2",
+            "action": "edit",
+            "message": "Edit file",
+            "resources": ["/etc/hosts"],
+            "metadata": {},
+            "save": [],
+            "sessionID": "ses_1",
+            "source": "tool"
+        }))
+        .expect("edit permission");
+        assert_eq!(edit.tool_kind.as_deref(), Some("edit"));
+        assert_eq!(edit.command, None);
+        assert_eq!(edit.resources, vec!["/etc/hosts"]);
     }
 }

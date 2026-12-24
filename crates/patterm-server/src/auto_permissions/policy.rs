@@ -315,10 +315,12 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
     }
 
     // 4. Writes/edits outside project/worktree/tmp.
+    let action_lower = p.action.trim().to_ascii_lowercase();
     let is_write_kind = matches!(
         p.tool_kind.as_deref(),
         Some("edit" | "write" | "delete" | "move")
-    ) || p.patch.is_some();
+    ) || matches!(action_lower.as_str(), "edit" | "write" | "patch" | "delete")
+        || p.patch.is_some();
     if is_write_kind && !ctx.cwd.is_empty() {
         for resource in &p.resources {
             if path_policy::writes_outside_workspace(&ctx.cwd, &ctx.worktrees, resource) {
@@ -332,7 +334,17 @@ pub fn prefilter(ctx: &EvalContext, redactor: &Redactor) -> PrefilterDecision {
 
     // 5. Destructive / privilege / publish / pipe-to-shell commands.
     // Note: BypassSandbox alone is intentionally NOT hard-blocked.
-    if let Some(command) = &p.command {
+    let mut command_candidates: Vec<&str> = Vec::new();
+    if let Some(command) = p.command.as_deref() {
+        command_candidates.push(command);
+    } else if matches!(action_lower.as_str(), "bash" | "shell") {
+        for resource in &p.resources {
+            if !resource.trim().is_empty() {
+                command_candidates.push(resource.as_str());
+            }
+        }
+    }
+    for command in command_candidates {
         for (rule, re) in DANGEROUS_COMMAND.iter() {
             if re.is_match(command) {
                 return PrefilterDecision::HardEscalate {
@@ -410,12 +422,45 @@ fn is_safe_readonly_command(command: &str) -> bool {
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts.as_slice() {
         ["pwd"] | ["ls", ..] | ["rg", ..] | ["which", ..] => true,
-        ["git", sub, ..] => matches!(
-            *sub,
-            "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "ls-tree"
-        ),
+        ["git", "branch", rest @ ..] => is_readonly_git_branch(rest),
+        ["git", sub, rest @ ..]
+            if matches!(
+                *sub,
+                "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+            ) =>
+        {
+            !rest.iter().any(|arg| {
+                *arg == "--output" || arg.starts_with("--output=") || *arg == "--ext-diff"
+            })
+        }
         _ => false,
     }
+}
+
+/// Only allow pure inspection forms of `git branch` — never `-d`/`-D`/`--delete`,
+/// `-m`/`-M`/`--move`, `-c`/`-C`/`--copy`, upstream edits, or positional branch
+/// creation.
+fn is_readonly_git_branch(args: &[&str]) -> bool {
+    args.iter().all(|arg| {
+        matches!(
+            *arg,
+            "--show-current"
+                | "--list"
+                | "-l"
+                | "-a"
+                | "--all"
+                | "-r"
+                | "--remotes"
+                | "-v"
+                | "-vv"
+                | "--verbose"
+                | "--color"
+                | "--no-color"
+                | "--merged"
+                | "--no-merged"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--sort=")
+    })
 }
 
 fn extract_patch_paths(patch: &str) -> Vec<String> {
@@ -692,6 +737,78 @@ mod tests {
             prefilter(&base_ctx(status), &redactor),
             PrefilterDecision::HardAllow {
                 rule: "readonly_local_command",
+                ..
+            }
+        ));
+
+        // Pure read-only git branch inspection is allowed; deletion/rename/creation must NOT fast-allow.
+        for safe_cmd in [
+            "git branch",
+            "git branch --show-current",
+            "git branch -a -vv",
+        ] {
+            let p = Permission {
+                id: "req-br-safe".into(),
+                action: "Bash".into(),
+                command: Some(safe_cmd.into()),
+                ..Permission::default()
+            };
+            assert!(
+                matches!(
+                    prefilter(&base_ctx(p), &redactor),
+                    PrefilterDecision::HardAllow {
+                        rule: "readonly_local_command",
+                        ..
+                    }
+                ),
+                "{safe_cmd} should hard-allow"
+            );
+        }
+        for mutating_cmd in [
+            "git branch -d old-branch",
+            "git branch -D old-branch",
+            "git branch --delete old-branch",
+            "git branch -m old new",
+            "git branch new-branch",
+            "git diff --output=/tmp/out.patch",
+        ] {
+            let p = Permission {
+                id: "req-br-mut".into(),
+                action: "Bash".into(),
+                command: Some(mutating_cmd.into()),
+                ..Permission::default()
+            };
+            assert_eq!(
+                prefilter(&base_ctx(p), &redactor),
+                PrefilterDecision::NeedsClassifier,
+                "{mutating_cmd} must never hit the read-only fast path"
+            );
+        }
+
+        // OpenCode native shapes (action="bash"/"edit" with resources and no top-level command/tool_kind).
+        let oc_bash = Permission {
+            id: "req-oc-bash".into(),
+            action: "bash".into(),
+            resources: vec!["rm -rf /tmp/foo".into()],
+            ..Permission::default()
+        };
+        assert!(matches!(
+            prefilter(&base_ctx(oc_bash), &redactor),
+            PrefilterDecision::HardEscalate {
+                rule: "destructive_rm",
+                ..
+            }
+        ));
+        let oc_edit = Permission {
+            id: "req-oc-edit".into(),
+            action: "edit".into(),
+            resources: vec!["/etc/hosts".into()],
+            ..Permission::default()
+        };
+        assert!(matches!(
+            prefilter(&base_ctx(oc_edit), &redactor),
+            PrefilterDecision::HardEscalate {
+                rule: "write_outside_workspace",
                 ..
             }
         ));

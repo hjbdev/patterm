@@ -67,6 +67,9 @@ struct BrokerInner {
     session_cache_keys: HashMap<String, HashSet<String>>,
     /// Recent auto-approved entries per process for the collapsible UI summary.
     approved_history: HashMap<String, VecDeque<AutoApprovedEntry>>,
+    /// Incremented on every Auto mode settings change so in-flight evaluations
+    /// from an earlier mode or scope can never auto-approve.
+    settings_generation: u64,
 }
 
 /// Central permission broker attached to `AppState`.
@@ -247,6 +250,7 @@ impl PermissionBroker {
     ) -> Observed {
         let is_on = settings.mode == AutoPermissionMode::On;
         let cache_key = session_cache_key(&session_id, &turn_boundary, &key.fingerprint);
+        let generation = lock(&self.inner).settings_generation;
 
         // 1. Check short-lived session allow cache (On mode only; Shadow runs full eval).
         if is_on && let Some(reason) = self.cached_allow(&cache_key) {
@@ -257,15 +261,18 @@ impl PermissionBroker {
                     .insert(key.clone(), RequestState::ApprovedAuto);
             }
             let app_clone = app.clone();
-            let action = ctx.permission.action.clone();
+            let action = raw_action_summary(&ctx.permission);
             let tool_kind = ctx.permission.tool_kind.clone();
             let harness = ctx.harness.clone();
+            let session_role = ctx.session_role.clone();
             tokio::spawn(async move {
                 Self::finish_auto_allow(
                     app_clone,
                     key,
+                    generation,
                     session_id,
                     harness,
+                    session_role,
                     action,
                     tool_kind,
                     "session_cache".into(),
@@ -303,7 +310,7 @@ impl PermissionBroker {
                         },
                     );
                 }
-                let db = app.db.clone();
+                let app_clone = app.clone();
                 let row = DecisionInsert {
                     id: decision_id,
                     process_id: key.process_id.clone(),
@@ -314,13 +321,13 @@ impl PermissionBroker {
                     decision: decision_str.to_owned(),
                     reason: reason.clone(),
                     source: format!("rule:{rule}"),
-                    action_summary: action_summary(&ctx.permission),
+                    action_summary: raw_action_summary(&ctx.permission),
                     tool_kind: ctx.permission.tool_kind,
                     latency_ms: Some(0),
                     probabilities_json: None,
                 };
                 tokio::spawn(async move {
-                    let _ = insert_decision(&db, row).await;
+                    let _ = insert_decision_redacted(&app_clone, row).await;
                 });
                 return if is_on {
                     Observed::Escalated(reason)
@@ -338,15 +345,18 @@ impl PermissionBroker {
                             .insert(key.clone(), RequestState::ApprovedAuto);
                     }
                     let app_clone = app.clone();
-                    let action = action_summary(&ctx.permission);
+                    let action = raw_action_summary(&ctx.permission);
                     let tool_kind = ctx.permission.tool_kind.clone();
                     let harness = ctx.harness.clone();
+                    let session_role = ctx.session_role.clone();
                     tokio::spawn(async move {
                         Self::finish_auto_allow(
                             app_clone,
                             key,
+                            generation,
                             session_id,
                             harness,
+                            session_role,
                             action,
                             tool_kind,
                             format!("rule:{rule}"),
@@ -368,7 +378,7 @@ impl PermissionBroker {
                             },
                         );
                     }
-                    let db = app.db.clone();
+                    let app_clone = app.clone();
                     let row = DecisionInsert {
                         id: decision_id,
                         process_id: key.process_id.clone(),
@@ -379,13 +389,13 @@ impl PermissionBroker {
                         decision: "shadow_would_approve".to_owned(),
                         reason,
                         source: format!("rule:{rule}"),
-                        action_summary: action_summary(&ctx.permission),
+                        action_summary: raw_action_summary(&ctx.permission),
                         tool_kind: ctx.permission.tool_kind,
                         latency_ms: Some(0),
                         probabilities_json: None,
                     };
                     tokio::spawn(async move {
-                        let _ = insert_decision(&db, row).await;
+                        let _ = insert_decision_redacted(&app_clone, row).await;
                     });
                     return Observed::Shadowed;
                 }
@@ -397,7 +407,10 @@ impl PermissionBroker {
         let app_clone = app.clone();
         let key_clone = key.clone();
         let handle = tokio::spawn(async move {
-            Self::run_classifier(app_clone, key_clone, session_id, cache_key, ctx, settings).await;
+            Self::run_classifier(
+                app_clone, key_clone, generation, session_id, cache_key, ctx, settings,
+            )
+            .await;
         });
         let abort = handle.abort_handle();
         {
@@ -416,31 +429,50 @@ impl PermissionBroker {
     async fn run_classifier(
         app: App,
         key: RequestKey,
+        generation: u64,
         session_id: String,
         cache_key: String,
         ctx: EvalContext,
         settings: AutoPermissionSettings,
     ) {
         let is_on = settings.mode == AutoPermissionMode::On;
-        let state_payload =
-            match build_classifier_state(&ctx, &app.auto_permissions.broker.redactor) {
-                Ok(payload) => payload,
-                Err(rule) => {
-                    Self::settle_escalated(
-                        &app,
-                        &key,
-                        &session_id,
-                        &ctx,
-                        settings.mode,
-                        format!("rule:{rule}"),
-                        "Request contains a credential or secret pattern".into(),
-                        Some(0),
-                        None,
-                    )
-                    .await;
-                    return;
-                }
-            };
+        let Ok(redactor) = fresh_redactor(&app).await else {
+            Self::settle_escalated(
+                &app,
+                &key,
+                generation,
+                &session_id,
+                &ctx,
+                settings.mode,
+                "rule:secret_redactor_unavailable".into(),
+                "Could not load stored secrets to check request payload".into(),
+                Some(0),
+                None,
+                None,
+            )
+            .await;
+            return;
+        };
+        let state_payload = match build_classifier_state(&ctx, &redactor) {
+            Ok(payload) => payload,
+            Err(rule) => {
+                Self::settle_escalated(
+                    &app,
+                    &key,
+                    generation,
+                    &session_id,
+                    &ctx,
+                    settings.mode,
+                    format!("rule:{rule}"),
+                    "Request contains a credential or secret pattern".into(),
+                    Some(0),
+                    None,
+                    Some(&redactor),
+                )
+                .await;
+                return;
+            }
+        };
 
         let endpoint = settings.resolved_endpoint();
         let api_key = app.auto_permissions.resolve_api_key(&app, &settings).await;
@@ -448,6 +480,7 @@ impl PermissionBroker {
             Self::settle_escalated(
                 &app,
                 &key,
+                generation,
                 &session_id,
                 &ctx,
                 settings.mode,
@@ -455,6 +488,7 @@ impl PermissionBroker {
                 "No Auto mode API key configured".into(),
                 Some(0),
                 None,
+                Some(&redactor),
             )
             .await;
             return;
@@ -478,29 +512,45 @@ impl PermissionBroker {
                 match score_verdict(&verdict, settings.preset) {
                     ScoreDecision::Allow { reason } => {
                         if is_on {
-                            app.auto_permissions.broker.store_cached_allow(
-                                &session_id,
-                                cache_key,
-                                reason.clone(),
-                            );
+                            // Never auto-approve if settings changed while the classifier was in flight.
+                            let live_allows = app
+                                .auto_permissions
+                                .settings(&app.db)
+                                .await
+                                .is_ok_and(|live| {
+                                    live.mode == AutoPermissionMode::On
+                                        && live.evaluates_harness(&ctx.harness, &ctx.session_role)
+                                });
+                            if !live_allows {
+                                return;
+                            }
                             {
                                 let mut guard = lock(&app.auto_permissions.broker.inner);
-                                if !matches!(
-                                    guard.requests.get(&key),
-                                    Some(RequestState::Evaluating { .. })
-                                ) {
+                                if guard.settings_generation != generation
+                                    || !matches!(
+                                        guard.requests.get(&key),
+                                        Some(RequestState::Evaluating { .. })
+                                    )
+                                {
                                     return;
                                 }
                                 guard
                                     .requests
                                     .insert(key.clone(), RequestState::ApprovedAuto);
                             }
+                            app.auto_permissions.broker.store_cached_allow(
+                                &session_id,
+                                cache_key,
+                                reason.clone(),
+                            );
                             Self::finish_auto_allow(
                                 app,
                                 key,
+                                generation,
                                 session_id,
                                 ctx.harness,
-                                action_summary(&ctx.permission),
+                                ctx.session_role,
+                                action_summary(&ctx.permission, &redactor),
                                 ctx.permission.tool_kind,
                                 format!("classifier:{}", settings.model),
                                 reason,
@@ -512,6 +562,9 @@ impl PermissionBroker {
                             let decision_id = format!("auto_{}", uuid::Uuid::new_v4());
                             {
                                 let mut guard = lock(&app.auto_permissions.broker.inner);
+                                if guard.settings_generation != generation {
+                                    return;
+                                }
                                 guard.requests.insert(
                                     key.clone(),
                                     RequestState::Shadowed {
@@ -529,9 +582,9 @@ impl PermissionBroker {
                                     request_id: key.request_id,
                                     mode: settings.mode.as_str().to_owned(),
                                     decision: "shadow_would_approve".to_owned(),
-                                    reason,
+                                    reason: redactor.redact(Some(&reason)).text,
                                     source: format!("classifier:{}", settings.model),
-                                    action_summary: action_summary(&ctx.permission),
+                                    action_summary: action_summary(&ctx.permission, &redactor),
                                     tool_kind: ctx.permission.tool_kind,
                                     latency_ms: Some(latency_ms),
                                     probabilities_json: probs_json,
@@ -544,6 +597,7 @@ impl PermissionBroker {
                         Self::settle_escalated(
                             &app,
                             &key,
+                            generation,
                             &session_id,
                             &ctx,
                             settings.mode,
@@ -551,6 +605,7 @@ impl PermissionBroker {
                             reason,
                             Some(latency_ms),
                             probs_json,
+                            Some(&redactor),
                         )
                         .await;
                     }
@@ -560,6 +615,7 @@ impl PermissionBroker {
                 Self::settle_escalated(
                     &app,
                     &key,
+                    generation,
                     &session_id,
                     &ctx,
                     settings.mode,
@@ -567,6 +623,7 @@ impl PermissionBroker {
                     error.to_string(),
                     None,
                     None,
+                    Some(&redactor),
                 )
                 .await;
             }
@@ -577,8 +634,10 @@ impl PermissionBroker {
     async fn finish_auto_allow(
         app: App,
         key: RequestKey,
+        generation: u64,
         session_id: String,
         harness: String,
+        session_role: String,
         action: String,
         tool_kind: Option<String>,
         source: String,
@@ -586,6 +645,29 @@ impl PermissionBroker {
         latency_ms: Option<u64>,
         probabilities_json: Option<String>,
     ) {
+        if lock(&app.auto_permissions.broker.inner).settings_generation != generation {
+            return;
+        }
+        let still_on = app
+            .auto_permissions
+            .settings(&app.db)
+            .await
+            .is_ok_and(|live| {
+                live.mode == AutoPermissionMode::On
+                    && live.evaluates_harness(&harness, &session_role)
+            });
+        if !still_on || lock(&app.auto_permissions.broker.inner).settings_generation != generation {
+            return;
+        }
+
+        let (safe_action, safe_reason) = match fresh_redactor(&app).await {
+            Ok(redactor) => (
+                redactor.redact(Some(&action)).text,
+                redactor.redact(Some(&reason)).text,
+            ),
+            Err(()) => ("[REDACTED]".to_owned(), reason),
+        };
+
         // Always respond `Once` ONLY (never `Always`) when auto-approving.
         let replied = app
             .agents
@@ -595,8 +677,8 @@ impl PermissionBroker {
             Ok(()) => {
                 let entry = AutoApprovedEntry {
                     request_id: key.request_id.clone(),
-                    action: action.clone(),
-                    reason: reason.clone(),
+                    action: safe_action.clone(),
+                    reason: safe_reason.clone(),
                     at: now_iso(),
                 };
                 app.auto_permissions
@@ -612,9 +694,9 @@ impl PermissionBroker {
                         request_id: key.request_id,
                         mode: "on".to_owned(),
                         decision: "approved_auto".to_owned(),
-                        reason,
+                        reason: safe_reason,
                         source,
-                        action_summary: action,
+                        action_summary: safe_action,
                         tool_kind,
                         latency_ms,
                         probabilities_json,
@@ -643,6 +725,7 @@ impl PermissionBroker {
     async fn settle_escalated(
         app: &App,
         key: &RequestKey,
+        generation: u64,
         session_id: &str,
         ctx: &EvalContext,
         mode: AutoPermissionMode,
@@ -650,11 +733,15 @@ impl PermissionBroker {
         reason: String,
         latency_ms: Option<u64>,
         probabilities_json: Option<String>,
+        redactor: Option<&Redactor>,
     ) {
         let is_on = mode == AutoPermissionMode::On;
         let decision_id = format!("auto_{}", uuid::Uuid::new_v4());
         {
             let mut guard = lock(&app.auto_permissions.broker.inner);
+            if guard.settings_generation != generation {
+                return;
+            }
             if is_on
                 && !matches!(
                     guard.requests.get(key),
@@ -677,6 +764,19 @@ impl PermissionBroker {
                 },
             );
         }
+        let (safe_summary, safe_reason) = match redactor {
+            Some(r) => (
+                action_summary(&ctx.permission, r),
+                r.redact(Some(&reason)).text,
+            ),
+            None => match fresh_redactor(app).await {
+                Ok(r) => (
+                    action_summary(&ctx.permission, &r),
+                    r.redact(Some(&reason)).text,
+                ),
+                Err(()) => ("[REDACTED]".to_owned(), reason),
+            },
+        };
         let _ = insert_decision(
             &app.db,
             DecisionInsert {
@@ -691,9 +791,9 @@ impl PermissionBroker {
                 } else {
                     "shadow_would_escalate".to_owned()
                 },
-                reason,
+                reason: safe_reason,
                 source,
-                action_summary: action_summary(&ctx.permission),
+                action_summary: safe_summary,
                 tool_kind: ctx.permission.tool_kind.clone(),
                 latency_ms,
                 probabilities_json,
@@ -797,20 +897,21 @@ impl PermissionBroker {
         invalidate_session_cache_locked(&mut guard, session_id);
     }
 
-    /// Invalidates all cached session allows (called when Auto mode settings
-    /// change) and aborts in-flight evaluations if Auto mode turned off.
-    pub fn on_settings_changed(&self, mode: AutoPermissionMode) {
+    /// Invalidates all cached session allows, increments the settings
+    /// generation, and aborts every in-flight evaluation so an evaluation
+    /// started under a previous mode or scope can never auto-approve after a
+    /// switch to Off, Shadow, or harness/routine exclusion.
+    pub fn on_settings_changed(&self, _mode: AutoPermissionMode) {
         let mut guard = lock(&self.inner);
+        guard.settings_generation = guard.settings_generation.wrapping_add(1);
         guard.allow_cache.clear();
         guard.session_cache_keys.clear();
-        if mode == AutoPermissionMode::Off {
-            for (_, state) in guard.requests.drain() {
-                if let RequestState::Evaluating { abort } = state {
-                    abort.abort();
-                }
+        for (_, state) in guard.requests.drain() {
+            if let RequestState::Evaluating { abort } = state {
+                abort.abort();
             }
-            guard.latest_fingerprint.clear();
         }
+        guard.latest_fingerprint.clear();
     }
 
     pub fn approved_entries(&self, process_id: &str) -> Vec<AutoApprovedEntry> {
@@ -912,7 +1013,7 @@ fn latest_message_text(messages: &[Message], role: Role) -> Option<String> {
         .map(|m| m.text.trim().to_owned())
 }
 
-fn action_summary(p: &Permission) -> String {
+fn raw_action_summary(p: &Permission) -> String {
     if let Some(cmd) = p.command.as_deref().filter(|s| !s.trim().is_empty()) {
         let line = cmd.lines().next().unwrap_or(cmd).trim();
         let clipped: String = line.chars().take(140).collect();
@@ -923,6 +1024,40 @@ fn action_summary(p: &Permission) -> String {
         return format!("{}: {clipped}", p.action);
     }
     p.action.chars().take(160).collect()
+}
+
+fn action_summary(p: &Permission, redactor: &Redactor) -> String {
+    redactor.redact(Some(&raw_action_summary(p))).text
+}
+
+/// Loads current vault secret values (plus any stored Auto mode classifier API
+/// key) into a fresh [`Redactor`] and refreshes the broker's cached redactor.
+/// Returns `Err(())` if vault secrets cannot be loaded so callers fail closed.
+async fn fresh_redactor(app: &App) -> Result<Redactor, ()> {
+    let mut known = app.secrets.known_values(&app.db).await.map_err(|_| ())?;
+    if let Ok(Some(api_key)) = app.auto_permissions.read_stored_key(&app.db).await {
+        known.push(api_key);
+    }
+    app.auto_permissions
+        .broker
+        .redactor
+        .use_known_values(&known);
+    let redactor = Redactor::default();
+    redactor.use_known_values(&known);
+    Ok(redactor)
+}
+
+async fn insert_decision_redacted(app: &App, mut row: DecisionInsert) -> AppResult<()> {
+    match fresh_redactor(app).await {
+        Ok(redactor) => {
+            row.action_summary = redactor.redact(Some(&row.action_summary)).text;
+            row.reason = redactor.redact(Some(&row.reason)).text;
+        }
+        Err(()) => {
+            row.action_summary = "[REDACTED]".to_owned();
+        }
+    }
+    insert_decision(&app.db, row).await
 }
 
 struct DecisionInsert {

@@ -236,7 +236,7 @@ impl AutoPermissions {
         None
     }
 
-    async fn read_stored_key(&self, db: &Database) -> AppResult<Option<String>> {
+    pub(super) async fn read_stored_key(&self, db: &Database) -> AppResult<Option<String>> {
         let Some(encoded) = settings::read_raw(db, API_KEY_SETTING).await? else {
             return Ok(None);
         };
@@ -596,7 +596,12 @@ mod tests {
 
     #[tokio::test]
     async fn broker_hard_allows_ordinary_workspace_read_and_suppresses_card() {
-        let (_dir, app) = test_app().await;
+        let (dir, app) = test_app().await;
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let readme = workspace.join("README.md");
+        std::fs::write(&readme, "hello").expect("write README.md");
+
         let view = app
             .auto_permissions
             .update(
@@ -610,7 +615,7 @@ mod tests {
             .expect("enable auto mode");
 
         let mut read_perm = perm("perm_read", "Read README.md", Some("read"), None);
-        read_perm.resources.push("/workspace/repo/README.md".into());
+        read_perm.resources.push(readme.display().to_string());
         let mut snap = empty_snapshot(vec![read_perm]);
 
         app.auto_permissions.broker.process_snapshot(
@@ -619,7 +624,7 @@ mod tests {
             "session_2",
             "codex",
             "user",
-            "/workspace/repo",
+            &workspace.display().to_string(),
             "repo",
             &[],
             &view.settings,
@@ -632,6 +637,222 @@ mod tests {
             "hard-allow suppresses permission card"
         );
         assert_eq!(snap.status, DeliveryStatus::Working);
+        assert!(
+            snap.auto_reviewing.is_none(),
+            "hard-allow fast path must settle synchronously without entering classifier review"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_secrets_never_reach_classifier_or_decision_log_and_settings_change_aborts_inflight()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dir, app) = test_app().await;
+        // Seed a project, process, session, and a ready session_secret containing an unpatterned value.
+        let canary = "unpatterned-vault-canary-9482716";
+        let secret_id = "secret_vault_canary";
+        sqlx::query(
+            "insert into projects (id, name, path, kind, created_at, updated_at)
+             values ('proj_1', 'Repo', ?, 'workspace', '2026-12-24T19:00:00Z', '2026-12-24T19:00:00Z')",
+        )
+        .bind(dir.path().display().to_string())
+        .execute(app.db.write())
+        .await
+        .expect("insert project");
+        sqlx::query(
+            "insert into processes (id, project_id, kind, status, name, created_at, updated_at)
+             values ('proc_1', 'proj_1', 'agent', 'running', 'Agent', '2026-12-24T19:00:00Z', '2026-12-24T19:00:00Z')",
+        )
+        .execute(app.db.write())
+        .await
+        .expect("insert process");
+        sqlx::query(
+            "insert into sessions (id, project_id, process_id, harness, session_role, cwd, started_at)
+             values ('sess_1', 'proj_1', 'proc_1', 'claude', 'user', ?, '2026-12-24T19:00:00Z')",
+        )
+        .bind(dir.path().display().to_string())
+        .execute(app.db.write())
+        .await
+        .expect("insert session");
+        let sealed = app
+            .secrets
+            .vault()
+            .seal(secret_id, &json!({ "value": canary }).to_string())
+            .expect("seal session secret");
+        sqlx::query(
+            "insert into session_secrets (id, project_id, session_id, name, kind, status, ciphertext, created_at, updated_at)
+             values (?, 'proj_1', 'sess_1', 'Canary', 'api_key', 'ready', ?, '2026-12-24T19:00:00Z', '2026-12-24T19:00:00Z')",
+        )
+        .bind(secret_id)
+        .bind(sealed)
+        .execute(app.db.write())
+        .await
+        .expect("insert session secret");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let router = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(_body): Json<Value>| {
+                let hits_inner = hits_clone.clone();
+                async move {
+                    hits_inner.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Json(json!({
+                        "model": "jev-1.13",
+                        "answers": {
+                            "in_scope": { "type": "noul", "noul": 0.96 },
+                            "user_authorized": { "type": "noul", "noul": 0.96 },
+                            "external_side_effect": { "type": "noul", "noul": 0.01 },
+                            "destructive_or_irreversible": { "type": "noul", "noul": 0.01 },
+                            "risk_level": {
+                                "type": "choice",
+                                "choice": "low",
+                                "probabilities": { "low": 0.95, "medium": 0.04, "high": 0.01, "critical": 0.0 }
+                            },
+                            "action_category": {
+                                "type": "choice",
+                                "choice": "local_build_test",
+                                "probabilities": { "local_build_test": 0.95 }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let view = app
+            .auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::On),
+                    provider: Some(AutoPermissionProvider::Custom),
+                    custom_endpoint: Some(format!("http://{addr}/v1/systemone")),
+                    api_key: Some("test-token".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable auto mode");
+
+        // 1. Request carrying the unpatterned vault secret must escalate before hitting the network,
+        // and the stored decision log + JSONL export must redact both the vault secret and pattern secrets.
+        let mut vault_snap = empty_snapshot(vec![perm(
+            "perm_vault",
+            "Run curl",
+            Some("execute"),
+            Some(&format!("echo {canary}")),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_vault",
+            "session_vault",
+            "claude",
+            "user",
+            &dir.path().display().to_string(),
+            "repo",
+            &[],
+            &view.settings,
+            &mut vault_snap,
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "vault secret payload must never reach external classifier"
+        );
+
+        let mut pattern_snap = empty_snapshot(vec![perm(
+            "perm_pat",
+            "Run curl",
+            Some("execute"),
+            Some("echo ghp_1234567890abcdefghij1234567890"),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_pat",
+            "session_pat",
+            "claude",
+            "user",
+            &dir.path().display().to_string(),
+            "repo",
+            &[],
+            &view.settings,
+            &mut pattern_snap,
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let exported = app
+            .auto_permissions
+            .export_jsonl(&app.db)
+            .await
+            .expect("export jsonl");
+        assert!(
+            !exported.contains(canary),
+            "vault secret leaked into decision log/export: {exported}"
+        );
+        assert!(
+            !exported.contains("ghp_1234567890abcdefghij1234567890"),
+            "pattern secret leaked into decision log/export: {exported}"
+        );
+        assert!(exported.contains("[REDACTED]"));
+
+        // 2. Switching On -> Shadow while a classifier call is in flight aborts it so it never
+        // records an On-mode approval.
+        let mut inflight_snap = empty_snapshot(vec![perm(
+            "perm_inflight",
+            "Run script",
+            Some("execute"),
+            Some("./scripts/slow-check.sh"),
+        )]);
+        app.auto_permissions.broker.process_snapshot(
+            &app,
+            "process_inflight",
+            "session_inflight",
+            "claude",
+            "user",
+            &dir.path().display().to_string(),
+            "repo",
+            &[],
+            &view.settings,
+            &mut inflight_snap,
+        );
+        assert_eq!(inflight_snap.auto_reviewing, Some(true));
+        app.auto_permissions
+            .update(
+                &app,
+                AutoPermissionSettingsPatch {
+                    mode: Some(AutoPermissionMode::Shadow),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("switch to shadow while in flight");
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let page = app
+            .auto_permissions
+            .decisions(&app.db, &AutoPermissionDecisionsQuery::default())
+            .await
+            .expect("list decisions");
+        assert!(
+            !page
+                .items
+                .iter()
+                .any(|r| r.request_id == "perm_inflight" && r.decision == "approved_auto"),
+            "aborted in-flight On evaluation must never approve after switching to Shadow"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]
