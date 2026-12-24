@@ -101,7 +101,10 @@ fn updated_exe() -> Option<PathBuf> {
     if versions.file_name()? != "versions" {
         return None;
     }
-    let updated = versions.parent()?.join("current").join(exe.strip_prefix(release).ok()?);
+    // Windows resolves paths to `\\?\C:\…`. The updated window registers its path for
+    // notification clicks, and Windows opens no link with one in that form.
+    let home = versions.parent()?.to_str()?.trim_start_matches(r"\\?\");
+    let updated = PathBuf::from(home).join("current").join(exe.strip_prefix(release).ok()?);
     (updated.canonicalize().ok()? != exe).then_some(updated)
 }
 
