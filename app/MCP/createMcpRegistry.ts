@@ -25,6 +25,7 @@ import { searchArtifactsInput } from '../Actions/SearchArtifactsAction';
 import type { RegistryActions } from '../Actions/RegistryActions';
 import type { DatabaseService } from '../Services/DatabaseService';
 import type { HarnessDiscoveryService } from '../Services/HarnessDiscoveryService';
+import { ShellEnvironmentService } from '../Services/ShellEnvironmentService';
 import { type HarnessLauncher, launchHarnessInput } from '../Services/HarnessLauncher';
 import { sendAgentInput } from '../Services/AgentInputService';
 import type { ParentRequestService } from '../Services/ParentRequestService';
@@ -2573,10 +2574,15 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       name: 'harness_models_refresh',
       namespace: 'harness',
       hidden: true,
-      description: 'Re-discover models from the installed harness CLIs and update the cache.',
+      description: 'Re-scan PATH for installed harness CLIs, then re-discover their models and update the cache.',
       inputSchema: { type: 'object' }
     },
-    () => requireModelCatalog().refresh()
+    async () => {
+      const catalog = requireModelCatalog();
+      // Reads the shell environment again, since a CLI may have been reinstalled elsewhere.
+      await services.actions.discoverHarnesses.execute(await new ShellEnvironmentService().resolve());
+      return catalog.refresh();
+    }
   );
 
   registry.register(
