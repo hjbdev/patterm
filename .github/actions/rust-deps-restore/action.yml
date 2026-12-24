@@ -1,0 +1,65 @@
+name: Restore pruned Rust dependency cache
+description: Set up the pinned Rust toolchain and restore dependency-only Cargo caches.
+inputs:
+  name:
+    description: Unique cache bucket name (e.g. server-test, ui-android, macos-server).
+    required: true
+  directory:
+    description: Workspace directory containing Cargo.toml and Cargo.lock.
+    default: '.'
+  rust-version:
+    description: Pinned Rust toolchain version.
+    default: '1.100.1'
+  components:
+    description: Comma-separated rustup components to install (e.g. clippy,rustfmt).
+    default: ''
+  target:
+    description: Optional rustup target triple to add (e.g. aarch64-linux-android).
+    default: ''
+outputs:
+  cache-hit:
+    description: Whether the exact dependency cache key matched.
+    value: ${{ steps.cache.outputs.cache-hit }}
+  cache-primary-key:
+    description: The primary cache key for rust-deps-save.
+    value: ${{ steps.cache.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - name: Keep debug builds small and deterministic
+      shell: bash
+      run: |
+        echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+        echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+    - name: Install Rust ${{ inputs.rust-version }}
+      shell: bash
+      env:
+        RUST_VERSION: ${{ inputs.rust-version }}
+        RUST_COMPONENTS: ${{ inputs.components }}
+        RUST_TARGET: ${{ inputs.target }}
+      run: |
+        if [[ "$(rustc --version 2>/dev/null)" != "rustc $RUST_VERSION "* || -n "$RUST_COMPONENTS" ]]; then
+          args=(toolchain install "$RUST_VERSION" --profile minimal --no-self-update)
+          if [[ -n "$RUST_COMPONENTS" ]]; then
+            args+=(--component "$RUST_COMPONENTS")
+          fi
+          rustup "${args[@]}"
+          rustup default "$RUST_VERSION"
+        fi
+        if [[ -n "$RUST_TARGET" ]]; then
+          rustup target add "$RUST_TARGET"
+        fi
+    - name: Restore dependency cache
+      id: cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          ${{ inputs.directory }}/target
+        # Key on lockfile + manifest (profile settings) so dependency artefacts
+        # are reused across all PRs without saving Patterm's own crates.
+        key: rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}
+        restore-keys: |
+          rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-

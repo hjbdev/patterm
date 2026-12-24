@@ -36,7 +36,7 @@
     "test:worktree": "tsc -p tsconfig.tests.json && node dist/tests/tests/worktreeDiffSmoke.js",
     "test:hosts": "tsc -p tsconfig.tests.json && node dist/tests/tests/hostPairingSmoke.js && node dist/tests/tests/remoteMergeSmoke.js && pnpm run build:sidecar && node dist/tests/tests/crossHostSmoke.js",
     "test:launch": "tsc -p tsconfig.tests.json && node dist/tests/tests/launchIdentitySmoke.js && node dist/tests/tests/nestedAgentsSmoke.js",
-    "typecheck": "tsc -p tsconfig.main.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/main.tsbuildinfo && vue-tsc -p tsconfig.renderer.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/renderer.tsbuildinfo && tsc -p tsconfig.shim.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/shim.tsbuildinfo && tsc -p tsconfig.server.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/server.tsbuildinfo",
+    "typecheck": "concurrently --kill-others-on-fail --group \"tsc -p tsconfig.main.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/main.tsbuildinfo\" \"vue-tsc -p tsconfig.renderer.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/renderer.tsbuildinfo\" \"tsc -p tsconfig.shim.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/shim.tsbuildinfo\" \"tsc -p tsconfig.server.json --noEmit --incremental --tsBuildInfoFile dist/typecheck/server.tsbuildinfo\"",
     "check:ci": "node scripts/check-ci.mjs",
     "check": "node scripts/check-ci.mjs",
     "check:all": "pnpm run typecheck && pnpm run notices:check && pnpm run test:smoke:suites && node --test tests/settingsAutosaveSmoke.mjs && pnpm run test:context && pnpm run test:hosts && pnpm run test:server && pnpm run test:runtime && pnpm run test:service && pnpm run test:updates && pnpm run test:pwa && pnpm run test:notifications && pnpm run test:assistant && pnpm run test:opencode && pnpm run test:codex && pnpm run test:claude && pnpm run test:acp && pnpm run test:integrated && pnpm run test:router && pnpm run test:markdown && pnpm run test:summaries && pnpm run test:browser && pnpm run test:secrets && pnpm run test:telemetry && node --test tests/checkCiSmoke.mjs tests/electronDownloadSmoke.mjs tests/runtimeDependenciesSmoke.mjs && node --test tests/nativeTypecheckSmoke.mjs",
@@ -65,7 +65,7 @@
     "test:secrets": "tsc -p tsconfig.tests.json && node dist/tests/tests/secretsSmoke.js",
     "test:telemetry": "tsc -p tsconfig.tests.json && node dist/tests/tests/telemetrySmoke.js",
     "test:summaries": "tsc -p tsconfig.tests.json && node dist/tests/tests/autoSummarySmoke.js && node --test tests/autoSummarySettingsSmoke.mjs tests/codexSummaryIsolationSmoke.mjs",
-    "test:terminal:core": "node scripts/cargo.mjs test -p patterm-terminal",
+    "test:terminal:core": "node scripts/cargo.mjs test --lib --tests -p patterm-terminal",
     "bench:terminal": "tsc -p tsconfig.tests.json && node scripts/cargo.mjs test --release -p patterm-terminal benchmark_terminal_frames -- --ignored --nocapture --test-threads=1 && node scripts/benchmarks/terminalRenderer.mjs && node scripts/benchmarks/terminalTransport.mjs",
     "bench:engine": "pnpm run build:sidecar:release && python3 scripts/benchmarks/terminalRuntime.py --sidecar target/release/patterm-terminal-core --samples 10 && node scripts/cargo.mjs test --release -p patterm-terminal benchmark_terminal_output -- --ignored --nocapture --test-threads=1 && node scripts/benchmarks/terminalRendererDamage.mjs"
   },
