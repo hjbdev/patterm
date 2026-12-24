@@ -225,6 +225,15 @@ pub(crate) async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>
         .collect())
 }
 
+/// The namespaces of [`external_servers`], in the same order.
+pub async fn external_namespaces(app: &App) -> AppResult<Vec<String>> {
+    Ok(external_servers(app)
+        .await?
+        .into_iter()
+        .map(|server| server.namespace)
+        .collect())
+}
+
 const EXECUTE_BASE: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.";
 const EXECUTE_DEFAULT: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.";
 
@@ -244,12 +253,7 @@ pub fn execute_description(_caller: Option<&Caller>) -> Cow<'static, str> {
 /// Refreshes `execute`'s namespace list after the servers change.
 pub async fn refresh_execute_description(app: &App) -> AppResult<()> {
     let mut namespaces = vec![PATTERM_SERVER.to_owned()];
-    namespaces.extend(
-        external_servers(app)
-            .await?
-            .into_iter()
-            .map(|server| server.namespace),
-    );
+    namespaces.extend(external_namespaces(app).await?);
     let text = format!(
         "{EXECUTE_BASE} Available namespaces: {}.",
         namespaces.join(", ")

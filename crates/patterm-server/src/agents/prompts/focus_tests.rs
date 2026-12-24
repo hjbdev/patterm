@@ -1598,7 +1598,8 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
 #[test]
 fn launch_instructions_follow_the_display_client_and_figure_switch() {
     use crate::agents::context::project;
-    for code_mode in [true, false] {
+    let servers = ["lifeos".to_owned(), "linear_popdog".to_owned()];
+    for code_mode in [None, Some(&[][..]), Some(&servers[..])] {
         let browser = project("project", true, code_mode, false, false);
         assert!(browser.contains("html_render") && !browser.contains("figure_render"));
         let rune = project("project", true, code_mode, true, false);
@@ -1607,7 +1608,11 @@ fn launch_instructions_follow_the_display_client_and_figure_switch() {
             let disabled = project("project", false, code_mode, native, false);
             assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
         }
-        assert_eq!(rune.contains("execute"), code_mode);
+        assert_eq!(rune.contains("execute"), code_mode.is_some());
+        assert_eq!(
+            rune.contains("lifeos, linear_popdog"),
+            code_mode.is_some_and(|servers| !servers.is_empty())
+        );
         assert!(!rune.contains("report_to_parent"));
         let child = project("project", true, code_mode, true, true);
         assert!(child.contains("report_to_parent"));

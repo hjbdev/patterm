@@ -3,14 +3,31 @@
 
 use crate::util::js_trim;
 
-/// The project agent's context. `code_mode` harnesses reach peripheral
-/// tools through `help` and `execute`; `figures` is whether native and HTML
-/// figures are enabled, and `rune` picks which. A `child` reports to its
-/// parent.
+/// How a code mode harness reaches the tools it isn't given directly. The
+/// launch text names the servers because Claude defers MCP tools: it sees
+/// `execute`'s name at startup, but not the description that lists them.
+fn code_mode_line(namespaces: &[String]) -> String {
+    let servers = if namespaces.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " These MCP servers are connected there, not among your direct tools: {}.",
+            namespaces.join(", ")
+        )
+    };
+    format!(
+        "Your tool list is partial: help finds more tools and execute runs them.{servers} Check help before saying you lack a tool or access."
+    )
+}
+
+/// The project agent's context. `code_mode` is the external server
+/// namespaces for harnesses that use `help` and `execute`, and `None` for
+/// the rest; `figures` is whether native and HTML figures are enabled, and
+/// `rune` picks which. A `child` reports to its parent.
 pub fn project(
     project_id: &str,
     figures: bool,
-    code_mode: bool,
+    code_mode: Option<&[String]>,
     rune: bool,
     child: bool,
 ) -> String {
@@ -23,11 +40,10 @@ pub fn project(
             "\n- Show charts, diagrams and mockups with html_render; put its [patterm_figure:id] on its own line."
         }
     };
-    let tool_line = if code_mode {
-        "help lists the other tools; execute runs them."
-    } else {
-        "help gives a tool's usage notes."
-    };
+    let tool_line = code_mode.map_or_else(
+        || "help gives a tool's usage notes.".to_owned(),
+        code_mode_line,
+    );
     let child_line = if child {
         "\n- Call report_to_parent when you finish, get blocked or fail, and after each follow-up."
     } else {
@@ -45,7 +61,11 @@ pub fn project(
 }
 
 /// A workspace routine run: scheduled work that reads across every project.
-pub fn routine() -> String {
+/// `code_mode` is as in [`project`].
+pub fn routine(code_mode: Option<&[String]>) -> String {
+    let tool_line = code_mode
+        .map(|namespaces| format!("\n- {}", code_mode_line(namespaces)))
+        .unwrap_or_default();
     format!(
         "Patterm hosts native agent CLIs. A scheduled Patterm routine started you to work across the user's projects.
 
@@ -53,7 +73,7 @@ pub fn routine() -> String {
 - Pass project_id explicitly to list_processes, get_project_status, spawn_agent, history_list, notification_list, and the todo, scratchpad, reference, and worktree tools. You have no project of your own.
 - Read what agents said with get_conversation_output; do not message or interrupt running agents unless the routine's task asks you to.
 - Children must report_to_parent when finished; wait for them with timer_fire_when_reported_any/all.
-- When the routine's task is done, call report_to_parent once with a short summary and the location of any output.
+- When the routine's task is done, call report_to_parent once with a short summary and the location of any output.{tool_line}
 - {PROCESS_NAME_INSTRUCTION}"
     )
 }

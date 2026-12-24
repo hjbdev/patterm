@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Rune calls the computer it is connected to by its host name, as set in Settings, instead of “This computer” or “This host”.
+- Claude Code, Codex and Antigravity agents, including those a routine starts, are told at launch which MCP servers they can reach through Patterm's `help` and `execute`.
 
 ### Fixed
 
