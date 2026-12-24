@@ -7,11 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
+
 ## [0.9.0-beta.15] - 2026-12-24
 
 ### Added
 
-- Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 - Mention agents from your other projects in Rune: `@` lists them below the current project’s, each with its project’s name. The agent you’re writing to can then read that conversation and message its agent, which can reply. It gets no other access to that project.
 
 ### Changed
