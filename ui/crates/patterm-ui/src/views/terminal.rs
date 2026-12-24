@@ -425,8 +425,8 @@ fn focused_terminal(tx: &Tx) -> Option<Option<String>> {
 /// pasted somewhere else, before focus moved here, is dropped.
 pub(super) fn paste_into_focused(st: &mut AppState, content: &ClipboardContent, tx: &mut Tx) {
     if content.image().is_some()
-        && let Some(began) = st.paste_began.take()
-        && began != tx.focused().and_then(|key| st.typing_target(key))
+        && let Some(began) = &st.paste_began
+        && *began != tx.focused().and_then(|key| st.typing_target(key))
     {
         return;
     }

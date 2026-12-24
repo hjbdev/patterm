@@ -159,7 +159,7 @@ pub fn peek(
     } else {
         (window_w * 0.85).min(896.0)
     };
-    let panel = panel(s, k, mobile, true, layer)
+    let panel = panel(s, k, mobile, cx.touch_controls(), true, layer)
         .role("dialog")
         .label("Peek: browser")
         .w(width)
@@ -189,7 +189,14 @@ pub fn peek(
 }
 
 /// The browser itself, for the peek and for a tile, which has its own way to close.
-pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &mut Vec<El>) -> El {
+pub(super) fn panel(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    touch: bool,
+    closes: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let browser = &s.browser;
     let state = browser.state.as_ref();
@@ -356,11 +363,11 @@ pub(super) fn panel(s: &AppState, k: &Kit, mobile: bool, closes: bool, layer: &m
                 }
                 true
             })
-            // Asks the browser Patterm runs in for native pastes and composed text. A phone would
-            // open its keyboard at every tap on the page.
+            // Asks the browser Patterm runs in for native pastes and composed text. A touch
+            // screen would open its keyboard at every tap on the page.
             .children(
                 (super::terminal::TAKES_IME
-                    && !mobile
+                    && !touch
                     && s.typing_into.as_deref() == Some(BROWSER_FRAME))
                 .then(|| el().key("browser-caret").w(1.0).h(1.0).ime_cursor()),
             )

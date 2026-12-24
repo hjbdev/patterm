@@ -932,6 +932,8 @@ mod tests {
         rt.update(|s, _| {
             s.paste_began = Some(Some("another terminal".into()));
         });
+        // Twice, as a repeated paste is read.
+        rt.paste_content(screenshot.clone());
         rt.paste_content(screenshot.clone());
         settle(&mut rt);
         assert!(rt.state.terminal_uploads.sending.is_none(), "it was pasted elsewhere");

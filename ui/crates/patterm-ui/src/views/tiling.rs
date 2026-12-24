@@ -138,6 +138,7 @@ pub(super) fn zone_gutter(s: &AppState) -> El {
 
 /// The tiles themselves. A full-screen one goes to `layer` instead, over the whole window.
 pub(super) fn zone(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El {
+    let touch = cx.touch_controls();
     let (rects, gutters) = s.pins.geometry();
     let shown = s.pins.shown();
     let floating = s.pins.floating();
@@ -149,8 +150,9 @@ pub(super) fn zone(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let mut tiles = Vec::new();
     for tile in s.pins.tiles() {
         if let Some((_, rect)) = lifted.filter(|(id, _)| *id == tile.id) {
-            raised =
-                Some(place(view(s, k, tile, tile, Look::Lifted, layer), rect).instant_changes());
+            raised = Some(
+                place(view(s, k, tile, tile, Look::Lifted, touch, layer), rect).instant_changes(),
+            );
             continue;
         }
         let Some(rect) = rect_of(&rects, &tile.id) else {
@@ -162,7 +164,7 @@ pub(super) fn zone(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
         }
         // A group a tab is dragged from shows the panel it has left.
         let left = shown.iter().flat_map(|c| &c.tiles).find(|t| t.id == tile.id).unwrap_or(tile);
-        tiles.push(place(view(s, k, tile, left, Look::Tiled, layer), rect));
+        tiles.push(place(view(s, k, tile, left, Look::Tiled, touch, layer), rect));
     }
     let ghost = floating.as_ref().and_then(|(source, rect)| match source {
         DragSource::Tile(_) => None,
@@ -212,12 +214,9 @@ fn maximised(s: &AppState, k: &Kit, cx: &Cx<AppState>, tile: &Tile, layer: &mut 
         st.focus_pin_element(tx);
     };
     let mut popovers = Vec::new();
-    let panel = view(s, k, tile, tile, Look::Maximised, &mut popovers).role("dialog").pin(
-        Some(left),
-        Some(top),
-        Some(right),
-        Some(bottom),
-    );
+    let panel = view(s, k, tile, tile, Look::Maximised, cx.touch_controls(), &mut popovers)
+        .role("dialog")
+        .pin(Some(left), Some(top), Some(right), Some(bottom));
     layer.push(
         motion::apply_backdrop(el())
             .key("pins-maximised")
@@ -235,7 +234,15 @@ fn maximised(s: &AppState, k: &Kit, cx: &Cx<AppState>, tile: &Tile, layer: &mut 
 }
 
 /// One tile. `shown` is the same tile without a tab that is being dragged out of it.
-fn view(s: &AppState, k: &Kit, tile: &Tile, shown: &Tile, look: Look, layer: &mut Vec<El>) -> El {
+fn view(
+    s: &AppState,
+    k: &Kit,
+    tile: &Tile,
+    shown: &Tile,
+    look: Look,
+    touch: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let focused = s.pins.focus.as_deref() == Some(tile.id.as_str());
     let lifted = look == Look::Lifted;
@@ -277,7 +284,7 @@ fn view(s: &AppState, k: &Kit, tile: &Tile, shown: &Tile, look: Look, layer: &mu
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(panel(s, k, &shown.active, layer)),
+                .child(panel(s, k, &shown.active, touch, layer)),
         );
     }
     card.children(joining.then(|| {
@@ -520,9 +527,11 @@ fn ghost(s: &AppState, kind: &PinKind, rect: Rect) -> El {
         )
 }
 
-fn panel(s: &AppState, k: &Kit, kind: &PinKind, layer: &mut Vec<El>) -> El {
+fn panel(s: &AppState, k: &Kit, kind: &PinKind, touch: bool, layer: &mut Vec<El>) -> El {
     match kind {
-        PinKind::Browser => super::browser::panel(s, k, false, false, layer).grow(1.0).w_full(),
+        PinKind::Browser => {
+            super::browser::panel(s, k, false, touch, false, layer).grow(1.0).w_full()
+        }
         PinKind::Terminal(pty) => terminal(s, k, pty),
         _ => list(s, kind),
     }
