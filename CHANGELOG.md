@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.16] - 2026-12-25
+
 ### Added
 
 - Rune shows desktop notifications on Windows and macOS, by the same settings and rules as on Linux. macOS asks for your permission with the first one.

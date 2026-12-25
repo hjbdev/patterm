@@ -108,8 +108,9 @@ The app updates with the Patterm install on this machine. If it opens a server
 on another machine, update that server separately.
 
 The Linux app sends desktop notifications through the session bus when the
-window is in the background. It has no unread badge on its icon. Voice calls
-still require the browser. The app remembers your sidebar
+window is in the background, and shows the number unread on docks that support
+it, such as Ubuntu's and KDE's. Voice calls need a browser, at
+`http://localhost:8787` or an HTTPS address. The app remembers your sidebar
 width and can upload PNG and JPEG project logos. Under Settings → Conversations,
 Automatic reads ahead only when the server is on this machine. Choose Always to
 allow read-ahead on a remote server or Never to turn it off.
@@ -188,8 +189,8 @@ irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
 Until 0.9.0 is out, these install 0.8.0's Electron app. For a beta, use the
 commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
 
-The app shows no desktop notifications on macOS or Windows yet. Turn them on in a
-browser at `http://localhost:8787` instead. If you have the earlier Electron app,
+The app shows desktop notifications and the number unread on macOS and Windows too.
+macOS asks for your permission with the first one. If you have the earlier Electron app,
 quit it first. Its projects and conversations aren't carried over, and its files
 stay where they are; see [coming from the Electron app](docs/development.md#coming-from-the-electron-app).
 
