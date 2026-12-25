@@ -325,7 +325,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
             Tone::Outline,
             32.0,
             restarting,
-            |st: &mut AppState| st.restart_agent(),
+            |st: &mut AppState| st.restart_agent(false),
         )));
     } else if restartable {
         let label = if restarting {
@@ -343,7 +343,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
             Tone::Outline,
             32.0,
             restarting,
-            |st: &mut AppState| st.restart_agent(),
+            |st: &mut AppState| st.restart_agent(false),
         )));
     }
     if let Some(error) = error {

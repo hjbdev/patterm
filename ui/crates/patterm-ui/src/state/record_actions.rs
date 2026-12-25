@@ -343,7 +343,7 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -351,20 +351,31 @@ mod tests {
     use super::*;
     use crate::net::{NetClient, NetEvent};
 
-    /// A live app, and the context writes that reach its server.
-    fn live() -> (AppState, mpsc::Receiver<(String, Value)>) {
+    /// A live app, and the context writes and socket operations that reach its server.
+    pub(in crate::state) fn live() -> (AppState, mpsc::Receiver<(String, Value)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (sent, received) = mpsc::channel();
         std::thread::spawn(move || {
-            // Writes only go out while the event socket is up.
-            let mut sockets = Vec::new();
             for peer in listener.incoming() {
                 let mut peer = peer.unwrap();
                 let mut start = [0; 15];
                 while peer.peek(&mut start).is_ok_and(|read| read > 0 && read < start.len()) {}
                 if start == *b"GET /api/events" {
-                    sockets.push(tokio_tungstenite::tungstenite::accept(peer).unwrap());
+                    // Writes only go out while the event socket is up.
+                    let sent = sent.clone();
+                    std::thread::spawn(move || {
+                        let mut socket = tokio_tungstenite::tungstenite::accept(peer).unwrap();
+                        while let Ok(frame) = socket.read() {
+                            let Ok(text) = frame.to_text() else { continue };
+                            let Ok(frame) = serde_json::from_str::<Value>(text) else {
+                                continue;
+                            };
+                            if let Some(op) = frame["channel"].as_str() {
+                                let _ = sent.send((op.to_owned(), frame["args"].clone()));
+                            }
+                        }
+                    });
                     continue;
                 }
                 let mut request = Vec::new();
@@ -406,7 +417,7 @@ mod tests {
         (app, received)
     }
 
-    fn next(received: &mpsc::Receiver<(String, Value)>, op: &str) -> Value {
+    pub(in crate::state) fn next(received: &mpsc::Receiver<(String, Value)>, op: &str) -> Value {
         loop {
             let (path, body) = received.recv_timeout(Duration::from_secs(10)).expect(op);
             if path == op {

@@ -4072,7 +4072,7 @@ mod tests {
         let actions: [(&str, &dyn Fn(&mut AppState)); 17] = [
             ("wake", &|s| s.wake_agent()),
             ("dismiss", &|s| s.dismiss_snooze_reminder()),
-            ("restart", &|s| s.restart_agent()),
+            ("restart", &|s| s.restart_agent(false)),
             ("stop", &|s| s.interrupt_agent()),
             ("queue", &|s| {
                 s.update_queue("queued_demo_1", patterm_protocol::agents::QueueAction::Cancel)
