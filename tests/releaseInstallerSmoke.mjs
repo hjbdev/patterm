@@ -308,6 +308,42 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /No earlier Patterm data was found .* starts empty/);
 
+    // An earlier installer started empty beside the old app's data. Nothing is
+    // changed, and the commands it prints switch over and keep the newer data.
+    const missedHome = path.join(root, 'missed-home');
+    const missedConfig = path.join(root, "missed $config's");
+    const missed = { HOME: missedHome, XDG_DATA_HOME: path.join(root, 'missed-share'), XDG_CONFIG_HOME: missedConfig };
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], missed);
+    assert.equal(result.status, 0, result.stderr);
+    const newerData = path.join(missedHome, '.local/share/patterm-server');
+    const missedData = path.join(missedConfig, 'patterm-desktop');
+    const missedEnv = path.join(missedConfig, 'patterm/patterm.env');
+    fs.writeFileSync(path.join(newerData, 'app.db'), 'newer');
+    fs.mkdirSync(missedData);
+    fs.writeFileSync(path.join(missedData, 'app.db'), 'typescript');
+    const settings = fs.readFileSync(missedEnv, 'utf8');
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate', '--reserve-gib', '4', '--secrets-key', exportedKey], { ...missed, ACTIVE: '0' });
+    assert.notEqual(result.status, 0);
+    assert.doesNotMatch(result.calls, /stop|start|import/);
+    assert.equal(fs.readFileSync(missedEnv, 'utf8'), settings);
+    const steps = result.stderr.split('\n').filter((line) => line.startsWith('  ')).join('\n');
+    const order = /stop patterm\.service[\s\S]*import .* --swap --reserve-gib 4 --secrets-key \S+[\s\S]*start patterm\.service/;
+    for (const failing of ['1', '']) {
+      fs.writeFileSync(calls, '');
+      const switching = await run('bash', ['-c', steps], { ...missed, PATH: `${bin}:/usr/bin:/bin`, CALLS: calls, IMPORT_FAIL: failing });
+      assert.equal(switching.status, 0, switching.stderr);
+      assert.match(fs.readFileSync(calls, 'utf8'), order);
+      assert.equal(fs.readFileSync(missedEnv, 'utf8') === settings, Boolean(failing), 'only a finished import switches');
+    }
+    assert.equal(fs.readFileSync(path.join(missedData, 'app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.readFileSync(path.join(newerData, 'app.db'), 'utf8'), 'newer');
+    release('1.3.0');
+    result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--update'], { ...missed, ACTIVE: '0' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.calls.includes(`migrate-status PATTERM_DATA_DIR=${missedData}\n`), 'an update stays on the data switched to');
+    result = await runInstaller(`file://${path.join(releases, '1.3.0')}`, ['--migrate'], { ...missed, ACTIVE: '0' });
+    assert.match(result.stderr, /already on a Rust release; rerun with --update/, 'nothing is left to switch to');
+
     // With data in both places the server's is migrated, and the other named.
     const bothHome = path.join(root, 'both-home');
     const bothConfig = path.join(root, 'both-config');

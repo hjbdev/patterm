@@ -139,6 +139,28 @@ in_use() {
   return 1
 }
 
+# An earlier installer could start empty beside the old desktop app's data. The
+# two can't be merged and only one can be in use, so the user makes the switch.
+desktop_data_steps() {
+  local source setting options="" env_file="$ENV_DIR/patterm.env"
+  source="$(realpath -e -- "$DESKTOP_DATA")"
+  # Escaped once for patterm.env, then for sed's replacement.
+  setting="$(printf '%s' "$source" | sed 's/[\\"$`]/\\&/g; s/[\\&|]/\\&/g')"
+  [[ -z "$RESERVE_GIB" ]] || options+=" --reserve-gib $RESERVE_GIB"
+  [[ -z "$SECRETS_KEY" ]] || options+=" --secrets-key $(printf '%q' "$(realpath -e -- "$SECRETS_KEY")")"
+  printf 'error: this install is already on a Rust release, with its data in %s. Nothing was changed.\n' "$DATA_DIR"
+  printf "The old desktop app's projects and conversations are still in %s. Patterm can use one or the other, not both together.\n" "$source"
+  printf 'To switch to the old ones, quit Patterm, then run:\n'
+  printf '  systemctl --user stop patterm.service &&\n'
+  printf '  PATTERM_DATA_DIR=%q %q import %q %q --cutover --ts-stopped --swap%s &&\n' \
+    "$source" "$CURRENT/target/release/patterm-server" "$source" "$source.rust-migrate.$$" "$options"
+  printf '  touch %q &&\n' "$source/.patterm-rust"
+  printf "  sed -i 's|^PATTERM_DATA_DIR=.*|PATTERM_DATA_DIR=\"%s\"|' %q\n" "${setting//\'/\'\\\'\'}" "$env_file"
+  printf '  systemctl --user start patterm.service\n'
+  printf 'If the import fails, Patterm starts again with the data it has now.\n'
+  printf 'The import keeps an untouched copy in %s.ts-backup-*. To switch back, quit Patterm, set PATTERM_DATA_DIR in %s to %s again and start patterm.service.\n' "$source" "$env_file" "$DATA_DIR"
+}
+
 VERSION="" UPDATE=false MIGRATE=false SECRETS_KEY="" RESERVE_GIB=""
 PACKAGE="" SHA256="" MANIFEST="" SIGNATURE=""
 while (( $# )); do
@@ -311,6 +333,10 @@ if ! $MIGRATE; then
 else
   if ! $HAS_TS_INSTALL && ! $HAS_TS_UNIT && ! $HAS_TS_DATA; then
     if $CURRENT_IS_RUST; then
+      if [[ -f "$DESKTOP_DATA/app.db" && ! -f "$DESKTOP_DATA/.patterm-rust" ]] && ! same_path "$DESKTOP_DATA" "$DATA_DIR"; then
+        desktop_data_steps >&2
+        exit 1
+      fi
       fail 'this install is already on a Rust release; rerun with --update instead'
     fi
     fail 'no existing TypeScript Patterm install or data was found to migrate; rerun without --migrate'
