@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
 - When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
 
+### Security
+
+- Auto mode sends your OpenCode Zen key only to OpenCode Zen. Before, if you chose TypeSafe AI or your own endpoint and hadn’t entered a key, it sent them the one OpenCode had saved or the one in `OPENCODE_ZEN_API_KEY`. Enter a key in Settings if you use either.
+
 ## [0.9.0] - 2026-12-25
 
 The main changes since 0.8.0. The 0.9.0 beta sections below list every change.

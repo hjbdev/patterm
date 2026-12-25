@@ -17,8 +17,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use patterm_protocol::auto_permissions::{
     AutoPermissionCredentialSource, AutoPermissionDecisionsPage, AutoPermissionDecisionsQuery,
-    AutoPermissionSettings, AutoPermissionSettingsPatch, AutoPermissionSettingsView,
-    AutoPermissionTestResult, DEFAULT_AUTO_MODEL,
+    AutoPermissionProvider, AutoPermissionSettings, AutoPermissionSettingsPatch,
+    AutoPermissionSettingsView, AutoPermissionTestResult, DEFAULT_AUTO_MODEL,
 };
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::Command;
@@ -398,8 +398,7 @@ impl AutoPermissions {
 
     /// Resolves the API key in locked-in order:
     /// 1. Patterm Settings Vault-sealed key
-    /// 2. `OPENCODE_ZEN_API_KEY` environment variable
-    /// 3. Optional read-only reuse of OpenCode Zen's stored auth key
+    /// 2. With OpenCode Zen as the provider, `OPENCODE_ZEN_API_KEY` or the key OpenCode has saved
     pub async fn resolve_api_key(
         &self,
         app: &App,
@@ -408,18 +407,11 @@ impl AutoPermissions {
         if let Ok(Some(stored)) = self.read_stored_key(&app.db).await {
             return Some((stored, AutoPermissionCredentialSource::Stored));
         }
-        if let Ok(env_val) = std::env::var("OPENCODE_ZEN_API_KEY") {
-            let trimmed = env_val.trim();
-            if !trimmed.is_empty() {
-                return Some((trimmed.to_owned(), AutoPermissionCredentialSource::EnvVar));
-            }
-        }
-        if cfg.reuse_opencode_zen_key
-            && let Some(key) = read_opencode_zen_key()
-        {
-            return Some((key, AutoPermissionCredentialSource::OpencodeZen));
-        }
-        None
+        zen_key(
+            cfg,
+            std::env::var("OPENCODE_ZEN_API_KEY").ok(),
+            read_opencode_zen_key,
+        )
     }
 
     pub(super) async fn read_stored_key(&self, db: &Database) -> AppResult<Option<String>> {
@@ -682,6 +674,27 @@ async fn reconcile_process(
     }
 }
 
+/// The Zen key from the environment, or else the one OpenCode has saved. Only for Zen itself: any
+/// other endpoint belongs to somebody else.
+fn zen_key(
+    cfg: &AutoPermissionSettings,
+    from_env: Option<String>,
+    saved: impl FnOnce() -> Option<String>,
+) -> Option<(String, AutoPermissionCredentialSource)> {
+    if cfg.provider != AutoPermissionProvider::OpencodeZen {
+        return None;
+    }
+    if let Some(key) = from_env.map(|key| key.trim().to_owned())
+        && !key.is_empty()
+    {
+        return Some((key, AutoPermissionCredentialSource::EnvVar));
+    }
+    if !cfg.reuse_opencode_zen_key {
+        return None;
+    }
+    saved().map(|key| (key, AutoPermissionCredentialSource::OpencodeZen))
+}
+
 /// Optional read-only lookup of an existing OpenCode Zen API key from standard
 /// OpenCode auth locations without ever mutating OpenCode's files.
 fn read_opencode_zen_key() -> Option<String> {
@@ -728,9 +741,7 @@ mod tests {
 
     use axum::routing::post;
     use axum::{Json, Router};
-    use patterm_protocol::auto_permissions::{
-        AutoPermissionMode, AutoPermissionPreset, AutoPermissionProvider,
-    };
+    use patterm_protocol::auto_permissions::{AutoPermissionMode, AutoPermissionPreset};
     use patterm_protocol::conversation::{Controls, DeliveryStatus, Permission, Snapshot};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -817,6 +828,32 @@ mod tests {
             feedback: Some(false),
             auto_reason: None,
         }
+    }
+
+    #[test]
+    fn a_zen_key_only_goes_to_zen() {
+        let saved = || Some("saved".to_owned());
+        let key = |provider, from_env: Option<&str>, reuse| {
+            let cfg = AutoPermissionSettings {
+                provider,
+                reuse_opencode_zen_key: reuse,
+                ..Default::default()
+            };
+            zen_key(&cfg, from_env.map(str::to_owned), saved).map(|(key, _)| key)
+        };
+
+        for provider in [
+            AutoPermissionProvider::TypesafeDirect,
+            AutoPermissionProvider::Custom,
+        ] {
+            assert_eq!(key(provider, Some("env"), true), None);
+            assert_eq!(key(provider, None, true), None);
+        }
+
+        let zen = AutoPermissionProvider::OpencodeZen;
+        assert_eq!(key(zen, Some(" env "), true).as_deref(), Some("env"));
+        assert_eq!(key(zen, Some(" "), true).as_deref(), Some("saved"));
+        assert_eq!(key(zen, None, false), None);
     }
 
     #[tokio::test]
