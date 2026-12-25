@@ -3,16 +3,14 @@
 //! the agent's controller, since answering messages the agent.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "secrets.ts")]
 pub enum SecretKind {
     // One value, such as an API key or token.
     ApiKey,
@@ -21,14 +19,13 @@ pub enum SecretKind {
 }
 
 /// How the agent may use a secret, which the owner decides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "secrets.ts")]
 pub enum SecretUse {
     // In a command's environment or a dotenv file.
     Env,
@@ -38,23 +35,21 @@ pub enum SecretUse {
     Browser,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "secrets.ts")]
 pub enum SecretStatus {
     /// Asked for; waiting for the owner.
     Requested,
     Ready,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "secrets.ts")]
 pub enum InjectionPlace {
     Header,
     Query,
@@ -62,14 +57,13 @@ pub enum InjectionPlace {
 
 /// Where the proxy puts the credential: a header or query parameter called
 /// `name`, holding `prefix` then the value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "secrets.ts")]
 pub struct SecretInjection {
     #[serde(rename = "in")]
     pub place: InjectionPlace,
@@ -79,8 +73,7 @@ pub struct SecretInjection {
 }
 
 /// A secret without its value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "secrets.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSecret {
     pub id: String,
     pub project_id: String,
@@ -102,32 +95,28 @@ pub struct SessionSecret {
 /// `GET /api/processes/{id}/secrets`: an agent session's secrets.
 /// `keyring_protected` is whether the operating system's keyring seals the
 /// vault key; on the server it never does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "secrets.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSecrets {
     pub secrets: Vec<SessionSecret>,
     pub keyring_protected: bool,
 }
 
 /// A secret's values: one for an API key, two for a login.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[ts(export_to = "secrets.ts")]
 pub enum SecretValues {
     Value(SecretValue),
     Login(SecretLogin),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "secrets.ts")]
 pub struct SecretValue {
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "secrets.ts")]
 pub struct SecretLogin {
     pub username: String,
     pub password: String,
@@ -136,18 +125,15 @@ pub struct SecretLogin {
 /// The socket's `patterm:secrets:save`: fill a request, edit a secret, or
 /// add one unasked. Leaving `values` out keeps the stored ones; new values
 /// last `lifetime_days` (1, 7, 30, 90 or 365).
-#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "secrets.ts")]
 pub struct SaveSecret {
     pub process_id: String,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub secret_id: Option<String>,
     pub name: String,
     pub kind: SecretKind,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub values: Option<SecretValues>,
     #[serde(default = "one_day")]
     pub lifetime_days: u32,
@@ -155,7 +141,6 @@ pub struct SaveSecret {
     pub allowed_hosts: Vec<String>,
     pub uses: Vec<SecretUse>,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub injection: Option<SecretInjection>,
 }
 
@@ -163,8 +148,7 @@ fn one_day() -> u32 {
     1
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "secrets.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSecret {
     pub ok: bool,
     pub secret: SessionSecret,
@@ -172,19 +156,16 @@ pub struct SavedSecret {
 
 /// The socket's `patterm:secrets:remove`: decline a request, or forget a
 /// secret. `note` is passed on to the agent.
-#[derive(Clone, Debug, Deserialize, Serialize, TS)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "secrets.ts")]
 pub struct RemoveSecret {
     pub process_id: String,
     pub secret_id: String,
     #[serde(default)]
-    #[ts(optional)]
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "secrets.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedSecret {
     pub ok: bool,
 }

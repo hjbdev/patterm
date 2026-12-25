@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{Conversation, Provider};
@@ -45,22 +44,19 @@ pub struct ParentLink {
     pub parent_resume_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct FamilyConversation {
     #[serde(flatten)]
     pub conversation: Conversation,
     pub parent_conversation_id: Option<String>,
     pub descendant_count: usize,
     /// `approval_review` for a Codex Guardian thread.
-    #[ts(type = "\"approval_review\" | null")]
     pub thread_role: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Families {
     pub conversations: Vec<FamilyConversation>,
     pub descendants: Vec<FamilyConversation>,
@@ -68,28 +64,24 @@ pub struct Families {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct FamilyRoot {
     pub id: String,
     pub title: Option<String>,
 }
 
 /// A search hit in the history browser.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct FamilyHit {
     #[serde(flatten)]
     pub hit: ConversationHit,
     /// The top of its family, when the hit is a subagent's thread.
     pub root: Option<FamilyRoot>,
-    #[ts(type = "\"approval_review\" | null")]
     pub thread_role: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct FamilySearch {
     pub conversations: Vec<FamilyHit>,
 }

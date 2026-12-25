@@ -20,7 +20,7 @@ const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 macro_rules! bundled {
     ($dir:literal: $($file:literal),+ $(,)?) => {
         &[$(include_bytes!(concat!(
-            "../../../../resources/js/assets/fonts/", $dir, "/", $dir, "-", $file, ".woff2"
+            "../../../assets/fonts/", $dir, "/", $dir, "-", $file, ".woff2"
         ))),+]
     };
 }

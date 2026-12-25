@@ -1,11 +1,9 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// A project the owner works in.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "projects.ts")]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -18,13 +16,11 @@ pub struct Project {
     pub snoozed_until: Option<String>,
     /// The paired host the project is on; absent for this host's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub host: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export_to = "projects.ts")]
 pub enum ProjectKind {
     /// A folder the owner added, usually a repository.
     Workspace,
@@ -37,25 +33,21 @@ pub enum ProjectKind {
 }
 
 /// Adds a folder as a project. Adding one that is already a project returns it.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "projects.ts")]
 pub struct NewProject {
     /// Absolute, or starting with `~/`.
     pub path: String,
     /// The folder's name when empty.
     #[serde(default)]
-    #[ts(as = "Option<String>", optional)]
     pub name: String,
     /// Creates the folder first when it's missing. Its parent must exist.
     #[serde(default)]
-    #[ts(as = "Option<bool>", optional)]
     pub create_directory: bool,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "projects.ts")]
 pub struct CreatedProject {
     pub project: Project,
     /// The folder was already a project.
@@ -63,10 +55,8 @@ pub struct CreatedProject {
     pub created_directory: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export_to = "projects.ts")]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProjectRename {
-    #[ts(type = "string")]
     pub name: ProjectName,
 }
 
@@ -98,43 +88,27 @@ impl<'de> Deserialize<'de> for ProjectName {
 }
 
 /// Sets a project's logo, or removes it with `null`.
-#[derive(Clone, Debug, TS)]
-#[ts(export_to = "projects.ts")]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProjectLogo {
-    /// A PNG, JPEG or WebP data URL of at most 64 KiB.
+    /// A PNG, JPEG or WebP data URL of at most 64 KiB. It must be in the body,
+    /// so one that misspells it can't remove the logo: serde reads a missing
+    /// `Option` as `None` unless the field has its own deserialiser.
+    #[serde(deserialize_with = "required")]
     pub logo: Option<String>,
 }
 
-/// `logo` must be in the body, so one that misspells it can't remove the
-/// logo. Serde reads a missing `Option` as `None` unless the field has its
-/// own deserialiser, which ts-rs can't read, so a private shape carries it.
-impl<'de> Deserialize<'de> for ProjectLogo {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Body {
-            #[serde(deserialize_with = "present")]
-            logo: Option<String>,
-        }
-        fn present<'de, D: serde::Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Option<String>, D::Error> {
-            Option::deserialize(deserializer)
-        }
-        let Body { logo } = Body::deserialize(deserializer)?;
-        Ok(Self { logo })
-    }
+fn required<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// Image files in a project that look like its logo, best first.
-#[derive(Clone, Debug, Serialize, TS)]
-#[ts(export_to = "projects.ts")]
+#[derive(Clone, Debug, Serialize)]
 pub struct LogoCandidates {
     pub candidates: Vec<LogoCandidate>,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "projects.ts")]
 pub struct LogoCandidate {
     /// Relative to the project's folder.
     pub path: String,

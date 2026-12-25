@@ -178,16 +178,13 @@ cargo test --locked --manifest-path ui/Cargo.toml
 For the deprecated TypeScript and Vue code: `pnpm run typecheck`, `check`,
 `build`, `build:server`, and `node --test tests/serviceInstallerSmoke.mjs`.
 
-A test fails when the TypeScript bindings in `resources/js/api/generated/` are out
-of date. Rewrite them with
-`UPDATE_BINDINGS=1 cargo test -p patterm-protocol -p patterm-history export_bindings`.
-
 ## Licences
 
 Patterm is MIT licensed. After adding, removing, or upgrading a dependency, run
 `pnpm run notices` and commit `THIRD_PARTY_NOTICES.md`. Do not add GPL, LGPL, or
-AGPL dependencies without approval. Code copied from another project, such as
-shadcn-vue components, needs a manual entry in `scripts/third-party-notices.mjs`.
+AGPL dependencies without approval. Code copied or ported from another project,
+such as Lucide icons, needs a manual entry in `scripts/third-party-notices.mjs`,
+and a new release platform needs adding to its `targets`.
 The licence and notices ship inside the app (Settings › About) and must work
 offline. If you vendor or modify an Apache-2.0 dependency such as
 `alacritty_terminal`, keep its NOTICE text and mark the local changes.

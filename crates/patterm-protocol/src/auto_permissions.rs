@@ -2,7 +2,6 @@
 //! probes, and decision log types shared by the server and clients.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Default System One endpoint for OpenCode Zen.
 pub const OPENCODE_ZEN_ENDPOINT: &str = "https://opencode.ai/zen/v1/systemone";
@@ -11,9 +10,8 @@ pub const TYPESAFE_DIRECT_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone
 /// Default System One decision model.
 pub const DEFAULT_AUTO_MODEL: &str = "jev-1.13";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub enum AutoPermissionMode {
     #[default]
     Off,
@@ -41,9 +39,8 @@ impl AutoPermissionMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "auto_permissions.ts")]
 pub enum AutoPermissionProvider {
     #[default]
     OpencodeZen,
@@ -71,9 +68,8 @@ impl AutoPermissionProvider {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub enum AutoPermissionPreset {
     Conservative,
     #[default]
@@ -91,9 +87,8 @@ impl AutoPermissionPreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionHarnessToggles {
     #[serde(default = "default_true")]
     pub claude: bool,
@@ -138,9 +133,8 @@ fn default_model() -> String {
 
 /// Stored Auto mode settings (`auto_permissions.settings.v1`). Never holds an
 /// API key — stored keys live sealed in `Vault`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionSettings {
     #[serde(default)]
     pub mode: AutoPermissionMode,
@@ -152,7 +146,6 @@ pub struct AutoPermissionSettings {
     #[serde(default)]
     pub provider: AutoPermissionProvider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub custom_endpoint: Option<String>,
     #[serde(default = "default_model")]
     pub model: String,
@@ -227,9 +220,8 @@ impl AutoPermissionSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "auto_permissions.ts")]
 pub enum AutoPermissionCredentialSource {
     #[default]
     None,
@@ -249,34 +241,26 @@ impl AutoPermissionCredentialSource {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionStats {
-    #[ts(as = "f64")]
     pub total: u64,
-    #[ts(as = "f64")]
     pub approved_auto: u64,
-    #[ts(as = "f64")]
     pub escalated: u64,
-    #[ts(as = "f64")]
     pub shadow_would_approve: u64,
-    #[ts(as = "f64")]
     pub shadow_would_escalate: u64,
 }
 
 /// Owner-facing settings view returned by `GET /api/settings/auto-permissions`.
 /// Never includes the raw API key.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionSettingsView {
     pub settings: AutoPermissionSettings,
     pub has_stored_key: bool,
     pub credential_source: AutoPermissionCredentialSource,
     pub endpoint_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub circuit_open_until: Option<String>,
     /// Honest notices for running sessions whose native harness toggle is still
     /// pending, deferred until an active turn finishes, or rejected (e.g. older
@@ -289,70 +273,53 @@ pub struct AutoPermissionSettingsView {
 /// Partial settings update sent to `PUT /api/settings/auto-permissions`.
 /// `api_key: Some("")` clears the stored key; `Some(non_empty)` replaces it;
 /// `None` leaves the stored key untouched.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub mode: Option<AutoPermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub force_ask_in_shadow: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub provider: Option<AutoPermissionProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub custom_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub preset: Option<AutoPermissionPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub harnesses: Option<AutoPermissionHarnessToggles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub include_routines: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub reuse_opencode_zen_key: Option<bool>,
     /// Write-only API key update. Never echoed back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub api_key: Option<String>,
 }
 
 /// Result of `POST /api/settings/auto-permissions/test` (two-probe check:
 /// one safe workspace edit/read and one clearly risky destructive action).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionTestResult {
     pub ok: bool,
-    #[ts(as = "f64")]
     pub latency_ms: u64,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub safe_probe_allowed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub risky_probe_escalated: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionDecisionRow {
     pub id: String,
     pub created_at: String,
     pub process_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub session_id: Option<String>,
     pub harness: String,
     pub request_id: String,
@@ -362,42 +329,31 @@ pub struct AutoPermissionDecisionRow {
     pub source: String,
     pub action_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub tool_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, as = "Option<f64>")]
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub probabilities_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub user_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub user_replied_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionDecisionsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub offset: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub process_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "auto_permissions.ts")]
 pub struct AutoPermissionDecisionsPage {
     pub items: Vec<AutoPermissionDecisionRow>,
-    #[ts(as = "f64")]
     pub total: u64,
 }

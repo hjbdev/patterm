@@ -19,7 +19,6 @@ notify = { version = "8", default-features = false, features = ["macos_fsevent"]
 patterm-platform = { path = "../patterm-platform" }
 regex = { workspace = true }
 serde = { workspace = true }
-ts-rs = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }

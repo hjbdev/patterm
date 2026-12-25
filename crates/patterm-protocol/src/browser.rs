@@ -4,37 +4,31 @@
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserTab {
     pub target_id: String,
     pub url: String,
     pub title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserHelpRequest {
     pub reason: String,
     pub requested_at: String,
 }
 
 /// Chrome for Testing on this machine: Patterm downloads it on first use.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-#[ts(export_to = "browser.ts")]
 pub enum ChromeInstallState {
     Absent,
     #[serde(rename_all = "camelCase")]
     Downloading {
         version: String,
-        #[ts(type = "number")]
         received_bytes: u64,
-        #[ts(type = "number")]
         total_bytes: u64,
     },
     Extracting {
@@ -48,9 +42,8 @@ pub enum ChromeInstallState {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserState {
     pub running: bool,
     /// On its own virtual display, rather than headless.
@@ -63,37 +56,29 @@ pub struct BrowserState {
 }
 
 /// The newest screencast frame, or `data: null` when none came in time.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserFrame {
-    #[ts(type = "number")]
     pub seq: u64,
     /// A JPEG, base64-encoded.
     pub data: Option<String>,
     /// The page area the frame shows, in CSS pixels, for mapping input.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub target_id: Option<String>,
 }
 
 /// `GET /api/browser/{process_id}/frame`: the first frame after `after`
 /// (default 0), waiting up to `wait_ms` (default 20 s, at most 25 s).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserFrameQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
     pub after: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number")]
     pub wait_ms: Option<u64>,
 }
 
@@ -102,8 +87,7 @@ impl BrowserFrameQuery {
     pub const MAX_WAIT_MS: u64 = 25_000;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "browser.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseEventType {
     #[serde(rename = "mousePressed")]
     Pressed,
@@ -115,9 +99,8 @@ pub enum MouseEventType {
     Wheel,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "browser.ts")]
 pub enum MouseButton {
     None,
     Left,
@@ -125,8 +108,7 @@ pub enum MouseButton {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "browser.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyEventType {
     #[serde(rename = "keyDown")]
     Down,
@@ -139,9 +121,8 @@ pub enum KeyEventType {
 }
 
 /// The user's input, passed to the watched tab as CDP input events.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-#[ts(export_to = "browser.ts")]
 pub enum BrowserInput {
     #[serde(rename_all = "camelCase")]
     Mouse {
@@ -150,19 +131,14 @@ pub enum BrowserInput {
         x: f64,
         y: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         button: Option<MouseButton>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         click_count: Option<u8>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         delta_x: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         delta_y: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         modifiers: Option<u8>,
     },
     #[serde(rename_all = "camelCase")]
@@ -170,19 +146,14 @@ pub enum BrowserInput {
         #[serde(rename = "type")]
         event: KeyEventType,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         key: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         code: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         text: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         windows_virtual_key_code: Option<u8>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
         modifiers: Option<u8>,
     },
     Text {
@@ -321,16 +292,14 @@ impl<'de> Deserialize<'de> for BrowserInput {
 
 /// A browser control request names the agent's process, which the socket's
 /// control gate checks.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserInputRequest {
     pub process_id: String,
     pub input: BrowserInput,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
-#[ts(export_to = "browser.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BrowserNavigate {
     pub process_id: String,
     pub url: String,
@@ -367,21 +336,18 @@ impl<'de> Deserialize<'de> for BrowserNavigate {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "browser.ts")]
 pub struct BrowserSelectTab {
     pub process_id: String,
     pub target_id: String,
 }
 
 /// The user finished, or declined, what the agent asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
-#[ts(export_to = "browser.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BrowserHelpReply {
     pub process_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub note: Option<String>,
 }
 
@@ -414,8 +380,7 @@ fn js_trim(text: &str) -> &str {
 
 /// Whether the user's browser request started the agent's browser, which
 /// may first need Chrome downloaded.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "browser.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserNavigated {
     pub ok: bool,
     pub starting: bool,
