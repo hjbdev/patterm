@@ -15,7 +15,7 @@ import { brandWindowsExecutable } from './brand-windows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
-// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package.sh).
+// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
 
 const options = parseArgs(process.argv.slice(2));

@@ -92,18 +92,6 @@ const copied = [
     note: 'The OAuth code in crates/patterm-mcp-client/src/wire.rs is ported from it to Rust.'
   },
   {
-    name: 'shadcn-vue',
-    license: 'MIT',
-    files: ['shadcn-vue.LICENSE'],
-    note: 'The components in resources/js/Components/ui come from its new-york-v4 registry, some of them modified.'
-  },
-  {
-    name: 'shadcn/ui',
-    license: 'MIT',
-    files: ['shadcn-ui.LICENSE'],
-    note: 'shadcn-vue ports its component designs to Vue.'
-  },
-  {
     name: 'Lobe Icons',
     license: 'MIT',
     files: ['lobe-icons.LICENSE'],

@@ -28,7 +28,6 @@ use crate::database::Database;
 use crate::diffs::Diffs;
 use crate::error::AppError;
 use crate::events::Events;
-use crate::figures::Figures;
 use crate::harness::Harnesses;
 use crate::harnesses::models::ModelCatalog;
 use crate::harnesses::sign_in::SignInChecks;
@@ -92,7 +91,6 @@ pub struct AppState {
     pub worktree_files: WorktreeFiles,
     pub model_catalog: ModelCatalog,
     pub sign_in_checks: SignInChecks,
-    pub figures: Figures,
     pub secrets: Secrets,
     pub remote_status: RemoteStatus,
     pub tailscale: Tailscale,
@@ -175,7 +173,6 @@ impl AppState {
             worktree_files: WorktreeFiles::default(),
             model_catalog: ModelCatalog::default(),
             sign_in_checks: SignInChecks::default(),
-            figures: Figures::new(&config.data_dir),
             secrets: Secrets::new(&config.data_dir),
             remote_status,
             tailscale: overrides.tailscale.unwrap_or_default(),

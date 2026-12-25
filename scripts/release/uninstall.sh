@@ -29,7 +29,7 @@ ask() {
 
 DATA_DIR="$DATA_HOME/patterm-server"
 if [[ -f "$ENV_FILE" ]]; then
-  # install-service.mjs escapes \ " $ and ` with a backslash; undo that, without evaluating anything.
+  # patterm.env escapes \ " $ and ` with a backslash; undo that, without evaluating anything.
   configured="$(sed -n 's/^PATTERM_DATA_DIR="\(.*\)"$/\1/p' "$ENV_FILE" | tail -n 1 | sed 's/\\\(.\)/\1/g')"
   [[ -z "$configured" ]] || DATA_DIR="$configured"
 fi

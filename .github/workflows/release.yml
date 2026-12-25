@@ -19,7 +19,7 @@ jobs:
     # Gitea Actions also runs .github/workflows; its mirror must not.
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,21 +34,10 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
-      - name: Configure git for tests that commit
-        run: |
-          git config --global user.name 'Patterm CI'
-          git config --global user.email 'ci@invalid'
-          git config --global init.defaultBranch main
-      - uses: ./.github/actions/cache-rust
-        with:
-          variant: check
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      # remoteAccessSmoke, in check, runs the installer, which needs the server build.
-      - name: Build the server using the existing renderer and MCP shim
-        run: pnpm exec tsc -p tsconfig.server.json && pnpm run build:sidecar:release
-      - uses: ./.github/actions/cache-typecheck
-      - run: pnpm run check:ci
+      # CI ran the Rust checks when this commit reached main.
+      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs tests/windowsBrandingSmoke.mjs
+      - run: node scripts/third-party-notices.mjs --check
 
   # Every package, and the unsigned Android APK.
   build:

@@ -24,10 +24,9 @@ function withMarker(conversation) {
 }
 
 export default async function navigation(app) {
-  const { client, page, button, click, until, visible, backend } = app;
+  const { page, button, click, until, visible, backend } = app;
 
-  // Vue names the switcher with aria-label; Rune derives the same name from
-  // its label text, so match the accessible name rather than the attribute.
+  // Rune names the switcher from its label text, so match the accessible name rather than the attribute.
   const projectName = async () => {
     for (const name of ["patterm-desktop", "popdog-web"]) {
       if (await visible(button(new RegExp(`^${name}, switch project$`)))) return name;
@@ -35,8 +34,8 @@ export default async function navigation(app) {
     return undefined;
   };
 
-  // The marker may arrive as a rendered paragraph (Vue) or an accessibility
-  // node with the text as its name (Rune), so accept either.
+  // The marker may arrive as a paragraph or an accessibility node with the
+  // text as its name, so accept either.
   async function showsMarker(processId) {
     const text = marker(processId);
     const candidates = [
@@ -57,23 +56,16 @@ export default async function navigation(app) {
   }
 
   async function switchThread(title) {
-    // Vue threads are buttons named after the thread. Rune renders the row
-    // title as text and its only button is the trailing closer, so a
+    // Rune renders the row title as text and its only button is the trailing closer, so a
     // button-name match would click that instead.
-    const row =
-      client === "vue"
-        ? page.getByRole("button", { name: new RegExp(title) }).first()
-        : page.getByText(title, { exact: true }).first();
+    const row = page.getByText(title, { exact: true }).first();
     await click(row);
   }
 
   async function switchProject(name) {
     const trigger = button(/switch project$/);
     await click(trigger);
-    const option =
-      client === "vue"
-        ? page.getByRole("button", { name: new RegExp(`^${name}\\b`) }).first()
-        : page.getByText(name, { exact: true }).first();
+    const option = page.getByText(name, { exact: true }).first();
     await click(option);
     // The closing popover can still cover the thread list for a moment.
     await until(
@@ -83,19 +75,17 @@ export default async function navigation(app) {
     await until(async () => (await projectName()) === name, `switch to ${name}`);
   }
 
-  // Start in patterm-desktop's main thread, whichever client opened it.
+  // Start in patterm-desktop's main thread.
   await until(async () => (await projectName()) === "patterm-desktop", "initial project");
   await waitForMarker("proc_main");
   assert.equal(await projectName(), "patterm-desktop");
 
   // Keep the authoritative response pending until the cached text is visible.
-  const waiting = client === "vue"
-    ? button(/Auth Token Migration/)
-    : page.getByText("Auth Token Migration", { exact: true }).first();
+  const waiting = page.getByText("Auth Token Migration", { exact: true }).first();
   const box = await waiting.boundingBox();
   assert(box);
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  const ahead = () => backend.requests.filter(r => r.path === "/api/agents/proc_waiting/" + (client === "vue" ? "conversation" : "preview"));
+  const ahead = () => backend.requests.filter(r => r.path === "/api/agents/proc_waiting/preview");
   await until(() => ahead().length, "deliberate hover reads ahead");
   assert.equal(ahead().length, 1);
   assert(!backend.messages.some(m => m.args?.process_id === "proc_waiting" && m.args.subscribed));
@@ -178,7 +168,7 @@ export default async function navigation(app) {
   await click(button(/^Media$/));
   await until(() => kinds().includes(null), "project media");
   await until(() => backend.requests.some(r => r.path === path + "/" + digest), "thumbnail");
-  const source = client === "vue" ? page.getByText("Fixture artwork", { exact: true }) : button(/red\.png · Fixture artwork/);
+  const source = button(/red\.png · Fixture artwork/);
   await until(() => visible(source), "image source");
   for (const label of ["Pasted", "Viewed"]) {
     await click(page.getByRole("tab", { name: label, exact: true }));

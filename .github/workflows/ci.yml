@@ -25,13 +25,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      core: ${{ steps.changes.outputs.core }}
       rust_server: ${{ steps.changes.outputs.rust_server }}
       rust_ui: ${{ steps.changes.outputs.rust_ui }}
       windows_rust: ${{ steps.changes.outputs.windows_rust }}
       macos_server: ${{ steps.changes.outputs.macos_server }}
       macos_rust: ${{ steps.changes.outputs.macos_rust }}
-      macos: ${{ steps.changes.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,16 +38,12 @@ jobs:
         run: |
           arm='{"arch":"arm64","runner":"macos-15"}'
           intel='{"arch":"x64","runner":"macos-15-intel"}'
-          core=true rust_server=true rust_ui=true windows_rust=true macos_server=true
-          macos_rust="[$arm,$intel]" macos="[$arm,$intel]"
+          rust_server=true rust_ui=true windows_rust=true macos_server=true
+          macos_rust="[$arm,$intel]"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
             printf '%s\n' "$files"
             changed() { grep -qE "$1" <<< "$files"; }
-            # Core is the Node app and its Windows and macOS packages. They use none of
-            # these, but the licence notices cover every Cargo manifest.
-            grep -qvE '^(ui/|crates/patterm-(server|harness|history|host|mcp-client|platform|service)/|docs/|README\.md$|CHANGELOG\.md$)|^$' <<< "$files" \
-              || changed '/Cargo\.(toml|lock)$' || core=false
             rust_server=false
             if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
             rust_ui=false
@@ -58,56 +52,20 @@ jobs:
             windows_rust=false
             if $rust_server || changed '^(scripts/release/(.*windows|install-rust\.ps1)|tests/windows)'; then windows_rust=true; fi
             macos_server=false
-            if $rust_server || changed '^(scripts/release/.*macos|tests/mac|public/icons/icon-512\.png$)'; then macos_server=true; fi
-            # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
-            changed '^(\.github/|scripts/release/.*macos|tests/mac)' || macos="[$arm]"
+            if $rust_server || changed '^(scripts/release/.*macos|public/icons/icon-512\.png$)'; then macos_server=true; fi
             if $macos_server || $rust_ui; then
-              changed '^(\.github/|scripts/release/.*macos|tests/mac)' || macos_rust="[$arm]"
+              # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
+              changed '^(\.github/|scripts/release/.*macos)' || macos_rust="[$arm]"
             else
               macos_rust='[]'
             fi
           fi
           printf '%s\n' \
-            "core=$core" \
             "rust_server=$rust_server" \
             "rust_ui=$rust_ui" \
             "windows_rust=$windows_rust" \
             "macos_server=$macos_server" \
-            "macos_rust=$macos_rust" \
-            "macos=$macos" | tee -a "$GITHUB_OUTPUT"
-
-  check:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - name: Configure git for tests that commit
-        run: |
-          git config --global user.name 'Patterm CI'
-          git config --global user.email 'ci@invalid'
-          git config --global init.defaultBranch main
-      - uses: ./.github/actions/cache-rust
-        with:
-          variant: check
-      - run: pnpm install --frozen-lockfile
-      # Build app, renderer, MCP shim, server TS, and both sidecar profiles concurrently.
-      - name: Build application and sidecar
-        run: |
-          pnpm exec concurrently --kill-others-on-fail --group \
-            "pnpm run build:main" \
-            "pnpm run build:renderer" \
-            "pnpm run build:mcp" \
-            "pnpm exec tsc -p tsconfig.server.json" \
-            "pnpm run build:sidecar && pnpm run build:sidecar:release"
-      - uses: ./.github/actions/cache-typecheck
-      - run: pnpm run check:ci
+            "macos_rust=$macos_rust" | tee -a "$GITHUB_OUTPUT"
 
   # The installers, the browser app's files and the licence notices.
   scripts:
@@ -117,10 +75,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
-      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs tests/windowsBrandingSmoke.mjs
       # Fetches every platform's crates to read their licences, and compiles nothing.
       - run: node scripts/third-party-notices.mjs --check
 
@@ -286,36 +247,6 @@ jobs:
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  check-windows:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test the Windows installer
-        shell: powershell
-        run: ./tests/windowsInstallerSmoke.ps1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - name: Configure git for tests that commit
-        run: |
-          git config --global user.name 'Patterm CI'
-          git config --global user.email 'ci@invalid'
-          git config --global init.defaultBranch main
-      - uses: ./.github/actions/cache-rust
-        with:
-          variant: check
-      - run: pnpm install --frozen-lockfile
-      - name: Build application and sidecar
-        run: pnpm exec concurrently --kill-others-on-fail --group "pnpm run build:main" "pnpm run build:renderer" "pnpm run build:mcp" "pnpm run build:sidecar"
-      # Linux-only checks (systemd units, the bash installer and launchers) skip themselves on win32.
-      - uses: ./.github/actions/cache-typecheck
-      - run: pnpm run check:ci
-
   check-windows-rust:
     # The Rust server and its service on Windows, and its release installed and updated.
     needs: changes
@@ -478,90 +409,3 @@ jobs:
           directory: ui
           cache-hit: ${{ steps.ui-cache.outputs.cache-hit }}
           key: ${{ steps.ui-cache.outputs.cache-primary-key }}
-
-  build-windows:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - uses: ./.github/actions/cache-rust
-      - run: pnpm install --frozen-lockfile
-      - name: Build sidecar and application
-        run: pnpm exec concurrently --kill-others-on-fail --group "pnpm run build:sidecar:release" "pnpm run build:main" "pnpm run build:renderer" "pnpm run build:mcp"
-      # A portable zip for testing each change on Windows; releases attach the same build.
-      - name: Package
-        run: |
-          $version = "$((Get-Content package.json -Raw | ConvertFrom-Json).version)-ci.${{ github.run_number }}"
-          node scripts/release/package-windows.mjs --version $version --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
-      - name: Install the built Windows package in an isolated directory
-        shell: powershell
-        run: ./tests/windowsInstallerSmoke.ps1 -PackageDirectory "$env:RUNNER_TEMP/release" -CheckStartRegistration
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  build-macos:
-    needs: changes
-    if: needs.changes.outputs.core == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.changes.outputs.macos) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # Intel macOS has no standalone pnpm v11 binary; install Node first.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version-file: .node-version
-      # The pnpm action's self-update also selects a missing Intel native binary.
-      - name: Install the pinned pnpm version through npm
-        run: npm install --global "$(node -p "require('./package.json').packageManager")"
-      - name: Find the pnpm store
-        id: pnpm-store
-        run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - uses: ./.github/actions/cache-rust
-      - name: Build and test the sidecar
-        run: |
-          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
-          cargo test --release --locked -p patterm-terminal
-      - run: pnpm install --frozen-lockfile
-      - name: Build the application
-        run: |
-          pnpm exec concurrently --kill-others-on-fail --group \
-            "pnpm run build:main" \
-            "pnpm run build:renderer" \
-            "pnpm run build:mcp"
-      - name: Package
-        run: |
-          version="$(node -p "require('./package.json').version")-ci.${{ github.run_number }}"
-          node scripts/release/package-macos.mjs --version "$version" --sidecar target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
-      - name: Test the packaged Mac app
-        env:
-          MAC_PACKAGE_DIRECTORY: ${{ runner.temp }}/release
-        run: node --test tests/macInstallerSmoke.mjs tests/macPackageSmoke.mjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-${{ matrix.arch }}
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0

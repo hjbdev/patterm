@@ -11,7 +11,7 @@ const targets = [
   ["proc_main", "Rune Frontend Rewrite"],
 ];
 
-async function bench(browser, client, rows, delay) {
+async function bench(browser, rows, delay) {
   let seq = 0,
     clicked,
     request,
@@ -46,7 +46,6 @@ async function bench(browser, client, rows, delay) {
     b.api = async (call) => {
       const response = api(call);
       if (
-        client === "rune" &&
         call.path.endsWith("/conversation") &&
         targets.some(([id]) => response.json.processId === id)
       ) {
@@ -57,17 +56,14 @@ async function bench(browser, client, rows, delay) {
       return response;
     };
   }
-  const { page, backend, close } = await open(client, { setup, realtimeBrowser: browser });
+  const { page, backend, close } = await open({ setup, realtimeBrowser: browser });
   try {
     await page.getByText("Marker proc_main version 0 end", { exact: true }).first().waitFor();
     const results = [];
     for (seq = 1; seq <= samples + 1; seq++) {
       await sleep(120);
       const [id, title] = targets[(seq - 1) % 2];
-      const row =
-        client === "vue"
-          ? page.getByRole("button", { name: new RegExp(title) })
-          : page.getByText(title, { exact: true });
+      const row = page.getByText(title, { exact: true });
       const box = await row.first().boundingBox();
       assert(box);
       await page.evaluate(
@@ -124,7 +120,7 @@ async function bench(browser, client, rows, delay) {
         values.at(-1),
       ];
     }
-    console.log(JSON.stringify({ client, rows, delay, samples, cold, warm }));
+    console.log(JSON.stringify({ rows, delay, samples, cold, warm }));
   } finally {
     await close();
   }
@@ -132,14 +128,12 @@ async function bench(browser, client, rows, delay) {
 
 const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] });
 try {
-  for (const client of ["vue", "rune"]) {
-    for (const [rows, delay] of [
-      [10, 0],
-      [200, 0],
-      [200, 150],
-    ])
-      await bench(browser, client, rows, delay);
-  }
+  for (const [rows, delay] of [
+    [10, 0],
+    [200, 0],
+    [200, 150],
+  ])
+    await bench(browser, rows, delay);
 } finally {
   await browser.close();
 }

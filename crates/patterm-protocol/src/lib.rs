@@ -37,7 +37,6 @@ pub mod settings;
 pub mod snooze;
 pub mod socket;
 pub mod status_labels;
-pub mod tab_layouts;
 pub mod telemetry;
 pub mod terminals;
 pub mod timers;

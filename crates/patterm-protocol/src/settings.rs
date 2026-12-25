@@ -149,20 +149,6 @@ pub enum DiffViewer {
     Deck,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct WorkspaceLayout {
-    pub terminal_width_percent: Bounded<30, 100>,
-}
-
-impl Default for WorkspaceLayout {
-    fn default() -> Self {
-        Self {
-            terminal_width_percent: Bounded::new(100),
-        }
-    }
-}
-
 /// Which sidebar projects and sections are expanded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
