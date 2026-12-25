@@ -30,6 +30,12 @@ The main changes since 0.8.0. The 0.9.0 beta sections below list every change.
 - Semantic history search, with its model and index. Older versions can’t open the history database afterwards.
 - HTML figures, sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
 
+### Fixed
+
+- A new Linux install starts the server, and starts it again when you sign in. Before, the app opened to “Connection lost” until you ran `patterm --headless`.
+- `--migrate` brings across the projects and conversations of the 0.6 desktop app on Linux. Before, it left them in `~/.config/patterm-desktop` without saying so and started empty. If you used the background server too, it migrates that data and names the desktop app’s, which it leaves alone.
+- `--migrate` no longer refuses data from an install that has updated itself.
+
 ## [0.9.0-beta.16] - 2026-12-25
 
 ### Added

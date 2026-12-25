@@ -77,7 +77,7 @@ function rustReleaseKit(root) {
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(share, { recursive: true });
   const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
-  executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show) echo "${MAIN_PID:-}" ;; list-units) [[ -z "${LIST_FAIL:-}" ]] || exit 1; printf "%s" "${RUNNING_UNITS:-}" ;; esac\nexit 0');
+  executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show-environment) exit "${NO_SESSION:-0}" ;; show) echo "${MAIN_PID:-}" ;; list-units) [[ -z "${LIST_FAIL:-}" ]] || exit 1; printf "%s" "${RUNNING_UNITS:-}" ;; esac\nexit 0');
   executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
   executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
   const keyFile = path.join(root, 'minisign.pub');
@@ -259,12 +259,51 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /already on a Rust release.*--update/);
 
+    // The old desktop app kept its data in the config directory. It is
+    // migrated in place, since its database holds paths into that directory.
+    const desktopHome = path.join(root, 'desktop-home');
+    const desktopConfig = path.join(root, 'desktop-config');
+    const desktopData = path.join(desktopConfig, 'patterm-desktop');
+    const desktop = { HOME: desktopHome, XDG_DATA_HOME: path.join(root, 'desktop-share'), XDG_CONFIG_HOME: desktopConfig };
+    fs.mkdirSync(desktopHome, { recursive: true });
+    fs.mkdirSync(desktopData, { recursive: true });
+    fs.writeFileSync(path.join(desktopData, 'app.db'), 'typescript');
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], desktop);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /the data in .*patterm-desktop was not created by a Rust release; rerun with --migrate/);
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], desktop);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(desktopData, 'app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.readFileSync(`${desktopData}.ts-backup-20261207-120000/app.db`, 'utf8'), 'typescript');
+    assert.ok(fs.readFileSync(path.join(desktopConfig, 'patterm/patterm.env'), 'utf8').includes(`PATTERM_DATA_DIR="${desktopData}"\n`));
+    assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service/, 'the migrated server is started');
+
+    // With data in both places the server's is migrated, and the other named.
+    const bothHome = path.join(root, 'both-home');
+    const bothConfig = path.join(root, 'both-config');
+    for (const directory of [path.join(bothHome, '.local/share/patterm-server'), path.join(bothConfig, 'patterm-desktop')]) {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'app.db'), 'typescript');
+    }
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { HOME: bothHome, XDG_DATA_HOME: path.join(root, 'both-share'), XDG_CONFIG_HOME: bothConfig });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(bothHome, '.local/share/patterm-server/app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.readFileSync(path.join(bothConfig, 'patterm-desktop/app.db'), 'utf8'), 'typescript');
+    assert.match(result.stdout, /separate projects and conversations in .*both-config\/patterm-desktop\. They were not brought across/);
+
+    // Without a systemd user session the install completes and says how to start it.
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], { HOME: path.join(root, 'bare-home'), XDG_DATA_HOME: path.join(root, 'bare-share'), XDG_CONFIG_HOME: path.join(root, 'bare-config'), NO_SESSION: '1' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /server is not running.*patterm --headless/);
+    assert.doesNotMatch(result.calls, /(enable|start) patterm\.service/);
+
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.calls, /^minisign -q -V -P /m, 'a first install checks the signed manifest');
     assert.equal(current(), 'versions/1.2.0');
     assert.deepEqual(versions(), ['1.2.0']);
-    assert.doesNotMatch(result.calls, /stop|start/);
+    assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service[\s\S]*curl .*\/health/, 'a first install starts the server and checks it answers');
+    assert.match(result.stdout, /and running\./);
     assert.ok(fs.existsSync(path.join(share, 'patterm/versions/1.2.0/scripts/install-release.sh')));
     const unitText = fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8');
     assert.match(unitText, /patterm-server/);

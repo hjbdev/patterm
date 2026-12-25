@@ -41,6 +41,12 @@ but use this release's installer:
 curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0/install.sh | bash -s -- --version 0.9.0 --migrate
 ```
 
+This now includes projects and conversations from the 0.6 desktop app. They stay in
+`~/.config/patterm-desktop`, where the Tailscale choice in Settings › Remote access
+doesn't apply, so set up Tailscale Serve yourself if you want it. **If you
+migrated a desktop-only install to 0.7 or 0.8 and Patterm came up empty**, they are
+still in `~/.config/patterm-desktop`. Don't let `uninstall.sh` delete your data.
+
 ### What's new since 0.8.0
 
 - **Rune**, at Patterm's normal address and in the apps. Links to `/experimental/`
