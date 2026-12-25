@@ -248,23 +248,36 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   check-windows-rust:
-    # The Rust server and its service on Windows, and its release installed and updated.
+    # The Rust server and its service on Windows, its release installed and updated,
+    # and the native Rune desktop app.
     needs: changes
-    if: needs.changes.outputs.windows_rust == 'true'
+    if: needs.changes.outputs.windows_rust == 'true' || needs.changes.outputs.rust_ui == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: cache
+      - id: server-cache
+        if: needs.changes.outputs.windows_rust == 'true'
         uses: ./.github/actions/rust-deps-restore
         with:
           name: windows-server
           rust-version: ${{ env.RUST_VERSION }}
           components: clippy
-      - run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -- -D warnings
-      - run: cargo test --locked --lib --tests -p patterm-platform -p patterm-service
-      - run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+      - id: ui-cache
+        if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: windows-ui
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-server -- -D warnings
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo test --locked --lib --tests -p patterm-platform -p patterm-service
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
       - name: Run the service
+        if: needs.changes.outputs.windows_rust == 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'patterm'
@@ -307,27 +320,50 @@ jobs:
             Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
             Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
           }
+      # Nothing else compiles it for Windows before a release.
+      - name: Build the native Rune desktop app
+        if: ${{ !cancelled() && needs.changes.outputs.rust_ui == 'true' }}
+        run: cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+      - name: Show a notification
+        if: needs.changes.outputs.rust_ui == 'true'
+        run: ui\target\debug\patterm-ui.exe --check-notifications
       # Packaging gives the app its icon with resedit.
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Stand in for the renderer and the desktop app
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Stand in for the renderer
+        if: needs.changes.outputs.windows_rust == 'true'
         run: |
-          New-Item -ItemType Directory -Force dist\renderer, ui\target\debug | Out-Null
+          New-Item -ItemType Directory -Force dist\renderer | Out-Null
           foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "dist\renderer\$file" 'ok' }
-          # Releases build the real one, which the installer never opens.
+      - name: Stand in for the desktop app when UI is unchanged
+        if: needs.changes.outputs.windows_rust == 'true' && needs.changes.outputs.rust_ui != 'true'
+        run: |
+          New-Item -ItemType Directory -Force ui\target\debug | Out-Null
+          # The install test never opens it.
           Copy-Item target\debug\patterm-mcp.exe ui\target\debug\patterm-ui.exe
       - name: Package, install and update
+        if: needs.changes.outputs.windows_rust == 'true'
         uses: ./.github/actions/test-windows-release
         with:
           profile: debug
-      - uses: ./.github/actions/rust-deps-save
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: ./.github/actions/rust-deps-save
         with:
-          cache-hit: ${{ steps.cache.outputs.cache-hit }}
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
+          key: ${{ steps.server-cache.outputs.cache-primary-key }}
+      - if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.ui-cache.outputs.cache-hit }}
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
 
   check-macos-rust:
     # The Rust server, native Rune desktop app, and launchd install/update on macOS.
