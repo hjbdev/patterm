@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - If you choose TypeSafe AI or your own endpoint for Auto mode and haven’t entered a key, Patterm no longer sends them your OpenCode Zen key. Before, it used the one OpenCode had saved or the one in `OPENCODE_ZEN_API_KEY`. Enter a key in Settings if you use either.
 
+### Security
+
+- With Tailscale set to “Only me”, Patterm checks the login even if the request names localhost. Before, someone else on your tailnet could get in this way if you hadn’t set a password.
+
 ## [0.9.0] - 2026-12-25
 
 The main changes since 0.8.0. The 0.9.0 beta sections below list every change.

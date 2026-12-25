@@ -383,16 +383,13 @@ fn allowed_host(config: &ServerConfig, request: &Request, origins: &[String]) ->
     // value the client sent. Tagged devices send none, so only a login that
     // names someone else is refused; the tailnet policy or a password
     // decides the rest.
-    let public_name = crate::config::hostname(config.public_host());
-    let via_public_origin =
-        host == config.public_host() && !matches!(public_name, "localhost" | "127.0.0.1");
-    match (
-        &config.owner_login,
-        header_str(request, "tailscale-user-login"),
-    ) {
-        (Some(owner), Some(login)) if via_public_origin => login == owner,
-        _ => true,
-    }
+    config.owner_login.as_ref().is_none_or(|owner| {
+        request
+            .headers()
+            .get_all("tailscale-user-login")
+            .iter()
+            .all(|login| login.as_bytes() == owner.as_bytes())
+    })
 }
 
 /// Android launches installed web apps with a cross-site navigation, so page
@@ -472,6 +469,37 @@ mod tests {
         assert!(take().is_none(), "the waiting request has its place back");
         drop(waiting);
         assert!(take().is_some());
+    }
+
+    #[test]
+    fn only_me_checks_the_tailnet_login_even_on_loopback_hosts() {
+        let mut config = config(9876, "https://box.tail1234.ts.net");
+        config.owner_login = Some("owner@example.com".into());
+        for origin in config.allowed_origins() {
+            let host = crate::config::host_of(&origin);
+            let mut read = request(host, None);
+            let mut write = request(host, Some(&origin));
+            *write.method_mut() = Method::POST;
+            for req in [&mut read, &mut write] {
+                assert!(allowed(&config, req));
+                req.headers_mut().insert(
+                    "tailscale-user-login",
+                    HeaderValue::from_static("stranger@example.com"),
+                );
+                assert!(!allowed(&config, req), "{host}");
+                req.headers_mut().insert(
+                    "tailscale-user-login",
+                    HeaderValue::from_static("owner@example.com"),
+                );
+                assert!(allowed(&config, req));
+            }
+            assert!(allowed_peer(&config, &read));
+            read.headers_mut().append(
+                "tailscale-user-login",
+                HeaderValue::from_static("stranger@example.com"),
+            );
+            assert!(!allowed_peer(&config, &read));
+        }
     }
 
     #[test]
