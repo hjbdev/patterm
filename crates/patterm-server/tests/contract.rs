@@ -2249,6 +2249,48 @@ async fn remote_access_leaves_tailscale_alone_off_the_service_directory() {
 }
 
 #[tokio::test]
+async fn without_an_owner_tailscale_logins_are_refused_only_on_loopback() {
+    let Server { app, _data: data } = server(None).await;
+    let mut config = app.config.clone();
+    app.db.close().await;
+    drop(app);
+
+    for (public, expected) in [
+        (ORIGIN, 403),
+        ("http://[::1]:48019", 403),
+        ("https://box.tail1234.ts.net", 200),
+        ("http://192.0.2.1:48019", 200),
+    ] {
+        config.public_origin = public.into();
+        let access = ServerAccess::load(data.path()).expect("access");
+        let app = TestApp(
+            AppState::build(config.clone(), access, AppOverrides::default())
+                .await
+                .expect("build"),
+        );
+        for origin in config.allowed_origins() {
+            let host = patterm_server::config::host_of(&origin);
+            let status = if origin == public { expected } else { 403 };
+            let read = || app.get("/api/settings/sidebar").header("host", host);
+            let write = || {
+                app.put("/api/settings/sidebar")
+                    .header("host", host)
+                    .header("origin", &origin)
+                    .json(json!({ "projects": [] }))
+            };
+            read().await.assert_status(200);
+            write().await.assert_status(200);
+            for request in [read(), write()] {
+                let response = request
+                    .header("tailscale-user-login", "stranger@example.com")
+                    .await;
+                assert_eq!(response.status(), status, "{host}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_me_checks_loopback_logins_even_if_tailscale_starts_late() {
     let Server { app, _data: data } = server(Some(json!({
         "version": 1, "password": null, "secret": NODE_SECRET,

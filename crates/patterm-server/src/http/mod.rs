@@ -379,17 +379,20 @@ fn allowed_host(config: &ServerConfig, request: &Request, origins: &[String]) ->
     if request.headers().get("tailscale-funnel-request").is_some() {
         return false;
     }
-    // Tailscale Serve sets this header for tailnet users and replaces any
-    // value the client sent. Tagged devices send none, so only a login that
-    // names someone else is refused; the tailnet policy or a password
-    // decides the rest.
-    config.owner_login.as_ref().is_none_or(|owner| {
-        request
-            .headers()
-            .get_all("tailscale-user-login")
-            .iter()
-            .all(|login| login.as_bytes() == owner.as_bytes())
-    })
+    // Serve replaces the login header but preserves Host. A route can
+    // outlive the data directory that held its owner. Local clients and
+    // tagged devices send no login.
+    request
+        .headers()
+        .get_all("tailscale-user-login")
+        .iter()
+        .all(|login| match &config.owner_login {
+            Some(owner) => login.as_bytes() == owner.as_bytes(),
+            None => !matches!(
+                crate::config::hostname(host),
+                "localhost" | "127.0.0.1" | "::1"
+            ),
+        })
 }
 
 /// Android launches installed web apps with a cross-site navigation, so page
