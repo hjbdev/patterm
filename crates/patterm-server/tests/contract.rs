@@ -11824,6 +11824,76 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
     mcp.stop();
 }
 
+/// An automation's agent stops once it has reported and then stayed idle for
+/// 10 minutes. One that is working, was used since, hasn't reported, or was resumed
+/// after its run ended stays.
+#[tokio::test]
+async fn an_automation_agent_stops_once_it_has_reported_and_gone_idle() {
+    let server = server(None).await;
+    let app = &server.app;
+    let ago = |minutes: i64| {
+        patterm_server::time::iso(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes))
+    };
+    let (long_ago, lately) = (ago(11), ago(9));
+    let mut sql = "insert into projects (id, name, path, created_at, updated_at) values ('p', 'P', '/p', '', '');
+         insert into automations (id, name, trigger_json, timezone, action_type, action_json, target_json, status, created_by_type, created_at, updated_at)
+           values ('a', 'A', '{}', 'UTC', 'prompt', '{}', '{}', 'done', 'user', '', '');"
+        .to_owned();
+    for (id, activity, updated, status, reported) in [
+        ("done", "idle", &long_ago, "reported", Some(&long_ago)),
+        ("replied to", "idle", &lately, "reported", Some(&long_ago)),
+        (
+            "just reported",
+            "idle",
+            &long_ago,
+            "reported",
+            Some(&lately),
+        ),
+        ("working", "working", &long_ago, "reported", Some(&long_ago)),
+        (
+            "asking",
+            "permission",
+            &long_ago,
+            "reported",
+            Some(&long_ago),
+        ),
+        ("unreported", "idle", &long_ago, "running", None),
+        ("resumed", "idle", &long_ago, "reported", Some(&long_ago)),
+    ] {
+        let reported = reported.map_or("null".to_owned(), |at| format!("'{at}'"));
+        sql.push_str(&format!(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at)
+               values ('{id}', 'p', 'agent', 'A', 'running', '{activity}', '', '{updated}');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity)
+               values ('s {id}', 'p', '{id}', 'claude', 'orchestrator', '', '/p', 'i {id}');
+             insert into automation_runs (id, automation_id, scheduled_for, process_id, status, reported_at, created_at)
+               values ('r {id}', 'a', '', '{id}', '{status}', {reported}, '');"
+        ));
+    }
+    sql.push_str("update automation_runs set finished_at = reported_at where id = 'r resumed'");
+    run_sql(&app.db, &sql).await.expect("fixture");
+
+    let scheduler = tokio::spawn(patterm_server::automations::Automations::run(app.0.clone()));
+    app.automations.ready();
+    let stopped = async || -> Vec<String> {
+        sqlx::query_scalar("select id from processes where status != 'running'")
+            .fetch_all(app.db.read())
+            .await
+            .expect("processes")
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while stopped().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the idle agent stops");
+    // Long enough for any other agent it was stopping.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    scheduler.abort();
+    assert_eq!(stopped().await, ["done"]);
+}
+
 #[tokio::test]
 async fn automations_round_trip_psychoscript_and_creation_approvals() {
     use std::time::Duration;

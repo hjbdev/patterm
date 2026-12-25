@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use patterm_protocol::automations::{
     AutomationAction, AutomationCreate, AutomationLogQuery, AutomationOutcome, AutomationRecord,
     AutomationRunRecord, AutomationStatus, AutomationTarget, AutomationTrigger, AutomationUpdate,
@@ -36,10 +36,10 @@ use crate::error::{AppError, AppResult};
 use crate::events;
 use crate::mcp::Caller;
 use crate::notifications::{self, Dedupe, Raise};
-use crate::routines::Reported;
 use crate::routines::launch::{self, Launch};
 use crate::routines::schedule::{PromptValues, format_local, parse_iso, render_prompt};
-use crate::time::now_iso;
+use crate::routines::{IDLE_STOP_MS, Reported};
+use crate::time::{iso, now_iso};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 
 const QUIET_RUN_RETENTION: i64 = 50;
@@ -182,6 +182,7 @@ impl Automations {
     /// Background scheduler loop checking due automations until `shut_down`.
     pub async fn run(app: App) {
         let mut shutdown_rx = app.automations.shutdown.subscribe();
+        let mut stopping = tokio::spawn(async {});
         loop {
             if *shutdown_rx.borrow() {
                 return;
@@ -198,6 +199,11 @@ impl Automations {
                 Ok(0) => {}
                 Ok(_) => events::data_changed(&app, &[ChangeTopic::Routines]).await,
                 Err(error) => tracing::warn!(%error, "ended automation runs weren't recorded"),
+            }
+
+            // On its own, because a stuck host takes a minute to give up.
+            if stopping.is_finished() {
+                stopping = tokio::spawn(stop_idle_agents(app.clone()));
             }
 
             let delay = match next_due_and_dispatch(&app).await {
@@ -824,7 +830,7 @@ impl Automations {
         Ok(Some(Reported {
             ok: true,
             routine_run_id: run.id,
-            detail: "Report saved.",
+            detail: "Report saved. Patterm stops this session once it has been idle for 10 minutes; the user can still reply to you before then.",
         }))
     }
 }
@@ -872,6 +878,35 @@ async fn finish_ended_runs(db: &Database) -> AppResult<u64> {
     .await?
     .rows_affected();
     Ok(ended)
+}
+
+/// Stops agents that reported and then stayed idle for [`IDLE_STOP_MS`], as
+/// routines do. Activity changes stamp `processes.updated_at`, so a reply from
+/// the user restarts the wait.
+async fn stop_idle_agents(app: App) {
+    let idle_since = Timestamp::now() - SignedDuration::from_millis(IDLE_STOP_MS);
+    let agents: Vec<String> = match sqlx::query_scalar(
+        "select p.id from automation_runs r join processes p on p.id = r.process_id
+         where r.finished_at is null and r.status = 'reported'
+           and p.status = 'running' and p.activity = 'idle'
+           and max(r.reported_at, p.updated_at) <= ?",
+    )
+    .bind(iso(idle_since))
+    .fetch_all(app.db.read())
+    .await
+    {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::warn!(%error, "automations' idle agents weren't read");
+            return;
+        }
+    };
+    futures_util::future::join_all(agents.iter().map(async |process_id| {
+        if let Err(error) = app.agents.stop(&app, process_id).await {
+            tracing::warn!(process_id, %error, "stopping an automation's agent failed");
+        }
+    }))
+    .await;
 }
 
 async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
@@ -1614,7 +1649,7 @@ fn agent_instructions(row: &AutomationRow, scheduled_for: &str, prompt: &str) ->
         .unwrap_or_default();
     let mut lines = format!(
         "[Patterm automation \"{}\", run for {when} {}]\n\
-         A Patterm automation started you. Do the task below without waiting for the user. When you finish, call report_to_parent once with a short summary of what you did and where any output is, such as file paths or URLs; use status blocked or failed if you could not finish.",
+         A Patterm automation started you. Do the task below without waiting for the user. When you finish, call report_to_parent once with a short summary of what you did and where any output is, such as file paths or URLs; use status blocked or failed if you could not finish. Patterm stops this session after it reports and goes idle.",
         row.name, row.timezone
     );
     if row.project_id.is_none() {

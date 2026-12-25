@@ -5,7 +5,6 @@
 set -euo pipefail
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-PATTERM_HOME="${PATTERM_HOME:-$DATA_HOME/patterm}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 ENV_FILE="$CONFIG_HOME/patterm/patterm.env"
 UNIT_DIR="$CONFIG_HOME/systemd/user"
@@ -20,12 +19,30 @@ for argument in "$@"; do
   esac
 done
 
+# Stopping the service or a host kills everything inside it, this script too.
+if grep -qE '/patterm(\.service|-terminal@|-integrated-|-host-)' /proc/self/cgroup 2>/dev/null; then
+  printf 'error: this terminal runs inside Patterm, so uninstalling would stop it partway. Nothing was changed. Use a terminal outside Patterm.\n' >&2
+  exit 1
+fi
+
 # Piped through curl, stdin is the script, so questions read the terminal.
 ask() {
   local reply=""
   if [[ -r /dev/tty ]]; then read -r -p "$1 [y/N] " reply < /dev/tty || true; fi
   [[ "$reply" == [yY]* ]]
 }
+
+# Without PATTERM_HOME, the launcher names an install outside the default place.
+# A checkout's launcher can look the same, but its `current` is no release link.
+INSTALL_DIRS=("${PATTERM_HOME:-$DATA_HOME/patterm}")
+if [[ -z "${PATTERM_HOME:-}" ]]; then
+  launcher="$(readlink "$HOME/.local/bin/patterm" 2>/dev/null || true)"
+  installed="${launcher%/current/scripts/patterm.sh}"
+  if [[ "$installed" != "$launcher" && "$installed" != "$DATA_HOME/patterm" \
+    && "$(readlink "$installed/current" 2>/dev/null)" == versions/* ]]; then
+    INSTALL_DIRS+=("$installed")
+  fi
+fi
 
 DATA_DIR="$DATA_HOME/patterm-server"
 if [[ -f "$ENV_FILE" ]]; then
@@ -35,8 +52,10 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 DATA_DIRS=("$DATA_DIR" "$CONFIG_HOME/patterm-desktop")
 
-printf 'This stops every Patterm agent and terminal and removes:\n  %s\n  %s and %s.previous (earlier from-source installs)\n  ~/.local/bin/patterm, its desktop entry, the systemd user units, and %s\n' \
-  "$PATTERM_HOME" "$DATA_HOME/patterm-desktop" "$DATA_HOME/patterm-desktop" "$ENV_FILE"
+printf 'This stops every Patterm agent and terminal and removes:\n'
+printf '  %s\n' "${INSTALL_DIRS[@]}"
+printf '  %s and %s.previous (earlier from-source installs)\n  ~/.local/bin/patterm, its desktop entry, the systemd user units, and %s\n' \
+  "$DATA_HOME/patterm-desktop" "$DATA_HOME/patterm-desktop" "$ENV_FILE"
 if ! $ASSUME_YES && ! ask 'Uninstall Patterm?'; then
   printf 'Nothing was changed.\n'
   exit 1
@@ -66,7 +85,13 @@ rmdir "$CONFIG_HOME/patterm" 2>/dev/null || true
 
 rm -f "$HOME/.local/bin/patterm" "$DATA_HOME/applications/patterm.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true; fi
-rm -rf "$PATTERM_HOME" "$DATA_HOME/patterm-desktop" "$DATA_HOME/patterm-desktop.previous"
+# PATTERM_HOME may hold other things too, so only Patterm's go.
+for directory in "${INSTALL_DIRS[@]}"; do
+  rm -rf "$directory"/{versions,current{,.new},previous{,.new},.install.lock} "$directory"/.previous.*
+  [[ ! -e "$directory" ]] || rmdir "$directory" 2>/dev/null \
+    || printf 'Kept %s because it has other files in it.\n' "$directory"
+done
+rm -rf "$DATA_HOME/patterm-desktop" "$DATA_HOME/patterm-desktop.previous"
 
 delete_data=false
 case "$DATA_CHOICE" in
