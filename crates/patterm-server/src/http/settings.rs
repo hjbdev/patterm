@@ -1,7 +1,6 @@
-//! `GET` and `PUT /api/settings/{appearance,layout,sidebar,idle-compaction,notifications}`,
+//! `GET` and `PUT /api/settings/{appearance,sidebar,idle-compaction,notifications}`,
 //! and the status labels: `GET` and `POST /api/settings/status-labels`, and
-//! `DELETE /api/settings/status-labels/{id}`. A scope's tab layout: `GET`
-//! and `PUT /api/settings/tab-layouts/{scope}`. The Get started checklist:
+//! `DELETE /api/settings/status-labels/{id}`. The Get started checklist:
 //! `GET /api/settings/onboarding?refresh=` and `PUT /api/settings/onboarding`.
 
 use axum::Json;
@@ -20,23 +19,20 @@ use patterm_protocol::onboarding::{
     OnboardingQuery, OnboardingStatus, OnboardingUpdated, UpdateOnboarding,
 };
 use patterm_protocol::settings::{
-    AppearanceSettings, IdleCompaction, IdleCompactionSettings, SidebarState, WorkspaceLayout,
+    AppearanceSettings, IdleCompaction, IdleCompactionSettings, SidebarState,
 };
 use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
-use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};
 
 use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::settings::{self, Setting};
-use crate::{status_labels, tab_layouts};
+use crate::status_labels;
 
 pub fn routes() -> ApiRouter {
     ApiRouter::new()
         .get("/api/settings/appearance", show::<AppearanceSettings>)
         .put("/api/settings/appearance", update::<AppearanceSettings>)
-        .get("/api/settings/layout", show::<WorkspaceLayout>)
-        .put("/api/settings/layout", update::<WorkspaceLayout>)
         .get("/api/settings/sidebar", show::<SidebarState>)
         .put("/api/settings/sidebar", update::<SidebarState>)
         .get("/api/settings/status-labels", status_labels)
@@ -46,8 +42,6 @@ pub fn routes() -> ApiRouter {
         .put("/api/settings/notifications", update_notifications)
         .get("/api/settings/onboarding", onboarding)
         .put("/api/settings/onboarding", update_onboarding)
-        .get("/api/settings/tab-layouts/{scope}", tab_layout)
-        .put("/api/settings/tab-layouts/{scope}", save_tab_layout)
         // Read with each harness's idle time; saved as the settings alone.
         .get("/api/settings/idle-compaction", idle_compaction)
         .put(
@@ -213,21 +207,6 @@ async fn delete_status_label(
     Path(id): Path<String>,
 ) -> AppResult<Json<StatusLabelSettings>> {
     Ok(Json(status_labels::delete(&app, &id).await?))
-}
-
-async fn tab_layout(
-    State(app): State<App>,
-    Path(scope): Path<String>,
-) -> AppResult<Json<StoredTabLayout>> {
-    Ok(Json(tab_layouts::get(&app.db, &scope).await?))
-}
-
-async fn save_tab_layout(
-    State(app): State<App>,
-    Path(scope): Path<String>,
-    ApiJson(layout): ApiJson<SaveTabLayout>,
-) -> AppResult<Json<StoredTabLayout>> {
-    Ok(Json(tab_layouts::save(&app, &scope, layout).await?))
 }
 
 async fn show<S: Setting>(State(app): State<App>) -> AppResult<Json<S>> {

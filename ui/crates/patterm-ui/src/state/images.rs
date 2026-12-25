@@ -21,8 +21,7 @@ use serde_json::Value;
 use super::{AppState, ConnState};
 use crate::net::{NetClient, NetCommand};
 
-/// The image types a project logo or bot picture may carry (`projects/logo.rs`,
-/// `app/Bots/BotAvatar.ts`).
+/// The image types a project logo or bot picture may carry (`projects/logo.rs`).
 const MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/svg+xml"];
 
 /// Device pixels per point the images rasterise at: sharp on HiDPI, mipped down elsewhere.

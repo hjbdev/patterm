@@ -49,7 +49,7 @@ function byteSummary(entries, key) {
   return { total, mean: entries.length ? Math.round(total / entries.length) : null };
 }
 
-async function measure(browser, client, [rtt, kbps]) {
+async function measure(browser, [rtt, kbps]) {
   const replies = [];
   const fallback = [];
   const fallbackReads = [];
@@ -119,8 +119,8 @@ async function measure(browser, client, [rtt, kbps]) {
       return true;
     };
   }
-  const profile = process.env.RUNE_PROFILE === "1" && client === "rune";
-  const { page, backend, close } = await launch(client, { setup, realtimeBrowser: browser });
+  const profile = process.env.RUNE_PROFILE === "1";
+  const { page, backend, close } = await launch({ setup, realtimeBrowser: browser });
   try {
     const times = [];
     for (let i = 0; i < 7; i++) {
@@ -136,10 +136,7 @@ async function measure(browser, client, [rtt, kbps]) {
               : i === 5
                 ? "Unicode ✓  streamed fragment"
                 : "New " + id + " 202";
-      const row =
-        client === "vue"
-          ? page.getByRole("button", { name: new RegExp(titles[index]) })
-          : page.getByText(titles[index], { exact: true });
+      const row = page.getByText(titles[index], { exact: true });
       const box = i ? await row.first().boundingBox() : null;
       if (i) assert(box);
       if (profile && box) await page.evaluate((marker) => {
@@ -175,7 +172,7 @@ async function measure(browser, client, [rtt, kbps]) {
       const record = replies[i];
       const sample = windows.get(id);
       assert.equal(record.id, id);
-      assert.equal(record.wake, client === "vue", "restoring Rune must not wake a sleeping agent");
+      assert.equal(record.wake, false, "restoring must not wake a sleeping agent");
       assert.equal(
         record.token,
         i < 2 ? "" : i < 6 ? sample.cold.sync.token : sample.delta.sync.token,
@@ -231,7 +228,6 @@ async function measure(browser, client, [rtt, kbps]) {
     }
     console.log(
       JSON.stringify({
-        client,
         rtt,
         kbps,
         visits: times.length,
@@ -261,7 +257,7 @@ const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader"] })
 try {
   const profiling = process.env.RUNE_PROFILE === "1";
   for (const profile of profiling ? [profiles.at(-1)] : profiles)
-    for (const client of profiling ? ["rune"] : ["vue", "rune"]) await measure(browser, client, profile);
+    await measure(browser, profile);
 } finally {
   await browser.close();
 }

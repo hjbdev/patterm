@@ -8,7 +8,6 @@ Practical reference for engineers and swarm workers implementing Patterm UI feat
   - Element & motion builders: `crates/rune/src/el/` (`motion.rs`, `layout.rs`, `visual.rs`, `handlers.rs`, `growth.rs`, `scroll.rs`)
   - Kit widgets (`Button`, `Badge`, `Callout`, `TextInput`, `TextArea`, `Markdown`, `DiffView`, menus/modals): `crates/rune-kit/src/`
   - Motion assertions (`motion_gate`): `crates/rune/src/motion_gate/`
-- Reference Vue implementation in this repo: `resources/js/` (compare visual hierarchy, copy, and protocol calls against the live Vue app).
 - Shared protocol types: `crates/patterm-protocol/src/` (reuse directly; never duplicate DTO structs).
 
 ## 2. Crate Layout & Ownership Boundaries

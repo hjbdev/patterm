@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { deflateSync } from "node:zlib";
 
-// A 16x9 PNG the tool row declares as 1600x900, so both clients size its frame from the
+// A 16x9 PNG the tool row declares as 1600x900, so Rune sizes its frame from the
 // declared shape before and after it loads.
 const IMAGE_SHA = "c".repeat(64);
 function png(width, height) {
@@ -35,7 +35,7 @@ function png(width, height) {
   ]);
 }
 
-export default async function settings({ page, backend, button, click, until, client }) {
+export default async function settings({ page, backend, button, click, until }) {
   const api = backend.api;
   async function measure(width, breakout = "off") {
     backend.api = (call) => {
@@ -47,7 +47,7 @@ export default async function settings({ page, backend, button, click, until, cl
     await page.reload({ waitUntil: "domcontentloaded" });
     const trigger = button(/^Background tasks/);
     await until(() => trigger.isVisible(), "restored thread");
-    // Compare the button itself. Vue's outer shelf includes the page gutters.
+    // Compare the button itself.
     const box = await trigger.boundingBox();
     assert(box, "missing shelf");
     const image = button("View breakout.png");
@@ -58,7 +58,7 @@ export default async function settings({ page, backend, button, click, until, cl
       const next = await image.boundingBox();
       return first && next && first.width === next.width && first.x === next.x && next;
     }, "settled image frame");
-    // The fixture reply's paragraph spans the reading column in both clients.
+    // The fixture reply's paragraph spans the reading column .
     const prose = await page.getByText(/^Found the mismatch/).first().boundingBox();
     assert(prose, "missing reply paragraph");
     const centre = (r) => r.x + r.width / 2;
@@ -73,7 +73,7 @@ export default async function settings({ page, backend, button, click, until, cl
   }
   const narrow = (await measure("narrow")).trigger;
   const wide = (await measure("wide")).trigger;
-  console.log(client, "task trigger widths", narrow, wide);
+  console.log("task trigger widths", narrow, wide);
   assert.equal(wide - narrow, 360);
   // Two 16px page gutters, two 12px shelf margins and up to 2px of borders.
   assert(narrow >= 622 && narrow <= 624);
@@ -83,7 +83,7 @@ export default async function settings({ page, backend, button, click, until, cl
   const off = await measure("default", "off");
   const wider = await measure("default", "wider");
   const full = await measure("narrow", "full");
-  console.log(client, "breakout images", off, wider, full);
+  console.log("breakout images", off, wider, full);
   assert.deepEqual(off.image, [280, 158]);
   assert(Math.abs(off.left) <= 1, "Off image starts at the column edge: " + off.left);
   assert.deepEqual(wider.image, [853, 480]);
@@ -95,31 +95,28 @@ export default async function settings({ page, backend, button, click, until, cl
     Object.keys(sessionStorage).filter(key => key.includes("thread-previews")).length);
   await until(() => previews(), "this tab saved a text preview");
   await click(button(/^Settings$/));
-  await click(page.getByRole(client === "vue" ? "button" : "tab", { name: "Conversations", exact: true }));
+  await click(page.getByRole("tab", { name: "Conversations", exact: true }));
   const choices = page.getByRole("radiogroup", { name: "Prefetch conversations" });
   for (const mode of ["Always", "Never"]) {
     const option = choices.getByRole("radio", { name: mode });
-    if (client === "vue") await option.click({ trial: true });
     await click(option);
     await until(async () => await option.getAttribute("aria-checked") === "true", "select " + mode);
     assert.equal(await page.evaluate(() => localStorage.getItem("patterm.prefetch.conversations")),
       mode.toLowerCase());
   }
   assert.equal(await previews(), 0, "Never clears the reload preview");
-  await click(page.getByRole(client === "vue" ? "button" : "tab", { name: "Harnesses", exact: true }));
+  await click(page.getByRole("tab", { name: "Harnesses", exact: true }));
   await until(() => page.getByText("Fixture profile", { exact: true }).first().isVisible(), "saved preset");
   await until(() => page.getByText(/Fixture model/).first().isVisible(), "catalogue name");
   assert(backend.requests.some(r => r.method === "GET" && r.path === "/api/harnesses/models"));
   assert(!backend.requests.some(r => r.path.includes("refresh") || r.path === "/api/agents"));
-  if (client === "rune") {
-    await click(button(/^Delete$/).first());
-    const confirm = page.getByText("Delete Fixture profile?", { exact: true });
-    await until(() => confirm.isVisible(), "confirm deleting the preset");
-    await click(button(/^Cancel$/));
-    await until(async () => !(await confirm.isVisible()), "cancel deleting the preset");
-    assert(await page.getByText("Fixture profile", { exact: true }).first().isVisible());
-    assert(!backend.requests.some(r => r.method !== "GET" && r.path === "/api/settings/harness-presets"));
-  }
+  await click(button(/^Delete$/).first());
+  const confirm = page.getByText("Delete Fixture profile?", { exact: true });
+  await until(() => confirm.isVisible(), "confirm deleting the preset");
+  await click(button(/^Cancel$/));
+  await until(async () => !(await confirm.isVisible()), "cancel deleting the preset");
+  assert(await page.getByText("Fixture profile", { exact: true }).first().isVisible());
+  assert(!backend.requests.some(r => r.method !== "GET" && r.path === "/api/settings/harness-presets"));
   return {
     change: wide - narrow,
     breakout: [off.image, wider.image, full.image],

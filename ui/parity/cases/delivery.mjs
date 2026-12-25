@@ -7,24 +7,19 @@ import assert from "node:assert/strict";
 const TEXT = "parity interrupted send";
 
 export default async function test(app) {
-  const { client, page, backend, click, until } = app;
-  const editor =
-    client === "vue"
-      ? page.locator("[data-patterm-integrated-input]")
-      : page.locator('[data-rune-a11y] [aria-label="Message composer"]').first();
+  const { page, backend, click, until } = app;
+  const editor = page.locator('[data-rune-a11y] [aria-label="Message composer"]').first();
   const send = page.getByRole("button", { name: /^(Send message|Queue prompt)$/ }).first();
-  const uncertain = page
-    .getByText(client === "vue" ? "Delivery uncertain" : "Unconfirmed", { exact: false })
-    .first();
+  const uncertain = page.getByText("Unconfirmed", { exact: false }).first();
   const disabled = (locator) =>
     locator.evaluate((el) => el.disabled === true || el.getAttribute("aria-disabled") === "true");
 
   await editor.waitFor({ state: "visible" });
   const box = await editor.boundingBox();
-  assert(box && box.width > 0 && box.height > 0, `${client}: composer has a hit target`);
+  assert(box && box.width > 0 && box.height > 0, "composer has a hit target");
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
   await page.keyboard.type(TEXT);
-  await until(async () => !(await disabled(send)), `${client}: Send enabled for the draft`);
+  await until(async () => !(await disabled(send)), "Send enabled for the draft");
 
   // Drop the ack for the send only and sever the transport. Every other socket
   // message still goes through the fixture's normal replies.
@@ -38,54 +33,54 @@ export default async function test(app) {
   const socketsBefore = backend.sockets.length;
 
   await click(send);
-  await until(() => sends.length === 1, `${client}: send reaches the socket`);
+  await until(() => sends.length === 1, "send reaches the socket");
   const [outgoing] = sends;
   assert.equal(
     typeof outgoing.message_id,
     "string",
-    `${client}: send carries a retry-safe message id`,
+    "send carries a retry-safe message id",
   );
-  assert.equal(outgoing.text, TEXT, `${client}: send carries the draft text`);
+  assert.equal(outgoing.text, TEXT, "send carries the draft text");
 
   // The lost reply is ambiguous: the prompt stays visible and flagged rather
   // than becoming a retryable failure.
   await until(
     () => uncertain.isVisible(),
-    `${client}: interrupted send stays delivery uncertain`,
+    "interrupted send stays delivery uncertain",
     4000,
   );
   const checks = () => backend.requests.filter((call) => call.path.endsWith("/delivery"));
-  await until(() => checks().length >= 1, `${client}: uncertain send checks its delivery`, 6000);
+  await until(() => checks().length >= 1, "uncertain send checks its delivery", 6000);
   assert(
     checks().every(
       (call) => new URL(call.url).searchParams.get("message_id") === outgoing.message_id,
     ),
-    `${client}: delivery check names this message`,
+    "delivery check names this message",
   );
   assert.equal(
     await uncertain.isVisible(),
     true,
-    `${client}: unknown delivery keeps the prompt flagged`,
+    "unknown delivery keeps the prompt flagged",
   );
 
   // The transport reconnects on its own, and reconnecting must not replay the
   // send that the server may already have admitted.
   await until(
     () => backend.sockets.length > socketsBefore,
-    `${client}: reconnects after the dropped socket`,
+    "reconnects after the dropped socket",
     10000,
   );
   await page.waitForTimeout(700);
-  assert.equal(sends.length, 1, `${client}: reconnect does not resend the prompt`);
+  assert.equal(sends.length, 1, "reconnect does not resend the prompt");
   assert.equal(
     backend.messages.filter((msg) => (msg.channel ?? msg.tool) === "patterm:agent:send").length,
     1,
-    `${client}: exactly one send over the socket`,
+    "exactly one send over the socket",
   );
   assert.equal(
     await uncertain.isVisible(),
     true,
-    `${client}: unknown delivery still visible after reconnect`,
+    "unknown delivery still visible after reconnect",
   );
 
   return { sends: 1, uncertain: true, reconnected: true, delivery: "unknown", duplicates: 0 };

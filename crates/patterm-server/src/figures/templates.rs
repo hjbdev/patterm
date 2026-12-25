@@ -1,28 +1,18 @@
-//! Saved html_render templates, shared by the workspace: an HTML page, a
-//! JSON Schema for the data it draws, and an example of that data. Agents
-//! publish versions; each is written once and never changed, so a figure
-//! that names a version draws the same page for good. Who published a
-//! version is Patterm's record of the caller, shown to the owner in
-//! Settings.
-
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+//! Saved templates of the HTML figures agents used to make, which paired hosts
+//! on older versions still read, and what native templates share: replies,
+//! JSON Schema checks and who published a version.
 
 use jsonschema::Draft;
 use jsonschema::error::ValidationErrorKind;
 use patterm_protocol::figures::{TemplatePage, TemplatePublisher, TemplateVersion};
 use serde::Serialize;
-use serde_json::{Map, Value};
-use sha2::{Digest as _, Sha256};
-use sqlx::SqliteConnection;
+use serde_json::Value;
 
-use super::{MAX_DATA_CHARS, js_json, utf16_len};
 use crate::database::Database;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::mcp::Caller;
 use crate::mcp::schema::format_instance_path;
 
-const MAX_SCHEMA_CHARS: usize = 64_000;
 const MAX_ERRORS: usize = 8;
 
 #[derive(sqlx::FromRow)]
@@ -31,8 +21,6 @@ struct Row {
     version: i64,
     description: String,
     html: String,
-    schema_json: String,
-    example_json: String,
     sha256: String,
     published_by_role: String,
     published_by_name: Option<String>,
@@ -57,7 +45,7 @@ impl Row {
 
 macro_rules! template_columns {
     () => {
-        "name, version, description, html, schema_json, example_json, sha256, published_by_role, published_by_name, published_at"
+        "name, version, description, html, sha256, published_by_role, published_by_name, published_at"
     };
 }
 
@@ -83,140 +71,6 @@ pub struct Fill {
     pub example: Value,
 }
 
-/// What `template_publish` takes, read loosely so each mistake gets its
-/// own message.
-pub struct PublishInput {
-    pub name: String,
-    pub description: String,
-    pub html: String,
-    pub schema: Map<String, Value>,
-    pub example: Option<Value>,
-}
-
-/// A new version, unless it matches the latest one exactly, which is
-/// returned instead so republishing the same files is harmless.
-pub async fn publish(db: &Database, input: PublishInput, caller: &Caller) -> AppResult<Published> {
-    let mut errors = Vec::new();
-    let local: Vec<String> = super::image_paths(&input.html)
-        .into_iter()
-        .chain(super::video_paths(&input.html))
-        .collect();
-    if !local.is_empty() {
-        let named: Vec<String> = local
-            .iter()
-            .take(3)
-            .map(|file| format!("\"{file}\""))
-            .collect();
-        errors.push(format!(
-            "html: templates cannot show local files ({}); use data: or https URLs",
-            named.join(", ")
-        ));
-    }
-    let schema = Value::Object(input.schema);
-    let schema_json = js_json(&schema);
-    if utf16_len(&schema_json) > MAX_SCHEMA_CHARS {
-        errors.push(format!(
-            "schema: keep it under {MAX_SCHEMA_CHARS} characters"
-        ));
-    }
-    let example_json = input.example.as_ref().map(js_json);
-    match &example_json {
-        None => errors.push("example: send an example of the data".to_owned()),
-        Some(json) if utf16_len(json) > MAX_DATA_CHARS => {
-            errors.push(format!(
-                "example: keep it under {MAX_DATA_CHARS} characters"
-            ));
-        }
-        Some(_) => {}
-    }
-    if errors.is_empty() {
-        match compile(&schema) {
-            Ok(validator) => {
-                let example = input.example.as_ref().unwrap_or(&Value::Null);
-                errors.extend(
-                    schema_errors(&validator, example)
-                        .into_iter()
-                        .map(|error| format!("example: {error}")),
-                );
-            }
-            Err(error) => errors.push(format!("schema: {error}")),
-        }
-    }
-    if !errors.is_empty() {
-        return Err(AppError::refused(format!(
-            "template_publish: nothing was published. Fix these and call again:\n{}",
-            bullets(&errors)
-        )));
-    }
-    let example_json = example_json.unwrap_or_default();
-    let sha256 = hex::encode(Sha256::digest(js_json(&[
-        &input.description,
-        &input.html,
-        &schema_json,
-        &example_json,
-    ])));
-    let (role, name) = publisher(caller);
-    let role = role.as_str();
-    let mut tx = db.begin().await?;
-    let latest = row_in(&mut tx, &input.name, None).await?;
-    if let Some(latest) = latest.as_ref().filter(|latest| latest.sha256 == sha256) {
-        return Ok(Published {
-            version: latest.version(),
-            unchanged: true,
-        });
-    }
-    let row = Row {
-        name: input.name.clone(),
-        version: latest.map_or(0, |latest| latest.version) + 1,
-        description: input.description.clone(),
-        html: input.html.clone(),
-        schema_json: schema_json.clone(),
-        example_json: example_json.clone(),
-        sha256: sha256.clone(),
-        published_by_role: role.to_owned(),
-        published_by_name: name,
-        published_at: crate::time::now_iso(),
-    };
-    sqlx::query(
-        "insert into figure_templates (name, version, description, html, schema_json, example_json, sha256,
-             published_by_role, published_by_name, published_by_session_id, published_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&row.name)
-    .bind(row.version)
-    .bind(&row.description)
-    .bind(&row.html)
-    .bind(&row.schema_json)
-    .bind(&row.example_json)
-    .bind(&row.sha256)
-    .bind(&row.published_by_role)
-    .bind(&row.published_by_name)
-    .bind(&caller.session_id)
-    .bind(&row.published_at)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Published {
-        version: row.version(),
-        unchanged: false,
-    })
-}
-
-/// Each template's latest version, by name.
-pub async fn list(db: &Database) -> AppResult<Vec<Listed>> {
-    let mut listed: Vec<Listed> = Vec::new();
-    for version in history(db).await? {
-        match listed.last_mut() {
-            Some(latest) if latest.version.name == version.name => latest.versions += 1,
-            _ => listed.push(Listed {
-                version,
-                versions: 1,
-            }),
-        }
-    }
-    Ok(listed)
-}
-
 /// Every version, newest first within each name, for Settings.
 pub async fn history(db: &Database) -> AppResult<Vec<TemplateVersion>> {
     let rows = sqlx::query_as::<_, Row>(concat!(
@@ -229,98 +83,21 @@ pub async fn history(db: &Database) -> AppResult<Vec<TemplateVersion>> {
     Ok(rows.iter().map(Row::version).collect())
 }
 
-/// What an agent needs to fill a template: its schema and example, not its
-/// page.
-pub async fn get(db: &Database, name: &str, version: Option<i64>) -> AppResult<Fill> {
-    let row = row(db, name, version)
-        .await?
-        .ok_or_else(|| AppError::refused(missing(name, version)))?;
-    Ok(Fill {
-        version: row.version(),
-        schema: serde_json::from_str(&row.schema_json)?,
-        example: serde_json::from_str(&row.example_json)?,
-    })
-}
-
-/// The page a figure draws. Only Patterm's renderer reads it.
+/// The page a figure draws.
 pub async fn page(db: &Database, name: &str, version: u32) -> AppResult<Option<TemplatePage>> {
-    Ok(row(db, name, Some(i64::from(version)))
-        .await?
-        .map(|row| TemplatePage {
-            html: row.html,
-            sha256: row.sha256,
-        }))
-}
-
-/// Checks data against a version's schema, the one named or else the
-/// latest, and says which version it was.
-pub async fn check(
-    db: &Database,
-    name: &str,
-    version: Option<i64>,
-    data: &Value,
-) -> AppResult<Result<(String, u32), Vec<String>>> {
-    let Some(row) = row(db, name, version).await? else {
-        return Ok(Err(vec![missing(name, version)]));
-    };
-    if utf16_len(&js_json(data)) > MAX_DATA_CHARS {
-        return Ok(Err(vec![format!(
-            "data: keep it under {MAX_DATA_CHARS} characters"
-        )]));
-    }
-    let errors = match validator(&row) {
-        Ok(validator) => schema_errors(&validator, data),
-        Err(error) => vec![format!("schema: {error}")],
-    };
-    let version = u32::try_from(row.version).unwrap_or_default();
-    Ok(if errors.is_empty() {
-        Ok((row.name, version))
-    } else {
-        Err(errors)
-    })
-}
-
-async fn row(db: &Database, name: &str, version: Option<i64>) -> AppResult<Option<Row>> {
-    let mut conn = db.read().acquire().await?;
-    row_in(&mut conn, name, version).await
-}
-
-async fn row_in(
-    conn: &mut SqliteConnection,
-    name: &str,
-    version: Option<i64>,
-) -> AppResult<Option<Row>> {
-    let row = match version {
-        None => {
-            sqlx::query_as::<_, Row>(concat!(
-                "select ",
-                template_columns!(),
-                " from figure_templates where name = ? order by version desc limit 1",
-            ))
-            .bind(name)
-            .fetch_optional(conn)
-            .await?
-        }
-        Some(version) => {
-            sqlx::query_as::<_, Row>(concat!(
-                "select ",
-                template_columns!(),
-                " from figure_templates where name = ? and version = ?",
-            ))
-            .bind(name)
-            .bind(version)
-            .fetch_optional(conn)
-            .await?
-        }
-    };
-    Ok(row)
-}
-
-fn missing(name: &str, version: Option<i64>) -> String {
-    match version {
-        None => format!("template: no template is saved as \"{name}\"; template_list shows them"),
-        Some(version) => format!("template: \"{name}\" has no version {version}"),
-    }
+    let row = sqlx::query_as::<_, Row>(concat!(
+        "select ",
+        template_columns!(),
+        " from figure_templates where name = ? and version = ?",
+    ))
+    .bind(name)
+    .bind(i64::from(version))
+    .fetch_optional(db.read())
+    .await?;
+    Ok(row.map(|row| TemplatePage {
+        html: row.html,
+        sha256: row.sha256,
+    }))
 }
 
 pub(super) fn bullets(errors: &[String]) -> String {
@@ -348,23 +125,6 @@ pub(super) fn publisher(caller: &Caller) -> (String, Option<String>) {
         caller.title.clone()
     };
     (role.to_owned(), name)
-}
-
-/// Versions never change, so each compiled schema stays good. Keyed by the
-/// version's hash, which covers its schema.
-static VALIDATORS: LazyLock<Mutex<HashMap<String, Arc<jsonschema::Validator>>>> =
-    LazyLock::new(Mutex::default);
-
-fn validator(row: &Row) -> Result<Arc<jsonschema::Validator>, String> {
-    let cached = crate::util::lock(&VALIDATORS).get(&row.sha256).cloned();
-    if let Some(validator) = cached {
-        return Ok(validator);
-    }
-    let schema: Value =
-        serde_json::from_str(&row.schema_json).map_err(|error| error.to_string())?;
-    let validator = Arc::new(compile(&schema)?);
-    crate::util::lock(&VALIDATORS).insert(row.sha256.clone(), Arc::clone(&validator));
-    Ok(validator)
 }
 
 /// The draft the schema names, else draft-07, as the TypeScript server's

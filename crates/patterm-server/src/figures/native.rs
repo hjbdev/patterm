@@ -8,14 +8,14 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::native_templates;
-use super::{FIGURE_ID, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, js_json, templates};
+use super::{FIGURE_ID, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, js_json, templates};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::Caller;
 
-/// Native scripts are bounded like legacy HTML pages.
-pub const MAX_SCRIPT_CHARS: usize = MAX_HTML_CHARS;
+/// The longest script a native figure may send.
+pub const MAX_SCRIPT_CHARS: usize = 512_000;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TEMPLATE_NAME_CHARS: usize = 120;
 const MAX_INPUT_ERRORS: usize = 8;

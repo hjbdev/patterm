@@ -2,7 +2,7 @@
 
 12 December 2026 · base `4058386fbc31d7d519777ed1ae18f06dc40b9929` · branch `patterm/rune-ui-spike`
 
-For current side-by-side checks, see the [isolated browser suite](parity/README.md). It includes commands to reproduce the notification and multiline task regressions.
+For current browser checks, see the [isolated browser suite](parity/README.md). It includes commands to reproduce the notification and multiline task regressions.
 
 ## What passed
 

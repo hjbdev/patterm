@@ -1,22 +1,22 @@
 import assert from "node:assert/strict";
 
-// The sidebar heading opens its view options menu in both builds. These checks
+// The sidebar heading opens its view options menu. These checks
 // pin the dismissal behaviour around it: Escape closes it, a choice inside
 // toggles without closing, and an outside press dismisses it.
-export default async function overlays({ client, backend, page, button, click, until }) {
+export default async function overlays({ backend, page, button, click, until }) {
   const trigger = button(/: view options$/);
   const option = (name) => page.getByRole("menuitemcheckbox", { name }).first();
   const sort = option("Sort by recent activity");
   const region = page.getByRole("region", { name: "Background tasks" });
 
-  const child = button(/^Close Penpot Design System Audit/);
+  const child = button(/^Penpot Design System Audit/);
   assert(!(await child.isVisible()));
-  await click(button(/^Show 2 subagents/));
+  await click(button(/^Show 1 idle subagent/));
   await until(() => child.isVisible(), "expand subagents");
-  await click(button(/^Hide 2 subagents/));
+  await click(button(/^Hide 1 idle subagent/));
   await until(async () => !(await child.isVisible()), "collapse subagents");
 
-  const actions = page.getByRole(client === "vue" ? "menu" : "dialog", {
+  const actions = page.getByRole("dialog", {
     name: /^(Actions for patterm-desktop|Project actions)/,
   });
   await click(button(/^(Actions for patterm-desktop|Project actions)/));
@@ -79,10 +79,10 @@ export default async function overlays({ client, backend, page, button, click, u
   backend.api = api;
 
   const confirm = page.getByRole("dialog", { name: /^Close Rune Frontend Rewrite/ });
-  const closeThread = button(/^Close Rune Frontend Rewrite/);
   for (const dismiss of ["Escape", "Cancel"]) {
-    if (client === "vue") await button(/^Working.*Rune Frontend Rewrite/).hover();
-    await click(closeThread);
+    const row = await page.getByText("Rune Frontend Rewrite", { exact: true }).first().boundingBox();
+    await page.mouse.click(row.x + row.width / 2, row.y + row.height / 2, { button: "right" });
+    await click(page.getByRole("menuitem", { name: /^Close/ }).last());
     await until(() => confirm.isVisible(), "close confirmation");
     if (dismiss === "Escape") await page.keyboard.press("Escape");
     else await click(confirm.getByRole("button", { name: "Cancel" }));
@@ -138,7 +138,7 @@ export default async function overlays({ client, backend, page, button, click, u
   await page.keyboard.press("Escape");
   await until(async () => !(await sort.isVisible()), "Escape after inside choice");
 
-  // Vue uses a modal DropdownMenu here. Rune deliberately permits one-click switching.
+  // An outside press closes the menu and works the control beneath it.
   // The target is located before opening because a menu makes the rest of the
   // page unavailable to role queries while it is open.
   const shelf = button(/^Background tasks/);
@@ -154,15 +154,6 @@ export default async function overlays({ client, backend, page, button, click, u
   );
   await page.mouse.click(shelfBox.x + shelfBox.width / 2, shelfBox.y + shelfBox.height / 2);
   await until(async () => !(await sort.isVisible()), "outside press dismisses view options");
-  if (client === "vue") {
-    await until(() => shelf.isVisible(), "underlying controls available after dismissal");
-    assert.equal(
-      await shelf.getAttribute("aria-expanded"),
-      "false",
-      "Vue modal consumed the first click",
-    );
-    await click(shelf);
-  }
   await until(async () => (await region.boundingBox())?.height > 100, "task shelf opened");
 
   // The tray counts every unread record on the server, not just its first page,
@@ -171,7 +162,7 @@ export default async function overlays({ client, backend, page, button, click, u
   const bell = button(/^Notifications/);
   await until(() => button(/^Notifications, 45 unread$/).isVisible(), "server unread count");
   const row = (i) => button(new RegExp("^Fixture notice " + String(i).padStart(2, "0")));
-  // Tray reads only: Vue's agent digests also list a project's notifications.
+  // Tray reads only.
   const pages = () => backend.requests
     .filter((r) => r.method === "GET" && r.path === "/api/notifications")
     .map((r) => new URL(r.url).searchParams)

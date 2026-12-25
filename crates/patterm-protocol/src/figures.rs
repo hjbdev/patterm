@@ -1,13 +1,12 @@
-//! HTML figures: pages agents show in their replies, the saved templates
-//! they can fill, and whether agents may render them at all.
+//! Whether agents may show figures, and the HTML pages and templates earlier
+//! versions stored, which older clients still read.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// `GET` and `PUT /api/settings/figures`: whether agents may show pages in
-/// their replies with `html_render`.
+/// `GET` and `PUT /api/settings/figures`: whether agents may show figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FigureSettings {
     pub enabled: bool,

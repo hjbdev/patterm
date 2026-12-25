@@ -19,13 +19,12 @@ const defaults = [
 const artifacts = process.env.ARTIFACTS;
 if (artifacts) await mkdir(artifacts, { recursive: true });
 
-async function run(name, client, test) {
-  const app = await open(client, test.options);
+async function run(name, test) {
+  const app = await open(test.options);
   try {
     const result = await test(app);
     if (process.env.DEBUG)
       console.log({
-        client,
         name,
         requests: [...new Set(app.backend.requests.map((r) => r.path))],
         sockets: [...new Set(app.backend.messages.map((m) => m.channel))],
@@ -35,7 +34,7 @@ async function run(name, client, test) {
     return result;
   } catch (error) {
     if (artifacts) {
-      const prefix = artifacts + "/" + name + "-" + client;
+      const prefix = artifacts + "/" + name;
       await app.page.screenshot({ path: prefix + ".png" }).catch(() => {});
       await writeFile(
         prefix + ".json",
@@ -66,23 +65,12 @@ try {
     const test = Object.hasOwn(cases, name)
       ? cases[name]
       : (await import("./cases/" + name + ".mjs")).default;
-    const results = [];
-    for (const client of ["vue", "rune"]) {
-      try {
-        results.push(await run(name, client, test));
-        console.log("PASS", name, client);
-      } catch (error) {
-        console.error("FAIL", name, client, error);
-        process.exitCode = 1;
-      }
-    }
-    if (results.length === 2) {
-      try {
-        assert.deepEqual(results[0], results[1], name);
-      } catch (error) {
-        console.error("DIVERGED", name, error);
-        process.exitCode = 1;
-      }
+    try {
+      await run(name, test);
+      console.log("PASS", name);
+    } catch (error) {
+      console.error("FAIL", name, error);
+      process.exitCode = 1;
     }
   }
 } finally {
