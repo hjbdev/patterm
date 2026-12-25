@@ -1,93 +1,75 @@
 # Running Patterm from source
 
-These steps cover a background service built from a checkout with `./install.sh`
-and `./update.sh`. Release installs are covered by the
+These steps cover a Linux background service built from a checkout with
+`./install.sh` and `./update.sh`. Release installs are covered by the
 [Linux server docs](https://patterm.com/docs/linux-server).
 
 ## Linux background service
 
 Run the service under the development account that owns the repositories and
-agent CLI credentials. Build in a stable checkout that remains available after
-logout. The installer records the absolute checkout and Node executable paths.
-Re-run it after moving either path or replacing a version-managed Node install.
+agent CLI credentials. Building needs Rust 1.100 or later with the
+`wasm32-unknown-unknown` target, `wasm-bindgen` at the version in
+`ui/Cargo.lock`, and Node 24 or later. No pnpm install is needed.
 
-1. Inspect existing Tailscale configuration and obtain this machine's tailnet
-   DNS name. Set `PATTERM_PUBLIC_ORIGIN` to the exact HTTPS origin, without a
-   trailing slash, for example `https://patterm.example.ts.net`.
+1. Build and install. The build is copied to `~/.local/share/patterm-desktop`,
+   so the checkout isn't needed afterwards.
 
    ```sh
-   tailscale status
-   tailscale serve status
+   ./install.sh
    ```
 
-2. Restrict the destination's HTTPS access to the intended owner in tailnet
-   policy. Remove broader rules that already allow the same destination;
-   adding a narrow grant does not cancel existing broad access. Browser access
-   grants command execution as the service account. A browser password is optional;
-   restrict tailnet access even when one is set. Do not enable Tailscale Funnel. See the
-   [Tailscale grant examples](https://tailscale.com/docs/reference/examples/grants).
+   It writes `~/.config/systemd/user/patterm.service`,
+   `~/.config/patterm/patterm.env`, the `patterm` command and a desktop entry,
+   respecting `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. It does not start services,
+   enable lingering, or change Tailscale routes. Review the unit and environment
+   file, especially `PATH`, `SHELL` and the data directory. The service does not
+   see an interactive terminal's temporary environment, so keep the agent CLIs
+   and their credentials available to this account.
 
-3. Build and prepare the user unit. Replace the example origin with your own.
-
-   ```sh
-   pnpm run build:server
-   PATTERM_PUBLIC_ORIGIN=https://patterm.example.ts.net pnpm run install:service
-   ```
-
-   The installer writes `~/.config/systemd/user/patterm.service`, the independent
-   `patterm-terminal@.service` template, and
-   `~/.config/patterm/patterm.env`, respecting `XDG_CONFIG_HOME` when set.
-   It does not start services, enable lingering, or change Tailscale routes.
-   Review these files, especially `PATH`, `SHELL`, the data directory, and origin.
-   The service does not rely on an interactive terminal's temporary environment.
-   Keep the required harness executables and credentials available to this account.
-
-4. Enable the service and boot startup. Use your development account name for
-   `USER_NAME`; enabling lingering might require administrator permission.
+2. Start the service, and keep it running after logout and from boot. Enabling
+   lingering might require administrator permission.
 
    ```sh
-   systemctl --user daemon-reload
-   systemctl --user enable --now patterm.service
-   loginctl enable-linger USER_NAME
+   patterm --headless
+   systemctl --user enable patterm.service
+   loginctl enable-linger "$USER"
    systemctl --user status patterm.service
    curl --fail http://127.0.0.1:8787/health
    ```
 
-5. After checking existing Serve routes, configure the loopback proxy and confirm
-   that its reported URL matches `PATTERM_PUBLIC_ORIGIN`.
+3. To reach it from other devices, choose **Tailscale** in Settings › Remote
+   access. First restrict the machine's HTTPS access to yourself in tailnet
+   policy, and remove broader rules that allow it: a narrow grant doesn't cancel
+   existing broad access, and browser access grants command execution as the
+   service account. Do not enable Tailscale Funnel. See the
+   [Tailscale grant examples](https://tailscale.com/docs/reference/examples/grants).
+
+   Patterm manages that route only for the default data directory. With a custom
+   `PATTERM_DATA_DIR`, set `PATTERM_PUBLIC_ORIGIN` in `patterm.env` to the exact
+   HTTPS origin, such as `https://patterm.example.ts.net`, restart the service,
+   and add the route yourself. Check for existing routes first.
 
    ```sh
-   tailscale serve --bg --https=443 http://127.0.0.1:8787
    tailscale serve status
+   tailscale serve --bg --https=443 http://127.0.0.1:8787
    ```
 
-   Serve provides private tailnet HTTPS access and persists the proxy with `--bg`.
-   See the [Tailscale Serve command reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
-   If port 443 already serves another application, resolve that routing conflict
-   before replacing its configuration.
+4. Open the URL, add a project, and start an agent. Close the browser and
+   reconnect to confirm that it continues. Test that another tailnet user
+   without access cannot open the page.
 
-6. Open the HTTPS URL, register a server project path, and launch an agent.
-   Close the browser and reconnect to confirm that its process continues.
-   Reboot the server, open the URL without SSH login, and explicitly resume a
-   previous native conversation. Test that another tailnet user without access
-   cannot open the application.
-
-For a local-only preview, set `PATTERM_PUBLIC_ORIGIN=http://localhost:8787` and
-use that browser URL. The installer also accepts `PUBLIC_ORIGIN` or
-`--public-origin`. `--output-dir` writes preview files to a chosen directory,
-without requiring built artefacts or touching live configuration:
+To look at the unit and environment file without installing anything:
 
 ```sh
-node scripts/install-service.mjs --public-origin http://localhost:8787 --output-dir /tmp/patterm-unit-preview
+target/release/patterm-server install-service --output-dir /tmp/patterm-unit-preview
 systemd-analyze --user verify /tmp/patterm-unit-preview/patterm.service
 ```
 
 The unit uses `Restart=on-failure`, `KillMode=control-group`,
 `TimeoutStopSec=25`, and `OOMPolicy=continue`, so the kernel killing one child
-process for memory does not stop the whole unit. The Rust server's unit also sets
-`StartLimitIntervalSec=0`, so systemd never gives up restarting it. The installer quotes command arguments, escapes systemd
-specifier characters in unit paths, and preserves literal environment values.
-The environment file uses systemd syntax; do not source it as a shell script.
+process for memory does not stop the whole unit. `StartLimitIntervalSec=0` means
+systemd never gives up restarting it. The environment file uses systemd syntax;
+do not source it as a shell script.
 
 ## Server settings
 
@@ -96,17 +78,15 @@ terminals, worktrees, and conversation history. Refresh and Back/Forward
 preserve the selected page. History links can include `conversation` and
 `message` query parameters. Older agent diff links open that agent's
 conversation. Opening an agent or process link does not resume a stopped agent
-or launch a process. Electron uses the same routes after `#` in its local URL.
+or launch a process.
 
 | Setting | Default or requirement |
 | --- | --- |
-| `PATTERM_PUBLIC_ORIGIN` | Installer requires an HTTPS `*.ts.net` origin or localhost origin, without a path. |
+| `PATTERM_PUBLIC_ORIGIN` | An HTTPS `*.ts.net` origin or localhost origin, without a path. |
 | `PATTERM_PORT` | `8787`; the default listener binds to `127.0.0.1`. |
-| `PATTERM_DATA_DIR` | `~/.local/share/patterm-server`; also settable with installer `--data-dir`. |
-| `PATTERM_SIDECAR` | Absolute release sidecar path under the checkout. |
-| `PATTERM_MCP_SHIM` | Absolute `dist/mcp/patterm-mcp.js` path under the checkout. |
-| `PATTERM_OWNER_LOGIN` | Optional. Refuses tailnet requests that Tailscale says come from another login; set with installer `--owner-login`. Tagged devices send no login, so the tailnet policy or a password decides those. |
-| `PATH`, `HOME`, `SHELL` | Recorded from the installing account, with Node's directory on `PATH`. |
+| `PATTERM_DATA_DIR` | `~/.local/share/patterm-server`. |
+| `PATTERM_OWNER_LOGIN` | Optional. Refuses tailnet requests that Tailscale says come from another login. Tagged devices send no login, so the tailnet policy or a password decides those. |
+| `PATH`, `HOME`, `SHELL` | Recorded from the installing account. |
 
 The browser UI and API share one origin. HTTP and WebSocket requests validate
 Host and Origin; browser calls run as the owner and cannot choose another
@@ -141,20 +121,6 @@ keep running, and open pages reconnect.
   needs a password, and the connection is plain HTTP, so use it only on
   networks you trust.
 
-The installer takes the same choice, so the server is reachable without opening
-Settings first. A password for network access is read from standard input or
-asked for on the terminal:
-
-```sh
-pnpm run install:service --remote-access tailscale
-printf '%s\n' 'your password' | pnpm run install:service --remote-access network --bind 192.0.2.20 --password-stdin
-```
-
-The installer refuses to change the setting while `patterm.service` runs, because
-the running server would overwrite it. Servers installed before this setting
-keep using `PATTERM_PUBLIC_ORIGIN` and their own Serve configuration until you
-choose a mode.
-
 ```sh
 systemctl --user status patterm.service
 journalctl --user -u patterm.service -f
@@ -164,9 +130,8 @@ systemctl --user disable --now patterm.service
 ```
 
 Server startup/shutdown output goes to the journal. Raw PTY recording is disabled
-by default. `/health` returns readiness including terminal-sidecar availability.
-A sidecar failure shuts down the service for recovery. A second application using
-the same data directory fails to acquire its runtime lock.
+by default. `/health` returns readiness. A second application using the same data
+directory fails to acquire its runtime lock.
 
 Browser closure, sleep, or network loss does not stop agents, processes, timers,
 or imports. Reconnection reloads state and terminal snapshots. Only one browser
@@ -188,14 +153,11 @@ restarting the application. Refresh the browser afterwards. Host binaries are
 copied to private generation directories under the data directory; existing
 sessions retain their running version, while new sessions use the updated version.
 An incompatible host protocol fails startup without stopping existing hosts.
-The first update from the older coupled service still stops its terminals.
-Rust 1.89 or later is required to build terminal hosts. Linux descendant cleanup
-requires kernel 5.3 or later and an accessible `/proc` filesystem.
+Linux descendant cleanup requires kernel 5.3 or later and an accessible `/proc`
+filesystem.
 
 Keep `PATTERM_DATA_DIR` fixed while hosts are running. To relocate data or restore
 a backup, use **Quit Patterm** first and verify all host units have stopped.
-Direct development launches without `PATTERM_TERMINAL_SERVICE` retain the
-single-process lifecycle; use the installed user service for persistent terminals.
 
 Browser paths belong to the server. File/image attachments are uploaded to
 `<app-data>/uploads` with generated filenames. Limits are 10 MiB per image,
@@ -205,24 +167,21 @@ buffered whole in memory. Files older than seven days are removed on the next
 upload, not by a continuous cleanup timer. Remove unused uploads manually when
 storage is full; save lasting artefacts in the project itself.
 
-History imports use a dedicated Node child process on the server and an Electron
-utility process on desktop. Imported conversation content lives in `history.db`,
-separate from the application's `app.db`.
+Imported conversation content lives in `history.db`, separate from the
+application's `app.db`.
 
 ## Updating a service installation
 
 For an existing service installation, run `./update.sh` to build and stage the
 current checkout, then replace and restart `patterm.service`. Independent terminal
 hosts keep running. A failed build leaves the installed service untouched. The
-script does not pull changes. The first upgrade from the older coupled service
-still ends its live PTYs.
+script does not pull changes.
 
 Run these steps on the server, as the account that owns Patterm and its agent CLI
 logins. This procedure updates an installation made with `./install.sh` and
 started with `patterm --headless`. It uses the default
 installation, configuration, and data paths. Adjust those paths if your
-installation differs. Node >=24.11 <27, pnpm v11, and Rust/Cargo must be available
-on the server.
+installation differs.
 
 1. Check the checkout and installed service:
 
@@ -234,9 +193,8 @@ on the server.
    ```
 
    Continue with a clean checkout on `main`. The service's `ExecStart` should
-   reference `~/.local/share/patterm-desktop/dist/server/server/main.js` using an
-   absolute path. If it references the checkout instead, use the checkout-based
-   upgrade procedure below. Check `~/.config/patterm/patterm.env` for a custom
+   reference `~/.local/share/patterm-desktop/target/release/patterm-server` using
+   an absolute path. Check `~/.config/patterm/patterm.env` for a custom
    `PATTERM_DATA_DIR` or `PATTERM_PORT` before using the defaults in these steps.
 
 2. Stop Patterm and back up the stopped data, installed build, and configuration.
@@ -272,7 +230,7 @@ on the server.
    ./update.sh
    ```
 
-   The installer builds and copies both desktop and server artefacts. It preserves
+   The installer builds and copies the server, the web client and the desktop app. It preserves
    application data and existing service configuration. It builds and stages
    before stopping the app. A failed build leaves the existing service untouched;
    a failed new start leaves the updated build installed for diagnosis.
@@ -316,8 +274,7 @@ run an older build against migrated data; follow the rollback requirements below
 ## Upgrade and rollback
 
 Stop the service before replacing build artefacts or migrating data. Keep the
-previous checkout/build and a backup of the stopped data directory. Desktop must
-also be stopped if it uses that directory. Do not copy only a live SQLite file:
+previous build and a backup of the stopped data directory. Do not copy only a live SQLite file:
 committed data might still be in its WAL.
 
 ```sh
@@ -326,20 +283,10 @@ systemctl --user is-active patterm.service
 ```
 
 For restoration or a data-directory change, first use **Quit Patterm** and confirm
-the application and every `patterm-terminal@…` unit are inactive. Stopping only
-the application leaves terminal hosts running.
+the application and every `patterm-host-*` unit are inactive. Stopping only
+the application leaves the hosts running.
 Copy the complete configured data directory to a separate backup destination,
-then update dependencies and build. Re-run the installer if paths or configuration
-changed, reload the unit, and start it:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run build:server
-systemctl --user daemon-reload
-systemctl --user start patterm.service
-journalctl --user -u patterm.service -n 100
-curl --fail http://127.0.0.1:8787/health
-```
+then install the build as above.
 
 ### Automatic backups
 
@@ -368,7 +315,7 @@ success.
 
 To roll back an update that migrated the databases:
 
-1. Use **Quit Patterm** and confirm the application and every `patterm-terminal@…`
+1. Use **Quit Patterm** and confirm the application and every `patterm-host-*`
    unit are inactive.
 2. If the update made a `backups/pre-migration-*` set, normally the newest, move
    `app.db` and its `-wal` and `-shm` files out of the data directory, and keep
@@ -383,9 +330,9 @@ To roll back an update that migrated the databases:
    `~/.local/share/patterm-desktop`, and start the service.
 
 Use only the build that was installed before the update; `BUILD` shows its
-commit. The `pnpm run db:*` commands take the runtime lock, so they refuse to
-run while Patterm is using the directory. `db:migrate` backs up first, and
-`db:rollback` and `db:refresh` need `--force` outside a `-dev` data directory.
+commit. `patterm-server migrate` backs up and migrates without starting the
+server, and `patterm-server migrate:status` lists what has run. Both use
+`PATTERM_DATA_DIR`, and `migrate` refuses to run while Patterm is using it.
 
 ### Task removal
 

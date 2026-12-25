@@ -30,7 +30,7 @@ use patterm_server::secrets::{self, proxy::Proxy};
 use patterm_server::snooze::ProjectSnoozes;
 use patterm_server::terminals::{self, frames};
 use patterm_server::timers::Timers;
-use patterm_server::{backup, browser, database, processes, projects, relay, search};
+use patterm_server::{backup, database, processes, projects, relay, search};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -398,8 +398,8 @@ async fn serve() -> anyhow::Result<u8> {
     patterm_server::figures::enabled(&app.db)
         .await
         .context("the figures setting could not be read")?;
-    let figures_app = app.clone();
-    tokio::spawn(async move { figures_app.figures.videos.prune().await });
+    let figures_data = config.data_dir.clone();
+    tokio::spawn(async move { patterm_server::figures::videos::prune(&figures_data).await });
     start_terminals(&app).await?;
     let history = app
         .history
@@ -653,7 +653,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .reap(app)
         .await
         .context("reconciling processes failed")?;
-    browser::preview::clear(&app.browsers).await;
     let browsers_app = app.clone();
     tokio::spawn(async move { browsers_app.browsers.run(&browsers_app).await });
     app.updates

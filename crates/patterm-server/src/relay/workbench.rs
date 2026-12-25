@@ -291,7 +291,7 @@ fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
 }
 
 /// A `projects` patch applied, as the client applies it
-/// (`resources/js/lib/workbenchPatch.ts`). `None` when it doesn't read.
+/// (`ui/crates/patterm-sync/src/workbench.rs`). `None` when it doesn't read.
 fn apply_projects(current: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
     if patch.is_null() {
         return Some(current);

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const USAGE = 'Usage: package-macos-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
 const ARCH = process.arch;
-// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package.sh).
+// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
 const BINARIES = ['patterm-server', 'patterm-host', 'patterm-mcp', 'patterm-service'];
 

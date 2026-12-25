@@ -6,9 +6,7 @@
 //! change inside the writer transaction that writes it.
 
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::settings::{
-    AppearanceSettings, IdleCompactionSettings, SidebarState, WorkspaceLayout,
-};
+use patterm_protocol::settings::{AppearanceSettings, IdleCompactionSettings, SidebarState};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -29,12 +27,6 @@ impl Setting for AppearanceSettings {
     const KEY: &'static str = "ui.appearance.v1";
     /// The Personal project setting changes the project list.
     const CHANGES: &'static [ChangeTopic] = &[ChangeTopic::Workbench];
-}
-
-impl Setting for WorkspaceLayout {
-    const KEY: &'static str = "ui.workspace.layout.v1";
-    /// Each browser keeps its own layout; the stored one is its fallback.
-    const CHANGES: &'static [ChangeTopic] = &[];
 }
 
 impl Setting for SidebarState {

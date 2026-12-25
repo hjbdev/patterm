@@ -6,8 +6,8 @@
 //! server's did, notifications round-trip as the client reads them, and
 //! status labels and app search round-trip.
 //!
-//! The hash golden came from the TypeScript `ServerAccess`
-//! (`app/Http/ServerAccess.ts`), bundled with esbuild and run under Node 26:
+//! The hash golden came from the TypeScript server's `ServerAccess`, run
+//! under Node 26:
 //! `hashPassword("correct horse ﬁ")`, then `signIn("correct horse fi")` with
 //! the clock at 1700000000000.
 
@@ -485,7 +485,7 @@ async fn a_signed_in_cookie_matches_node() {
 
     // Node's 2023 cookie is expired, so a browser with it is refused and
     // reads as signed out.
-    app.get("/api/settings/layout")
+    app.get("/api/settings/appearance")
         .header("host", HOST)
         .header("cookie", format!("other=1; patterm_session={NODE_TOKEN}"))
         .await
@@ -518,7 +518,7 @@ async fn a_signed_in_cookie_matches_node() {
     // The real protected route now answers, and the page carries the state.
     // An ordinary request validates the cookie but never reissues it.
     let protected = app
-        .get("/api/settings/layout")
+        .get("/api/settings/appearance")
         .header("host", HOST)
         .header("cookie", &header)
         .await;
@@ -586,7 +586,7 @@ async fn a_signed_in_cookie_matches_node() {
     let issued = now_ms().to_string();
     let fresh = format!("{issued}.{}", node_signature(NODE_SECRET, &issued));
     for (token, status) in [(fresh.as_str(), 200), (NODE_TOKEN, 401), ("1.x", 401)] {
-        app.get("/api/settings/layout")
+        app.get("/api/settings/appearance")
             .header("host", HOST)
             .header("cookie", format!("other=1; patterm_session={token}"))
             .await
@@ -690,13 +690,13 @@ async fn rotating_the_password_closes_sockets_and_revokes_other_sessions() {
     assert_eq!(second_socket.close_code().await, Some(4001));
 
     for cookie in [&first_cookie, &second_cookie] {
-        app.get("/api/settings/layout")
+        app.get("/api/settings/appearance")
             .header("host", &host)
             .header("cookie", format!("patterm_session={cookie}"))
             .await
             .assert_status(401);
     }
-    app.get("/api/settings/layout")
+    app.get("/api/settings/appearance")
         .header("host", &host)
         .header("cookie", format!("patterm_session={rotated_cookie}"))
         .await
@@ -995,9 +995,6 @@ async fn settings_round_trip() {
         .await
         .assert_ok()
         .assert_exact_json(&defaults);
-    get("/api/settings/layout")
-        .await
-        .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
     get("/api/settings/sidebar").await.assert_exact_json(
         json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] }),
     );
@@ -1040,18 +1037,6 @@ async fn settings_round_trip() {
         .await
         .assert_exact_json(&saved);
 
-    put(
-        "/api/settings/layout",
-        json!({ "terminalWidthPercent": 99.5 }),
-    )
-    .await
-    .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
-    put(
-        "/api/settings/layout",
-        json!({ "terminalWidthPercent": 29.5 }),
-    )
-    .await
-    .assert_status(422);
     let sidebar = json!({ "projects": ["project_1"], "sections": ["todos"], "knownProjects": ["project_1"], "knownSections": [] });
     put("/api/settings/sidebar", sidebar.clone())
         .await
@@ -1060,8 +1045,7 @@ async fn settings_round_trip() {
         .await
         .assert_exact_json(&sidebar);
 
-    // Appearance and sidebar changes refresh the workbench; the layout is
-    // each browser's own.
+    // Appearance and sidebar changes refresh the workbench.
     events.assert_dispatched_times::<DataChanged>(2);
 
     // A stored value that no longer reads gives the defaults.
@@ -1360,7 +1344,7 @@ async fn settings_round_trip() {
     assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
 
     // Writes need this server's origin.
-    app.put("/api/settings/layout")
+    app.put("/api/settings/appearance")
         .header("host", HOST)
         .json(json!({}))
         .await

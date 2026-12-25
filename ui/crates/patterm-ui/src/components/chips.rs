@@ -62,8 +62,7 @@ pub fn ring_count(count: usize, color: Color) -> El {
         )
 }
 
-/// Borderless translucent context header chip matching `CHIP` in
-/// `resources/js/Components/session-context/rowAction.ts` (Penpot Page 04 & 05):
+/// Borderless translucent context header chip (Penpot Page 04 & 05):
 /// `h-[30px] rounded-md (10.8) bg-white/[0.06] (open: /14) px-2.5 text-[13px] foreground/85`,
 /// 14px muted icon, **NO border**.
 pub fn context_chip<S: 'static>(
