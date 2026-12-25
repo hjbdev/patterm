@@ -227,6 +227,11 @@ async fn project(call: &Call, project_id: &str) -> AppResult<String> {
 }
 
 async fn create(call: Call, args: Create) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(crate::error::AppError::refused(
+            "Sandboxed agents cannot create host worktrees",
+        ));
+    }
     let project_id = project(&call, &args.project_id).await?;
     let created = worktrees::create(
         &call.app,
@@ -246,6 +251,11 @@ async fn create(call: Call, args: Create) -> AppResult<Value> {
 }
 
 async fn link(call: Call, args: Link) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(crate::error::AppError::refused(
+            "Sandboxed agents cannot link host worktrees",
+        ));
+    }
     let project_id = project(&call, &args.project_id).await?;
     let created = worktrees::link(
         &call.app,
@@ -277,6 +287,11 @@ async fn list(call: Call, args: List) -> AppResult<WorktreeList> {
 }
 
 async fn abandon(call: Call, args: Abandon) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(crate::error::AppError::refused(
+            "Sandboxed agents cannot abandon host worktrees",
+        ));
+    }
     let worktree_id = call
         .caller
         .worktree_for(&call.app.db, &args.worktree_id)
@@ -297,6 +312,11 @@ async fn worktree(call: &Call, worktree_id: Option<&str>) -> AppResult<String> {
 }
 
 async fn diff_current(call: Call, args: Current) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(crate::error::AppError::refused(
+            "Sandboxed agents cannot inspect host worktree diffs",
+        ));
+    }
     let worktree_id = worktree(&call, args.worktree_id.as_deref()).await?;
     Ok(serde_json::to_value(
         call.app
@@ -307,6 +327,11 @@ async fn diff_current(call: Call, args: Current) -> AppResult<Value> {
 }
 
 async fn diff_file(call: Call, args: File) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(crate::error::AppError::refused(
+            "Sandboxed agents cannot inspect host worktree files",
+        ));
+    }
     let worktree_id = worktree(&call, args.worktree_id.as_deref()).await?;
     Ok(serde_json::to_value(
         call.app

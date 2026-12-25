@@ -67,7 +67,7 @@ jobs:
       - name: Build the renderer
         run: pnpm run build:renderer
       - name: Build the Rust release binaries
-        run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim
+        run: cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-sandbox
       - name: Build the native Rune desktop app
         run: |
           rustup update stable --no-self-update

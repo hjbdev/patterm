@@ -255,6 +255,7 @@ pub(super) fn controls(
     models: &Value,
     settings: &CodexSettings,
     config_tier: Option<&str>,
+    remote: bool,
 ) -> Controls {
     let list: Vec<&Value> = models["data"].as_array().into_iter().flatten().collect();
     let id = |model: &Value| {
@@ -378,8 +379,10 @@ pub(super) fn controls(
             "goal",
             "Set a goal to work toward, or pause, resume, or clear it",
         ),
-        command("shell", "Run a shell command outside the sandbox"),
     ]);
+    if !remote {
+        commands.push(command("shell", "Run a shell command outside the sandbox"));
+    }
     Controls {
         selectors,
         commands,

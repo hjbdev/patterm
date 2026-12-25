@@ -33,6 +33,9 @@ use crate::theme::{self, icons};
 pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El> {
     let ended = s.conversation_ended();
     let mut out = Vec::new();
+    if let Some(card) = super::sandboxes::conversation_card(s, k, mobile) {
+        out.push(card);
+    }
     if let Some(block) = recovery_block(s, k) {
         out.push(block);
     }
@@ -245,8 +248,17 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
         })
     });
     let title = failure.map_or("This agent has stopped", |(title, _)| title);
+    let sandbox_info = s.active_conversation_sandbox();
     let detail = if let Some((_, detail)) = failure {
         detail
+    } else if let Some(info) = sandbox_info.as_ref() {
+        if restartable {
+            "Resume this conversation inside the same Sprites sandbox. It will not fall back to local."
+        } else if info.state == patterm_protocol::sandboxes::SandboxState::Destroyed {
+            "This Sprites sandbox has been destroyed. The transcript is read-only."
+        } else {
+            "This Sprites sandbox cannot be resumed. The transcript is read-only."
+        }
     } else if restartable {
         "Resume this conversation here. Your saved history will be kept."
     } else {

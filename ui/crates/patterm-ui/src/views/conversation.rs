@@ -405,6 +405,11 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             )
             .children(host.as_deref().map(components::host_badge))
             .children(
+                s.active_conversation_sandbox()
+                    .as_ref()
+                    .map(|info| super::sandboxes::header_pill(info, k, mobile)),
+            )
+            .children(
                 status_label
                     .as_ref()
                     .map(|label| components::status_label_pill(label, false).ml(2.0)),

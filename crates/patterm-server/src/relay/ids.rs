@@ -46,6 +46,14 @@ const ID_KEYS: &[&str] = &[
     "owner_bot_id",
     "ownerBotId",
     "secret_id",
+    "sandbox_id",
+    "sandboxId",
+    "retrieval_id",
+    "retrievalId",
+    "latestRetrievalId",
+    "importedRetrievalId",
+    "pushedRetrievalId",
+    "referenceId",
 ];
 const PROJECT_KEYS: &[&str] = &["project_id", "projectId"];
 /// Lists of project IDs, such as a bot's purview.
@@ -69,6 +77,8 @@ const RECORD_KINDS: &[&str] = &[
     "conversation",
     "timer",
     "secret",
+    "sandbox",
+    "retrieval",
 ];
 
 pub fn is_id_key(key: &str) -> bool {

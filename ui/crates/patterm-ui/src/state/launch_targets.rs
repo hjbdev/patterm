@@ -291,10 +291,12 @@ impl AppState {
             self.shell.launch_worktree_combo.close();
             self.shell.launch_target_combo.close();
             self.shell.launch_error = None;
+            self.sandboxes.reset_launch_choice();
         }
         self.shell.launch_target = Some(pin);
         self.ensure_mention_host_data();
         self.normalise_launch_harness();
+        self.ensure_launch_sandbox_data();
         self.reroute_launch_attachments(force_reroute);
         if let Some(error) = self.launch_target_error() {
             self.shell.launch_error = Some(error);

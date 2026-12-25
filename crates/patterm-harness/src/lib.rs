@@ -23,6 +23,18 @@ pub mod task_output;
 
 pub use ndjson::Capture;
 
+/// Host sandbox credentials that must never reach supervised harness CLIs.
+pub const STRIPPED_SANDBOX_ENV_VARS: &[&str] =
+    &["SPRITES_TOKEN", "FLY_API_TOKEN", "PATTERM_SPRITES_TOKEN"];
+
+/// Whether an environment variable carries host sandbox credentials that must
+/// be scrubbed from child harness environments.
+pub fn is_stripped_sandbox_env(key: &str) -> bool {
+    STRIPPED_SANDBOX_ENV_VARS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
+}
+
 /// A driver event with the revision that orders it against snapshots.
 #[derive(Debug, Clone)]
 pub struct Event<T> {

@@ -10,6 +10,7 @@ pub mod history;
 pub mod usage;
 pub mod notifications;
 pub mod figures;
+pub mod sandboxes;
 
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
@@ -108,12 +109,13 @@ pub enum SettingsSection {
     McpServers,
     Hosts,
     RemoteAccess,
+    Sandboxes,
     About,
     Telemetry,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -129,6 +131,7 @@ impl SettingsSection {
         Self::McpServers,
         Self::Hosts,
         Self::RemoteAccess,
+        Self::Sandboxes,
         Self::About,
         Self::Telemetry,
     ];
@@ -150,6 +153,7 @@ impl SettingsSection {
             Self::McpServers => "MCP servers",
             Self::Hosts => "Hosts",
             Self::RemoteAccess => "Remote access",
+            Self::Sandboxes => "Sandboxes",
             Self::About => "About",
             Self::Telemetry => "Usage telemetry",
         }
@@ -166,6 +170,7 @@ impl SettingsSection {
             | Self::StatusLabels | Self::Figures => "Agents",
             Self::Notifications | Self::History | Self::Usage => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
+            Self::Sandboxes => "Experimental",
             Self::About | Self::Telemetry => "System",
         }
     }
@@ -187,6 +192,7 @@ impl SettingsSection {
             Self::McpServers => "mcp",
             Self::Hosts => "hosts",
             Self::RemoteAccess => "access",
+            Self::Sandboxes => "sandboxes",
             Self::About => "about",
             Self::Telemetry => "telemetry",
         }
@@ -233,6 +239,9 @@ impl SettingsSection {
             Self::RemoteAccess => {
                 "remote access tailscale password browser phone network address url origin"
             }
+            Self::Sandboxes => {
+                "experimental sandboxes sprites cloud token concurrency placement local destroy retrieve"
+            }
             Self::About => {
                 "updates version licence license notices mit check automatically prerelease pre-release restart apply"
             }
@@ -245,7 +254,7 @@ impl SettingsSection {
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
         matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage | Self::Figures)
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::Sandboxes | Self::About | Self::Telemetry | Self::Usage | Self::Figures)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -687,6 +696,9 @@ pub struct SettingsUiState {
     // Usage telemetry
     pub telemetry: telemetry::TelemetryUiState,
 
+    // Experimental › Sandboxes (Sprites)
+    pub sandboxes: Box<sandboxes::SandboxesSettingsState>,
+
     pub confirm: Option<SettingsConfirm>,
 }
 
@@ -755,6 +767,7 @@ impl SettingsUiState {
             notices_page: None,
             updates: updates::UpdatesUiState::live(),
             telemetry: telemetry::TelemetryUiState::live(),
+            sandboxes: Box::new(sandboxes::SandboxesSettingsState::live()),
             confirm: None,
         }
     }
@@ -820,6 +833,7 @@ impl SettingsUiState {
             || self.updates.confirm.is_some()
             || self.bots_ui.has_modal_open()
             || self.peer_edit.confirm_unlink.is_some()
+            || self.sandboxes.has_modal_open()
     }
 
     /// The cached models for one harness; empty until the catalogue loads.
@@ -1128,6 +1142,7 @@ impl SettingsUiState {
         });
         st.updates = updates::UpdatesUiState::demo();
         st.telemetry = telemetry::TelemetryUiState::demo();
+        st.sandboxes = Box::new(sandboxes::SandboxesSettingsState::demo());
         st.access = access::AccessState::demo(st.hosts.as_ref(), st.remote.as_ref());
         st
     }
@@ -1566,6 +1581,11 @@ impl AppState {
         {
             self.settings_ensure_telemetry();
         }
+        if self.settings.section == SettingsSection::Sandboxes
+            || (searching && SettingsSection::Sandboxes.matches(&query))
+        {
+            self.settings_ensure_sandboxes();
+        }
     }
 
     /// Load host-scoped pages a search result brings on screen, without reloading on every
@@ -1581,6 +1601,9 @@ impl AppState {
         if SettingsSection::Telemetry.matches(&query) {
             self.settings_ensure_telemetry();
         }
+        if SettingsSection::Sandboxes.matches(&query) {
+            self.settings_ensure_sandboxes();
+        }
     }
 
     /// Forget what the chosen host's pages hold, secrets included, and close their dialogs.
@@ -1589,6 +1612,7 @@ impl AppState {
         self.settings_presets_reset_pending();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        self.settings.sandboxes.reset();
         let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
         self.settings_bots_drop_host_data();
         let st = &mut self.settings;
@@ -1616,6 +1640,7 @@ impl AppState {
         self.mcp_on_leave();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        self.settings.sandboxes.clear_secrets();
         self.settings_usage_on_leave();
         self.access_on_leave();
         self.settings.figures.close_example();
@@ -1657,7 +1682,8 @@ impl AppState {
                 || self.settings.telemetry.saving
                 || !self.settings.telemetry.api_key.text.is_empty()
                 || !self.settings.telemetry.saved.api_key.is_empty()
-                || !self.settings.telemetry.note.text.is_empty();
+                || !self.settings.telemetry.note.text.is_empty()
+                || self.settings.sandboxes.has_page_state();
             if scoped {
                 self.settings.figures.close_example();
                 if self.settings.bot_editor.is_some() || self.settings.bots_ui.has_modal_open() {
@@ -1667,6 +1693,7 @@ impl AppState {
                 self.access_on_leave();
                 self.settings.updates.reset();
                 self.settings.telemetry.reset();
+                self.settings.sandboxes.clear_secrets();
             }
             return scoped;
         }
@@ -1721,6 +1748,11 @@ impl AppState {
         {
             self.settings.telemetry.reset();
         }
+        if self.settings.section == SettingsSection::Sandboxes
+            && section != SettingsSection::Sandboxes
+        {
+            self.settings.sandboxes.clear_secrets();
+        }
         if previous != section {
             self.access_on_section_leave(previous);
         }
@@ -1741,6 +1773,8 @@ impl AppState {
             self.settings_refresh_updates();
         } else if section == SettingsSection::Telemetry {
             self.settings_ensure_telemetry();
+        } else if section == SettingsSection::Sandboxes {
+            self.settings_sandboxes_read();
         }
         if section == SettingsSection::Notifications {
             self.ensure_notifications_page_loaded();
@@ -1771,6 +1805,8 @@ impl AppState {
             || st.summary_model.focused
             || st.telemetry.api_key.focused
             || st.telemetry.note.focused
+            || st.sandboxes.text_focused()
+            || self.sandboxes.text_focused()
             || st.usage.any_focused()
             || st.access.text_focused()
             || st.bot_editor.as_ref().is_some_and(BotEditor::text_focused)
@@ -1831,6 +1867,7 @@ impl AppState {
         self.host_edit_on_connected();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        self.settings.sandboxes.reset();
         self.access_on_connected();
         self.usage_telemetry_reset();
         if self.settings.host.selected().is_some() {
@@ -1958,7 +1995,7 @@ impl AppState {
                 None => return,
             }
         } else if kind.starts_with("bot_restart:") || kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
-            || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
+            || kind.starts_with("telemetry:") || kind.starts_with("updates:") || kind.starts_with("sandboxes:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
             kind
@@ -1976,6 +2013,10 @@ impl AppState {
         }
         if kind.starts_with("telemetry:") {
             self.settings_telemetry_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("sandboxes:") {
+            self.settings_sandboxes_on_reply(kind, ok, result, error);
             return;
         }
         if kind == usage::USAGE_PLANS_ID || kind == usage::USAGE_SAVE_ID {

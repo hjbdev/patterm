@@ -9,15 +9,19 @@ use base64::Engine as _;
 use patterm_harness::claude::projection::{
     ClaudeProjection, ClaudeSession, ClaudeTaskLocation, read_task_output, task_root,
 };
-use patterm_harness::claude::{self, ClaudeDriver, ClaudeSetting, ClaudeSnapshot, UserContent};
+use patterm_harness::claude::{
+    self, ClaudeDriver, ClaudeError, ClaudeSetting, ClaudeSnapshot, UserContent,
+};
 use patterm_harness::projection::{DeliveryStatus, ImageStore, OlderPage, Snapshot};
 use patterm_harness::{Delivery, FormAction, PermissionReply};
 use patterm_protocol::harness_host::{self, Command, GoalAction, PromptOutcome};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::StartRefusal;
 use super::common::{
-    Held, VIDEO_DETAIL, attachment_data, is_video, text_with_references, video_note,
+    Held, VIDEO_DETAIL, attachment_data, is_video, text_with_references, validate_remote_prompt,
+    video_note,
 };
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
@@ -28,43 +32,79 @@ struct Claude {
     images: Option<Mutex<ImageStore>>,
     native_id: String,
     tasks: ClaudeTaskLocation,
+    /// Remote workspace directory when running inside a Sprites sandbox.
+    remote_cwd: Option<String>,
     sink: Sink,
 }
 
 pub(super) async fn start(
     launch: harness_host::ClaudeLaunch,
     context: Context,
-) -> Result<Arc<dyn Live>, String> {
+) -> Result<Arc<dyn Live>, StartRefusal> {
     let session_id = Uuid::parse_str(&launch.native_id)
-        .map_err(|_| "Claude's session ID must be a UUID".to_owned())?;
+        .map_err(|_| StartRefusal::message("Claude's session ID must be a UUID"))?;
+    let remote_cwd = launch
+        .remote
+        .as_ref()
+        .map(|remote| remote.remote_cwd.clone());
+    let mut env = launch.env;
+    let (mcp_config, settings, memory_hook) = if launch.remote.is_some() {
+        if launch.memory_hook {
+            return Err(StartRefusal::reasoned(
+                "Host memory hooks are forbidden in Sprites sandboxes",
+                harness_host::REFUSED_SANDBOX_POLICY,
+            ));
+        }
+        if launch.settings.is_some() {
+            return Err(StartRefusal::reasoned(
+                "Host Claude settings files are forbidden in Sprites sandboxes",
+                harness_host::REFUSED_SANDBOX_POLICY,
+            ));
+        }
+        if !launch.mcp_config.as_os_str().is_empty() {
+            return Err(StartRefusal::reasoned(
+                "Local mcp_config is forbidden in Sprites sandboxes",
+                harness_host::REFUSED_SANDBOX_POLICY,
+            ));
+        }
+        env.retain(|(key, _)| {
+            !patterm_harness::is_stripped_sandbox_env(key) && key != "PATTERM_MCP_IDENTITY_FILE"
+        });
+        (context.dir.join("remote-mcp.json"), None, None)
+    } else {
+        // The memory hook rides in a settings file of the host's own, merged
+        // with any the server sent: Claude takes one --settings file.
+        let memory_hook = launch.memory_hook.then(|| context.dir.join("memory.md"));
+        let settings = match &memory_hook {
+            Some(hook) => {
+                let path = context.dir.join("settings.json");
+                claude::write_memory_settings(&path, launch.settings.as_deref(), hook).map_err(
+                    |error| {
+                        StartRefusal::message(format!("could not write Claude's settings: {error}"))
+                    },
+                )?;
+                Some(path)
+            }
+            None => launch.settings,
+        };
+        (launch.mcp_config, settings, memory_hook)
+    };
     let session = ClaudeSession {
-        config_dir: config_dir(&launch.env),
+        config_dir: config_dir(&env),
         cwd: launch.cwd.clone(),
         session_id: session_id.to_string(),
     };
     let tasks = ClaudeTaskLocation {
         session: session.clone(),
-        task_root: task_root(env_var(&launch.env, "CLAUDE_CODE_TMPDIR").as_deref()),
-    };
-    // The memory hook rides in a settings file of the host's own, merged
-    // with any the server sent: Claude takes one --settings file.
-    let memory_hook = launch.memory_hook.then(|| context.dir.join("memory.md"));
-    let settings = match &memory_hook {
-        Some(hook) => {
-            let path = context.dir.join("settings.json");
-            claude::write_memory_settings(&path, launch.settings.as_deref(), hook)
-                .map_err(|error| format!("could not write Claude's settings: {error}"))?;
-            Some(path)
-        }
-        None => launch.settings,
+        task_root: task_root(env_var(&env, "CLAUDE_CODE_TMPDIR").as_deref()),
     };
     let (driver, events) = ClaudeDriver::start(claude::ClaudeLaunch {
         executable: launch.executable,
         cwd: launch.cwd,
-        env: launch.env,
+        env,
         session_id,
         resume: launch.resume,
-        mcp_config: launch.mcp_config,
+        mcp_config,
         context: launch.context,
         context_file: context.dir.join("context.md"),
         settings,
@@ -72,14 +112,24 @@ pub(super) async fn start(
         model: launch.model,
         effort: launch.effort,
         capture: None,
+        remote: launch.remote,
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| match error {
+        ClaudeError::SandboxPolicy(message) => {
+            StartRefusal::reasoned(message, harness_host::REFUSED_SANDBOX_POLICY)
+        }
+        ClaudeError::SandboxDisconnected(message) => {
+            StartRefusal::reasoned(message, harness_host::REFUSED_SANDBOX_DISCONNECTED)
+        }
+        error => StartRefusal::message(error.to_string()),
+    })?;
     let live = Arc::new(Claude {
         driver: Held::new(driver),
         projection: Mutex::new(ClaudeProjection::new(context.images.clone(), Some(session))),
         images: context.images.map(|dir| Mutex::new(ImageStore::new(dir))),
         native_id: session_id.to_string(),
         tasks,
+        remote_cwd,
         sink: context.sink.clone(),
     });
     context.sink.spawn(pump(Arc::downgrade(&live), events));
@@ -111,6 +161,9 @@ impl Claude {
     }
 
     async fn prompt(&self, prompt: harness_host::Prompt) -> Result<Value, String> {
+        if let Some(remote_cwd) = &self.remote_cwd {
+            validate_remote_prompt(&prompt, remote_cwd)?;
+        }
         let client_message_id = Uuid::parse_str(&prompt.client_message_id)
             .map_err(|_| "A Claude prompt's ID must be a UUID".to_owned())?;
         let text = text_with_references(&prompt.text, &prompt.references);
@@ -262,6 +315,10 @@ impl Claude {
         since: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<Value, String> {
+        if self.remote_cwd.is_some() {
+            return serde_json::to_value(patterm_harness::task_output::missing())
+                .map_err(|error| error.to_string());
+        }
         // A workflow agent's ID names its run: `wf-agent:<run>:<agent>`.
         let run_id = task_id
             .strip_prefix("wf-agent:")

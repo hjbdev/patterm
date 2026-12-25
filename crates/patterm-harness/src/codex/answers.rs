@@ -2,6 +2,19 @@
 
 use super::*;
 
+pub(super) fn decline_approval_result(method: &str) -> Value {
+    match method {
+        "item/permissions/requestApproval" => json!({
+            "permissions": {},
+            "scope": "turn",
+        }),
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "decision": "decline" })
+        }
+        _ => json!({ "denied": { "rejection": "Rejected by Patterm sandbox policy" } }),
+    }
+}
+
 impl CodexDriver {
     pub fn answer_permission(
         &self,

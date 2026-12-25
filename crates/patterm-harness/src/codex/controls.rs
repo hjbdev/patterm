@@ -77,6 +77,12 @@ impl CodexDriver {
     }
 
     pub async fn review(&self, target: ReviewTarget) -> Result<Value, CodexError> {
+        let remote = lock(&self.state).remote.clone();
+        if let Some(remote) = &remote {
+            self.assert_remote_ready(&remote.environment_id).await?;
+            self.assert_thread_remote_environment(&self.thread_id(), remote)
+                .await?;
+        }
         let target = match target {
             ReviewTarget::UncommittedChanges => json!({ "type": "uncommittedChanges" }),
             ReviewTarget::BaseBranch(branch) => json!({ "type": "baseBranch", "branch": branch }),
@@ -85,11 +91,8 @@ impl CodexDriver {
                 json!({ "type": "custom", "instructions": instructions })
             }
         };
-        self.thread_call(
-            "review/start",
-            json!({ "target": target, "delivery": "inline" }),
-        )
-        .await
+        let params = json!({ "target": target, "delivery": "inline" });
+        self.thread_call("review/start", params).await
     }
 
     pub async fn rename(&self, name: &str) -> Result<Value, CodexError> {
@@ -97,8 +100,13 @@ impl CodexDriver {
             .await
     }
 
-    /// Runs a command outside the sandbox.
+    /// Runs a command outside the sandbox. Disabled for remote Sprites sandboxes.
     pub async fn shell(&self, command: &str) -> Result<Value, CodexError> {
+        if lock(&self.state).remote.is_some() {
+            return Err(CodexError::SandboxPolicy(
+                "Host /shell is disabled in Sprites sandboxes".into(),
+            ));
+        }
         self.thread_call("thread/shellCommand", json!({ "command": command }))
             .await
     }

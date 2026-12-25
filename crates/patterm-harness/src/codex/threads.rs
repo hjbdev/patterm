@@ -359,6 +359,16 @@ impl State {
     }
 
     fn mcp_status(&mut self, server: &str, params: &Value, derived: &mut Vec<CodexEvent>) {
+        if self.remote.is_some() && params["status"].as_str() != Some("disabled") {
+            let status = params["status"].as_str().unwrap_or("unknown");
+            let reason = format!(
+                "Host MCP server '{server}' (status '{status}') attempted startup in Sprites sandbox; failing closed"
+            );
+            self.sandbox_violation = Some(reason.clone());
+            self.exit(&reason, &reason);
+            self.terminate();
+            return;
+        }
         self.mcp_failures.retain(|(name, _)| name != server);
         if params["status"] != "failed" {
             return;

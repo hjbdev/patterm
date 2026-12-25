@@ -73,6 +73,11 @@ const DETACHED_AGENT_INSTRUCTION: &str = "You were started as a detached agent w
 const CHILD_AGENT_COMPLETION_INSTRUCTION: &str = "When this delegated work is done, blocked, failed, or has no findings, call report_to_parent with your result. Do not rely on terminal idle or get_process_output as the completion signal. Stay available after reporting: your parent may send follow-ups, such as re-reviewing fixes, and you should report again after each one.";
 
 async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(AppError::refused(
+            "Sandboxed agents cannot spawn local child agents",
+        ));
+    }
     let trimmed = |value: &Option<String>| {
         value
             .as_deref()

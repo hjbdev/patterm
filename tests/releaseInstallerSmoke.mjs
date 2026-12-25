@@ -754,7 +754,7 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.mkdirSync(path.join(source, 'dist/renderer'), { recursive: true });
     fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), '<html></html>');
     fs.mkdirSync(path.join(source, 'target/release'), { recursive: true });
-    for (const name of ['patterm-server', 'patterm-host', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
+    for (const name of ['patterm-server', 'patterm-host', 'patterm-mcp', 'patterm-ws-daemon', 'patterm-sandbox-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
     fs.mkdirSync(path.join(source, 'ui/target/release'), { recursive: true });
     fs.copyFileSync('/bin/true', path.join(source, 'ui/target/release/patterm-ui'));
     fs.cpSync('scripts/release', path.join(source, 'scripts/release'), { recursive: true });
@@ -769,6 +769,8 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/install-release\.sh/);
     assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/patterm\.sh/);
     assert.match(listing, /patterm-1\.2\.3-linux-x64\/target\/release\/patterm-ui$/m);
+    assert.match(listing, /patterm-1\.2\.3-linux-x64\/target\/release\/patterm-ws-daemon$/m);
+    assert.match(listing, /patterm-1\.2\.3-linux-x64\/target\/release\/patterm-sandbox-mcp$/m);
     assert.doesNotMatch(listing, /patterm-shell/);
     assert.doesNotMatch(listing, /\/runtime\/|\/electron\/|node_modules/);
     assert.doesNotMatch(fs.readFileSync(path.join(out, 'install-rust.sh'), 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);

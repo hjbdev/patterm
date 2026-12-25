@@ -345,6 +345,80 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.settings.section = SettingsSection::LookAndFeel;
         s.settings.mobile_list_open = false;
     }),
+    ("settings-sandboxes", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::Sandboxes;
+        s.settings.mobile_list_open = false;
+    }),
+    ("launch-sandbox", |s| {
+        s.drawer_open = false;
+        s.composer = rune::TextEdit::new("");
+        s.sandboxes.local_settings =
+            Some(crate::state::sandboxes::demo_settings_view(true, true, 1, 1));
+        s.open_new_conversation();
+        s.choose_launch_harness(patterm_protocol::harnesses::HarnessId::Codex);
+        s.mobile_screen = MobileScreen::Detail;
+    }),
+    ("conv-sandbox", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+        ws.state = patterm_protocol::sandboxes::SandboxState::Provisioning;
+        ws.phase = patterm_protocol::sandboxes::SandboxPhase::SyncingSource;
+        ws.status_message = Some("Syncing committed Git bundle into /workspace…".into());
+        ws.can_cancel = true;
+        ws.can_retrieve = false;
+        ws.can_resume = false;
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+    }),
+    ("conv-sandbox-git", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let ws = crate::state::sandboxes::demo_sandbox_workspace();
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+    }),
+    ("sandbox-git-modal", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let ws = crate::state::sandboxes::demo_sandbox_workspace();
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+        s.sandbox_open_git_modal(&ws.id);
+    }),
+    ("sandbox-pr-confirm", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let ws = crate::state::sandboxes::demo_sandbox_workspace();
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+        if let Some(st) = s.sandboxes.git_statuses.get_mut(&ws.id) {
+            let head = st.retrieved_head.clone();
+            st.local_branch_head = head.clone();
+            st.imported_commit = head.clone();
+            st.pushed_commit = head;
+            st.import_preflight = patterm_protocol::sandboxes::SandboxGitActionPreflight {
+                allowed: false,
+                reason: Some("Already imported.".into()),
+            };
+            st.push_preflight = patterm_protocol::sandboxes::SandboxGitActionPreflight {
+                allowed: false,
+                reason: Some("Already pushed to origin.".into()),
+            };
+            st.open_pr_preflight = patterm_protocol::sandboxes::SandboxGitActionPreflight {
+                allowed: true,
+                reason: None,
+            };
+        }
+        s.sandbox_open_git_modal(&ws.id);
+        s.sandbox_git_begin_pr();
+    }),
     ("settings-labels", |s| {
         s.tab = Tab::Settings;
         s.mobile_screen = MobileScreen::Detail;

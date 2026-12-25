@@ -150,6 +150,8 @@ impl super::Agents {
             epoch: subscribed.epoch,
             harness: self.harness_of(process_id).unwrap_or_default(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot: Snapshot {
                 revision: source.revision,
                 status: source.status,

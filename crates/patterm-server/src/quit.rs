@@ -11,11 +11,7 @@ use crate::processes;
 pub async fn quit(app: &App) -> AppResult<()> {
     // No run or bot starts, or is used up by a launch that fails, while
     // the hosts go; launches already under way finish first.
-    tokio::join!(
-        app.routines.quit(),
-        app.automations.quit(),
-        app.bots.quit()
-    );
+    tokio::join!(app.routines.quit(), app.automations.quit(), app.bots.quit());
     app.terminals.begin_stopping();
     app.harnesses.begin_stopping();
     if let Err(error) = app.supervisor.stop_all().await {
@@ -31,6 +27,7 @@ pub async fn quit(app: &App) -> AppResult<()> {
         ));
     }
     processes::mark_all_stopped(&app.db).await?;
+    app.sandboxes.shutdown();
     app.discord.shut_down();
     app.timers.cancel_all(app).await?;
     // Clients that hear this stop reconnecting.

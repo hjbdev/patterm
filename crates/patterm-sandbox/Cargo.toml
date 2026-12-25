@@ -1,0 +1,42 @@
+[package]
+name = "patterm-sandbox"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "patterm_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "patterm-ws-daemon"
+path = "src/bin/ws_daemon.rs"
+
+[[bin]]
+name = "patterm-sandbox-mcp"
+path = "src/bin/sandbox_mcp.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+percent-encoding = { workspace = true }
+rand = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { workspace = true }
+url = "2.5"
+uuid = { workspace = true }
+
+[lints]
+workspace = true

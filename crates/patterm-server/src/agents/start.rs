@@ -109,6 +109,7 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
             name: request.name.clone(),
             resume: request.resume.clone(),
             replacing: None,
+            sandbox: None,
         },
     )
     .await?;

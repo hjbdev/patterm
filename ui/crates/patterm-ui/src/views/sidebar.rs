@@ -1833,6 +1833,9 @@ fn row_details(
             .truncate()
     };
     let mut items: Vec<El> = Vec::new();
+    if let Some(badge) = super::sandboxes::sidebar_badge(sess) {
+        items.push(badge);
+    }
     if let Some(label) = &sess.status_label {
         items.push(
             row()
@@ -3045,6 +3048,8 @@ mod tests {
             parent_id: parent.map(str::to_owned),
             activity_at: Some("2026-12-14T09:00:00Z".into()),
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         };
         for reduced in [false, true] {
             let mut state = AppState::live();
@@ -3254,6 +3259,8 @@ mod tests {
             parent_id: parent.map(str::to_owned),
             activity_at: Some("2026-12-14T09:00:00Z".into()),
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         };
         let mut state = AppState::live();
         state.attach_net(crate::net::NetClient::connect(

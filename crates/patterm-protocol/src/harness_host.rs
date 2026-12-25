@@ -113,6 +113,15 @@ pub struct RealtimeAudioChunk {
 /// the resumed Codex thread was never saved, so it can only start fresh.
 pub const REFUSED_UNMATERIALISED_CODEX_THREAD: &str = "codex_thread_unmaterialised";
 
+/// A sandboxed `harness.start` refusal when the remote sandbox endpoint is
+/// disconnected or unreachable.
+pub const REFUSED_SANDBOX_DISCONNECTED: &str = "sandbox_disconnected";
+
+/// A sandboxed `harness.start` refusal when a launch violates fail-closed
+/// sandbox isolation policy (for example, local MCP servers, host tools,
+/// or disallowed host credentials/settings).
+pub const REFUSED_SANDBOX_POLICY: &str = "sandbox_policy";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Handshake {
     pub protocol_version: u32,
@@ -204,6 +213,28 @@ impl Launch {
     }
 }
 
+/// A remote Sprites sandbox MCP stdio shim endpoint for Claude Code.
+/// When set, the host enforces strict remote-only MCP, disables all host
+/// built-in tools, and retains normal interactive permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeRemote {
+    /// MCP server name exposed to Claude (e.g. `"remote_ws"`).
+    pub server_name: String,
+    /// Path to the stdio MCP shim binary (`patterm-sandbox-mcp`).
+    pub mcp_command: PathBuf,
+    /// Arguments passed to `mcp_command` (e.g. `["--socket", socket_path]`).
+    #[serde(default)]
+    pub mcp_args: Vec<String>,
+    /// Remote workspace directory inside the Sprite.
+    pub remote_cwd: String,
+    /// Private host Unix IPC socket for instant liveness checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// When true, mutating and shell remote tools are disabled.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeLaunch {
     pub executable: PathBuf,
@@ -212,6 +243,7 @@ pub struct ClaudeLaunch {
     /// Claude's session ID: new, or the one to resume.
     pub native_id: String,
     pub resume: bool,
+    #[serde(default)]
     pub mcp_config: PathBuf,
     pub context: String,
     pub settings: Option<PathBuf>,
@@ -219,6 +251,23 @@ pub struct ClaudeLaunch {
     pub memory_hook: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Remote Sprites sandbox configuration. When set, the session runs in
+    /// fail-closed remote-only MCP mode with no host built-in tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<ClaudeRemote>,
+}
+
+/// A remote Sprites sandbox endpoint for Codex (`app-server` + remote
+/// `exec-server`). Travels only over the private `harness_host` socket,
+/// never in process arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexRemote {
+    pub environment_id: String,
+    pub exec_server_url: String,
+    pub auth_bearer_token: String,
+    pub remote_cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
 }
 
 /// One HTTP MCP server's header helper, before the host names the identity
@@ -264,6 +313,10 @@ pub struct CodexLaunch {
     /// The plan whose approval was last answered, so it isn't asked again.
     #[serde(default)]
     pub answered_plan: Option<String>,
+    /// Remote Sprites sandbox configuration. When set, Codex binds to this
+    /// sole remote `exec-server` environment and fails closed if disconnected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<CodexRemote>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,5 +666,89 @@ mod tests {
             serde_json::from_value::<OldRequest>(request).is_err(),
             "an old host must refuse the whole Focus command"
         );
+    }
+
+    #[test]
+    fn remote_sandbox_launches_round_trip_and_stay_backward_compatible() {
+        let local_claude = json!({
+            "harness": "claude",
+            "executable": "/usr/bin/claude",
+            "cwd": "/tmp/ws",
+            "env": [],
+            "native_id": "00000000-0000-4000-8000-000000000000",
+            "resume": false,
+            "mcp_config": "/tmp/mcp.json",
+            "context": "",
+            "settings": null,
+            "memory_hook": false,
+            "model": null,
+            "effort": null
+        });
+        let decoded: Launch = serde_json::from_value(local_claude).expect("local claude");
+        let Launch::Claude(claude) = decoded else {
+            panic!("expected Claude launch");
+        };
+        assert!(claude.remote.is_none());
+
+        let remote_claude = json!({
+            "harness": "claude",
+            "executable": "/usr/bin/claude",
+            "cwd": "/tmp/host-cwd",
+            "env": [],
+            "native_id": "00000000-0000-4000-8000-000000000000",
+            "resume": true,
+            "context": "",
+            "settings": null,
+            "memory_hook": false,
+            "model": null,
+            "effort": null,
+            "remote": {
+                "server_name": "remote_ws",
+                "mcp_command": "/usr/local/bin/patterm-sandbox-mcp",
+                "mcp_args": ["--socket", "/tmp/ws-daemon.sock"],
+                "remote_cwd": "/workspace",
+                "socket": "/tmp/ws-daemon.sock",
+                "read_only": false
+            }
+        });
+        let Launch::Claude(decoded_remote_claude) =
+            serde_json::from_value::<Launch>(remote_claude).expect("remote claude")
+        else {
+            panic!("expected Claude launch");
+        };
+        assert_eq!(decoded_remote_claude.mcp_config, PathBuf::new());
+        let remote = decoded_remote_claude.remote.expect("remote config");
+        assert_eq!(remote.server_name, "remote_ws");
+        assert_eq!(remote.remote_cwd, "/workspace");
+
+        let remote_codex = json!({
+            "harness": "codex",
+            "executable": "/usr/bin/codex",
+            "cwd": "/tmp/host-cwd",
+            "env": [],
+            "config": [],
+            "identity": null,
+            "resume_id": "thread-1",
+            "context": "",
+            "model": null,
+            "effort": null,
+            "service_tier": null,
+            "remote": {
+                "environment_id": "sprite-1",
+                "exec_server_url": "ws://127.0.0.1:41234",
+                "auth_bearer_token": "tok-123",
+                "remote_cwd": "/workspace",
+                "connect_timeout_ms": 20000
+            }
+        });
+        let Launch::Codex(decoded_remote_codex) =
+            serde_json::from_value::<Launch>(remote_codex).expect("remote codex")
+        else {
+            panic!("expected Codex launch");
+        };
+        let remote = decoded_remote_codex.remote.expect("remote codex config");
+        assert_eq!(remote.environment_id, "sprite-1");
+        assert_eq!(remote.remote_cwd, "/workspace");
+        assert_eq!(remote.connect_timeout_ms, Some(20_000));
     }
 }

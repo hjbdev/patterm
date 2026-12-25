@@ -5,6 +5,34 @@
 
 use crate::util::js_trim;
 
+/// Instructions for a sandboxed project agent running inside a remote Sprites
+/// VM. Sandboxed sessions never have host Patterm MCP tools, host Git remotes,
+/// or push/PR credentials; all publishing happens explicitly on the host after
+/// owner review in Patterm.
+pub fn sandbox(project_id: &str, remote_dir: &str, assigned_branch: Option<&str>) -> String {
+    let git_section = match assigned_branch {
+        Some(branch) => format!(
+            "- Your checkout is on the assigned sandbox branch `{branch}` with zero Git remotes and zero push/PR credentials.\n\
+             - When asked to commit, use normal `git add` and `git commit` locally inside the sandbox on `{branch}` (stay on `{branch}` and do not rewrite history before the base commit). Uncommitted edits are captured separately as a patch, so edit-only tasks do not need a commit; commits are captured for host branch import.\n\
+             - When asked to prepare a push or pull request for owner review, run the installed `patterm-publish` helper (stored outside the checkout so it never dirties `git status`):\n\
+               - `patterm-publish push [--summary \"...\"]`\n\
+               - `patterm-publish pr --title \"...\" [--body \"...\"] [--base <branch>] [--summary \"...\"] [--draft]`\n\
+             - `patterm-publish` only records review-only defaults for the owner. NEVER claim a branch has been pushed or a pull request has been opened until the owner explicitly confirms and completes the action in Patterm."
+        ),
+        None => "- This sandbox started from an empty workspace without a Git repository. Write your files inside the workspace directory so the owner can retrieve them from Patterm.".to_owned(),
+    };
+    format!(
+        "You are running inside an isolated remote Sprites sandbox managed by Patterm.
+
+Project: {project_id}
+Workspace directory: {remote_dir}
+
+- All file operations and commands run inside the remote Sprites sandbox; host files, host MCP tools, and host credentials are not available here.
+{git_section}
+- Keep replies concise and clear about what you changed and whether changes are committed or uncommitted."
+    )
+}
+
 /// The project agent's context. `code_mode` harnesses reach peripheral
 /// tools through `help` and `execute`; `figures` is whether native and HTML figures are enabled.
 pub fn project(project_id: &str, figures: bool, code_mode: bool, rune: bool) -> String {

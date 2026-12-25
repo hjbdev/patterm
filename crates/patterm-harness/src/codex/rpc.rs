@@ -12,9 +12,12 @@ impl State {
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if !self.write(&message) {
-            let _ = sender.send(Err(RpcFailure::uncertain(
-                "Codex app-server is not running",
-            )));
+            let reason = self
+                .sandbox_violation
+                .clone()
+                .or_else(|| self.own.1.clone())
+                .unwrap_or_else(|| "Codex app-server is not running".into());
+            let _ = sender.send(Err(RpcFailure::uncertain(reason)));
             return receiver;
         }
         self.requests.insert(id, sender);
@@ -108,6 +111,34 @@ impl State {
         let Value::Object(params) = params else {
             return;
         };
+        if let Some(bound) = &self.remote {
+            if kind == RequestKind::Approval
+                && let Some(env_id) = params.get("environmentId").and_then(Value::as_str)
+                && env_id != bound.environment_id
+            {
+                tracing::warn!(
+                    expected = %bound.environment_id,
+                    actual = %env_id,
+                    method = %method,
+                    "auto-declining Codex approval request targeting non-remote environment"
+                );
+                let result = answers::decline_approval_result(&method);
+                self.write(&json!({ "jsonrpc": "2.0", "id": rpc_id, "result": result }));
+                return;
+            }
+            if kind == RequestKind::Form {
+                tracing::warn!(
+                    method = %method,
+                    "auto-declining Codex MCP elicitation in Sprites sandbox"
+                );
+                self.write(&json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "action": "decline", "content": null, "_meta": null },
+                }));
+                return;
+            }
+        }
         let request = CodexRequest {
             id,
             method,

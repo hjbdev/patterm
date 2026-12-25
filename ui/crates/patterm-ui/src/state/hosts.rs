@@ -357,6 +357,7 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
+        self.ensure_launch_sandbox_data();
         if !self.mention_hosts.hosts_checked
             && (self.launch_target_host().is_some()
                 || self.projects.iter().any(|project| !project.remotes.is_empty()))
@@ -747,6 +748,7 @@ impl AppState {
             scope.observe(&peers);
         }
         self.mention_presets_observe_hosts();
+        self.sandboxes_observe_hosts();
         self.ensure_mention_host_data();
         self.refresh_launch_target_fence();
     }

@@ -280,6 +280,16 @@ pub async fn remove(app: &App, project_id: &str, actor: &Actor) -> AppResult<()>
                 .to_owned(),
         ));
     }
+    let unverified_sandboxes =
+        crate::sandboxes::store::project_existing_unverified_count(&app.db, project_id).await?;
+    if unverified_sandboxes > 0 {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "This project still has {unverified_sandboxes} active or unverified Sprites sandbox(es). Destroy them first so remote resources are not stranded."
+            ),
+        ));
+    }
     let _closed = app.launch_fence.close(project_id).await?;
     crate::processes::stop_project(app, project_id).await?;
     // The queue purges history and then deletes the app records in one job,
@@ -325,6 +335,7 @@ pub(crate) async fn delete_records(
     .fetch_all(&mut *tx)
     .await?;
     let timer_ids = app.timers.delete_owned_in(&mut tx, &process_ids).await?;
+    crate::sandboxes::store::delete_verified_for_project_in(&mut tx, project_id).await?;
     crate::processes::record_id_high_water(&mut tx).await?;
     // Search rows don't cascade with the project.
     crate::search::forget_project_in(&mut tx, project_id).await?;

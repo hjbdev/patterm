@@ -3,6 +3,7 @@
 //! worktree) centred beneath it, separated by `·` at 50%.
 
 use patterm_protocol::harnesses::HarnessId;
+use patterm_protocol::sandboxes::SessionPlacement;
 use rune::{Color, El, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea};
 
@@ -488,6 +489,8 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         );
         let choose_worktree = |st: &mut AppState, v: &str, _: &mut rune::Tx| {
             st.shell.launch_worktree = (!v.is_empty()).then(|| v.to_owned());
+            st.sandboxes.clear_eligibility();
+            st.ensure_launch_sandbox_eligibility();
         };
         items.push(if mobile {
             components::searchable_select_mobile(
@@ -603,9 +606,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         } else {
             harnesses[0]
         };
+        let sandbox_block = s.launch_sandbox_block_reason();
         let can_send = !s.shell.launch_prompt.text.trim().is_empty()
             && !s.shell.launch_pending
-            && s.attachments_block_send().is_none();
+            && s.attachments_block_send().is_none()
+            && sandbox_block.is_none();
         let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
         let (mention_bg, mention_fg) = (c.mention_bg, c.mention_fg);
         let pills = s.pill_styles(&s.shell.launch_prompt);
@@ -709,6 +714,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .child(harness_fan(current, &harnesses)),
             )
             .child(composer)
+            .children(s.launch_shows_run_on().then(|| run_on_bar(s, k, sandbox_block.as_deref())))
             .children(
                 s.shell
                     .launch_error
@@ -770,4 +776,87 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .child(form),
             ),
     )
+}
+
+/// "Run on" (`Local` / `New sandbox`) selector shown below the hero composer when
+/// Experimental › Sandboxes is opted in on the selected launch target's host.
+fn run_on_bar(s: &AppState, k: &Kit, block_reason: Option<&str>) -> El {
+    let c = ds::c();
+    let placement = s.resolved_launch_placement();
+    let idx = match placement {
+        SessionPlacement::Local => 0,
+        SessionPlacement::Sandbox => 1,
+    };
+    let selector = forms::segmented(
+        &["Local", "New sandbox"],
+        Some(&[None, Some(&icons::CUBE)]),
+        Some(idx),
+        "Run on",
+        |st: &mut AppState, i, _| {
+            st.choose_launch_placement(if i == 1 {
+                SessionPlacement::Sandbox
+            } else {
+                SessionPlacement::Local
+            });
+        },
+        k,
+    )
+    .key("hero-run-on");
+
+    let needs_settings = block_reason.is_some_and(|r| r.contains("Settings"));
+    let mut bar = col()
+        .key("hero-run-on-wrap")
+        .w_full()
+        .pt(12.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("Run on")
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
+                )
+                .child(selector),
+        );
+
+    if let Some(reason) = block_reason {
+        let mut alert = row()
+            .key("hero-run-on-block")
+            .max_w(HERO_MAX_W - 32.0)
+            .gap(8.0)
+            .center()
+            .flex_wrap()
+            .child(
+                text(reason.to_owned())
+                    .role("alert")
+                    .font(ty::caption())
+                    .color(c.warning)
+                    .wrap(),
+            );
+        if needs_settings {
+            alert = alert.child(
+                forms::xs_ghost_button(
+                    "Open Sandboxes settings",
+                    |st: &mut AppState| st.open_sandbox_settings_for_launch_target(),
+                    k,
+                )
+                .key("hero-run-on-open-settings"),
+            );
+        }
+        bar = bar.child(alert);
+    } else if let Some(hint) = s.launch_sandbox_ready_hint() {
+        bar = bar.child(
+            text(hint)
+                .key("hero-run-on-hint")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    bar
 }

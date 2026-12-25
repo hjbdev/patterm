@@ -32,6 +32,7 @@ pub fn register(operations: &mut Operations) {
 #[derive(sqlx::FromRow)]
 struct Source {
     harness: String,
+    placement: String,
     model: Option<String>,
     reasoning: Option<String>,
     service_tier: Option<String>,
@@ -50,8 +51,9 @@ pub async fn new_session(
         return Err(AppError::refused("process_id and project_id are required"));
     }
     let source = sqlx::query_as::<_, Source>(
-        "select sessions.harness, sessions.model, sessions.reasoning, sessions.service_tier,
-           sessions.cwd, sessions.worktree_id, processes.status, processes.activity
+        "select sessions.harness, sessions.placement, sessions.model, sessions.reasoning,
+           sessions.service_tier, sessions.cwd, sessions.worktree_id, processes.status,
+           processes.activity
          from sessions join processes on processes.id = sessions.process_id
          where sessions.process_id = ? and sessions.project_id = ?
          order by sessions.started_at desc limit 1",
@@ -76,6 +78,35 @@ pub async fn new_session(
         super::restart::live_worktree(&app.db, source.worktree_id.as_deref(), project_id)
             .await?
             .and(source.worktree_id);
+    if source.placement == "sandbox" {
+        let launched = crate::sandboxes::lifecycle::launch(
+            app,
+            patterm_protocol::sandboxes::LaunchSandboxAgent {
+                harness: Some(harness),
+                model: source.model,
+                reasoning: source.reasoning,
+                service_tier: source.service_tier,
+                project_id: project_id.to_owned(),
+                worktree_id,
+                ..Default::default()
+            },
+            false,
+        )
+        .await?;
+        let replaced_process_id = if replace {
+            crate::processes::close(app, process_id).await?;
+            Some(process_id.to_owned())
+        } else {
+            None
+        };
+        return Ok(AgentNewStarted {
+            session_id: launched.session_id,
+            process_id: launched.process_id,
+            harness: launched.harness,
+            name: launched.name,
+            replaced_process_id,
+        });
+    }
     let cwd = source.cwd.filter(|cwd| Path::new(cwd).is_dir());
     let launched = start::start(
         app,

@@ -72,6 +72,7 @@ impl State {
             Frame::ControlResponse(response) => self.receive_response(&response.response),
             Frame::ControlRequest(request) => self.receive_control_request(request),
             Frame::ControlCancelRequest(cancel) => {
+                self.checking_remote_requests.remove(&cancel.request_id);
                 if self.find_pending(&cancel.request_id).is_some() {
                     self.settle(&cancel.request_id);
                 }
@@ -104,6 +105,14 @@ impl State {
             self.controls.models = init.models;
             self.controls.commands = init.commands;
             if let Some(mode) = init.current_permission_mode {
+                if self.launch.remote.is_some()
+                    && matches!(mode.as_str(), "bypassPermissions" | "auto" | "dontAsk")
+                {
+                    self.fail_sandbox_policy(format!(
+                        "Claude initialized with disallowed permission mode '{mode}' in Sprites sandbox"
+                    ));
+                    return;
+                }
                 self.controls.mode = native_mode(&mode);
             }
             self.emit(ClaudeEvent::Controls);
@@ -125,18 +134,89 @@ impl State {
     pub(super) fn receive_control_request(&mut self, frame: &ControlRequestFrame) {
         let request_id = frame.request_id.clone();
         let pending = match &frame.request {
-            InboundRequest::Known(InboundRequestKind::CanUseTool(request))
-                if request.questions().is_some() =>
-            {
-                ClaudePending::Question {
-                    request_id,
-                    request: request.clone(),
-                }
-            }
             InboundRequest::Known(InboundRequestKind::CanUseTool(request)) => {
-                ClaudePending::Permission {
-                    request_id,
-                    request: request.clone(),
+                if let Some(remote) = &self.launch.remote {
+                    if let Err(reason) = self.check_remote_tool_policy(request, remote) {
+                        let _ = self.reply(
+                            &request_id,
+                            ControlReply::Permission(PermissionDecision::Deny {
+                                message: reason,
+                                interrupt: false,
+                            }),
+                        );
+                        return;
+                    }
+                    if let Some(socket) = remote.socket.clone() {
+                        let pending = if request.questions().is_some() {
+                            ClaudePending::Question {
+                                request_id: request_id.clone(),
+                                request: request.clone(),
+                            }
+                        } else {
+                            ClaudePending::Permission {
+                                request_id: request_id.clone(),
+                                request: request.clone(),
+                            }
+                        };
+                        let weak = self.weak.clone();
+                        let generation = self.generation;
+                        self.checking_remote_requests.insert(request_id.clone());
+                        tokio::spawn(async move {
+                            let status =
+                                process::check_remote_socket_connected_async(&socket).await;
+                            let Some(state) = weak.upgrade() else {
+                                return;
+                            };
+                            let mut state = lock(&state);
+                            if state.generation != generation
+                                || state.stopping
+                                || !state.checking_remote_requests.remove(&request_id)
+                            {
+                                return;
+                            }
+                            match status {
+                                Ok(()) if state.sandbox_violation.is_none() => {
+                                    state.pending.push(pending.clone());
+                                    state.emit(ClaudeEvent::Opened(Box::new(pending)));
+                                    state.update_status();
+                                }
+                                Ok(()) => {
+                                    let reason = state
+                                        .sandbox_violation
+                                        .clone()
+                                        .unwrap_or_else(|| "Sandbox policy violation".into());
+                                    let _ = state.reply(
+                                        &request_id,
+                                        ControlReply::Permission(PermissionDecision::Deny {
+                                            message: reason,
+                                            interrupt: false,
+                                        }),
+                                    );
+                                }
+                                Err(error) => {
+                                    let _ = state.reply(
+                                        &request_id,
+                                        ControlReply::Permission(PermissionDecision::Deny {
+                                            message: error.to_string(),
+                                            interrupt: false,
+                                        }),
+                                    );
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
+                if request.questions().is_some() {
+                    ClaudePending::Question {
+                        request_id,
+                        request: request.clone(),
+                    }
+                } else {
+                    ClaudePending::Permission {
+                        request_id,
+                        request: request.clone(),
+                    }
                 }
             }
             InboundRequest::Known(InboundRequestKind::Elicitation(request)) => {
@@ -356,5 +436,45 @@ impl State {
         {
             self.acknowledged.insert(uuid);
         }
+    }
+
+    /// Pure fail-closed policy gate for every `can_use_tool` request on a remote
+    /// Sprites sandbox. Denies any host built-in, non-remote tool, or disallowed
+    /// mutating tool before checking socket liveness asynchronously.
+    fn check_remote_tool_policy(
+        &self,
+        request: &CanUseTool,
+        remote: &ClaudeRemote,
+    ) -> Result<(), String> {
+        if let Some(violation) = &self.sandbox_violation {
+            return Err(violation.clone());
+        }
+        if is_forbidden_host_builtin(&request.tool_name) {
+            return Err(format!(
+                "Forbidden host built-in tool '{}' is denied in Sprites sandboxes",
+                request.tool_name
+            ));
+        }
+        if !is_remote_mcp_tool(&request.tool_name, &remote.server_name) {
+            return Err(format!(
+                "Tool '{}' is outside remote MCP server '{}' and is denied in Sprites sandboxes",
+                request.tool_name, remote.server_name
+            ));
+        }
+        if is_mutating_remote_tool(&request.tool_name, &remote.server_name) {
+            if remote.read_only {
+                return Err(format!(
+                    "Mutating remote tool '{}' is denied in read-only Sprites sandboxes",
+                    request.tool_name
+                ));
+            }
+            if request.from_subagent() {
+                return Err(format!(
+                    "Subagents are denied mutating remote tool '{}' in Sprites sandboxes",
+                    request.tool_name
+                ));
+            }
+        }
+        Ok(())
     }
 }

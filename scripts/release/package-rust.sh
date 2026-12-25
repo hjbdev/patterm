@@ -42,7 +42,7 @@ DIRTY=false
 if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]]; then DIRTY=true; fi
 
 # The desktop app builds in its own workspace, so it has its own target directory.
-BINARIES=(patterm-server patterm-host patterm-ui patterm-mcp)
+BINARIES=(patterm-server patterm-host patterm-ui patterm-mcp patterm-ws-daemon patterm-sandbox-mcp)
 built() {
   case "$1" in patterm-ui) printf 'ui/target/release/%s' "$1" ;; *) printf 'target/release/%s' "$1" ;; esac
 }

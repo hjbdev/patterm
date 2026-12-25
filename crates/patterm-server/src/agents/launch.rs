@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
-    AgyLaunch, ClaudeLaunch, CodexInstructions, CodexLaunch, Launch, OpenCodeDaemon,
-    OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
+    AgyLaunch, ClaudeLaunch, ClaudeRemote, CodexInstructions, CodexLaunch, CodexRemote, Launch,
+    OpenCodeDaemon, OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -30,6 +30,19 @@ use crate::mcp::external::delivery::LaunchEntries;
 use crate::memory::{ASSISTANT_BOT_ID, MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
+
+/// Remote sandbox attachment passed to `patterm-host` for a sandboxed session.
+#[derive(Clone, Debug)]
+pub enum SandboxAttach {
+    Codex {
+        remote: CodexRemote,
+        assigned_branch: Option<String>,
+    },
+    Claude {
+        remote: ClaudeRemote,
+        assigned_branch: Option<String>,
+    },
+}
 
 /// What to launch, with the harness, executable and model already chosen.
 #[derive(Clone, Debug)]
@@ -53,6 +66,8 @@ pub struct Plan {
     pub resume: Option<Resume>,
     /// Keeps the process ID and session of an agent being restarted.
     pub replacing: Option<Replacing>,
+    /// Remote Sprites sandbox attachment, when `placement == 'sandbox'`.
+    pub sandbox: Option<SandboxAttach>,
 }
 
 /// A conversation to continue.
@@ -94,6 +109,22 @@ pub fn display_name(harness: &str) -> &'static str {
 
 /// The context to send and, for a bot, the digest of its base instructions.
 async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String, Option<String>)> {
+    if let Some(attach) = &plan.sandbox {
+        let (remote_dir, assigned_branch) = match attach {
+            SandboxAttach::Codex {
+                remote,
+                assigned_branch,
+            } => (remote.remote_cwd.as_str(), assigned_branch.as_deref()),
+            SandboxAttach::Claude {
+                remote,
+                assigned_branch,
+            } => (remote.remote_cwd.as_str(), assigned_branch.as_deref()),
+        };
+        return Ok((
+            context::sandbox(&plan.project_id, remote_dir, assigned_branch),
+            None,
+        ));
+    }
     match plan.session_role.as_str() {
         "assistant" | "bot" => {
             let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
@@ -142,6 +173,113 @@ async fn with_memory(db: &Database, plan: &Plan, text: String) -> AppResult<Stri
         limit -= 500;
     }
     Ok(text)
+}
+
+/// Registers a sandboxed session (`placement = 'sandbox'`, `sandbox_id`) and
+/// starts it on `patterm-host` with its remote sandbox attachment. Used for
+/// native resume of an existing sandboxed workspace (zero local fallback).
+pub async fn launch_sandboxed(
+    app: &App,
+    sandbox_id: &str,
+    plan: Plan,
+) -> AppResult<(Launched, SessionInfo)> {
+    if plan.sandbox.is_none() {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Sandboxed launch requires a remote sandbox attachment; refusing local fallback",
+        ));
+    }
+    let identity = format!("mcp_{}", uuid::Uuid::new_v4());
+    let name = plan
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| display_name(&plan.harness).to_owned(), str::to_owned);
+    let registered =
+        register_with_placement(app, &plan, &identity, &name, Some(sandbox_id)).await?;
+    let indexed = registered.session_id.clone();
+    let indexed_app = app.clone();
+    tokio::spawn(async move { crate::search::reindex_session(&indexed_app.db, &indexed).await });
+    let launched = Launched {
+        session_id: registered.session_id.clone(),
+        process_id: registered.process_id.clone(),
+        harness: plan.harness.clone(),
+        name,
+    };
+    match start_reserved(app, &launched, &identity, &plan).await {
+        Ok(info) => {
+            if let Some(predecessor) = &registered.predecessor {
+                inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+            }
+            Ok((launched, info))
+        }
+        Err(error) => {
+            ended(app, &launched, "failed", Some(&error.to_string())).await?;
+            sqlx::query("update sessions set resume_id = null where id = ?")
+                .bind(&launched.session_id)
+                .execute(app.db.write())
+                .await?;
+            SessionFiles::existing(&app.config, &launched.session_id).remove();
+            Err(error)
+        }
+    }
+}
+
+/// Starts a harness session on `patterm-host` for an already-reserved
+/// `session_id` and `process_id` (used by async sandbox provisioning).
+pub async fn start_reserved(
+    app: &App,
+    launched: &Launched,
+    identity: &str,
+    plan: &Plan,
+) -> AppResult<SessionInfo> {
+    let config = &app.config;
+    let files = SessionFiles::create(config, &launched.session_id)
+        .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
+    let saved = saved_settings(&app.db, plan, &launched.session_id).await?;
+    let figures = crate::figures::enabled(&app.db).await?;
+    let (context, mut instructions) = context_of(app, plan, figures).await?;
+    // Sandboxed agents NEVER receive host-local external MCP servers.
+    let external = if plan.sandbox.is_some() {
+        match plan.harness.as_str() {
+            "claude" => LaunchEntries::Claude(serde_json::Map::new()),
+            "codex" => LaunchEntries::Codex {
+                overrides: Vec::new(),
+                env: Vec::new(),
+                headers_helpers: Vec::new(),
+            },
+            _ => LaunchEntries::Claude(serde_json::Map::new()),
+        }
+    } else {
+        let helper = Helper::of(config);
+        crate::mcp::external::delivery::launch_entries(
+            app,
+            &plan.harness,
+            &helper.binary,
+            &helper.socket,
+            &files.identity_file(),
+            Path::new(&plan.cwd),
+        )
+        .await?
+    };
+    let mut launch = assemble(config, plan, &files, identity, &saved, context, external)?;
+    if let Launch::Codex(codex) = &mut launch {
+        codex.instructions =
+            codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take()).await?;
+    }
+    let start = Start {
+        session_id: launched.session_id.clone(),
+        images: Some(config.transcript_images()),
+        launch,
+    };
+    let info = app
+        .harnesses
+        .start(&app.supervisor, start)
+        .await
+        .map_err(launch_failure)?;
+    record_started(app, plan, launched, &info).await?;
+    Ok(info)
 }
 
 /// Registers the agent and starts it. Returns once the harness host holds
@@ -267,6 +405,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         parent_process_id: Option<String>,
         saved: Option<String>,
         rune_figures: bool,
+        placement: String,
     }
     let row = sqlx::query_as::<_, Row>(
         "select sessions.process_id, sessions.project_id, sessions.harness, sessions.model,
@@ -274,7 +413,8 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
            sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
            sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
            json_extract(sessions.runtime_state, '$.saved') as saved,
-           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures
+           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures,
+           sessions.placement
          from sessions join processes on processes.id = sessions.process_id
          where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
     )
@@ -282,6 +422,11 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     .fetch_optional(app.db.read())
     .await?
     .ok_or_else(|| unwakeable("it has ended".to_owned()))?;
+    if row.placement == "sandbox" {
+        return Err(unwakeable(
+            "sandboxed agents resume via their sandbox workspace, never locally".to_owned(),
+        ));
+    }
     let (Some(resume_id), Some(identity)) = (row.resume_id.clone(), row.mcp_identity.clone())
     else {
         return Err(unwakeable("it has no conversation to resume".to_owned()));
@@ -322,6 +467,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         replacing: Some(Replacing {
             process_id: row.process_id,
         }),
+        sandbox: None,
     };
     let saved = row
         .saved
@@ -487,77 +633,125 @@ fn assemble(
     };
     let helper = Helper::of(config);
     let cwd = PathBuf::from(&plan.cwd);
-    let env: Vec<(String, String)> = child_environment().into_iter().collect();
+    let mut env: Vec<(String, String)> = child_environment().into_iter().collect();
+    if plan.sandbox.is_some() {
+        crate::sandboxes::runtime::scrub_env(&mut env);
+    }
     let resume_id = plan.resume.as_ref().map(|resume| resume.resume_id.clone());
     let io =
         |error: std::io::Error| failed(format!("the agent's files could not be written: {error}"));
     Ok(match plan.harness.as_str() {
         "claude" => {
-            files.write_identity(identity).map_err(io)?;
-            Launch::Claude(ClaudeLaunch {
-                executable: plan.executable.clone(),
-                cwd,
-                env,
-                native_id: resume_id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                resume: resume_id.is_some(),
-                mcp_config: helper
-                    .claude_config(
-                        files,
-                        match external {
-                            LaunchEntries::Claude(servers) => servers,
-                            _ => serde_json::Map::new(),
-                        },
-                    )
-                    .map_err(io)?,
-                context,
-                settings: None,
-                // The assistant and bots get their memory before each prompt.
-                memory_hook: matches!(plan.session_role.as_str(), "assistant" | "bot")
-                    && crate::memory::push::supported(Some("claude")),
-                model: plan.model.clone(),
-                effort: plan.reasoning.clone(),
-            })
+            if let Some(SandboxAttach::Claude { remote, .. }) = plan.sandbox.clone() {
+                Launch::Claude(ClaudeLaunch {
+                    executable: plan.executable.clone(),
+                    cwd,
+                    env,
+                    native_id: resume_id
+                        .clone()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    resume: resume_id.is_some(),
+                    mcp_config: PathBuf::new(),
+                    context,
+                    settings: None,
+                    memory_hook: false,
+                    model: plan.model.clone(),
+                    effort: plan.reasoning.clone(),
+                    remote: Some(remote),
+                })
+            } else {
+                files.write_identity(identity).map_err(io)?;
+                Launch::Claude(ClaudeLaunch {
+                    executable: plan.executable.clone(),
+                    cwd,
+                    env,
+                    native_id: resume_id
+                        .clone()
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    resume: resume_id.is_some(),
+                    mcp_config: helper
+                        .claude_config(
+                            files,
+                            match external {
+                                LaunchEntries::Claude(servers) => servers,
+                                _ => serde_json::Map::new(),
+                            },
+                        )
+                        .map_err(io)?,
+                    context,
+                    settings: None,
+                    // The assistant and bots get their memory before each prompt.
+                    memory_hook: matches!(plan.session_role.as_str(), "assistant" | "bot")
+                        && crate::memory::push::supported(Some("claude")),
+                    model: plan.model.clone(),
+                    effort: plan.reasoning.clone(),
+                    remote: None,
+                })
+            }
         }
         "codex" => {
-            let mut env = env;
-            env.extend(helper.codex_env());
-            let mut config = helper.codex_config();
-            let mut headers_helpers = Vec::new();
-            if let LaunchEntries::Codex {
-                overrides,
-                env: server_env,
-                headers_helpers: helpers,
-            } = external
-            {
-                config.extend(overrides);
-                env.extend(server_env);
-                headers_helpers = helpers;
+            if let Some(SandboxAttach::Codex { remote, .. }) = plan.sandbox.clone() {
+                Launch::Codex(CodexLaunch {
+                    executable: plan.executable.clone(),
+                    cwd,
+                    env,
+                    config: Vec::new(),
+                    headers_helpers: Vec::new(),
+                    identity: None,
+                    resume_id,
+                    context,
+                    instructions: None,
+                    model: plan.model.clone().or_else(|| saved_text("model")),
+                    effort: plan.reasoning.clone().or_else(|| saved_text("effort")),
+                    service_tier: plan
+                        .service_tier
+                        .clone()
+                        .or_else(|| saved_text("service_tier")),
+                    service_tier_explicit: plan.service_tier.is_some()
+                        || saved_flag("service_tier_explicit"),
+                    plan_mode: saved_flag("plan_mode"),
+                    answered_plan: saved_text("answered_plan"),
+                    remote: Some(remote),
+                })
+            } else {
+                env.extend(helper.codex_env());
+                let mut config = helper.codex_config();
+                let mut headers_helpers = Vec::new();
+                if let LaunchEntries::Codex {
+                    overrides,
+                    env: server_env,
+                    headers_helpers: helpers,
+                } = external
+                {
+                    config.extend(overrides);
+                    env.extend(server_env);
+                    headers_helpers = helpers;
+                }
+                Launch::Codex(CodexLaunch {
+                    executable: plan.executable.clone(),
+                    cwd,
+                    env,
+                    config,
+                    headers_helpers,
+                    identity: Some(identity.to_owned()),
+                    resume_id,
+                    context,
+                    instructions: None,
+                    // What the user picks now wins over what the conversation
+                    // last saved.
+                    model: plan.model.clone().or_else(|| saved_text("model")),
+                    effort: plan.reasoning.clone().or_else(|| saved_text("effort")),
+                    service_tier: plan
+                        .service_tier
+                        .clone()
+                        .or_else(|| saved_text("service_tier")),
+                    service_tier_explicit: plan.service_tier.is_some()
+                        || saved_flag("service_tier_explicit"),
+                    plan_mode: saved_flag("plan_mode"),
+                    answered_plan: saved_text("answered_plan"),
+                    remote: None,
+                })
             }
-            Launch::Codex(CodexLaunch {
-                executable: plan.executable.clone(),
-                cwd,
-                env,
-                config,
-                headers_helpers,
-                identity: Some(identity.to_owned()),
-                resume_id,
-                context,
-                instructions: None,
-                // What the user picks now wins over what the conversation
-                // last saved.
-                model: plan.model.clone().or_else(|| saved_text("model")),
-                effort: plan.reasoning.clone().or_else(|| saved_text("effort")),
-                service_tier: plan
-                    .service_tier
-                    .clone()
-                    .or_else(|| saved_text("service_tier")),
-                service_tier_explicit: plan.service_tier.is_some()
-                    || saved_flag("service_tier_explicit"),
-                plan_mode: saved_flag("plan_mode"),
-                answered_plan: saved_text("answered_plan"),
-            })
         }
         "agy" => {
             files.write_identity(identity).map_err(io)?;
@@ -683,6 +877,21 @@ struct Registered {
 }
 
 async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResult<Registered> {
+    register_with_placement(app, plan, identity, name, None).await
+}
+
+async fn register_with_placement(
+    app: &App,
+    plan: &Plan,
+    identity: &str,
+    name: &str,
+    sandbox_id: Option<&str>,
+) -> AppResult<Registered> {
+    let placement = if sandbox_id.is_some() {
+        "sandbox"
+    } else {
+        "local"
+    };
     let session_id = format!("session_{}", uuid::Uuid::new_v4());
     let now = now_iso();
     let actor = plan.actor_id.clone().unwrap_or_else(|| "user".to_owned());
@@ -751,15 +960,19 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
     if plan.rune_figures {
         runtime.insert("runeFigures".into(), json!(true));
     }
-    if let Some(at) = plan.resume.as_ref().and_then(|r| r.restart_activity_at.as_ref()) {
+    if let Some(at) = plan
+        .resume
+        .as_ref()
+        .and_then(|r| r.restart_activity_at.as_ref())
+    {
         runtime.insert("restartActivityAt".into(), json!(at));
     }
     sqlx::query(
         "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
            session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
            display_name, model, reasoning, service_tier, created_by_actor, bot_id,
-           resumed_from_session_id, runtime_state)
-         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           resumed_from_session_id, placement, sandbox_id, runtime_state)
+         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(&plan.project_id)
@@ -784,6 +997,8 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
             .as_ref()
             .and_then(|resume| resume.source_session_id.as_deref()),
     )
+    .bind(placement)
+    .bind(sandbox_id)
     .bind((!runtime.is_empty()).then(|| serde_json::Value::Object(runtime).to_string()))
     .execute(&mut *tx)
     .await?;

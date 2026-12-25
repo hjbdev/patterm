@@ -20,4 +20,5 @@ pub enum ChangeTopic {
     Browser,
     Secrets,
     Layout,
+    Sandboxes,
 }

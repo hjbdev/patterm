@@ -8,7 +8,15 @@ impl CodexDriver {
         if prompt.text.is_empty() && prompt.images.is_empty() {
             return Err(CodexError::Empty);
         }
-        let settings = lock(&self.state).settings.clone();
+        let (settings, remote) = {
+            let state = lock(&self.state);
+            (state.settings.clone(), state.remote.clone())
+        };
+        if remote.is_some() && !prompt.images.is_empty() {
+            return Err(CodexError::SandboxPolicy(
+                "Local host image attachments are not supported in Sprites sandboxes".into(),
+            ));
+        }
         // A collaboration mode must name a model; its settings take
         // precedence over the turn's. Null instructions keep Codex's own.
         let mode_model = match &settings.model {
@@ -34,7 +42,22 @@ impl CodexDriver {
         if input.is_empty() {
             return Err(CodexError::Withdrawn);
         }
-        let mut params = json!({ "threadId": self.thread_id(), "input": input });
+        let thread_id = self.thread_id();
+        if let Some(remote) = &remote {
+            self.assert_remote_ready(&remote.environment_id).await?;
+            self.assert_thread_remote_environment(&thread_id, remote)
+                .await?;
+        }
+        let mut params = json!({ "threadId": thread_id, "input": input });
+        if let Some(remote) = &remote {
+            params["approvalPolicy"] = json!("on-request");
+            params["approvalsReviewer"] = json!("auto_review");
+            params["sandboxPolicy"] = start::workspace_write_policy(&remote.remote_cwd);
+            params["environments"] = json!([{
+                "environmentId": remote.environment_id,
+                "cwd": remote.remote_cwd,
+            }]);
+        }
         if let Some(model) = &settings.model {
             params["model"] = json!(model);
         }

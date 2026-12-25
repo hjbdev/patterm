@@ -18,6 +18,8 @@ pub mod new_conversation;
 pub mod palette;
 pub mod project_pages;
 pub mod routines;
+pub mod sandboxes;
+pub mod sandboxes_git;
 pub mod settings;
 pub mod sidebar;
 pub mod sign_in;
@@ -146,6 +148,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     sidebar::mount_project_dialogs(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
     settings::mount_modals(s, kit, mobile, &mut layer);
+    sandboxes::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
@@ -3797,6 +3800,8 @@ mod verification {
                 epoch: "live".into(),
                 harness: "codex".into(),
                 capabilities: None,
+                placement: None,
+                sandbox: None,
                 snapshot,
             };
             rt.update(|s, _| {

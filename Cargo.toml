@@ -12,6 +12,7 @@ default-members = [
     "crates/patterm-llama",
     "crates/patterm-mcp-shim",
     "crates/patterm-protocol",
+    "crates/patterm-sandbox",
     "crates/patterm-server",
     "crates/patterm-terminal",
 ]
@@ -37,6 +38,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 patterm-history = { path = "crates/patterm-history" }
 patterm-llama = { path = "crates/patterm-llama" }
 patterm-protocol = { path = "crates/patterm-protocol" }
+patterm-sandbox = { path = "crates/patterm-sandbox" }
 
 anyhow = "1.0.105"
 base64 = "0.22.1"

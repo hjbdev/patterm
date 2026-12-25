@@ -100,9 +100,47 @@ fn client_reply(view: &View, path: &str, reply: Value) -> Value {
     // Native pages and their examples contain arbitrary, schema-validated
     // JSON. Even fields named project_id or sha256 belong to the figure.
     match path {
-        "/api/native-figures/{sha256}" | "/api/native-figure-templates/page"
-        | "/api/native-figure-templates/example" | "/api/settings/native-figure-templates" => reply,
-        _ => view.qualify(reply),
+        "/api/native-figures/{sha256}"
+        | "/api/native-figure-templates/page"
+        | "/api/native-figure-templates/example"
+        | "/api/settings/native-figure-templates" => reply,
+        _ => {
+            let mut qualified = view.qualify(reply);
+            stamp_sandbox_hosts(&mut qualified, &view.peer, path);
+            qualified
+        }
+    }
+}
+
+fn stamp_sandbox_hosts(value: &mut Value, peer: &str, path: &str) {
+    let stamp_one = |obj: &mut Map<String, Value>| {
+        let is_workspace = obj.get("providerLabel").is_some() && obj.get("spriteName").is_some();
+        let is_git_status = obj.get("sandboxId").is_some()
+            && obj.get("assignedBranch").is_some()
+            && obj.get("repoPath").is_some();
+        if is_workspace || is_git_status {
+            obj.insert("host".to_owned(), Value::String(peer.to_owned()));
+        }
+    };
+    if !path.starts_with("/api/sandboxes") && !path.starts_with("/api/agents/") {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    stamp_one(obj);
+    if let Some(sandbox) = obj.get_mut("sandbox").and_then(Value::as_object_mut) {
+        stamp_one(sandbox);
+    }
+    if let Some(status) = obj.get_mut("status").and_then(Value::as_object_mut) {
+        stamp_one(status);
+    }
+    if let Some(items) = obj.get_mut("sandboxes").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(item_obj) = item.as_object_mut() {
+                stamp_one(item_obj);
+            }
+        }
     }
 }
 
@@ -219,7 +257,14 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
 fn is_record_segment(name: &str) -> bool {
     matches!(
         name,
-        "project" | "process" | "worktree" | "conversation" | "sha256" | "bot"
+        "project"
+            | "process"
+            | "worktree"
+            | "conversation"
+            | "sha256"
+            | "bot"
+            | "sandbox"
+            | "retrieval"
     )
 }
 
@@ -947,12 +992,7 @@ fn peer_lacks_upload_method(error: &PeerError) -> bool {
     )
 }
 
-async fn send_relay_chunk(
-    app: &App,
-    peer: &UploadPeer,
-    id: &str,
-    bytes: &[u8],
-) -> AppResult<()> {
+async fn send_relay_chunk(app: &App, peer: &UploadPeer, id: &str, bytes: &[u8]) -> AppResult<()> {
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     app.peers
         .request_via(
@@ -1167,13 +1207,17 @@ mod tests {
     #[test]
     fn native_figure_data_is_opaque_to_record_qualification() {
         let view = View {
-            peer: "peer".into(), me: "here".into(),
+            peer: "peer".into(),
+            me: "here".into(),
             links: vec![("project_local".into(), "project_remote".into())],
         };
         let page = json!({"sha256": "a".repeat(64), "data": {
             "project_id": "project_remote", "session_id": "session_1"
         }});
-        for path in ["/api/native-figures/{sha256}", "/api/native-figure-templates/example"] {
+        for path in [
+            "/api/native-figures/{sha256}",
+            "/api/native-figure-templates/example",
+        ] {
             assert_eq!(client_reply(&view, path, page.clone()), page);
         }
         let ordinary = client_reply(&view, "/api/projects", page);

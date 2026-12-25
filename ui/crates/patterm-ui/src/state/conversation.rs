@@ -14,6 +14,7 @@ use patterm_protocol::conversation::{
     Task, TaskStatus, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
+use patterm_protocol::sandboxes::{SandboxState, SandboxWorkspace, SessionPlacement};
 use rune::{FileDialogError, FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
@@ -331,6 +332,10 @@ pub struct ConversationUiState {
     pub(crate) older: OlderRows,
     pub snapshot: Option<Snapshot>,
     pub(super) snapshot_owner: Option<String>,
+    /// Immutable session placement reported by `AgentConversation`.
+    pub placement: Option<SessionPlacement>,
+    /// Full sandbox workspace state reported by `AgentConversation` or `/api/sandboxes`.
+    pub sandbox: Option<Box<SandboxWorkspace>>,
     pub(super) subscription: String,
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
@@ -973,6 +978,7 @@ pub fn queue_label(item: &QueuedMessage) -> &'static str {
     match item.reason.as_deref() {
         Some("compact") => "After compaction",
         Some("review") => "After review",
+        Some("provisioning") | Some("sandbox") => "When sandbox is ready",
         _ => "Waiting",
     }
 }
@@ -2106,7 +2112,12 @@ impl AppState {
     }
 
     /// The agent's process has stopped (Vue `ended`).
+    /// A sandbox that is actively provisioning accepts prompts immediately (`DeliveryOutcome::Held`)
+    /// and is never treated as ended.
     pub fn conversation_ended(&self) -> bool {
+        if self.active_session_is_provisioning_sandbox() {
+            return false;
+        }
         self.active_session().is_some_and(|s| session_ended(&s.status))
     }
 
@@ -2133,8 +2144,18 @@ impl AppState {
     }
 
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
+    /// For sandboxed sessions, routes explicitly through sandbox resume (never local fallback).
     pub fn restart_agent(&mut self) {
         if self.conversation.restarting {
+            return;
+        }
+        if let Some(info) = self.active_conversation_sandbox() {
+            if !info.can_resume {
+                return;
+            }
+            self.conversation.recovery_error = None;
+            self.conversation.restarting = true;
+            self.sandbox_resume(&info.sandbox_id);
             return;
         }
         self.conversation.recovery_error = None;
@@ -2604,6 +2625,23 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
+        if conv.placement.is_some() {
+            self.conversation.placement = conv.placement;
+        }
+        if let Some(ws) = conv.sandbox {
+            let fetch_git = self.conn == ConnState::Live
+                && ws.source_kind == patterm_protocol::sandboxes::SandboxSourceKind::GitBundle
+                && !self.sandboxes.git_statuses.contains_key(&ws.id)
+                && !self.sandboxes.git_loading.contains(&ws.id);
+            let git_id = ws.id.clone();
+            let git_host = ws.host.clone();
+            self.conversation.placement = Some(SessionPlacement::Sandbox);
+            self.conversation.sandbox = Some(Box::new(ws.clone()));
+            self.sandboxes.upsert_workspace(ws);
+            if fetch_git {
+                self.sandbox_git_fetch(&git_id, git_host.as_deref());
+            }
+        }
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();
@@ -3518,7 +3556,14 @@ impl AppState {
     }
 
     /// Whether this agent can be resumed or restarted here (Vue `canRestart`).
+    /// Destroyed, cancelled, or non-resumable sandboxes cannot restart locally.
     pub fn can_restart_agent(&self) -> bool {
+        if let Some(info) = self.active_conversation_sandbox() {
+            return info.can_resume && !matches!(
+                info.state,
+                SandboxState::Destroyed | SandboxState::Destroying | SandboxState::Cancelled | SandboxState::Cancelling
+            );
+        }
         self.active_session().is_some()
     }
 

@@ -31,6 +31,7 @@ pub mod projects;
 pub mod push;
 pub mod remote;
 pub mod routines;
+pub mod sandboxes;
 pub mod search;
 pub mod secrets;
 pub mod semantic;

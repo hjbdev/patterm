@@ -67,6 +67,34 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
             "conversation already has a running Patterm agent: {running}"
         )));
     }
+    // Never silently resume a sandboxed conversation locally.
+    let sandbox_row: Option<(Option<String>,)> = sqlx::query_as(
+        "select sandbox_id from sessions
+         where harness = ? and resume_id = ? and placement = 'sandbox'
+         order by started_at desc limit 1",
+    )
+    .bind(&conversation.provider)
+    .bind(&resume_id)
+    .fetch_optional(app.db.read())
+    .await?;
+    if let Some((sandbox_id,)) = sandbox_row {
+        if input.parent_process_id.is_some() {
+            return Err(refused(
+                "Sandboxed conversations cannot be resumed as local child agents",
+            ));
+        }
+        let sandbox_id = sandbox_id.ok_or_else(|| {
+            refused("Sandboxed conversation has no sandbox workspace; refusing local fallback")
+        })?;
+        let resumed = crate::sandboxes::lifecycle::resume(app, &sandbox_id, false).await?;
+        return Ok(HistoryResumed {
+            session_id: resumed.session_id,
+            process_id: resumed.process_id,
+            harness: resumed.harness,
+            name: resumed.name,
+            replaced_process_id: Some(resumed.replaced_process_id),
+        });
+    }
 
     // Decided before launching: the new session must not count as the old
     // tab's content. A prompt sent while the new CLI starts is caught by the

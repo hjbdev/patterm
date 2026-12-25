@@ -852,6 +852,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(super::sandboxes::sidebar_badge(sess))
         .children(sess.status_label.as_ref().map(|label| components::status_label_pill(label, true)))
         .children(
             sess.host
@@ -1037,6 +1038,7 @@ fn member_row(
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(super::sandboxes::sidebar_badge(sess))
         .children(sess.status_label.as_ref().map(|label| components::status_label_pill(label, true)))
         .children(
             sess.host

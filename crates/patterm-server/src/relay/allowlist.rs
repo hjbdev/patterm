@@ -247,11 +247,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/automations", "automation_list"),
     route("POST", "/api/automations", "automation_create"),
     route("GET", "/api/automations/{automation}", "automation_get"),
-    route(
-        "PUT",
-        "/api/automations/{automation}",
-        "automation_update",
-    ),
+    route("PUT", "/api/automations/{automation}", "automation_update"),
     route(
         "DELETE",
         "/api/automations/{automation}",
@@ -386,6 +382,75 @@ pub const ROUTES: &[Route] = &[
         "settings_telemetry_update",
     ),
     route("POST", "/api/telemetry/feedback", "telemetry_feedback"),
+    // Owner-scoped Experimental › Sandboxes (Sprites) routes, reached by
+    // `?host=` or host-qualified `{project}` / `{sandbox}` IDs.
+    route("GET", "/api/settings/sandboxes", "settings_sandboxes_get"),
+    route(
+        "PUT",
+        "/api/settings/sandboxes",
+        "settings_sandboxes_update",
+    ),
+    route(
+        "PUT",
+        "/api/settings/sandboxes/token",
+        "settings_sandboxes_token_set",
+    ),
+    route(
+        "DELETE",
+        "/api/settings/sandboxes/token",
+        "settings_sandboxes_token_delete",
+    ),
+    route(
+        "GET",
+        "/api/projects/{project}/sandbox-eligibility",
+        "sandbox_eligibility",
+    ),
+    route("POST", "/api/sandboxes/launch", "sandbox_launch"),
+    route("GET", "/api/sandboxes", "sandbox_list"),
+    route("GET", "/api/sandboxes/{sandbox}", "sandbox_get"),
+    route("POST", "/api/sandboxes/{sandbox}/cancel", "sandbox_cancel"),
+    route("POST", "/api/sandboxes/{sandbox}/resume", "sandbox_resume"),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/retrieve",
+        "sandbox_retrieve",
+    ),
+    route(
+        "GET",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/patch",
+        "sandbox_retrieval_patch",
+    ),
+    route(
+        "GET",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/commits-patch",
+        "sandbox_retrieval_commits_patch",
+    ),
+    route("GET", "/api/sandboxes/{sandbox}/git", "sandbox_git_status"),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/import",
+        "sandbox_git_import",
+    ),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/push",
+        "sandbox_git_push",
+    ),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/pr",
+        "sandbox_git_pr",
+    ),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/retrievals/{retrieval}/publish-request/dismiss",
+        "sandbox_git_publish_request_dismiss",
+    ),
+    route(
+        "POST",
+        "/api/sandboxes/{sandbox}/destroy",
+        "sandbox_destroy",
+    ),
 ];
 
 /// A socket operation a paired host may send, as `client.socket`.

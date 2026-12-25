@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 
 use super::StartRefusal;
 use super::common::{
-    Held, contains_plain_path, is_video, quoted_path, replace_reference_token, video_note,
+    Held, contains_plain_path, is_video, quoted_path, replace_reference_token,
+    validate_remote_prompt, video_note,
 };
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
@@ -60,6 +61,8 @@ struct Codex {
     instructions: Option<String>,
     /// The plan whose approval was answered, so it isn't asked again.
     answered_plan: Mutex<Option<String>>,
+    /// Remote workspace directory when running inside a Sprites sandbox.
+    remote_cwd: Option<String>,
     sink: Sink,
 }
 
@@ -67,19 +70,41 @@ pub(super) async fn start(
     launch: harness_host::CodexLaunch,
     context: Context,
 ) -> Result<Arc<dyn Live>, StartRefusal> {
-    let identity_file = codex::identity_file(&context.dir)
-        .to_string_lossy()
-        .into_owned();
+    let remote_cwd = launch
+        .remote
+        .as_ref()
+        .map(|remote| remote.remote_cwd.clone());
     let mut env = launch.env;
-    env.retain(|(key, _)| key != "PATTERM_MCP_IDENTITY_FILE");
-    env.push(("PATTERM_MCP_IDENTITY_FILE".into(), identity_file.clone()));
     let mut config = launch.config;
-    config.extend(
-        launch
-            .headers_helpers
-            .iter()
-            .map(|helper| headers_helper(helper, &identity_file)),
-    );
+    if launch.remote.is_some() {
+        if !launch.headers_helpers.is_empty() {
+            return Err(StartRefusal::reasoned(
+                "Local MCP header helpers are forbidden in Sprites sandboxes",
+                harness_host::REFUSED_SANDBOX_POLICY,
+            ));
+        }
+        if launch.identity.is_some() {
+            return Err(StartRefusal::reasoned(
+                "Local Patterm MCP identity is forbidden in Sprites sandboxes",
+                harness_host::REFUSED_SANDBOX_POLICY,
+            ));
+        }
+        env.retain(|(key, _)| {
+            !patterm_harness::is_stripped_sandbox_env(key) && key != "PATTERM_MCP_IDENTITY_FILE"
+        });
+    } else {
+        let identity_file = codex::identity_file(&context.dir)
+            .to_string_lossy()
+            .into_owned();
+        env.retain(|(key, _)| key != "PATTERM_MCP_IDENTITY_FILE");
+        env.push(("PATTERM_MCP_IDENTITY_FILE".into(), identity_file.clone()));
+        config.extend(
+            launch
+                .headers_helpers
+                .iter()
+                .map(|helper| headers_helper(helper, &identity_file)),
+        );
+    }
     let update = launch
         .instructions
         .as_ref()
@@ -109,6 +134,7 @@ pub(super) async fn start(
             },
         },
         capture: None,
+        remote: launch.remote,
     })
     .await
     .map_err(|error| match error {
@@ -116,6 +142,12 @@ pub(super) async fn start(
             "Codex has not saved this conversation yet",
             harness_host::REFUSED_UNMATERIALISED_CODEX_THREAD,
         ),
+        CodexError::SandboxPolicy(message) => {
+            StartRefusal::reasoned(message, harness_host::REFUSED_SANDBOX_POLICY)
+        }
+        CodexError::SandboxDisconnected(message) => {
+            StartRefusal::reasoned(message, harness_host::REFUSED_SANDBOX_DISCONNECTED)
+        }
         error => StartRefusal::message(error.to_string()),
     })?;
     if let Some(update) = update
@@ -143,6 +175,7 @@ pub(super) async fn start(
         thread_id,
         instructions: launch.instructions.map(|instructions| instructions.digest),
         answered_plan: Mutex::new(launch.answered_plan),
+        remote_cwd,
         sink: context.sink.clone(),
     });
     context.sink.spawn(pump(Arc::downgrade(&live), events));
@@ -151,6 +184,9 @@ pub(super) async fn start(
 
 impl Codex {
     async fn prompt(&self, prompt: harness_host::Prompt) -> Result<Value, String> {
+        if let Some(remote_cwd) = &self.remote_cwd {
+            validate_remote_prompt(&prompt, remote_cwd)?;
+        }
         let images = prompt
             .attachments
             .iter()
@@ -302,6 +338,9 @@ impl Codex {
                     _ => GoalAction::Set,
                 };
                 self.goal(action, Some(argument.to_owned())).await
+            }
+            "shell" if self.remote_cwd.is_some() => {
+                Err("Host /shell is disabled in Sprites sandboxes".into())
             }
             "shell" if argument.is_empty() => Err("Give a shell command after /shell".into()),
             "shell" => Self::started(driver.shell(argument).await),

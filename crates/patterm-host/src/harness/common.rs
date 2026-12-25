@@ -185,3 +185,103 @@ pub(super) fn video_note(
         attachment.path.display(),
     )
 }
+
+/// Rejects local host attachments and local host-path references on remote
+/// Sprites sandbox sessions so host files and paths cannot leak to the agent.
+pub(super) fn validate_remote_prompt(
+    prompt: &patterm_protocol::harness_host::Prompt,
+    remote_cwd: &str,
+) -> Result<(), String> {
+    if !prompt.attachments.is_empty() {
+        return Err("Local host file attachments are not allowed in Sprites sandboxes".into());
+    }
+    for reference in &prompt.references {
+        let rel = reference.relative_path.trim();
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains('\0')
+            || std::path::Path::new(rel).components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "Disallowed file reference '{}' in Sprites sandbox",
+                reference.relative_path
+            ));
+        }
+        let path = reference.path.to_string_lossy();
+        if !path.is_empty() && !path.starts_with(remote_cwd) {
+            return Err(format!(
+                "Local host file reference '{}' is not allowed in Sprites sandboxes",
+                reference.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use patterm_protocol::harness_host::{Prompt, PromptAttachment, PromptReference};
+
+    use super::validate_remote_prompt;
+
+    #[test]
+    fn remote_prompt_validation_blocks_host_attachments_and_paths() {
+        let ok = Prompt {
+            client_message_id: "1".into(),
+            text: "inspect".into(),
+            references: vec![PromptReference {
+                path: PathBuf::from("/workspace/repo/src/lib.rs"),
+                name: "lib.rs".into(),
+                relative_path: "src/lib.rs".into(),
+                directory: false,
+            }],
+            attachments: Vec::new(),
+        };
+        assert!(validate_remote_prompt(&ok, "/workspace/repo").is_ok());
+
+        let with_attachment = Prompt {
+            attachments: vec![PromptAttachment {
+                path: PathBuf::from("/home/user/secret.png"),
+                name: "secret.png".into(),
+                mime: "image/png".into(),
+                size: 10,
+                data: None,
+            }],
+            ..ok.clone()
+        };
+        assert!(validate_remote_prompt(&with_attachment, "/workspace/repo").is_err());
+
+        let with_host_ref = Prompt {
+            references: vec![PromptReference {
+                path: PathBuf::from("/home/user/project/src/lib.rs"),
+                name: "lib.rs".into(),
+                relative_path: "src/lib.rs".into(),
+                directory: false,
+            }],
+            attachments: Vec::new(),
+            ..ok.clone()
+        };
+        assert!(validate_remote_prompt(&with_host_ref, "/workspace/repo").is_err());
+
+        let with_traversal = Prompt {
+            references: vec![PromptReference {
+                path: PathBuf::new(),
+                name: "passwd".into(),
+                relative_path: "../../etc/passwd".into(),
+                directory: false,
+            }],
+            attachments: Vec::new(),
+            ..ok
+        };
+        assert!(validate_remote_prompt(&with_traversal, "/workspace/repo").is_err());
+    }
+}

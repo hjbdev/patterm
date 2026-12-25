@@ -34,7 +34,7 @@ macro_rules! select_sessions {
                 processes.auto_summary,
                 processes.auto_summary_at, processes.auto_summary_provider,
                 processes.auto_summary_model, processes.auto_summary_coverage,
-                processes.auto_status
+                processes.auto_status, sessions.placement, sessions.sandbox_id
              from sessions
              left join processes on processes.id = sessions.process_id
                and processes.project_id = sessions.project_id
@@ -82,6 +82,8 @@ struct Row {
     auto_summary_model: Option<String>,
     auto_summary_coverage: Option<String>,
     auto_status: Option<String>,
+    placement: String,
+    sandbox_id: Option<String>,
 }
 
 /// A project's sessions: running, ended since `since`, assigned to a todo,
@@ -121,7 +123,12 @@ pub async fn for_workbench(
     }
     let empty = HashMap::new();
     let labels = cached_labels.as_ref().unwrap_or(&empty);
-    Ok(map(rows, labels))
+    let sandbox_ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.sandbox_id.clone())
+        .collect();
+    let sandboxes = crate::sandboxes::store::summaries_by_id(db, &sandbox_ids).await?;
+    Ok(map(rows, labels, &sandboxes))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
@@ -163,12 +170,18 @@ pub async fn record(
     } else {
         HashMap::new()
     };
-    Ok(map(vec![row], &labels).pop())
+    let sandbox_ids: Vec<String> = row.sandbox_id.iter().cloned().collect();
+    let sandboxes = crate::sandboxes::store::summaries_by_id(db, &sandbox_ids).await?;
+    Ok(map(vec![row], &labels, &sandboxes).pop())
 }
 
 /// Each session's parent session comes through the process tree: session,
 /// its process, the parent process, then the latest session owning that.
-fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto> {
+fn map(
+    rows: Vec<Row>,
+    labels: &HashMap<String, StatusLabel>,
+    sandboxes: &HashMap<String, patterm_protocol::sandboxes::SessionSandboxSummary>,
+) -> Vec<SessionDto> {
     let session_by_process: HashMap<String, String> = rows
         .iter()
         .filter_map(|row| Some((row.process_id.clone()?, row.id.clone())))
@@ -226,6 +239,12 @@ fn map(rows: Vec<Row>, labels: &HashMap<String, StatusLabel>) -> Vec<SessionDto>
                 started_at: row.started_at,
                 exited_at: row.exited_at,
                 host: None,
+                placement: (row.placement == "sandbox")
+                    .then_some(patterm_protocol::sandboxes::SessionPlacement::Sandbox),
+                sandbox: row
+                    .sandbox_id
+                    .as_deref()
+                    .and_then(|id| sandboxes.get(id).cloned()),
                 id: row.id,
                 process_id: row.process_id,
             }

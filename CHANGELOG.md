@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Experimental per-host Sprites sandboxes for Codex and Claude sessions, off by default under Settings › Experimental › Sandboxes. Configure a write-only Sprites token in Patterm’s sealed vault, choose a default placement and configurable concurrency limit (default 5), and manage paired hosts independently.
+- Launch sandboxed Codex or Claude agents from an empty folder or a committed Git repository through a dedicated sandbox launch flow. Prompts sent while a sandbox provisions queue immediately and deliver once after the sandbox is ready, with explicit cancellation, native resume recovery without local fallback, explicit change retrieval, and confirmed destruction with verified remote cleanup.
+- Disabling Experimental › Sandboxes blocks only new sandbox launches; existing sandbox workspaces stay visible for inspection, resume, change retrieval, and destruction. Sandboxed agents cannot silently spawn local child agents or run host-local tools.
+- Host-owned Git bring-forward for Git-backed Sprites sandboxes: each sandbox checks out an immutable `patterm/sb-<id>` branch with zero remote credentials, separates captured commits from dirty patches, supports optional review-only `patterm-publish` requests outside the checkout, and lets the owner explicitly review committed-only diffs, import commits into `patterm/sb-<id>` without modifying their current checkout, push non-force to project `origin` (respecting `pre-push` hooks and destination fingerprints), and open pull requests via native host `gh` or `tea`.
+
 ### Changed
 
 - Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.

@@ -125,6 +125,13 @@ impl WorktreeFiles {
         query: &str,
         limit: Option<u32>,
     ) -> AppResult<Vec<WorktreeFile>> {
+        if let Some((patterm_protocol::sandboxes::SessionPlacement::Sandbox, _)) =
+            crate::sandboxes::store::process_placement(db, process_id).await?
+        {
+            return Err(AppError::refused(
+                "Host file picker is disabled for sandboxed agents",
+            ));
+        }
         let root = root(db, process_id).await?;
         let files = self.list(root).await?;
         let needle: String = query.trim().chars().take(MAX_QUERY).collect();
@@ -422,6 +429,17 @@ pub async fn resolve(
     references: &[String],
     attachments: &[AgentAttachment],
 ) -> AppResult<(Vec<ResolvedReference>, Vec<ResolvedAttachment>)> {
+    if !process_id.is_empty()
+        && (!references.is_empty() || !attachments.is_empty())
+        && matches!(
+            crate::sandboxes::store::process_placement(&app.db, process_id).await?,
+            Some((patterm_protocol::sandboxes::SessionPlacement::Sandbox, _))
+        )
+    {
+        return Err(AppError::refused(
+            "Host file references and attachments are not supported for sandboxed agents",
+        ));
+    }
     let mut resolved_references: Vec<ResolvedReference> = Vec::new();
     if !references.is_empty() {
         let root = root(&app.db, process_id).await?;

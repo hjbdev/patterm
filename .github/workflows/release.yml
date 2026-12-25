@@ -156,7 +156,7 @@ jobs:
           variant: release-rust
       - name: Build the Rust release binaries
         run: |
-          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim
+          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-sandbox
           cargo test --release --locked -p patterm-terminal
       - name: Build the native Rune desktop app
         run: |

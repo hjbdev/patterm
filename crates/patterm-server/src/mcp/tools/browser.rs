@@ -83,9 +83,14 @@ struct FillArgs {
     target_id: Option<String>,
 }
 
-/// The calling agent's session and process: only a running agent has a
-/// browser.
-fn agent(call: &Call) -> AppResult<(&str, &str)> {
+/// The calling agent's session and process: only a running local agent has a
+/// host browser.
+async fn agent(call: &Call) -> AppResult<(&str, &str)> {
+    if call.caller.is_sandboxed(&call.app.db).await? {
+        return Err(AppError::refused(
+            "Sandboxed agents cannot open or control the host browser",
+        ));
+    }
     match call.caller.process_id.as_deref() {
         Some(process_id) => Ok((&call.caller.session_id, process_id)),
         None => Err(AppError::refused("Only a running agent has a browser")),
@@ -93,7 +98,7 @@ fn agent(call: &Call) -> AppResult<(&str, &str)> {
 }
 
 async fn open(call: Call, _args: NoArgs) -> AppResult<Value> {
-    let (session_id, process_id) = agent(&call)?;
+    let (session_id, process_id) = agent(&call).await?;
     Ok(serde_json::to_value(
         call.app
             .browsers
@@ -109,7 +114,7 @@ async fn request_help(call: Call, args: HelpArgs) -> AppResult<Value> {
             "invalid arguments for browser_request_help: reason must be at least 1 character",
         ));
     }
-    let (session_id, process_id) = agent(&call)?;
+    let (session_id, process_id) = agent(&call).await?;
     call.app
         .browsers
         .request_help(&call.app, session_id, process_id, reason)
@@ -121,6 +126,7 @@ async fn request_help(call: Call, args: HelpArgs) -> AppResult<Value> {
 }
 
 async fn fill_secret(call: Call, args: FillArgs) -> AppResult<Value> {
+    let _ = agent(&call).await?;
     let session = call
         .app
         .secrets

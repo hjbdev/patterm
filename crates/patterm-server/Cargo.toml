@@ -20,6 +20,7 @@ patterm-harness = { path = "../patterm-harness" }
 patterm-history = { workspace = true, features = ["semantic"] }
 patterm-mcp-client = { path = "../patterm-mcp-client" }
 patterm-protocol = { workspace = true, features = ["schemars"] }
+patterm-sandbox = { workspace = true }
 
 # The vault reads the TypeScript server's AES-256-GCM secrets as they are.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }

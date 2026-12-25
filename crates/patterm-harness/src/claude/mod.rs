@@ -18,7 +18,54 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 pub use memory::{memory_hook_settings, write_memory_settings};
+pub use patterm_protocol::harness_host::ClaudeRemote;
 pub use protocol::*;
+
+/// Host-local built-in Claude Code tools that must never be exposed or allowed
+/// in a remote Sprites sandbox session.
+pub const FORBIDDEN_HOST_BUILTINS: &[&str] = &[
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "PowerShell",
+    "Read",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "Glob",
+    "Grep",
+    "LS",
+    "WebFetch",
+    "WebSearch",
+    "ToolSearch",
+];
+
+const MUTATING_REMOTE_TOOLS: &[&str] = &[
+    "remote_write",
+    "remote_edit",
+    "remote_shell_exec",
+    "remote_shell_cancel",
+];
+
+pub fn is_forbidden_host_builtin(tool_name: &str) -> bool {
+    FORBIDDEN_HOST_BUILTINS
+        .iter()
+        .any(|forbidden| forbidden.eq_ignore_ascii_case(tool_name))
+}
+
+pub fn is_remote_mcp_tool(tool_name: &str, server_name: &str) -> bool {
+    let prefix = format!("mcp__{server_name}__");
+    tool_name
+        .strip_prefix(&prefix)
+        .is_some_and(|bare| !bare.is_empty())
+}
+
+pub fn is_mutating_remote_tool(tool_name: &str, server_name: &str) -> bool {
+    let prefix = format!("mcp__{server_name}__");
+    let bare = tool_name.strip_prefix(&prefix).unwrap_or(tool_name);
+    MUTATING_REMOTE_TOOLS.contains(&bare)
+}
 
 use reports::native_mode;
 
@@ -60,6 +107,9 @@ pub struct ClaudeLaunch {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub capture: Option<Capture>,
+    /// Remote Sprites sandbox configuration: strict remote-only MCP, no host
+    /// built-in tools, normal interactive permissions.
+    pub remote: Option<ClaudeRemote>,
 }
 
 /// What Patterm shows the agent doing. Prompts waiting on the user win, then
@@ -182,6 +232,8 @@ pub struct ClaudeSnapshot {
     /// Native frame types Patterm does not handle, counted so protocol drift
     /// shows up instead of being silently dropped.
     pub unhandled: BTreeMap<String, u64>,
+    /// Whether this session is bound to a remote Sprites sandbox.
+    pub remote: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +292,10 @@ pub enum ClaudeError {
     UnknownTask,
     #[error("Could not leave memory for Claude's prompt hook")]
     Memory(#[source] std::io::Error),
+    #[error("Sandbox policy violation: {0}")]
+    SandboxPolicy(String),
+    #[error("Remote sandbox daemon is disconnected: {0}")]
+    SandboxDisconnected(String),
 }
 
 /// Where a prompt Patterm wrote stands, until Claude reports its fate.
@@ -298,6 +354,10 @@ struct State {
     // compaction, which may summarise earlier updates away.
     memory_snapshot: String,
     memory_refresh: bool,
+    // Set if a remote sandboxed session violated fail-closed policy at runtime.
+    sandbox_violation: Option<String>,
+    // Remote control requests currently awaiting an async socket liveness check.
+    checking_remote_requests: HashSet<String>,
 }
 
 impl ClaudeDriver {
@@ -307,15 +367,26 @@ impl ClaudeDriver {
     pub fn start(
         launch: ClaudeLaunch,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Event<ClaudeEvent>>), ClaudeError> {
+        if let Some(remote) = &launch.remote {
+            process::validate_remote_launch(&launch, remote)?;
+            if let Some(socket) = &remote.socket {
+                process::check_remote_socket_connected(socket)?;
+            }
+        }
+        let initial_mode = if launch.remote.is_some() {
+            "manual".into()
+        } else {
+            // Integrated sessions start in auto mode. Claude falls back
+            // to manual when the model or account lacks auto, so the
+            // mode shown is the one it reports.
+            "auto".into()
+        };
         let (events, receiver) = mpsc::unbounded_channel();
         let state = Arc::new_cyclic(|weak| {
             Mutex::new(State {
                 controls: ClaudeControls {
                     model: launch.model.clone().unwrap_or_else(|| "default".into()),
-                    // Integrated sessions start in auto mode. Claude falls back
-                    // to manual when the model or account lacks auto, so the
-                    // mode shown is the one it reports.
-                    mode: "auto".into(),
+                    mode: initial_mode,
                     effort: launch.effort.clone(),
                     applied_effort: None,
                     models: Vec::new(),
@@ -349,6 +420,8 @@ impl ClaudeDriver {
                 unhandled: BTreeMap::new(),
                 memory_snapshot: String::new(),
                 memory_refresh: false,
+                sandbox_violation: None,
+                checking_remote_requests: HashSet::new(),
             })
         });
         // Until the driver exists to clean up on drop, a failed start must
@@ -366,6 +439,10 @@ impl ClaudeDriver {
 
     pub fn snapshot(&self) -> ClaudeSnapshot {
         lock(&self.state).snapshot()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        lock(&self.state).launch.remote.is_some()
     }
 
     pub fn delivery(&self, client_message_id: Uuid) -> Delivery {
@@ -390,6 +467,14 @@ impl ClaudeDriver {
             return Err(ClaudeError::EmptyPrompt);
         }
         let mut state = lock(&self.state);
+        if let Some(violation) = &state.sandbox_violation {
+            return Err(ClaudeError::SandboxPolicy(violation.clone()));
+        }
+        if let Some(remote) = &state.launch.remote
+            && let Some(socket) = &remote.socket
+        {
+            process::check_remote_socket_connected(socket)?;
+        }
         if !state.child.as_ref().is_some_and(Child::writable) {
             state.start_process(true)?;
         }
@@ -443,8 +528,15 @@ impl ClaudeDriver {
                 state.request_settings();
             }
             ClaudeSetting::Mode(mode) => {
+                if state.launch.remote.is_some()
+                    && !matches!(mode.as_str(), "manual" | "default" | "plan")
+                {
+                    return Err(ClaudeError::SandboxPolicy(format!(
+                        "permission mode '{mode}' is disallowed in Sprites sandboxes"
+                    )));
+                }
                 state.control(ControlRequest::SetPermissionMode { mode: mode.clone() })?;
-                state.controls.mode = mode;
+                state.controls.mode = native_mode(&mode);
             }
         }
         state.emit(ClaudeEvent::Controls);
@@ -462,6 +554,21 @@ impl ClaudeDriver {
         else {
             return Err(ClaudeError::NotPending("permission request"));
         };
+        if matches!(reply, PermissionReply::Once | PermissionReply::Always)
+            && let Some(remote) = &state.launch.remote
+            && let Some(socket) = &remote.socket
+            && let Err(error) = process::check_remote_socket_connected(socket)
+        {
+            let _ = state.reply(
+                request_id,
+                ControlReply::Permission(PermissionDecision::Deny {
+                    message: "Remote Sprites sandbox disconnected; failing closed".into(),
+                    interrupt: false,
+                }),
+            );
+            state.settle(request_id);
+            return Err(error);
+        }
         // Plan approval mirrors the TUI: approve with manual or auto-accepted
         // edits (a session mode change), or keep planning with feedback.
         let plan_mode = request
@@ -622,6 +729,11 @@ impl ClaudeDriver {
     /// add now. A refresh that is due goes out whole instead.
     pub fn leave_memory(&self, snapshot: Option<String>, changes: &str) -> Result<(), ClaudeError> {
         let mut state = lock(&self.state);
+        if state.launch.remote.is_some() {
+            return Err(ClaudeError::SandboxPolicy(
+                "Memory prompt hooks are disabled in Sprites sandboxes".into(),
+            ));
+        }
         if let Some(snapshot) = snapshot {
             state.memory_snapshot = snapshot;
         }
@@ -699,6 +811,7 @@ impl State {
             background_agents: self.background_agent_count(),
             usage: self.usage.clone(),
             unhandled: self.unhandled.clone(),
+            remote: self.launch.remote.is_some(),
         }
     }
 }

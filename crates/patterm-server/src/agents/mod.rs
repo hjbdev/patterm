@@ -1003,6 +1003,19 @@ impl Agents {
     /// resumable. A host that refuses to stop leaves the agent running. An
     /// agent with no live session only has its rows ended.
     pub async fn stop(&self, app: &App, process_id: &str) -> AppResult<()> {
+        // If this process is a provisioning sandbox, trigger provisioning
+        // cancellation so no remote Sprite is orphaned; if ready, close only
+        // the server-side bridge without destroying the remote Sprite (destroy
+        // is always explicit with confirmation).
+        if let Ok(Some(sandbox)) =
+            crate::sandboxes::store::find_row_by_process(&app.db, process_id).await
+        {
+            if sandbox.state == "provisioning" {
+                let _ = crate::sandboxes::store::mark_cancelling_cas(&app.db, &sandbox.id).await;
+                app.sandboxes.trigger_cancel(&sandbox.id);
+            }
+            app.sandboxes.close_bridge(&sandbox.id);
+        }
         // A hibernated agent has no CLI to stop. This waits for a hibernate
         // or wake in flight, so the two never cross.
         if let Some(session_id) = self.end_hibernation(&app.db, process_id).await? {

@@ -31,7 +31,7 @@ cd "$SCRIPT_DIR"
 pnpm install --frozen-lockfile
 pnpm run build:renderer
 
-CARGO_ARGS=(build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim)
+CARGO_ARGS=(build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-sandbox)
 if ! $DEBUG; then
   CARGO_ARGS+=(--release)
 fi

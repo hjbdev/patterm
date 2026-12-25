@@ -16,6 +16,8 @@ pub mod import_notices;
 pub mod launch_targets;
 pub mod palette;
 pub mod routines;
+pub mod sandboxes;
+pub mod sandboxes_git;
 pub mod settings;
 pub mod shell;
 pub mod sidebar_width;
@@ -229,6 +231,7 @@ pub struct AppState {
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
     pub settings: settings::SettingsUiState,
+    pub sandboxes: Box<sandboxes::SandboxesUiState>,
     pub routines: routines::RoutinesUiState,
     pub usage: usage::UsageUiState,
     /// Opt-in client usage telemetry for the local server (`state::telemetry`).
@@ -422,6 +425,7 @@ impl AppState {
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
+            sandboxes: Box::new(sandboxes::SandboxesUiState::live()),
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
             usage_telemetry: telemetry::UsageTelemetryState::live(),
@@ -544,6 +548,8 @@ impl AppState {
                 parent_id: None,
                 activity_at: Some("2026-12-10T16:58:00Z".into()),
                 goal: Some("Port the Wave 2 launcher, palette and sidebar tree to Rune.".into()),
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
             SessionEntry {
                 id: "sess_review".into(),
@@ -562,6 +568,8 @@ impl AppState {
                 parent_id: Some("sess_rune_spike".into()),
                 activity_at: Some("2026-12-10T16:52:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
             SessionEntry {
                 id: "sess_snap".into(),
@@ -580,6 +588,8 @@ impl AppState {
                 parent_id: Some("sess_rune_spike".into()),
                 activity_at: Some("2026-12-10T16:31:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
             SessionEntry {
                 id: "sess_protocol".into(),
@@ -601,6 +611,8 @@ impl AppState {
                 parent_id: None,
                 activity_at: Some("2026-12-10T15:20:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
             SessionEntry {
                 id: "sess_mobile".into(),
@@ -619,6 +631,8 @@ impl AppState {
                 parent_id: None,
                 activity_at: Some("2026-12-09T11:02:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
             SessionEntry {
                 id: "sess_tokens".into(),
@@ -637,6 +651,8 @@ impl AppState {
                 parent_id: None,
                 activity_at: Some("2026-12-04T09:15:00Z".into()),
                 goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
             },
         ];
 
@@ -720,6 +736,7 @@ impl AppState {
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
+            sandboxes: Box::new(sandboxes::SandboxesUiState::demo()),
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
             usage_telemetry: telemetry::UsageTelemetryState::live(),
@@ -1146,6 +1163,7 @@ impl AppState {
             self.shell.launch_target = None;
             self.shell.launch_target_combo.close();
             self.shell.launch_error = None;
+            self.sandboxes.reset_launch_choice();
         }
         self.selected_project_id = Some(project_id.to_owned());
         self.drawer_open = false;
@@ -1508,6 +1526,7 @@ impl AppState {
                 }
                 self.request_notifications();
                 self.browser_on_connected();
+                self.sandboxes_on_connected();
             }
             NetEvent::Disconnected { reason } => {
                 if let Some(net) = &self.net { net.block_writes(true); }
@@ -1701,6 +1720,14 @@ impl AppState {
                 }
                 if id.starts_with("browser:") {
                     self.browser_on_net_reply(&id, ok, result, error);
+                    return;
+                }
+                if id == "launch_sandbox_agent" {
+                    self.on_sandbox_launch_reply(ok, result, error);
+                    return;
+                }
+                if id.starts_with("sandbox:") {
+                    self.on_sandbox_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("mention_presets:") {
@@ -1959,6 +1986,7 @@ impl AppState {
                     self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
+                    self.sandboxes_on_data_changed(&payload);
                 }
                 _ => {}
             },
@@ -1982,6 +2010,7 @@ impl AppState {
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
             || self.settings.has_modal_open()
+            || self.sandboxes.has_modal_open()
             || self.routines.confirm_delete.is_some()
     }
 
@@ -2018,6 +2047,7 @@ impl AppState {
         self.browser = browser::BrowserPeek::default();
         self.context.reset_for_live();
         self.settings.reset_for_live();
+        self.sandboxes.reset_for_live();
         self.routines.reset_for_live();
         self.usage.reset_for_live();
         self.usage_telemetry.reset();
@@ -2552,6 +2582,8 @@ mod tests {
             epoch: "origin".into(),
             harness: "codex".into(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot,
         };
         let saved = patterm_sync::cache::encode(&conv).unwrap();
@@ -2601,6 +2633,8 @@ mod tests {
             epoch: "origin".into(),
             harness: "codex".into(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot,
         });
         app.switch_session(None);
@@ -2658,6 +2692,8 @@ mod tests {
                 epoch: "origin".into(),
                 harness: "codex".into(),
                 capabilities: None,
+                placement: None,
+                sandbox: None,
                 snapshot,
             });
             app.switch_session(None);
@@ -2792,6 +2828,8 @@ mod tests {
             epoch: "origin".into(),
             harness: "codex".into(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot,
         };
         app.apply_conversation(conversation.clone());
@@ -2883,6 +2921,8 @@ mod tests {
             epoch: "origin".into(),
             harness: "codex".into(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot,
         };
         app.apply_conversation(echoed.clone());
@@ -3082,6 +3122,8 @@ mod tests {
             epoch: "origin".into(),
             harness: "codex".into(),
             capabilities: None,
+            placement: None,
+            sandbox: None,
             snapshot,
         };
         app.apply_conversation(conversation(snapshot.clone()));
@@ -3223,6 +3265,8 @@ mod tests {
                 epoch: String::new(),
                 harness: "codex".into(),
                 capabilities: None,
+                placement: None,
+                sandbox: None,
                 snapshot,
             };
             let empty = serde_json::json!({"controlling":true,"conversation":window});

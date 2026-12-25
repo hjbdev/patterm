@@ -16,6 +16,7 @@ use crate::agents::files::WorktreeFiles;
 use crate::agents::requests::ParentRequests;
 use crate::agents::restart::Restarts;
 use crate::auto_summaries::AutoSummaries;
+use crate::automations::Automations;
 use crate::bots::Bots;
 use crate::bots::discord::Discord;
 use crate::bots::relay::Relay;
@@ -44,8 +45,8 @@ use crate::projects::LaunchFence;
 use crate::push::Push;
 use crate::push::presence::Presence;
 use crate::remote::{RemoteStatus, Tailscale};
-use crate::automations::Automations;
 use crate::routines::Routines;
+use crate::sandboxes::Sandboxes;
 use crate::secrets::Secrets;
 use crate::snooze::ProjectSnoozes;
 use crate::socket::{Operations, Sockets};
@@ -68,6 +69,7 @@ pub struct AppOverrides {
     pub sockets: Option<Sockets>,
     pub tailscale: Option<Tailscale>,
     pub updates: Option<Updates>,
+    pub sandboxes: Option<Sandboxes>,
 }
 
 /// Complete server state replacing the old runtime service container.
@@ -99,6 +101,7 @@ pub struct AppState {
     pub updates: Updates,
     pub routines: Routines,
     pub automations: Automations,
+    pub sandboxes: Sandboxes,
     pub snoozes: ProjectSnoozes,
     pub push: Push,
     pub presence: Presence,
@@ -182,6 +185,9 @@ impl AppState {
             updates,
             routines: Routines::new(&config.data_dir),
             automations: Automations::new(&config.data_dir),
+            sandboxes: overrides
+                .sandboxes
+                .unwrap_or_else(|| Sandboxes::new(&config.data_dir)),
             snoozes: ProjectSnoozes::default(),
             push: Push::new(&config.data_dir, &config.public_origin),
             presence: Presence::default(),

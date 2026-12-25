@@ -3,6 +3,7 @@ import type { AutoSummaryDto } from "./autoSummaries";
 import type { HarnessInstallation } from "./harnesses";
 import type { Process } from "./processes";
 import type { ProjectKind } from "./projects";
+import type { SessionPlacement, SessionSandboxSummary } from "./sandboxes";
 import type { SidebarState } from "./settings";
 import type { AgentSnooze } from "./snooze";
 import type { StatusLabelColor } from "./statusLabels";
@@ -116,7 +117,15 @@ title: string | null, model: string | null, reasoning: string | null, startedAt:
 /**
  * The paired host that runs it; absent for this host's own.
  */
-host?: string, };
+host?: string,
+/**
+ * Where this session runs (`local` when omitted). Immutable once created.
+ */
+placement?: SessionPlacement,
+/**
+ * Compact sandbox lifecycle summary for sandboxed sessions.
+ */
+sandbox?: SessionSandboxSummary, };
 
 /**
  * A status label as a session shows it, with who pinned it and when.

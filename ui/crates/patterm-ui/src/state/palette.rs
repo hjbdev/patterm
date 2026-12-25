@@ -200,6 +200,7 @@ pub enum PaletteAction {
     ChooseHarness(HarnessId),
     ChoosePreset(usize),
     ChooseWorktree(Option<String>),
+    ChoosePlacement(patterm_protocol::sandboxes::SessionPlacement),
     /// Launch with the page's choices and its input as the first message.
     LaunchAgent,
     /// Drill into the project's saved conversations.
@@ -300,6 +301,7 @@ impl PaletteEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteLaunchField {
     Target,
+    Placement,
     Harness,
     Preset,
     Worktree,
@@ -309,6 +311,7 @@ impl PaletteLaunchField {
     pub fn title(self) -> &'static str {
         match self {
             Self::Target => "Target",
+            Self::Placement => "Run on",
             Self::Harness => "Agent",
             Self::Preset => "Preset",
             Self::Worktree => "Runs in",
@@ -2459,7 +2462,7 @@ impl AppState {
             PaletteAction::LaunchAgent,
         );
         go.drills = false;
-        vec![
+        let mut rows = vec![
             go,
             row(
                 "launch:field:target".into(),
@@ -2468,6 +2471,21 @@ impl AppState {
                 PaletteGlyph::Folder,
                 PaletteAction::OpenLaunchField(PaletteLaunchField::Target),
             ),
+        ];
+        if self.launch_shows_run_on() {
+            let placement_label = match self.resolved_launch_placement() {
+                patterm_protocol::sandboxes::SessionPlacement::Local => "Local",
+                patterm_protocol::sandboxes::SessionPlacement::Sandbox => "New sandbox (Sprites)",
+            };
+            rows.push(row(
+                "launch:field:placement".into(),
+                "Run on".into(),
+                Some(placement_label.into()),
+                PaletteGlyph::Selector("placement".into()),
+                PaletteAction::OpenLaunchField(PaletteLaunchField::Placement),
+            ));
+        }
+        rows.extend([
             row(
                 "launch:field:harness".into(),
                 "Agent".into(),
@@ -2489,7 +2507,8 @@ impl AppState {
                 PaletteGlyph::Worktree,
                 PaletteAction::OpenLaunchField(PaletteLaunchField::Worktree),
             ),
-        ]
+        ]);
+        rows
     }
 
     fn palette_launch_target_label(&self) -> String {
@@ -2559,6 +2578,28 @@ impl AppState {
                         )
                     })
                     .collect()
+            }
+            PaletteLaunchField::Placement => {
+                use patterm_protocol::sandboxes::SessionPlacement;
+                let current = self.resolved_launch_placement();
+                vec![
+                    row(
+                        "launch:set:placement:local".into(),
+                        "Local".into(),
+                        Some("Run directly on the selected host".into()),
+                        PaletteGlyph::Folder,
+                        current == SessionPlacement::Local,
+                        PaletteAction::ChoosePlacement(SessionPlacement::Local),
+                    ),
+                    row(
+                        "launch:set:placement:sandbox".into(),
+                        "New sandbox".into(),
+                        Some("Isolated Sprites sandbox (Claude or Codex)".into()),
+                        PaletteGlyph::Rocket,
+                        current == SessionPlacement::Sandbox,
+                        PaletteAction::ChoosePlacement(SessionPlacement::Sandbox),
+                    ),
+                ]
             }
             PaletteLaunchField::Harness => self
                 .launch_harnesses()
@@ -2887,6 +2928,14 @@ impl AppState {
             }
             PaletteAction::ChooseWorktree(id) => {
                 self.shell.launch_worktree = id;
+                self.sandboxes.clear_eligibility();
+                self.ensure_launch_sandbox_eligibility();
+                self.nav.palette.armed = None;
+                self.palette_pop();
+                return;
+            }
+            PaletteAction::ChoosePlacement(placement) => {
+                self.choose_launch_placement(placement);
                 self.nav.palette.armed = None;
                 self.palette_pop();
                 return;
@@ -2905,6 +2954,14 @@ impl AppState {
             && self.tab == Tab::NewConversation
         {
             self.nav.palette.error = Some("Type a first message to launch from here.".into());
+            return;
+        }
+        // Keep the palette open with the block reason if New sandbox cannot launch now
+        // (e.g. settings refreshing/disabled, unsupported harness, missing token, or folder ineligible).
+        if matches!(row.action, PaletteAction::LaunchAgent)
+            && let Some(reason) = self.launch_sandbox_block_reason()
+        {
+            self.nav.palette.error = Some(reason);
             return;
         }
         if let Some(entry) = &entry
@@ -3018,6 +3075,7 @@ impl AppState {
             | PaletteAction::ChooseHarness(_)
             | PaletteAction::ChoosePreset(_)
             | PaletteAction::ChooseWorktree(_)
+            | PaletteAction::ChoosePlacement(_)
             | PaletteAction::OpenConversations
             | PaletteAction::OpenActions { .. }
             | PaletteAction::OpenEntry(_) => {}
@@ -3040,7 +3098,11 @@ impl AppState {
                 self.palette_push(PalettePage::Rename)
             }
             PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
-            PaletteAction::OpenLaunch => self.palette_push(PalettePage::Launch),
+            PaletteAction::OpenLaunch => {
+                self.sandboxes.reset_launch_choice();
+                self.ensure_launch_sandbox_data();
+                self.palette_push(PalettePage::Launch);
+            }
             PaletteAction::OpenLaunchField(field) => {
                 self.palette_push(PalettePage::LaunchField(*field))
             }
@@ -3527,6 +3589,7 @@ impl AppState {
         self.shell.launch_error = None;
         self.shell.launch_target = None;
         self.shell.launch_target_combo.close();
+        self.sandboxes.reset_launch_choice();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
             self.launch_worktrees().iter().any(|w| &w.id == id)
@@ -3540,6 +3603,7 @@ impl AppState {
         self.shell.mobile_section = MobileSection::Threads;
         self.ensure_mention_host_data();
         self.normalise_launch_harness();
+        self.ensure_launch_sandbox_data();
     }
 
     /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: a
@@ -3579,6 +3643,7 @@ impl AppState {
             self.nav.launcher = LauncherState::default();
             self.shell.launch_harness = harness;
             self.shell.launch_preset = 0;
+            self.shell.launch_error = None;
         }
     }
 
@@ -4203,6 +4268,8 @@ mod sidebar_view_tests {
             parent_id: parent.map(str::to_owned),
             activity_at: Some(at.into()),
             goal: None,
+            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+            sandbox: None,
         }
     }
 

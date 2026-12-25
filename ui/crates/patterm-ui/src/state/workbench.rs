@@ -3,6 +3,7 @@
 
 use patterm_protocol::processes::ProcessKind;
 use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::sandboxes::SessionPlacement;
 use patterm_protocol::workbench::{SessionDto, WorkbenchSnapshot};
 pub use patterm_sync::workbench::{HeldWorkbench, PatchOutcome, apply_patch, apply_read};
 
@@ -191,6 +192,8 @@ pub fn project_snapshot(
                         .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
                         .map(str::to_owned)
                 }),
+                placement: s.placement.unwrap_or(SessionPlacement::Local),
+                sandbox: s.sandbox.clone(),
             });
         }
 

@@ -80,6 +80,19 @@ impl Caller {
         self.session_role == "bot"
     }
 
+    /// Whether the calling session runs inside a remote sandbox. Sandboxed
+    /// callers are refused from silently spawning local children/processes or
+    /// running host-local worktree, browser, or secret tools.
+    pub async fn is_sandboxed(&self, db: &Database) -> AppResult<bool> {
+        if self.session_id.is_empty() {
+            return Ok(false);
+        }
+        Ok(matches!(
+            crate::sandboxes::store::session_placement(db, &self.session_id).await?,
+            Some((patterm_protocol::sandboxes::SessionPlacement::Sandbox, _))
+        ))
+    }
+
     /// Callers that name the project each call works in, rather than
     /// having one.
     pub fn picks_project(&self) -> bool {

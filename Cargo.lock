@@ -3826,6 +3826,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "patterm-sandbox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hex",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "patterm-server"
 version = "0.1.0"
 dependencies = [
@@ -3857,6 +3881,7 @@ dependencies = [
  "patterm-history",
  "patterm-mcp-client",
  "patterm-protocol",
+ "patterm-sandbox",
  "percent-encoding",
  "psychoscript",
  "pulldown-cmark",

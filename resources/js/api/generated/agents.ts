@@ -2,6 +2,7 @@
 import type { Event, Snapshot } from "./conversation";
 import type { AgentCapabilities, HarnessId } from "./harnesses";
 import type { CloseRequestDecision } from "./notifications";
+import type { SandboxWorkspace, SessionPlacement } from "./sandboxes";
 
 export type AgentAttachment = { path: string, name?: string, mime?: string, };
 
@@ -28,7 +29,15 @@ harness: string,
 /**
  * What the harness's adapter supports, when Patterm knows the harness.
  */
-capabilities?: AgentCapabilities, snapshot: Snapshot, };
+capabilities?: AgentCapabilities,
+/**
+ * Where this session runs (`local` when omitted). Immutable once created.
+ */
+placement?: SessionPlacement,
+/**
+ * Sandbox workspace state for sandboxed sessions.
+ */
+sandbox?: SandboxWorkspace, snapshot: Snapshot, };
 
 export type AgentDelivery = { state: DeliveryState, };
 
@@ -209,12 +218,16 @@ initial_prompt?: string,
 /**
  * Uploaded files sent with the first message, at most 20.
  */
-initial_attachments?: Array<AgentAttachment>, };
+initial_attachments?: Array<AgentAttachment>,
+/**
+ * Where the session runs: `local` (default when omitted) or `sandbox`.
+ */
+placement?: SessionPlacement, };
 
 /**
  * The agent a launch started.
  */
-export type LaunchedAgent = { session_id: string, process_id: string, harness: string, name: string, };
+export type LaunchedAgent = { session_id: string, process_id: string, harness: string, name: string, placement?: SessionPlacement, sandbox_id?: string, };
 
 /**
  * `GET /api/agents/{process_id}/older?cursor=`.

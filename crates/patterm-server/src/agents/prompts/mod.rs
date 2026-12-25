@@ -128,6 +128,10 @@ pub struct ResolvedAttachment {
 }
 
 impl Resolved {
+    pub(crate) fn payload_hash(&self) -> String {
+        self.hash()
+    }
+
     /// The payload's identity: the same text and files hash the same.
     pub(super) fn hash(&self) -> String {
         let canonical = json!([
@@ -292,7 +296,99 @@ impl Agents {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// Queues a prompt while a sandboxed agent is still provisioning, or
+    /// refuses prompts once provisioning is cancelling/failed/destroyed.
+    async fn send_during_sandbox_lifecycle(
+        &self,
+        app: &App,
+        process_id: &str,
+        sandbox_state: &str,
+        resolved: Resolved,
+    ) -> AppResult<AgentSent> {
+        if sandbox_state != "provisioning" {
+            return Err(AppError::http(
+                StatusCode::CONFLICT,
+                format!(
+                    "Sandbox process {process_id} is {sandbox_state} and cannot accept prompts"
+                ),
+            ));
+        }
+        let chain = self.ledger.chain(process_id);
+        let _sending = chain.lock().await;
+        // Provisioning may have finished while waiting for the send lock.
+        if self.session_of(process_id).is_some() {
+            drop(_sending);
+            return Box::pin(self.send(app, process_id, resolved)).await;
+        }
+        let hash = resolved.hash();
+        let message_id = resolved
+            .message_id
+            .clone()
+            .unwrap_or_else(Self::new_message_id);
+        if let Some(existing) = held(&app.db, process_id, &message_id).await? {
+            if existing.payload_hash.as_deref() != Some(hash.as_str()) {
+                return Err(conflict(
+                    "This message id was already used with a different payload",
+                ));
+            }
+            return Ok(held_result(&message_id, &existing.turn_kind));
+        }
+        if let Some(known) = submission(&app.db, process_id, &message_id).await? {
+            if known.payload_hash != hash && known.payload_hash != resolved.legacy_hash() {
+                return Err(conflict(
+                    "This message id was already used with a different payload",
+                ));
+            }
+            if known.state == "accepted" {
+                return Ok(known
+                    .result
+                    .as_deref()
+                    .and_then(|result| serde_json::from_str(result).ok())
+                    .unwrap_or(AgentSent {
+                        delivery: DeliveryOutcome::Accepted,
+                        message_id: Some(message_id),
+                        error: None,
+                    }));
+            }
+            return Ok(AgentSent {
+                delivery: DeliveryOutcome::Uncertain,
+                message_id: Some(message_id),
+                error: Some(
+                    known
+                        .error
+                        .unwrap_or_else(|| "Delivery could not be confirmed.".to_owned()),
+                ),
+            });
+        }
+        let sent = self
+            .hold(
+                app,
+                process_id,
+                &message_id,
+                &resolved,
+                &hash,
+                Some("provisioning"),
+            )
+            .await?;
+        app.sockets.send_to_subscribers(
+            process_id,
+            &patterm_protocol::socket::ServerEvent::ConversationEvents(
+                patterm_protocol::agents::ConversationEvents {
+                    process_id: process_id.to_owned(),
+                    epoch: "sandbox:provisioning".to_owned(),
+                    resync: true,
+                    events: Vec::new(),
+                },
+            ),
+        );
+        Ok(sent)
+    }
+
     /// Sends a prompt, or answers a retry of one already sent.
+    ///
+    /// For a sandboxed agent still provisioning asynchronously, prompts are
+    /// accepted immediately into the held-prompt ledger (`DeliveryOutcome::Held`)
+    /// with full `message_id` idempotency and delivered FIFO once after ready.
     pub async fn send(
         &self,
         app: &App,
@@ -301,6 +397,14 @@ impl Agents {
     ) -> AppResult<AgentSent> {
         if resolved.text.trim().is_empty() && resolved.files() == 0 {
             return Err(AppError::refused("Message is empty"));
+        }
+        if self.session_of(process_id).is_none()
+            && let Some(sandbox) =
+                crate::sandboxes::store::find_row_by_process(&app.db, process_id).await?
+        {
+            return self
+                .send_during_sandbox_lifecycle(app, process_id, &sandbox.state, resolved)
+                .await;
         }
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);

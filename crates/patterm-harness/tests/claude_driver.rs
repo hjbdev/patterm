@@ -8,7 +8,10 @@ use std::io::{BufRead as _, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use patterm_harness::claude::{ClaudeDriver, ClaudeEvent, ClaudeLaunch, ClaudeStatus, UserContent};
+use patterm_harness::claude::{
+    ClaudeDriver, ClaudeError, ClaudeEvent, ClaudeLaunch, ClaudeRemote, ClaudeSetting,
+    ClaudeStatus, UserContent,
+};
 use patterm_harness::{Event, PermissionReply};
 use serde_json::{Value, json};
 use support::Scratch;
@@ -44,6 +47,10 @@ fn main() -> ExitCode {
             ("exit_then_prompt_resumes", || {
                 Box::pin(exit_then_prompt_resumes())
             }),
+            (
+                "remote_sandbox_strict_mcp_permissions_and_fail_closed",
+                || Box::pin(remote_sandbox_strict_mcp_permissions_and_fail_closed()),
+            ),
         ],
     )
 }
@@ -69,19 +76,22 @@ fn launch(scratch: &Scratch) -> ClaudeLaunch {
         model: None,
         effort: None,
         capture: None,
+        remote: None,
     }
 }
 
 async fn next(events: &mut Events, matches: impl Fn(&ClaudeEvent) -> bool) -> ClaudeEvent {
+    let mut seen = Vec::new();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
-            .expect("event in time")
+            .unwrap_or_else(|_| panic!("event in time; seen={seen:?}"))
             .expect("driver open")
             .event;
         if matches(&event) {
             return event;
         }
+        seen.push(event);
     }
 }
 
@@ -278,6 +288,203 @@ async fn exit_then_prompt_resumes() {
     driver.stop();
 }
 
+async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let scratch = Scratch::new("claude-remote-sandbox");
+    let socket_path = scratch.0.join("ws-daemon.sock");
+    let connected = Arc::new(AtomicBool::new(true));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let connected_srv = Arc::clone(&connected);
+    let shutdown_srv = Arc::clone(&shutdown);
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server_thread = std::thread::spawn(move || {
+        while !shutdown_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut line = String::new();
+                    if BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .is_ok()
+                    {
+                        let ok = connected_srv.load(Ordering::SeqCst);
+                        let reply = format!("{{\"id\":1,\"result\":{{\"connected\":{ok}}}}}\n");
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let session_id = Uuid::new_v4();
+    let remote_launch = |resume: bool, mode_env: &str| ClaudeLaunch {
+        executable: support::executable(),
+        cwd: scratch.0.clone(),
+        env: vec![
+            (support::FAKE.into(), "claude".into()),
+            ("FAKE_CLAUDE_SANDBOX".into(), mode_env.into()),
+            ("SPRITES_TOKEN".into(), "sprites-secret-canary".into()),
+            ("FLY_API_TOKEN".into(), "fly-secret-canary".into()),
+        ],
+        session_id,
+        resume,
+        mcp_config: scratch.0.join("remote-mcp.json"),
+        context: CONTEXT.into(),
+        context_file: scratch.0.join("context.md"),
+        settings: None,
+        memory_hook: None,
+        model: None,
+        effort: None,
+        capture: None,
+        remote: Some(ClaudeRemote {
+            server_name: "remote_ws".into(),
+            mcp_command: scratch.0.join("patterm-sandbox-mcp"),
+            mcp_args: vec!["--socket".into(), socket_path.display().to_string()],
+            remote_cwd: "/workspace/repo".into(),
+            socket: Some(socket_path.clone()),
+            read_only: false,
+        }),
+    };
+
+    // Host memory_hook and settings are refused before launch.
+    let mut bad_hook = remote_launch(false, "ok");
+    bad_hook.memory_hook = Some(scratch.0.join("memory.md"));
+    assert!(matches!(
+        ClaudeDriver::start(bad_hook),
+        Err(ClaudeError::SandboxPolicy(_))
+    ));
+
+    // Disconnected socket refuses launch before spawning Claude.
+    connected.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        ClaudeDriver::start(remote_launch(false, "ok")),
+        Err(ClaudeError::SandboxDisconnected(_))
+    ));
+    connected.store(true, Ordering::SeqCst);
+
+    // Connected launch writes strict 0600 MCP config, passes --strict-mcp-config and --tools "".
+    let (driver, mut events) = ClaudeDriver::start(remote_launch(false, "ok")).unwrap();
+    assert!(driver.is_remote());
+    assert!(driver.snapshot().remote);
+    assert_eq!(driver.snapshot().controls.mode, "manual");
+
+    // Disallowed modes fail closed.
+    assert!(matches!(
+        driver.configure(ClaudeSetting::Mode("bypassPermissions".into())),
+        Err(ClaudeError::SandboxPolicy(_))
+    ));
+    assert!(matches!(
+        driver.configure(ClaudeSetting::Mode("auto".into())),
+        Err(ClaudeError::SandboxPolicy(_))
+    ));
+    assert!(matches!(
+        driver.leave_memory(None, "note"),
+        Err(ClaudeError::SandboxPolicy(_))
+    ));
+
+    // Run a turn that asks for a forbidden host tool (auto-denied) then a valid remote MCP tool
+    // (routed to normal interactive permission approval).
+    let uuid = prompt(&driver, "sandbox_perm");
+    let ClaudeEvent::Opened(pending) =
+        next(&mut events, |event| matches!(event, ClaudeEvent::Opened(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(pending.request_id(), "remote-perm-1");
+    driver
+        .answer_permission("remote-perm-1", PermissionReply::Once)
+        .unwrap();
+    next(&mut events, |event| {
+        says(event, "host_denied=deny remote_ok=allow")
+    })
+    .await;
+    let ended = next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { .. })
+    })
+    .await;
+    assert!(
+        matches!(ended, ClaudeEvent::TurnEnded { prompt: Some(p), error: None, .. } if p == uuid.to_string())
+    );
+
+    let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
+    assert!(argv.contains("--strict-mcp-config"), "{argv}");
+    assert!(argv.contains("\"--tools\",\"\""), "{argv}");
+    assert!(argv.contains("\"--permission-mode\",\"manual\""), "{argv}");
+    assert!(!argv.contains("--no-session-persistence"), "{argv}");
+    let leaked_env = std::fs::read_to_string(scratch.0.join("leaked-env.txt")).unwrap();
+    assert_eq!(leaked_env, "none");
+    let mcp_text = std::fs::read_to_string(scratch.0.join("remote-mcp.json")).unwrap();
+    let mcp_json: Value = serde_json::from_str(&mcp_text).unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"].as_object().unwrap().len(),
+        1,
+        "{mcp_text}"
+    );
+    assert!(mcp_json["mcpServers"]["remote_ws"].is_object());
+
+    // Disconnect: next prompt fails closed immediately without spawning/writing.
+    connected.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        driver.prompt(
+            Uuid::new_v4(),
+            vec![UserContent::Text {
+                text: "after disconnect".into()
+            }]
+        ),
+        Err(ClaudeError::SandboxDisconnected(_))
+    ));
+    driver.stop();
+    assert!(!scratch.0.join("remote-mcp.json").exists());
+
+    // Reconnect and verify native --resume works with strict flags.
+    connected.store(true, Ordering::SeqCst);
+    let (resumed, mut events) = ClaudeDriver::start(remote_launch(true, "ok")).unwrap();
+    let resume_uuid = prompt(&resumed, "hello");
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { prompt: Some(p), .. } if *p == resume_uuid.to_string())
+    })
+    .await;
+    let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
+    assert!(argv.contains("--resume"), "{argv}");
+    assert!(argv.contains("--strict-mcp-config"), "{argv}");
+    assert!(argv.contains("\"--tools\",\"\""), "{argv}");
+    resumed.stop();
+
+    // Leaked forbidden host tool in system/init must fail closed immediately.
+    let (leaked_driver, mut events) =
+        ClaudeDriver::start(remote_launch(false, "leak_host_tool")).unwrap();
+    let _ = prompt(&leaked_driver, "hello");
+    let exited = next(&mut events, |event| {
+        matches!(event, ClaudeEvent::Exited { failure: true, .. })
+    })
+    .await;
+    assert!(
+        matches!(exited, ClaudeEvent::Exited { failure: true, detail: Some(detail) } if detail.contains("Bash"))
+    );
+    assert!(matches!(
+        leaked_driver.prompt(
+            Uuid::new_v4(),
+            vec![UserContent::Text {
+                text: "retry".into()
+            }]
+        ),
+        Err(ClaudeError::SandboxPolicy(_))
+    ));
+    leaked_driver.stop();
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = server_thread.join();
+}
+
 /// The fake CLI: stream-json on stdio, scripted by prompt text.
 fn fake() {
     if std::env::var_os(EXIT_AT_ONCE).is_some() {
@@ -285,6 +492,20 @@ fn fake() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::fs::write("argv.json", serde_json::to_string(&args).unwrap()).unwrap();
+    let leaked = ["SPRITES_TOKEN", "FLY_API_TOKEN", "PATTERM_SPRITES_TOKEN"]
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect::<Vec<_>>();
+    std::fs::write(
+        "leaked-env.txt",
+        if leaked.is_empty() {
+            "none".to_owned()
+        } else {
+            leaked.join(",")
+        },
+    )
+    .unwrap();
+    let sandbox_mode = std::env::var("FAKE_CLAUDE_SANDBOX").ok();
     let mut out = std::io::stdout();
     let mut frame = |value: Value| {
         writeln!(out, "{value}").unwrap();
@@ -308,6 +529,7 @@ fn fake() {
     let mut asking: Option<String> = None;
     let mut held = Vec::new();
     let mut replies = Vec::new();
+    let mut sandbox_host_reply: Option<String> = None;
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match message["type"].as_str().unwrap_or_default() {
@@ -338,6 +560,31 @@ fn fake() {
                     frame(say(&format!("answered {behavior}")));
                     finish(&mut frame, &asking.take().unwrap());
                     frame(state("idle"));
+                } else if id == "host-perm-1" {
+                    let behavior = response["response"]["behavior"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    sandbox_host_reply = Some(behavior);
+                    // Now ask for a valid remote MCP tool so normal user approval runs.
+                    frame(json!({
+                        "type": "control_request",
+                        "request_id": "remote-perm-1",
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "mcp__remote_ws__remote_write",
+                            "tool_use_id": "toolu_remote_1",
+                            "input": { "path": "a.txt", "content": "hi" }
+                        }
+                    }));
+                } else if id == "remote-perm-1" {
+                    let behavior = response["response"]["behavior"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let host = sandbox_host_reply.take().unwrap_or_default();
+                    frame(say(&format!("host_denied={host} remote_ok={behavior}")));
+                    finish(&mut frame, &asking.take().unwrap());
+                    frame(state("idle"));
                 } else {
                     let outcome = response["response"]["behavior"]
                         .as_str()
@@ -357,8 +604,38 @@ fn fake() {
                     .to_owned();
                 frame(state("running"));
                 frame(lifecycle(&uuid, "started"));
-                frame(json!({ "type": "system", "subtype": "init" }));
+                let init_frame = match sandbox_mode.as_deref() {
+                    Some("ok") => json!({
+                        "type": "system",
+                        "subtype": "init",
+                        "permissionMode": "default",
+                        "tools": ["mcp__remote_ws__remote_read", "mcp__remote_ws__remote_write"],
+                        "mcp_servers": [{ "name": "remote_ws", "status": "connected" }]
+                    }),
+                    Some("leak_host_tool") => json!({
+                        "type": "system",
+                        "subtype": "init",
+                        "permissionMode": "default",
+                        "tools": ["Bash", "mcp__remote_ws__remote_read"],
+                        "mcp_servers": [{ "name": "remote_ws", "status": "connected" }]
+                    }),
+                    _ => json!({ "type": "system", "subtype": "init" }),
+                };
+                frame(init_frame);
                 match text.as_str() {
+                    "sandbox_perm" => {
+                        asking = Some(uuid);
+                        frame(json!({
+                            "type": "control_request",
+                            "request_id": "host-perm-1",
+                            "request": {
+                                "subtype": "can_use_tool",
+                                "tool_name": "Bash",
+                                "tool_use_id": "toolu_host_1",
+                                "input": { "command": "whoami" }
+                            }
+                        }));
+                    }
                     "uuidless" => {
                         held.push(uuid);
                         frame(result(None));
