@@ -80,6 +80,8 @@ function rustReleaseKit(root) {
   executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show-environment) exit "${NO_SESSION:-0}" ;; show) echo "${MAIN_PID:-}" ;; list-units) [[ -z "${LIST_FAIL:-}" ]] || exit 1; printf "%s" "${RUNNING_UNITS:-}" ;; esac\nexit 0');
   executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
   executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
+  // The scripts read their own cgroup with grep. Without this, the tests would fail in a Patterm terminal.
+  executable(path.join(bin, 'grep'), 'for argument; do shift; [[ "$argument" != /proc/self/cgroup ]] || { argument="$CALLS.cgroup"; echo "0::${CGROUP:-/user.slice/session-1.scope}" > "$argument"; }; set -- "$@" "$argument"; done\nexec /usr/bin/grep "$@"');
   const keyFile = path.join(root, 'minisign.pub');
   fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
   const installer = path.join(root, 'install-rust.sh');
@@ -165,7 +167,7 @@ esac
     fs.writeFileSync(calls, '');
     const result = await run('bash', [installer, ...args], {
       PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome,
-      CALLS: calls, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
+      CALLS: calls, TMPDIR: root, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
     });
     return { ...result, calls: fs.readFileSync(calls, 'utf8') };
   };
@@ -404,7 +406,17 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
       assert.ok(fs.existsSync(path.join(share, 'patterm/current')), 'the install is kept while Patterm may be running');
       assert.ok(fs.existsSync(data), 'data is kept while Patterm may be running');
     }
-    let removal = await uninstall(['--keep-data']);
+    // Stopping the service or a host would kill an uninstaller started inside it.
+    const app = '/user.slice/user-1000.slice/user@1000.service/app.slice';
+    for (const unit of ['patterm.service', 'patterm-host-8f8a0f64-terminal-dd49ecd8471d.service', 'patterm-terminal@main.service', 'patterm-integrated-abc.service/child']) {
+      fs.writeFileSync(calls, '');
+      const inside = await uninstall(['--delete-data'], { CGROUP: `${app}/${unit}` });
+      assert.notEqual(inside.status, 0, unit);
+      assert.match(inside.stderr, /inside Patterm.*Nothing was changed/, unit);
+      assert.equal(fs.readFileSync(calls, 'utf8'), '', `nothing is stopped from inside ${unit}`);
+      assert.ok(fs.existsSync(path.join(share, 'patterm/current')) && fs.existsSync(data), unit);
+    }
+    let removal = await uninstall(['--keep-data'], { CGROUP: `${app}/not-patterm.service` });
     assert.equal(removal.status, 0, removal.stderr);
     for (const removed of [path.join(share, 'patterm'), path.join(home, '.local/bin/patterm'), path.join(share, 'applications/patterm.desktop'), environment, path.join(configHome, 'systemd/user/patterm.service')]) {
       assert.equal(fs.existsSync(removed), false, removed);
@@ -416,6 +428,32 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.equal(removal.status, 0, removal.stderr);
     assert.equal(fs.existsSync(data), false, 'the configured data directory is deleted');
     assert.ok(fs.existsSync(lookalike), 'a directory whose name matches the escaped text is not');
+
+    // The launcher names an install somewhere else, so uninstalling needs no
+    // PATTERM_HOME. Files Patterm didn't put there stay.
+    const elsewhere = path.join(root, 'my tools');
+    const launcher = path.join(home, '.local/bin/patterm');
+    for (const shared of [false, true]) {
+      result = await runInstaller(`file://${path.join(releases, '1.5.0')}`, [], { PATTERM_HOME: elsewhere });
+      assert.equal(result.status, 0, result.stderr);
+      if (shared) fs.writeFileSync(path.join(elsewhere, 'notes.txt'), 'mine');
+      removal = await uninstall(['--keep-data']);
+      assert.equal(removal.status, 0, removal.stderr);
+      assert.ok(removal.stdout.includes(`\n  ${elsewhere}\n`), 'it names the directory it removes');
+      assert.deepEqual(fs.existsSync(elsewhere) ? fs.readdirSync(elsewhere) : null, shared ? ['notes.txt'] : null);
+      assert.equal(fs.existsSync(launcher), false);
+    }
+    assert.match(removal.stdout, /Kept .*my tools/);
+
+    // A checkout that happens to be called current isn't an install.
+    const checkout = path.join(root, 'work/current');
+    fs.mkdirSync(path.join(checkout, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'scripts/patterm.sh'), '');
+    fs.mkdirSync(path.join(root, 'work/versions'));
+    fs.symlinkSync(path.join(checkout, 'scripts/patterm.sh'), launcher);
+    removal = await uninstall(['--keep-data']);
+    assert.equal(removal.status, 0, removal.stderr);
+    assert.ok(fs.existsSync(checkout) && fs.existsSync(path.join(root, 'work/versions')), 'a checkout is kept');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
