@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Linux, if you install Patterm on a port other than 8787, the installer points the app at it, as it does on macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
 - If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, `--migrate` prints the commands that switch to it and keep your newer data. Before, it told you to use `--update`, which doesn’t bring it over.
 - Settings › Auto-summaries no longer says it summarises shells. It only summarises agents.
+- “Reset and re-import…” warns that conversations whose files no longer exist will be lost for good.
 
 ### Security
 

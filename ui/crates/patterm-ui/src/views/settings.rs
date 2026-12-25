@@ -2075,7 +2075,7 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         ),
         SettingsConfirm::ResetHistoryImports { .. } => (
             "Reset imported history?".to_owned(),
-            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched.".to_owned(),
+            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched. Conversations whose files no longer exist will be lost for good.".to_owned(),
             "Reset and re-import",
         ),
     };
