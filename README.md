@@ -101,11 +101,13 @@ the browser at `http://localhost:8787` opens the same interface. Reload any tab
 that was open during the update. Links, installed browser apps and push
 notifications from earlier versions keep working. The app needs libxkbcommon
 and either Wayland or X11, and no longer uses WebKitGTK. It opens the server on
-this machine unless `~/.config/patterm-shell/config.json` names another, such as
-`{"server_url": "https://patterm.example.com/"}`. `PATTERM_SERVER_URL` overrides
-both. If your server has a password, sign in once more after updating from the
-old web window. The app keeps that sign-in in the system keyring, such as GNOME
-Keyring or KWallet. Without a keyring you sign in each time you open the app.
+this machine unless `~/.config/patterm-shell/config.json` names another, such
+as `{"server_url": "https://patterm.example.com/"}`. The installer writes that
+file if Patterm's port isn't 8787; if you change the port later, change it
+there too. `PATTERM_SERVER_URL` overrides both. If your server has a password,
+sign in once more after updating from the old web window. The app keeps that
+sign-in in the system keyring, such as GNOME Keyring or KWallet. Without a
+keyring you sign in each time you open the app.
 
 The app updates with the Patterm install on this machine. If it opens a server
 on another machine, update that server separately.

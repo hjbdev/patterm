@@ -288,11 +288,19 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     fs.mkdirSync(customData);
     fs.writeFileSync(path.join(customData, 'app.db'), 'typescript');
     const custom = { HOME: customHome, XDG_DATA_HOME: path.join(root, 'custom-share'), XDG_CONFIG_HOME: path.join(root, 'custom-config') };
+    // The app is told about the port, unless it already names a server.
+    const appConfig = path.join(root, 'custom-config/patterm-shell/config.json');
+    const chosenConfig = path.join(customHome, '.config/patterm-shell/config.json');
+    const chosenServer = '{"server_url": "https://patterm.example.com/"}\n';
+    fs.mkdirSync(path.dirname(chosenConfig), { recursive: true });
+    fs.writeFileSync(chosenConfig, chosenServer);
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...custom, PATTERM_APP_DATA_PATH: customData, PATTERM_PORT: '18787' });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.readFileSync(path.join(customData, 'app.db'), 'utf8'), 'rust-migrated');
     assert.match(result.calls, /curl .*:18787\/health/, 'the port the service was given is checked');
     assert.match(result.stdout, /localhost:18787/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(appConfig, 'utf8')), { server_url: 'http://127.0.0.1:18787' });
+    assert.equal(fs.readFileSync(chosenConfig, 'utf8'), chosenServer);
     const emptyShare = path.join(root, 'empty-share');
     fs.mkdirSync(path.join(emptyShare, 'patterm/versions/0.6.0'), { recursive: true });
     fs.symlinkSync('versions/0.6.0', path.join(emptyShare, 'patterm/current'));
@@ -327,6 +335,7 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service[\s\S]*curl .*\/health/, 'a first install starts the server and checks it answers');
     assert.match(result.stdout, /and running\./);
     assert.ok(fs.existsSync(path.join(share, 'patterm/versions/1.2.0/scripts/install-release.sh')));
+    assert.equal(fs.existsSync(path.join(configHome, 'patterm-shell')), false, 'the app already opens the default port');
     const unitText = fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8');
     assert.match(unitText, /patterm-server/);
     const environmentFile = /^EnvironmentFile=(.+)$/m.exec(unitText)?.[1];
@@ -428,6 +437,12 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.equal(removal.status, 0, removal.stderr);
     assert.equal(fs.existsSync(data), false, 'the configured data directory is deleted');
     assert.ok(fs.existsSync(lookalike), 'a directory whose name matches the escaped text is not');
+
+    // What the installer told the app goes with it; the user's own choice stays.
+    removal = await uninstall(['--keep-data'], custom);
+    assert.equal(removal.status, 0, removal.stderr);
+    assert.equal(fs.existsSync(appConfig), false);
+    assert.equal(fs.readFileSync(chosenConfig, 'utf8'), chosenServer);
 
     // The launcher names an install somewhere else, so uninstalling needs no
     // PATTERM_HOME. Files Patterm didn't put there stay.

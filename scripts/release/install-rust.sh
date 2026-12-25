@@ -493,6 +493,19 @@ adoption_rollback() {
   printf '  systemctl --user daemon-reload && systemctl --user start patterm.service\n'
 }
 
+# The app opens port 8787 unless this file names another server. An existing
+# file is the user's choice. A terminal's XDG_CONFIG_HOME may be missing when
+# the app is opened from the desktop, so write to both places.
+point_app() {
+  local directory file
+  for directory in "$CONFIG_HOME" "$HOME/.config"; do
+    file="$directory/patterm-shell/config.json"
+    [[ ! -e "$file" ]] || continue
+    mkdir -p "$(dirname "$file")"
+    printf '{"server_url":"http://127.0.0.1:%s"}\n' "$PORT" > "$file"
+  done
+}
+
 health_url() { printf 'http://127.0.0.1:%s/health' "${PORT:-8787}"; }
 
 wait_healthy() {
@@ -703,6 +716,7 @@ render_service
 PORT="$(env_file_value PATTERM_PORT)"
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
 install_launcher
+if [[ "${PORT:-8787}" != 8787 ]]; then point_app; fi
 
 # The desktop app needs the server, so a new or migrated install starts it now
 # and at each sign-in. An update leaves a stopped service stopped.

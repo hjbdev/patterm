@@ -54,7 +54,7 @@ DATA_DIRS=("$DATA_DIR" "$CONFIG_HOME/patterm-desktop")
 
 printf 'This stops every Patterm agent and terminal and removes:\n'
 printf '  %s\n' "${INSTALL_DIRS[@]}"
-printf '  %s and %s.previous (earlier from-source installs)\n  ~/.local/bin/patterm, its desktop entry, the systemd user units, and %s\n' \
+printf '  %s and %s.previous (earlier from-source installs)\n  ~/.local/bin/patterm, its desktop entry, the server address saved for the app, the systemd user units, and %s\n' \
   "$DATA_HOME/patterm-desktop" "$DATA_HOME/patterm-desktop" "$ENV_FILE"
 if ! $ASSUME_YES && ! ask 'Uninstall Patterm?'; then
   printf 'Nothing was changed.\n'
@@ -82,6 +82,14 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 rm -f "$ENV_FILE"
 rmdir "$CONFIG_HOME/patterm" 2>/dev/null || true
+# The installer's line for a port other than 8787 would misdirect a later install.
+for directory in "$CONFIG_HOME" "$HOME/.config"; do
+  file="$directory/patterm-shell/config.json"
+  if grep -qxE '\{"server_url":"http://127\.0\.0\.1:[0-9]+"\}' "$file" 2>/dev/null; then
+    rm -f "$file"
+    rmdir "$(dirname "$file")" 2>/dev/null || true
+  fi
+done
 
 rm -f "$HOME/.local/bin/patterm" "$DATA_HOME/applications/patterm.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true; fi

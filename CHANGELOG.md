@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` removes an install you put somewhere else with `PATTERM_HOME`. Before, it left it there and said Patterm was uninstalled. It keeps any other files in that directory.
 - `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
 - When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
+- On Linux, if you install Patterm on a port other than 8787, the installer points the app at it, as it does on macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
 
 ### Security
 
