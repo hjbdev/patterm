@@ -6,7 +6,7 @@
 
 If you updated to 0.9.0 from Settings › About on Linux, **check `~/.config/patterm/patterm.env`**. That update removed any lines you’d added, including `PATTERM_OWNER_LOGIN`. Restore those lines. For “Only me”, you can choose it again in Settings › Remote access instead.
 
-If an earlier install missed your 0.6 desktop projects, update first, then run the installer with `--migrate` for instructions. After switching, set up Remote access and your password again.
+If an earlier install missed your 0.6 desktop projects, update first, then run the installer with `--migrate` for instructions. After switching, set your password again. Leave the Tailscale choice in Settings alone, as it doesn’t work with this folder. Set up Tailscale Serve yourself, as the README describes.
 
 On Linux, the app now uses the port you chose. A first install leaves existing `versions` and `previous` folders alone, and `uninstall.sh` no longer deletes your whole `PATTERM_HOME`.
 

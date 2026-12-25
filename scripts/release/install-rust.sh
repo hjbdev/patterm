@@ -157,7 +157,7 @@ desktop_data_steps() {
   printf '  touch %q &&\n' "$source/.patterm-rust"
   printf "  sed -i 's|^PATTERM_DATA_DIR=.*|PATTERM_DATA_DIR=\"%s\"|' %q\n" "${setting//\'/\'\\\'\'}" "$env_file"
   printf '  systemctl --user start patterm.service\n'
-  printf 'After switching, set up Remote access and your password again.\n'
+  printf 'After switching, set your password again. Leave the Tailscale choice in Settings alone, as it doesn’t work with this folder. Set up Tailscale Serve yourself, as the README describes.\n'
   printf 'If the import fails, Patterm starts again with the data it has now.\n'
   printf 'The import keeps an untouched copy in %s.ts-backup-*. To switch back, quit Patterm, set PATTERM_DATA_DIR in %s to %s again and start patterm.service.\n' "$source" "$env_file" "$DATA_DIR"
 }
