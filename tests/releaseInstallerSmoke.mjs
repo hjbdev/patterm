@@ -322,6 +322,15 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     fs.mkdirSync(missedData);
     fs.writeFileSync(path.join(missedData, 'app.db'), 'typescript');
     const settings = fs.readFileSync(missedEnv, 'utf8');
+    // Versions before 0.9.0 can't import that data, so they update first.
+    const missedBuild = path.join(missed.XDG_DATA_HOME, 'patterm/current/BUILD');
+    const build = fs.readFileSync(missedBuild, 'utf8');
+    fs.writeFileSync(missedBuild, build.replace(/^version=.*$/m, 'version=0.9.0-beta.2'));
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...missed, ACTIVE: '0' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Rerun with --update, then with --migrate/);
+    assert.doesNotMatch(result.stderr, /patterm-server import/);
+    fs.writeFileSync(missedBuild, build);
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate', '--reserve-gib', '4', '--secrets-key', exportedKey], { ...missed, ACTIVE: '0' });
     assert.notEqual(result.status, 0);
     assert.doesNotMatch(result.calls, /stop|start|import/);

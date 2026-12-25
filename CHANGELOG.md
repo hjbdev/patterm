@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
 - When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
 - On Linux, if you install Patterm on a port other than 8787, the installer points the app at it, as it does on macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
-- If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, `--migrate` prints the commands that switch to it and keep your newer data. Before, it told you to use `--update`, which doesn’t bring it over.
+- If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, `--migrate` prints the commands that switch to it and keep your newer data. Run `--update` first. Before, `--migrate` only told you to use `--update`, which doesn’t bring the data over.
 - Settings › Auto-summaries no longer says it summarises shells. It only summarises agents.
 - “Reset and re-import…” warns that conversations whose files no longer exist will be lost for good.
 - Settings no longer says the assistant is never compacted. Patterm only skips it during a voice call.

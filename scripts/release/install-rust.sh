@@ -334,6 +334,10 @@ else
   if ! $HAS_TS_INSTALL && ! $HAS_TS_UNIT && ! $HAS_TS_DATA; then
     if $CURRENT_IS_RUST; then
       if [[ -f "$DESKTOP_DATA/app.db" && ! -f "$DESKTOP_DATA/.patterm-rust" ]] && ! same_path "$DESKTOP_DATA" "$DATA_DIR"; then
+        # Importers before 0.9.0 refuse the browser files kept beside that data.
+        if version_lt "$(sed -n 's/^version=//p' "$CURRENT/BUILD" 2>/dev/null)" 0.9.0; then
+          fail "the old desktop app's data is still in $DESKTOP_DATA, but this version can't bring it over. Rerun with --update, then with --migrate"
+        fi
         desktop_data_steps >&2
         exit 1
       fi
