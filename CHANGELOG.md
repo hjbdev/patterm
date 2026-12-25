@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
+
 ## [0.9.0] - 2026-12-25
 
 The main changes since 0.8.0. The 0.9.0 beta sections below list every change.
