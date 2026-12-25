@@ -2314,8 +2314,7 @@ impl AppState {
             server_row.primary = cmd.primary.clone();
             server_row.confirmation = cmd
                 .confirmation
-                .as_ref()
-                .map(String::as_str)
+                .as_deref()
                 .or((cmd.id == QUIT_COMMAND).then_some(QUIT_WITH_NOTHING_RUNNING))
                 .map(|text| palette_confirmation_text(text, cmd.confirm_verb.as_deref()));
             rows.push(server_row);

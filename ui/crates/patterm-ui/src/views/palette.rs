@@ -838,6 +838,7 @@ mod tests {
             key: Key::Enter,
             mods: Mods::default(),
         });
+        settle(&mut rt);
         let palette = &rt.state.nav.palette;
         assert!(palette.open && palette.armed.is_some(), "holding Enter only asks");
     }
