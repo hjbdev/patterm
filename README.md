@@ -267,9 +267,9 @@ fallback, and terminal frames bypass Vue reactive state. See the
 ## Licence
 
 Patterm is released under the MIT licence; see `LICENSE`. `THIRD_PARTY_NOTICES.md`
-lists the shipped npm packages, Electron, the sidecar's Rust crates and statically
-linked libraries, and copied source with their licences. Run `pnpm run notices`
-after changing dependencies. `pnpm run check` fails when the file is out of date,
+lists the Rust crates shipped on every platform, fonts, statically linked
+libraries, and copied source with their licences. Run `pnpm run notices`
+after changing dependencies. CI fails when the file is out of date,
 or when a dependency has no licence, no licence file, or a copyleft licence that
 needs review. Add missing licence texts to `scripts/third-party-licences/`.
 

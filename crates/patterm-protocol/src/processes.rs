@@ -1,19 +1,16 @@
 //! Shells and commands, and the requests that start, change and end them.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export_to = "processes.ts")]
 pub enum ProcessKind {
     Command,
     Agent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export_to = "processes.ts")]
 pub enum ProcessStatus {
     Running,
     /// Ended by itself, with exit code 0 or none.
@@ -28,9 +25,8 @@ pub enum ProcessStatus {
 
 /// What a process is doing. Terminals are `working` while they print and
 /// `idle` otherwise; agents use the rest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export_to = "processes.ts")]
 pub enum Activity {
     Working,
     Thinking,
@@ -41,9 +37,8 @@ pub enum Activity {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "processes.ts")]
 pub struct Process {
     pub id: String,
     pub parent_process_id: Option<String>,
@@ -61,44 +56,34 @@ pub struct Process {
     pub worktree_id: Option<String>,
     pub auto_restart: bool,
     pub exited_at: Option<String>,
-    #[ts(type = "number | null")]
     pub exit_code: Option<i64>,
     /// The paired host that runs it; absent for this host's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub host: Option<String>,
 }
 
 /// Starts a shell, or `command` through the shell.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CreateProcess {
     pub project_id: String,
     #[serde(default)]
-    #[ts(optional)]
     pub parent_process_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub name: Option<String>,
     /// Run through the user's shell; empty or absent starts the shell itself.
     #[serde(default)]
-    #[ts(optional)]
     pub command: Option<String>,
     /// Defaults to the worktree's directory, else the project's.
     #[serde(default)]
-    #[ts(optional)]
     pub cwd: Option<String>,
     /// One of the project's worktrees, to start in.
     #[serde(default)]
-    #[ts(optional)]
     pub worktree_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub auto_restart: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreatedProcess {
     pub process_id: String,
     pub pty_process_id: String,
@@ -106,45 +91,38 @@ pub struct CreatedProcess {
 
 /// Changes a process. A running process restarts when its command or
 /// directory changes.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateProcess {
     pub name: String,
     /// Absent keeps the command.
     #[serde(default)]
-    #[ts(optional)]
     pub command: Option<String>,
     /// Absent keeps the directory; "" clears it.
     #[serde(default)]
-    #[ts(optional)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub auto_restart: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdatedProcess {
     pub process_id: String,
     pub pty_process_id: Option<String>,
     pub restarted: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenameProcess {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoppedProcess {
     pub process_id: String,
     pub status: ProcessStatus,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "processes.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClosedProcesses {
     /// The process and every descendant it closed.
     pub closed: Vec<String>,

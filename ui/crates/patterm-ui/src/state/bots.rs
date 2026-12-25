@@ -2136,6 +2136,8 @@ impl AppState {
             self.bots.loading = false;
             if ok {
                 if let Some(wire) = result.as_ref().and_then(parse_overview) {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::bot_faces::sync(&wire.bots);
                     self.bots.apply_overview(wire);
                     self.bots.loaded = true;
                     self.bots_ensure_conversation();

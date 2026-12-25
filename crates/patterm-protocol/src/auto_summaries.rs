@@ -3,12 +3,10 @@
 //! TypeScript `AutoSummarySettings`'s, so stored values carry over.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// The harness CLI that writes summaries.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "autoSummaries.ts")]
 pub enum SummaryProvider {
     #[default]
     Claude,
@@ -38,9 +36,8 @@ impl SummaryProvider {
 }
 
 /// The model each provider summarises with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "autoSummaries.ts")]
 pub struct SummaryModels {
     pub claude: String,
     pub codex: String,
@@ -69,9 +66,8 @@ impl SummaryModels {
 
 /// The reasoning level each provider asks for; null keeps the model's own.
 /// OpenCode's stateless endpoint takes none.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "autoSummaries.ts")]
 pub struct SummaryReasoning {
     pub claude: Option<String>,
     pub codex: Option<String>,
@@ -87,9 +83,8 @@ impl Default for SummaryReasoning {
 }
 
 /// The `auto_summaries.v1` setting.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export_to = "autoSummaries.ts")]
 pub struct AutoSummarySettings {
     pub enabled: bool,
     pub provider: SummaryProvider,
@@ -236,8 +231,7 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<S
 }
 
 /// Whether a provider's CLI was discovered, and why not.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
-#[ts(export_to = "autoSummaries.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SummaryProviderStatus {
     pub provider: SummaryProvider,
     pub available: bool,
@@ -246,9 +240,8 @@ pub struct SummaryProviderStatus {
 
 /// The setting with each provider's availability, and the summariser's
 /// state on this host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "autoSummaries.ts")]
 pub struct AutoSummaryStatus {
     pub settings: AutoSummarySettings,
     pub providers: Vec<SummaryProviderStatus>,
@@ -259,9 +252,8 @@ pub struct AutoSummaryStatus {
 }
 
 /// A session's latest recap, as the workbench shows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "autoSummaries.ts")]
 pub struct AutoSummaryDto {
     /// `complete`, `partial` or `catching_up`; null before coverage was kept.
     pub coverage: Option<String>,

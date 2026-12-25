@@ -4,8 +4,8 @@
 import { figureFontsFor, figureFontStyle } from '../../../app/Services/HtmlFigure';
 import type { FontSettings } from '../../../app/Services/FontFamilies';
 
-const FACES = import.meta.glob<string>(['../assets/fonts/*/*-latin-{4,5,6,7}00-normal.woff2', '../assets/fonts/*/*-latin-ext-{4,5,6,7}00-normal.woff2'], { query: '?inline', import: 'default' });
-const PREFIX = '../assets/fonts/';
+const FACES = import.meta.glob<string>(['../../../ui/assets/fonts/*/*-latin-{4,5,6,7}00-normal.woff2', '../../../ui/assets/fonts/*/*-latin-ext-{4,5,6,7}00-normal.woff2'], { query: '?inline', import: 'default' });
+const PREFIX = '../../../ui/assets/fonts/';
 const loaded = new Map<string, Promise<string | null>>();
 
 function face(file: string): Promise<string | null> {

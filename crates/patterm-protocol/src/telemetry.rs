@@ -6,12 +6,10 @@ use std::collections::BTreeMap;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// Where PostHog receives events.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "telemetry.ts")]
 pub enum TelemetryHost {
     #[default]
     Us,
@@ -30,22 +28,19 @@ impl TelemetryHost {
 
 /// The settings as the client reads them. `epoch` names this opt-in, and is
 /// unset while telemetry is off.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "telemetry.ts")]
 pub struct TelemetrySettings {
     pub enabled: bool,
     pub api_key: String,
     pub host: TelemetryHost,
-    #[ts(optional = nullable)]
     pub epoch: Option<String>,
 }
 
 /// Turns telemetry on or off. The browser route validates the project key
 /// before it becomes this.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export_to = "telemetry.ts")]
 pub struct TelemetrySettingsUpdate {
     pub enabled: bool,
     pub api_key: String,
@@ -100,11 +95,9 @@ const MAX_SECONDS: f64 = 86_400.0;
 const MAX_ENTRIES: usize = 2000;
 
 /// What a client counted since its last report, under the opt-in `epoch`.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
-#[ts(export_to = "telemetry.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TelemetryRecord {
     pub epoch: String,
-    #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
     /// Interactions, by feature.
@@ -115,7 +108,6 @@ pub struct TelemetryRecord {
     /// Seconds on each page.
     pub seconds: BTreeMap<String, f64>,
     /// Every component the build ships, so unused ones can be listed.
-    #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub components: Option<Vec<String>>,
 }
@@ -199,20 +191,17 @@ impl TryFrom<UncheckedRecord> for TelemetryRecord {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "telemetry.ts")]
 pub enum Sentiment {
     Like,
     Dislike,
 }
 
 /// A like or dislike, with an optional note.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
-#[ts(export_to = "telemetry.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TelemetryFeedback {
     pub sentiment: Sentiment,
-    #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
     pub note: String,
@@ -251,8 +240,7 @@ impl<'de> Deserialize<'de> for TelemetryFeedback {
 }
 
 /// Whether a report or feedback was taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "telemetry.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryAccepted {
     pub accepted: bool,
 }

@@ -11,7 +11,6 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection};
-use ts_rs::TS;
 
 use crate::link::OPENCODE_BACKING_REASON;
 use crate::read::{
@@ -119,8 +118,7 @@ pub struct ConversationHits {
     pub conversations: Vec<ConversationHit>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConversationHit {
     #[serde(flatten)]
     pub conversation: Conversation,
@@ -133,9 +131,8 @@ pub struct ConversationHit {
 }
 
 /// A message hit's excerpt; a title or path hit is already visible in the row.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct SearchMatch {
     pub message_id: Option<String>,
     pub preview: Option<String>,
