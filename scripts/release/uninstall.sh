@@ -95,7 +95,9 @@ rm -f "$HOME/.local/bin/patterm" "$DATA_HOME/applications/patterm.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true; fi
 # PATTERM_HOME may hold other things too, so only Patterm's go.
 for directory in "${INSTALL_DIRS[@]}"; do
-  rm -rf "$directory"/{versions,current{,.new},previous{,.new},.install.lock} "$directory"/.previous.*
+  # All but versions are single files or links, so a folder with one of these names isn't Patterm's.
+  rm -f "$directory"/{current{,.new},previous{,.new},.install.lock} "$directory"/.previous.* 2>/dev/null || true
+  rm -rf "$directory/versions"
   [[ ! -e "$directory" ]] || rmdir "$directory" 2>/dev/null \
     || printf 'Kept %s because it has other files in it.\n' "$directory"
 done

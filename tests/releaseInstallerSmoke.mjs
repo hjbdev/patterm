@@ -496,11 +496,15 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     for (const shared of [false, true]) {
       result = await runInstaller(`file://${path.join(releases, '1.5.0')}`, [], { PATTERM_HOME: elsewhere });
       assert.equal(result.status, 0, result.stderr);
-      if (shared) fs.writeFileSync(path.join(elsewhere, 'notes.txt'), 'mine');
+      if (shared) {
+        fs.mkdirSync(path.join(elsewhere, 'previous'));
+        fs.writeFileSync(path.join(elsewhere, 'previous/notes.txt'), 'mine');
+      }
       removal = await uninstall(['--keep-data']);
       assert.equal(removal.status, 0, removal.stderr);
       assert.ok(removal.stdout.includes(`\n  ${elsewhere}\n`), 'it names the directory it removes');
-      assert.deepEqual(fs.existsSync(elsewhere) ? fs.readdirSync(elsewhere) : null, shared ? ['notes.txt'] : null);
+      assert.deepEqual(fs.existsSync(elsewhere) ? fs.readdirSync(elsewhere) : null, shared ? ['previous'] : null);
+      if (shared) assert.ok(fs.existsSync(path.join(elsewhere, 'previous/notes.txt')), 'a folder that shares a name is kept');
       assert.equal(fs.existsSync(launcher), false);
     }
     assert.match(removal.stdout, /Kept .*my tools/);
