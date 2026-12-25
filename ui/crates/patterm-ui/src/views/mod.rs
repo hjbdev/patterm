@@ -883,6 +883,12 @@ fn utility_btn(
         .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted }))
 }
 
+/// The desktop workspace card's height: the window less its insets and the 8 pt above and below.
+fn workspace_height(cx: &Cx<AppState>) -> f32 {
+    let safe = cx.safe_area();
+    cx.window_size().1 - safe[0] - safe[2].max(cx.keyboard_inset()) - 16.0
+}
+
 pub(crate) fn workspace_card(
     s: &AppState,
     k: &Kit,
@@ -922,7 +928,10 @@ pub(crate) fn workspace_card(
                 .w_full()
                 .child(content),
         )
-        .children(drawer.then(|| terminal_drawer::view(s, terminal_touch::shown(cx))));
+        .children(
+            drawer
+                .then(|| terminal_drawer::view(s, terminal_touch::shown(cx), workspace_height(cx))),
+        );
     // The phone uses the same rounded outline as Projects, with only a top hairline.
     if mobile {
         return card_chrome(card, CardEdge::Top, c.border_shell);
@@ -3808,10 +3817,65 @@ mod verification {
             drawer.target,
             card.target
         );
-        assert!((dh - super::terminal_drawer::DRAWER_H).abs() < 1.0);
+        assert!((dh - crate::state::drawer_height::DEFAULT).abs() < 1.0);
         assert!((dy + dh - (cy + ch)).abs() < 2.0, "drawer sits at the card's foot");
         assert!(find_live(&rt, "term-drawer-tab-proc_watch").is_some());
         assert_eq!(rt.state.tab, Tab::Conversation, "the drawer leaves the page in place");
+
+        // Its top edge drags within bounds, and a double-click resets it.
+        use crate::state::drawer_height;
+        let height = |rt: &Runtime<AppState>| find_live(rt, "terminal-drawer").unwrap().rect[3];
+        let edge = |rt: &Runtime<AppState>| {
+            let [x, y, w, h] = find_live(rt, "term-drawer-resize").expect("resize handle").target;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let drag = |rt: &mut Runtime<AppState>, dy: f32| {
+            let (x, y) = edge(rt);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            for i in 1..=4 {
+                rt.pointer_move(x, y + dy * i as f32 / 4.0);
+                rt.frame(1.0 / 60.0);
+                let drawer = find_live(rt, "terminal-drawer").unwrap();
+                assert_eq!(drawer.rect, drawer.target, "it keeps up with the pointer");
+            }
+            rt.pointer_up(x, y + dy);
+            settle(rt);
+        };
+        drag(&mut rt, -100.0);
+        assert_eq!(height(&rt), drawer_height::DEFAULT + 100.0);
+        drag(&mut rt, 600.0);
+        assert_eq!(height(&rt), drawer_height::MIN);
+        rt.set_viewport((1280.0, 1000.0), 1.0);
+        settle(&mut rt);
+        drag(&mut rt, -900.0);
+        assert_eq!(height(&rt), drawer_height::MAX);
+
+        // A shorter window shows less of the preference, and a taller one brings it back.
+        rt.set_viewport((1280.0, 600.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), 600.0 - 16.0 - 200.0);
+        let (x, y) = edge(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 60.0);
+        send_key(&mut rt, Key::Escape);
+        rt.pointer_up(x, y + 60.0);
+        settle(&mut rt);
+        rt.set_viewport((1280.0, 1000.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), drawer_height::MAX);
+
+        rt.set_viewport((1280.0, 400.0), 1.0);
+        settle(&mut rt);
+        let (x, y) = edge(&rt);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), drawer_height::DEFAULT);
+        assert!(rt.state.shell.drawer_refit_at.is_none());
 
         // Pop-out moves to the full terminal and closes the drawer.
         click(&mut rt, "term-drawer-popout");

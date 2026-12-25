@@ -694,6 +694,7 @@ pub fn run_native() {
                 let mut state = AppState::live();
                 state.load_prefetch_choice();
                 state.load_sidebar_width();
+                state.load_drawer_height();
                 return state;
             }
             AppState::live()

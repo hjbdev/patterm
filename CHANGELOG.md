@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Push notifications from a bot show its face, emoji or picture in Rune, as they did in the earlier web client.
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 - Rune’s command palette has Quit Patterm, which stops the server and everything it runs on that machine, and Restart all agents, which restarts idle agents so they pick up changed settings. Both ask first. After Quit, the desktop window that asked closes, and other windows and browsers say Patterm has stopped.
+- Drag the top edge of Rune’s terminal drawer to resize it, in the browser and the desktop app, or double-click it to reset it. The height is remembered on each device, and browsers keep the one you set in the earlier web client.
 
 ### Changed
 

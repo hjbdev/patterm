@@ -10,6 +10,7 @@ pub mod context;
 pub mod conversation;
 mod device_store;
 pub mod diff;
+pub mod drawer_height;
 pub mod feed;
 pub mod figures;
 pub mod gallery;
@@ -308,7 +309,7 @@ pub struct AppState {
     pub terminal_resize_seq: u32,
     pub terminal_cols_rows: (u16, u16),
     /// The terminal pane last laid out: its width and height in points, and whether it is a phone's.
-    terminal_pane: Option<(f32, f32, bool)>,
+    pub(crate) terminal_pane: Option<(f32, f32, bool)>,
     /// The terminals pinned beside the conversation, by PTY, but for the selected one.
     pinned_terminals: HashMap<String, terminal::TerminalPane>,
     /// Panels pinned beside the conversation (`state::tiling`).
