@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Built-in Patterm Auto mode: opt-in central permission approver across Claude Code, Codex, Antigravity, and OpenCode sessions (including routines by default). Forces harnesses into per-action ask mode while managed, evaluates requests with deterministic fast-path/escalation rules and a configurable System One classifier, hides native "Always allow" on escalated cards, records a forward-only audit log with JSONL export, and adds Settings › Agents › Auto mode plus conversation status, review, and auto-approved strip UI in Rune.
+- Push notifications from a bot show its face, emoji or picture in Rune, as they did in the earlier web client.
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
 
 ### Changed
@@ -17,7 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
 - Browsers now open Rune at Patterm’s normal address instead of the earlier web client. Links to pages, `/experimental/` links, installed browser apps and push notifications keep working. Reload any tab that was open during the update.
 - Agents show charts, diagrams and mockups as native figures, including agents resumed after the update. One still running from before is told to use the new tools if it tries the old ones.
-- Push notifications from a bot show Patterm’s icon instead of the bot’s picture for now.
 - An installed browser app on a computer always has its title bar.
 - Installing from source with `./install.sh` builds the web client with `wasm-bindgen` and no longer needs pnpm.
 
