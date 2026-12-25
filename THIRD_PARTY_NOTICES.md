@@ -4053,26 +4053,6 @@ SOFTWARE.
 
 ## MIT
 
-- accesskit 0.25.2 (Rust crate)
-- accesskit_android 0.9.1 (Rust crate)
-- accesskit_consumer 0.39.3 (Rust crate)
-- endi 1.1.1 (Rust crate)
-- rune-accesskit-atspi-common 0.21.1 (Rust crate)
-- rune-accesskit-macos 0.27.2 (Rust crate)
-- rune-accesskit-unix 0.24.1 (Rust crate)
-- rune-accesskit-windows 0.35.2 (Rust crate)
-- winnow 0.7.15 (Rust crate)
-- winnow 1.0.5 (Rust crate)
-- x11-dl 2.21.0 (Rust crate)
-- zbus-lockstep 0.5.2 (Rust crate)
-- zmij 1.0.23 (Rust crate)
-- zmij_ecma 1.0.23 (Rust crate)
-- zvariant_utils 4.2.0 (Rust crate)
-
-- Shared licence text 4 (Permission is hereby granted, free of charge, to any) — see below.
-
-## MIT
-
 - android-properties 0.2.2 (Rust crate)
 
 ```text
@@ -4680,6 +4660,19 @@ THE SOFTWARE.
 - libxkbcommon (system library). Keyboard layouts in the Linux desktop app.
 - Wayland (libwayland-client) (system library). The Linux desktop app's connection to a Wayland compositor.
 - Xlib and libxcb (system library). The Linux desktop app's connection to an X server.
+
+## MIT
+
+- endi 1.1.1 (Rust crate)
+- winnow 0.7.15 (Rust crate)
+- winnow 1.0.5 (Rust crate)
+- x11-dl 2.21.0 (Rust crate)
+- zbus-lockstep 0.5.2 (Rust crate)
+- zmij 1.0.23 (Rust crate)
+- zmij_ecma 1.0.23 (Rust crate)
+- zvariant_utils 4.2.0 (Rust crate)
+
+- Shared licence text 4 (Permission is hereby granted, free of charge, to any) — see below.
 
 ## MIT
 
@@ -7132,6 +7125,72 @@ Unless required by applicable law or agreed to in writing, software distributed
 under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
 CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
+```
+
+## MIT AND BSD-3-Clause
+
+- accesskit 0.25.2 (Rust crate)
+- accesskit_android 0.9.1 (Rust crate)
+- accesskit_consumer 0.39.3 (Rust crate)
+- rune-accesskit-atspi-common 0.21.1 (Rust crate)
+- rune-accesskit-macos 0.27.2 (Rust crate)
+- rune-accesskit-unix 0.24.1 (Rust crate)
+- rune-accesskit-windows 0.35.2 (Rust crate)
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+Parts are derived from Chromium, under this licence:
+
+Copyright 2015 The Chromium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## MIT AND BSD-3-Clause
