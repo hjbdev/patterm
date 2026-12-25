@@ -80,12 +80,13 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload 2>/dev/null || true
   systemctl --user reset-failed 'patterm*' 2>/dev/null || true
 fi
+port="$(sed -n 's/^PATTERM_PORT="\(.*\)"$/\1/p' "$ENV_FILE" 2>/dev/null | tail -n 1 || true)"
 rm -f "$ENV_FILE"
 rmdir "$CONFIG_HOME/patterm" 2>/dev/null || true
 # The installer's line for a port other than 8787 would misdirect a later install.
 for directory in "$CONFIG_HOME" "$HOME/.config"; do
   file="$directory/patterm-shell/config.json"
-  if grep -qxE '\{"server_url":"http://127\.0\.0\.1:[0-9]+"\}' "$file" 2>/dev/null; then
+  if grep -qxF "{\"server_url\":\"http://127.0.0.1:$port\"}" "$file" 2>/dev/null; then
     rm -f "$file"
     rmdir "$(dirname "$file")" 2>/dev/null || true
   fi

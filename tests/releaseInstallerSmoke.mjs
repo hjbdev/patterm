@@ -291,7 +291,7 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     // The app is told about the port, unless it already names a server.
     const appConfig = path.join(root, 'custom-config/patterm-shell/config.json');
     const chosenConfig = path.join(customHome, '.config/patterm-shell/config.json');
-    const chosenServer = '{"server_url": "https://patterm.example.com/"}\n';
+    const chosenServer = '{"server_url":"http://127.0.0.1:9901"}\n';
     fs.mkdirSync(path.dirname(chosenConfig), { recursive: true });
     fs.writeFileSync(chosenConfig, chosenServer);
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...custom, PATTERM_APP_DATA_PATH: customData, PATTERM_PORT: '18787' });
