@@ -203,7 +203,7 @@ PORT="$(env_file_value PATTERM_PORT)"
 ORIGIN="$(env_file_value PATTERM_PUBLIC_ORIGIN)"
 DATA_DIR="$(env_file_value PATTERM_DATA_DIR)"
 DATA_DIR="${DATA_DIR:-${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}}"
-DESKTOP_DATA="$CONFIG_HOME/patterm-desktop"
+DESKTOP_DATA="${PATTERM_APP_DATA_PATH:-$CONFIG_HOME/patterm-desktop}"
 SERVICE_HOME="$(env_file_value HOME)"
 SERVICE_SHELL="$(env_file_value SHELL)"
 SERVICE_PATH="$(env_file_value PATH)"
@@ -700,6 +700,7 @@ fi
 SWAPPED=true
 swap_current "versions/$RELEASE_VERSION"
 render_service
+PORT="$(env_file_value PATTERM_PORT)"
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
 install_launcher
 
@@ -744,6 +745,8 @@ if $DATA_MIGRATED; then
   if [[ -f "$DESKTOP_DATA/app.db" && ! -f "$DESKTOP_DATA/.patterm-rust" ]]; then
     printf 'The old desktop app kept separate projects and conversations in %s. They were not brought across, and uninstall.sh offers to delete them, so copy that directory if you need it.\n' "$DESKTOP_DATA"
   fi
+elif $MIGRATE; then
+  printf 'No earlier Patterm data was found in %s or %s, so Patterm starts empty.\n' "$DATA_DIR" "$DESKTOP_DATA"
 fi
 if $ADOPTING; then
   printf 'The build you updated from is untouched in %s. Remove it and the *.pre-release-backup files once you have verified this release.\n' "$SOURCE_ROOT"

@@ -98,7 +98,7 @@ verify-release)
   ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
   ;;
 install-service)
-  port="8787"
+  port="\${PATTERM_PORT:-8787}"
   origin="http://127.0.0.1:8787"
   data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
   while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
@@ -277,6 +277,26 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.equal(fs.readFileSync(`${desktopData}.ts-backup-20261207-120000/app.db`, 'utf8'), 'typescript');
     assert.ok(fs.readFileSync(path.join(desktopConfig, 'patterm/patterm.env'), 'utf8').includes(`PATTERM_DATA_DIR="${desktopData}"\n`));
     assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service/, 'the migrated server is started');
+
+    // The old app could be pointed at another directory; with no data at all,
+    // the installer says that it starts empty.
+    const customHome = path.join(root, 'custom-home');
+    const customData = path.join(root, 'custom-data');
+    fs.mkdirSync(customHome);
+    fs.mkdirSync(customData);
+    fs.writeFileSync(path.join(customData, 'app.db'), 'typescript');
+    const custom = { HOME: customHome, XDG_DATA_HOME: path.join(root, 'custom-share'), XDG_CONFIG_HOME: path.join(root, 'custom-config') };
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...custom, PATTERM_APP_DATA_PATH: customData, PATTERM_PORT: '18787' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(customData, 'app.db'), 'utf8'), 'rust-migrated');
+    assert.match(result.calls, /curl .*:18787\/health/, 'the port the service was given is checked');
+    assert.match(result.stdout, /localhost:18787/);
+    const emptyShare = path.join(root, 'empty-share');
+    fs.mkdirSync(path.join(emptyShare, 'patterm/versions/0.6.0'), { recursive: true });
+    fs.symlinkSync('versions/0.6.0', path.join(emptyShare, 'patterm/current'));
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { HOME: path.join(root, 'empty-home'), XDG_DATA_HOME: emptyShare, XDG_CONFIG_HOME: path.join(root, 'empty-config') });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /No earlier Patterm data was found .* starts empty/);
 
     // With data in both places the server's is migrated, and the other named.
     const bothHome = path.join(root, 'both-home');
