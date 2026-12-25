@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, `--migrate` prints the commands that switch to it and keep your newer data. Before, it told you to use `--update`, which doesn’t bring it over.
 - Settings › Auto-summaries no longer says it summarises shells. It only summarises agents.
 - “Reset and re-import…” warns that conversations whose files no longer exist will be lost for good.
+- Settings no longer says the assistant is never compacted. Patterm only skips it during a voice call.
 
 ### Security
 
