@@ -31,6 +31,8 @@ use crate::net::{NetClient, default_server_url};
 use crate::state::context::ProjectPageKind;
 use crate::state::conversation::ConversationUiState;
 use crate::state::settings::SettingsSection;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+use crate::state::settings::notifications::desktop as notifications;
 use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
 use patterm_protocol::conversation::DeliveryStatus;
@@ -679,6 +681,9 @@ pub fn run_native() {
         if !demo_mode && !rune::is_headless() && !desktop::prepare() {
             return;
         }
+        if !demo_mode && !rune::is_headless() {
+            notifications::register(desktop::shares_window());
+        }
         desktop::name_window();
     }
     let init: fn() -> AppState = if demo_mode {
@@ -712,7 +717,16 @@ pub fn run_native() {
     let app = app
         .trackpad_momentum(false)
         .wheel_curve(rune::WheelCurve::CubicBezier(0.0, 0.0, 0.58, 1.0));
+    #[cfg(not(target_os = "android"))]
+    let app = app.on_window(notifications::window_opened);
+    #[cfg(windows)]
+    let app = app.on_open_url(notifications::open_url);
     let handle = app.handle();
+    // Before the window opens, so a click that started the app on macOS arrives too.
+    #[cfg(not(target_os = "android"))]
+    if !demo_mode {
+        notifications::listen(handle.clone());
+    }
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
     let started = std::sync::Once::new();
