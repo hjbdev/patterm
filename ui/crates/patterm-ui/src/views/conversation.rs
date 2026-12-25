@@ -223,7 +223,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                         .map(prose),
                 )
                 .children(grouped_rows)
-                .children(figure_notice(s).map(prose))
                 .children(error_notice.map(prose)),
         );
     let reading = col()
@@ -1403,42 +1402,6 @@ fn context_popover(
             ),
     )
     .build(k, layer)
-}
-
-fn figure_notice(s: &AppState) -> Option<El> {
-    let figures = s.html_figure_ids().count();
-    if figures == 0 {
-        return None;
-    }
-    let c = ds::c();
-    Some(
-        row()
-            .key("conv-figures-unavailable")
-            .mt(10.0)
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(8.0)
-            .radius(r::MD)
-            .items_start()
-            .fill(c.muted.alpha(0.30))
-            .border(1.0, c.border_subtle)
-            .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
-            .child(
-                text(format!(
-                    "{} HTML {} in this conversation. Open Patterm in a web browser to view {}.",
-                    figures,
-                    if figures == 1 { "figure" } else { "figures" },
-                    if figures == 1 { "it" } else { "them" },
-                ))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-            ),
-    )
 }
 
 pub(super) fn media_viewer(

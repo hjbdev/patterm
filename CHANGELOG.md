@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
+- Browsers now open Rune at Patterm’s normal address instead of the earlier web client. Links to pages, `/experimental/` links, installed browser apps and push notifications keep working. Reload any tab that was open during the update.
+- Agents show charts, diagrams and mockups as native figures, including agents resumed after the update. One still running from before is told to use the new tools if it tries the old ones.
+- Push notifications from a bot show Patterm’s icon instead of the bot’s picture for now.
+- An installed browser app on a computer always has its title bar.
+- Installing from source with `./install.sh` builds the web client with `wasm-bindgen` and no longer needs pnpm.
+
+### Removed
+
+- The earlier web client is no longer served, and with it go sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+- HTML figures and their templates. Older conversations show a note where one was.
 
 ### Fixed
 

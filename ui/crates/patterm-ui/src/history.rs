@@ -83,21 +83,16 @@ export function pattermShowUnread(total) {
         let path = loc.pathname().ok()?;
         let search = loc.search().ok().unwrap_or_default();
         let hash = loc.hash().ok().unwrap_or_default();
-        let (base, page) = super::split_base(&path);
-        if page.is_empty() {
+        if path == "/" {
             return None;
         }
         let history = win.history().ok()?;
         let state = history.state().unwrap_or_default();
-        let _ = history.replace_state_with_url(&state, "", Some(&format!("{base}{hash}")));
-        Some(format!("/{page}{search}"))
+        let _ = history.replace_state_with_url(&state, "", Some(&format!("/{hash}")));
+        Some(format!("{path}{search}"))
     }
 
-    /// The page's exact current URL, including its base path.
-    ///
-    /// The app can be served from `/` or from a prefix such as
-    /// `/experimental/`. History entries copy this URL so a push or replace
-    /// keeps the prefix instead of resetting to `/`.
+    /// The page's exact current URL, which history entries copy.
     fn current_url() -> Option<String> {
         let win = web_sys::window()?;
         let loc = win.location();
@@ -146,7 +141,7 @@ export function pattermShowUnread(total) {
             return;
         };
         if let Ok(hist) = win.history() {
-            // Returns to the "home" entry, whose URL keeps the same base path.
+            // Returns to the "home" entry.
             let _ = hist.back();
         }
     }
@@ -166,20 +161,8 @@ pub use imp::{install, push_detail, sync_home, take_link};
 #[cfg(target_arch = "wasm32")]
 pub use imp::{on_link, on_paste, show_unread};
 
-/// The app's own address and the page after it.
-#[cfg(any(test, target_arch = "wasm32"))]
-fn split_base(path: &str) -> (&str, &str) {
-    const PREFIX: &str = "/experimental/";
-    let at = if path.starts_with(PREFIX) {
-        PREFIX.len()
-    } else {
-        1
-    };
-    path.split_at(at.min(path.len()))
-}
-
-/// Keep the server path intact, including deployments under a prefix. Only IDs
-/// and navigation state go in the fragment, never drafts or transcript text.
+/// Where the app is. Only IDs and navigation state go in the fragment, never
+/// drafts or transcript text.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Location {
     pub project: String,
@@ -246,20 +229,5 @@ pub(crate) fn sync_location(s: &crate::state::AppState) {
     if let Ok(history) = win.history() {
         let state = history.state().unwrap_or_default();
         let _ = history.replace_state_with_url(&state, "", Some(&hash));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_link_is_split_from_the_address_the_app_is_served_at() {
-        for (path, split) in [
-            ("/", ("/", "")),
-            ("/projects/p/agents/a", ("/", "projects/p/agents/a")),
-            ("/experimental/", ("/experimental/", "")),
-            ("/experimental/usage", ("/experimental/", "usage")),
-        ] {
-            assert_eq!(super::split_base(path), split);
-        }
     }
 }

@@ -843,6 +843,9 @@ fn patterm_namespace(
                 );
             }
             let Some(&name) = names.iter().find(|name| **name == first) else {
+                if let Some(replacement) = call.tools.replacement(first, &call.caller) {
+                    return Resolved::from(Failure::missing(replacement.to_owned()));
+                }
                 return Resolved::from(
                     Failure::missing(format!("Unknown Patterm tool {PATTERM_SERVER}.{first}"))
                         .suggestions(suggestions(first, &names)),

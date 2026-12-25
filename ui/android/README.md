@@ -5,7 +5,7 @@ This is a development build of the shared Rune client. It connects to an existin
 ## Connect
 
 1. Install the signed ARM64 APK on Android 8.0 or later. For a private Tailscale server, connect the phone to the same tailnet.
-2. Enter the server's HTTPS origin, for example `https://workstation.example.ts.net`. Omit paths such as `/experimental/`. A hostname alone implies HTTPS. The server needs a trusted certificate. A raw tailnet IP generally won't match the certificate.
+2. Enter the server's HTTPS origin, for example `https://workstation.example.ts.net`. Leave out any path. A hostname alone implies HTTPS. The server needs a trusted certificate. A raw tailnet IP generally won't match the certificate.
 3. Tap **Connect** and sign in if prompted. The app uses the server's existing HTTP endpoints and secure WebSocket. Use Back from the top level to return to the server chooser. **Forget server and session** removes local sign-in state. It does not revoke a session on the server.
 
 Build 11 requests Internet access and permission to check network status for read-ahead. Voice calls, push notifications and background connectivity are outside this first version. Android can suspend the app or reclaim its process. Run long tasks on the server as usual.

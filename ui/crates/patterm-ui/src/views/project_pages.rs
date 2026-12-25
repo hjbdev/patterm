@@ -1891,9 +1891,8 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         );
 
     let md_style = ds::patterm_markdown_style(k);
-    let items: Vec<TranscriptItem<'_>> = s
-        .context
-        .history_rows
+    let history_rows = crate::views::figures::with_figure_notes(&s.context.history_rows);
+    let items: Vec<TranscriptItem<'_>> = history_rows
         .iter()
         .map(|row| TranscriptItem {
             row,
@@ -2193,6 +2192,19 @@ mod tests {
             live(&rt, "history-transcript-status").is_none(),
             "transcript rows render"
         );
+
+        // Imported replies don't know their figures, so any figure gets the note.
+        let reply =
+            serde_json::from_value::<crate::state::context::HistoryMessage>(serde_json::json!({
+                "id": "msg_figure", "role": "assistant", "kind": "message",
+                "text": "Here it is:\n\n[patterm_figure:builds]\n\nDone.",
+            }))
+            .ok()
+            .and_then(|message| message.to_row())
+            .expect("a reply row");
+        let shown = crate::views::figures::with_figure_notes(std::slice::from_ref(&reply));
+        assert!(shown[0].text.contains("There was a figure here."));
+        assert!(!shown[0].text.contains("patterm_figure"));
 
         // Remote rows are host-labelled and rows without a native ID cannot resume.
         rt.update(|s, _| {
