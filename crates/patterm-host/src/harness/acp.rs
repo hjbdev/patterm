@@ -55,6 +55,7 @@ pub(super) async fn start(
         mcp_servers: launch.mcp_servers,
         settings_directory: launch.settings_directory,
         brain: launch.brain,
+        auto_approval_managed: launch.auto_approval_managed,
         capture: None,
     })
     .map_err(|error| error.to_string())?;
@@ -409,6 +410,12 @@ impl Live for Agy {
                     Err("Voice is only supported on Codex".into())
                 }
                 Command::UpdateQueued { .. } => Err("Antigravity has no prompt queue".into()),
+                Command::SetAutoApprovalManaged { enabled } => {
+                    match self.driver.get()?.set_auto_approval_managed(enabled).await {
+                        Ok(applied) => Ok(json!({ "deferred": !applied })),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
             }
         })
     }

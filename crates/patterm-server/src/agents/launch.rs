@@ -158,7 +158,22 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             Path::new(&plan.cwd),
         )
         .await?;
-        let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
+        let auto_cfg = app
+            .auto_permissions
+            .settings(&app.db)
+            .await
+            .unwrap_or_default();
+        let auto_managed = auto_cfg.manages_harness(&plan.harness, &plan.session_role);
+        let mut launch = assemble(
+            config,
+            &plan,
+            &files,
+            &identity,
+            &saved,
+            context,
+            external,
+            auto_managed,
+        )?;
         if let Launch::Codex(codex) = &mut launch {
             codex.instructions =
                 codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take())
@@ -541,7 +556,22 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         Path::new(&plan.cwd),
     )
     .await?;
-    let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
+    let auto_cfg = app
+        .auto_permissions
+        .settings(&app.db)
+        .await
+        .unwrap_or_default();
+    let auto_managed = auto_cfg.manages_harness(&plan.harness, &plan.session_role);
+    let mut launch = assemble(
+        config,
+        &plan,
+        &files,
+        &identity,
+        &saved,
+        context,
+        external,
+        auto_managed,
+    )?;
     if let Launch::Codex(codex) = &mut launch {
         codex.instructions =
             codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take()).await?;
@@ -682,6 +712,7 @@ pub(super) async fn record_reattached_instructions(
 }
 
 /// Each harness's launch, with Patterm's MCP server in its own form.
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     config: &ServerConfig,
     plan: &Plan,
@@ -690,6 +721,7 @@ fn assemble(
     saved: &serde_json::Value,
     context: String,
     external: LaunchEntries,
+    auto_approval_managed: bool,
 ) -> AppResult<Launch> {
     let saved_text = |key: &str| {
         saved
@@ -733,6 +765,7 @@ fn assemble(
                 settings: None,
                 model: plan.model.clone(),
                 effort: plan.reasoning.clone(),
+                auto_approval_managed,
             })
         }
         "codex" => {
@@ -772,6 +805,7 @@ fn assemble(
                     || saved_flag("service_tier_explicit"),
                 plan_mode: saved_flag("plan_mode"),
                 answered_plan: saved_text("answered_plan"),
+                auto_approval_managed,
             })
         }
         "agy" => {
@@ -797,6 +831,7 @@ fn assemble(
                 },
                 settings_directory: config.acp_settings_dir(),
                 brain: antigravity_brain(),
+                auto_approval_managed,
             })
         }
         "opencode" => Launch::OpenCode(OpenCodeLaunch {
@@ -817,6 +852,7 @@ fn assemble(
                 _ => Vec::new(),
             },
             tracked: Vec::new(),
+            auto_approval_managed,
         }),
         other => {
             return Err(AppError::http(

@@ -173,7 +173,7 @@ pub(crate) fn union_spans(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Redacted {
+pub struct Redacted {
     pub text: String,
     pub count: i64,
 }
@@ -365,7 +365,7 @@ impl Redactor {
         redacted
     }
 
-    pub(crate) fn redact(&self, input: Option<&str>) -> Redacted {
+    pub fn redact(&self, input: Option<&str>) -> Redacted {
         self.known().redact(input.unwrap_or_default())
     }
 

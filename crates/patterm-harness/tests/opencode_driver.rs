@@ -82,6 +82,10 @@ fn main() -> ExitCode {
             ("bridge_token_is_persistent_and_owner_only", || {
                 Box::pin(bridge_token_is_persistent_and_owner_only())
             }),
+            (
+                "auto_approval_managed_patches_session_permissions_ruleset",
+                || Box::pin(auto_approval_managed_patches_session_permissions_ruleset()),
+            ),
         ],
     )
 }
@@ -1509,6 +1513,23 @@ async fn native_agents_merge_listed_children_and_loaded_lineage() {
         view.messages
             .iter()
             .all(|row| row.parent_id.as_deref() != Some("msg_c2-1"))
+    );
+}
+
+async fn auto_approval_managed_patches_session_permissions_ruleset() {
+    let fake = Fake::start("opencode-auto-managed").await;
+    let client = fake.client();
+    let spec = fake.spec(SESSION);
+    let (session, _events) = client.session(spec);
+
+    session.set_auto_approval_managed(true).await.unwrap();
+    session.set_auto_approval_managed(false).await.unwrap();
+    assert_eq!(
+        fake.sent("PATCH /api/session/ses_root"),
+        [
+            json!({ "permissions": [{ "action": "*", "resource": "*", "effect": "ask" }] }),
+            json!({ "permissions": [] }),
+        ]
     );
 }
 

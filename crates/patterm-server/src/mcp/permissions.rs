@@ -204,7 +204,10 @@ struct Pending {
     /// `mcp_tool_permissions.server_key`: `patterm`, or an external
     /// server's ID.
     server_key: String,
+    server_name: String,
     tool_name: String,
+    destructive: bool,
+    args: Value,
     permission: Permission,
     decide: oneshot::Sender<Decision>,
 }
@@ -312,13 +315,17 @@ impl Approvals {
             patch: None,
             plan: None,
             feedback: Some(true),
+            auto_reason: None,
         };
         lock(&self.pending).insert(
             id.clone(),
             Pending {
                 process_id: process_id.to_owned(),
                 server_key: "automation".to_owned(),
+                server_name: "automation".to_owned(),
                 tool_name: "automation_create".to_owned(),
+                destructive: true,
+                args: args.cloned().unwrap_or(Value::Null),
                 permission,
                 decide,
             },
@@ -350,12 +357,16 @@ impl Approvals {
     ) -> Result<(), String> {
         let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let (decide, decision) = oneshot::channel();
+        let destructive = ask.hint.starts_with("Destructive ");
         lock(&self.pending).insert(
             id.clone(),
             Pending {
                 process_id: process_id.to_owned(),
                 server_key: ask.server_key.to_owned(),
+                server_name: ask.server_name.to_owned(),
                 tool_name: ask.tool_name.to_owned(),
+                destructive,
+                args: args.clone(),
                 permission: card(&id, ask, args),
                 decide,
             },
@@ -387,6 +398,24 @@ impl Approvals {
             .into_iter()
             .map(|(_, permission)| permission)
             .collect()
+    }
+
+    /// Exposes un-truncated arguments and tool annotations for a pending
+    /// code-mode approval so `PermissionBroker` evaluates it through the same
+    /// pipeline as native harness permissions.
+    pub fn inspect_pending(
+        &self,
+        request_id: &str,
+    ) -> Option<crate::auto_permissions::policy::McpPermissionInfo> {
+        let guard = lock(&self.pending);
+        let pending = guard.get(request_id)?;
+        Some(crate::auto_permissions::policy::McpPermissionInfo {
+            server_key: pending.server_key.clone(),
+            server_name: pending.server_name.clone(),
+            tool_name: pending.tool_name.clone(),
+            destructive: pending.destructive,
+            args: pending.args.clone(),
+        })
     }
 
     /// Answers an approval. False when it no longer waits, or belongs to
@@ -501,6 +530,7 @@ fn card(id: &str, ask: &Ask<'_>, args: &Value) -> Permission {
         patch: None,
         plan: None,
         feedback: Some(true),
+        auto_reason: None,
     }
 }
 

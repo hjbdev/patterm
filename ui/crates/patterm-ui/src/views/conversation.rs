@@ -411,6 +411,30 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .truncate(),
             )
             .children(host.as_deref().map(components::host_badge))
+            .children(
+                s.conversation
+                    .snapshot()
+                    .is_some_and(|snap| snap.auto_managed == Some(true))
+                    .then(|| {
+                        row()
+                            .key("conv-auto-pill")
+                            .px(6.0)
+                            .py(2.0)
+                            .ml(2.0)
+                            .gap(4.0)
+                            .radius(r::FULL)
+                            .fill(c.muted.alpha(0.55))
+                            .border(1.0, c.border)
+                            .center_y()
+                            .child(icon(&icons::SHIELD_CHECK, 11.0).color(c.success))
+                            .child(
+                                text("Auto")
+                                    .font(TextStyle::new(11.0, 500.0).lh(14.0))
+                                    .color(c.text_soft)
+                                    .single_line(),
+                            )
+                    }),
+            )
             .children(status_label.as_ref().map(|label| {
                 components::status_label_pill(&label.name, label.color, false).ml(2.0)
             })),

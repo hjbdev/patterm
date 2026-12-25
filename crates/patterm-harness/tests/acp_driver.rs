@@ -51,6 +51,10 @@ fn main() -> ExitCode {
             ("resume_migrates_legacy_per_session_settings", || {
                 Box::pin(resume_migrates_legacy_per_session_settings())
             }),
+            (
+                "auto_approval_managed_forces_default_and_disables_mcp_auto_allow",
+                || Box::pin(auto_approval_managed_forces_default_and_disables_mcp_auto_allow()),
+            ),
         ],
     )
 }
@@ -75,6 +79,7 @@ fn launch(scratch: &Scratch, resume_id: Option<&str>) -> AcpLaunch {
         mcp_servers: Vec::new(),
         settings_directory: scratch.0.join("settings"),
         brain,
+        auto_approval_managed: false,
         capture: None,
     }
 }
@@ -379,6 +384,82 @@ async fn resume_migrates_legacy_per_session_settings() {
     resumed.reasoning = None;
     let (driver, _events) = start(resumed).await;
     assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
+}
+
+async fn auto_approval_managed_forces_default_and_disables_mcp_auto_allow() {
+    let scratch = Scratch::new("acp-auto-managed");
+    let mut cfg = launch(&scratch, None);
+    cfg.auto_approval_managed = true;
+    let (driver, mut events) = start(cfg).await;
+    let mode_of = |d: &AcpDriver| {
+        d.snapshot()
+            .controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "mode")
+            .and_then(|o| o["currentValue"].as_str())
+            .map(str::to_owned)
+    };
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(
+        mode_of(&driver).as_deref(),
+        Some("default"),
+        "managed ACP session forces default mode"
+    );
+    // Toggle off restores unmanaged state without corrupting saved policy, and waits for native confirmation.
+    assert!(driver.set_auto_approval_managed(false).await.unwrap());
+    assert!(!driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    // Toggle back on confirms native `default` mode synchronously against the fake ACP daemon.
+    assert!(driver.set_auto_approval_managed(true).await.unwrap());
+    assert_eq!(mode_of(&driver).as_deref(), Some("default"));
+
+    // Busy turn: On -> Off(deferred) keeps auto_approval_managed=true until native restore,
+    // and reversing back Off -> On before turn end cancels the deferred disable immediately.
+    prompt(&driver, "hold").await;
+    next(&mut events, |event| says(event, "holding")).await;
+    assert!(
+        !driver.set_auto_approval_managed(false).await.unwrap(),
+        "disabling while busy must defer until turn ends"
+    );
+    assert!(
+        driver.snapshot().controls.auto_approval_managed,
+        "deferred disable must not clear auto_approval_managed before native restore"
+    );
+    assert!(
+        driver.set_auto_approval_managed(true).await.unwrap(),
+        "reversing a deferred toggle back to confirmed state must cancel pending immediately"
+    );
+    driver.interrupt().unwrap();
+    next(&mut events, |event| {
+        matches!(event, AcpEvent::Status(AcpStatus::Idle))
+    })
+    .await;
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(
+        mode_of(&driver).as_deref(),
+        Some("default"),
+        "cancelled deferred disable must not restore native auto after turn ends"
+    );
+
+    // Busy turn: On -> Off(deferred) stays managed while busy and only transitions to Idle
+    // after the deferred native restore confirms `mode = auto` and `auto_approval_managed = false`.
+    prompt(&driver, "hold").await;
+    next(&mut events, |event| says(event, "holding")).await;
+    assert!(!driver.set_auto_approval_managed(false).await.unwrap());
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    driver.interrupt().unwrap();
+    next(&mut events, |event| {
+        matches!(event, AcpEvent::Status(AcpStatus::Idle))
+    })
+    .await;
+    assert!(
+        !driver.snapshot().controls.auto_approval_managed,
+        "deferred disable must be confirmed before Idle is emitted"
+    );
+    assert_eq!(mode_of(&driver).as_deref(), Some("auto"));
+
     driver.stop().await;
 }
 
