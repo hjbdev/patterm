@@ -90,11 +90,6 @@ The summariser returns a goal-led paragraph, a one-line status, and (if
 **Generate titles** is on) a short title for agents nobody has named. A name you
 or an agent choose always wins. Turning titles off clears generated titles.
 
-Shell and other non-agent processes have no conversation history. They are
-summarised from the last 100 rows of the rendered terminal viewport, capped at
-12 KiB. Scrolling changes the viewport and can change that input. Snapshots
-under 40 characters, or unchanged since the last recap, make no request.
-
 ### Coverage
 
 Each agent recap has a coverage state. Incomplete coverage appears in recap
@@ -129,9 +124,9 @@ summaries wait for it.
 ## Scheduling and privacy
 
 An agent becomes eligible when you message it through Patterm (conversation
-input or steering a queued message), and stays enrolled across restarts. Only top-level agents are summarised; children that other agents
-spawned are skipped. Shell processes need fresh input after Patterm restarts or
-settings change. An agent is skipped while a permission prompt is open.
+input or steering a queued message), and stays enrolled across restarts. Only
+top-level agents are summarised; children that other agents spawned are skipped.
+An agent is skipped while a permission prompt is open.
 
 A request starts when imported history has changed and been quiet for two
 seconds, and at least the minimum interval (15 s, 30 s, or 1 minute; default
