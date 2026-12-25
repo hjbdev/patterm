@@ -67,9 +67,6 @@ On Windows, from PowerShell:
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
 ```
 
-Until 0.9.0 is out, `latest` is 0.8.0, with the Electron app. For a beta, use the
-commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
-
 The installer starts Patterm's service, which also starts when you sign in, and
 adds Patterm to `~/Applications` or the Start menu and a `patterm` command. The
 service listens on port 8787, or `PATTERM_PORT` if you set it for the first
