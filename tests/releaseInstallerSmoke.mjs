@@ -523,6 +523,27 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
   }
 });
 
+for (const name of ['versions', 'previous']) {
+  test(`a first install leaves an existing ${name} folder alone`, { skip: linuxOnly || !arch }, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-first-install-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const { release, runInstaller } = rustReleaseKit(root);
+    const home = path.join(root, 'my tools');
+    const folder = path.join(home, name);
+    const file = path.join(folder, 'my-tool/notes.txt');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'mine');
+    const before = fs.readdirSync(home, { recursive: true });
+
+    const result = await runInstaller(`file://${release('1.2.0').directory}`, [], { PATTERM_HOME: home });
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.ok(result.stderr.includes(folder), result.stderr);
+    assert.deepEqual(fs.readdirSync(home, { recursive: true }), before);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'mine');
+    assert.equal(result.calls, '');
+  });
+}
+
 test('the Rust installer adopts a source-built Rust install without touching its data or the old build', { skip: linuxOnly || !arch }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-adopt-'));
   const children = [];

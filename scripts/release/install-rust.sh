@@ -207,6 +207,15 @@ case "$(uname -m)" in
 esac
 for command in tar gzip sha256sum flock curl; do require "$command"; done
 
+# Both Rust and TypeScript releases have a current link. Check before creating the lock.
+if [[ ! -L "$CURRENT" || ! -d "$CURRENT" ]]; then
+  for path in "$PATTERM_HOME"/{versions,previous}; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      fail "$path already exists. Choose a different PATTERM_HOME."
+    fi
+  done
+fi
+
 mkdir -p "$PATTERM_HOME"
 exec 9> "$PATTERM_HOME/.install.lock"
 flock -n 9 || fail 'another Patterm installer is running; retry when it finishes'
