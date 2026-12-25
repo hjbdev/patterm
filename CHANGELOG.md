@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
+The main changes since 0.8.0. The 0.9.0 beta sections below list every change.
+
+### Added
+
+- Rune, Patterm’s new interface, on Linux, Windows, macOS, Android and in the browser.
+- The Rust server on Windows and macOS, experimental: nobody has tried it by hand on a real Windows PC or Mac yet.
+- Feed, where agents from every project and paired computer post what they changed and ask questions.
+- Auto mode, which can approve safe agent actions and ask you about the rest. It is off by default.
+
+### Changed
+
+- Browsers open Rune at Patterm’s normal address, and `patterm` on Linux opens a native app instead of a web window.
+- The Windows and macOS downloads are the Rust server and Rune instead of the Electron app. The Electron app can’t update itself to this version, and its projects, conversations and settings aren’t carried over. They stay on disk.
+
+### Removed
+
+- The earlier web client, the Electron app and the TypeScript server.
+- Saved memory. Nothing reads the notes you already have, so copy any you need before updating.
+- Semantic history search, with its model and index. Older versions can’t open the history database afterwards.
+- HTML figures, sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+
 ## [0.9.0-beta.16] - 2026-12-25
 
 ### Added
