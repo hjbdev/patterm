@@ -71,7 +71,9 @@ pub(crate) fn server_is_local() -> bool {
 /// path, so Rune's own relaunch would start this release again; macOS starts the app bundle the
 /// installer replaced, which Rune's relaunch already does.
 pub(crate) fn restart(tx: &mut Tx) {
-    let Some(updated) = updated_exe() else {
+    // Windows reports the path this was started by, usually already under `current`.
+    let this = || cfg!(windows).then(std::env::current_exe)?.ok();
+    let Some(updated) = updated_exe().or_else(this) else {
         tx.relaunch();
         return;
     };

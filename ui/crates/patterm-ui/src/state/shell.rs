@@ -1267,7 +1267,8 @@ struct NotificationFeed {
 }
 
 /// Before `App::on_focus` first reports: whether the page has the keyboard focus
-/// (`document.hasFocus()`); natively, a visible window counts as focused until then.
+/// (`document.hasFocus()`). A desktop window hears only that it has the focus, so until then it
+/// opened behind another one, as after an update restarts it.
 #[cfg(target_arch = "wasm32")]
 fn window_focused() -> bool {
     use wasm_bindgen::JsCast;
@@ -1289,7 +1290,7 @@ fn window_focused() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn window_focused() -> bool {
-    true
+    cfg!(target_os = "android")
 }
 
 /// Whether an agent asks for real input: a permission or a question.
