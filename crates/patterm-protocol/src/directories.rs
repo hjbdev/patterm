@@ -1,24 +1,18 @@
 //! Browsing the server's folders, for choosing a project's.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
-#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export_to = "directories.ts")]
 pub struct DirectoryQuery {
     /// Absolute or `~/…`; the home folder when empty.
-    #[ts(optional, as = "Option<String>")]
     pub path: String,
     /// Keeps entries whose name contains this, ignoring case.
-    #[ts(optional, as = "Option<String>")]
     pub filter: String,
-    #[ts(optional, as = "Option<bool>")]
     pub show_hidden: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "directories.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryListing {
     pub path: String,
     /// None at the root.
@@ -30,8 +24,7 @@ pub struct DirectoryListing {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "directories.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectoryEntry {
     pub name: String,
     pub path: String,

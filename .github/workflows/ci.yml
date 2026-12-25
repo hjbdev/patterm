@@ -51,10 +51,10 @@ jobs:
             grep -qvE '^(ui/|crates/patterm-(server|harness|history|host|mcp-client|platform|service)/|docs/|README\.md$|CHANGELOG\.md$)|^$' <<< "$files" \
               || changed '/Cargo\.(toml|lock)$' || core=false
             rust_server=false
-            if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|resources/js/api/generated/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
+            if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
             rust_ui=false
             # Everything the client compiles in from outside ui/.
-            if changed '^(ui/|crates/patterm-protocol/|resources/js/assets/fonts/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
+            if changed '^(ui/|crates/patterm-protocol/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
             windows_rust=false
             if $rust_server || changed '^(scripts/release/(.*windows|install-rust\.ps1)|tests/windows)'; then windows_rust=true; fi
             macos_server=false
@@ -109,6 +109,21 @@ jobs:
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
 
+  # The installers, the browser app's files and the licence notices.
+  scripts:
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs
+      # Fetches every platform's crates to read their licences, and compiles nothing.
+      - run: node scripts/third-party-notices.mjs --check
+
   # Rust server workspace formatting & Clippy (runs in parallel with rust-server-test).
   rust-server-lint:
     needs: changes
@@ -157,7 +172,7 @@ jobs:
           cache-hit: ${{ steps.cache.outputs.cache-hit }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # Rune UI formatting & Clippy (runs in parallel with rust-ui-android and rust-ui-test).
+  # Rune UI formatting & Clippy (runs in parallel with the other rust-ui jobs).
   rust-ui-lint:
     needs: changes
     if: needs.changes.outputs.rust_ui == 'true'
@@ -209,6 +224,32 @@ jobs:
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang" AR_aarch64_linux_android="$bin/llvm-ar"
           cargo clippy --locked --lib --target aarch64-linux-android -- -D warnings
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The client browsers get. Only releases build it.
+  rust-ui-web:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-web
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+          target: wasm32-unknown-unknown
+      - name: Check the browser client
+        run: cargo check --locked -p patterm-ui --lib --target wasm32-unknown-unknown
       - uses: ./.github/actions/rust-deps-save
         with:
           directory: ui

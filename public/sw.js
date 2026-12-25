@@ -12,7 +12,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     for (const name of await caches.keys()) {
       if (name.startsWith('patterm-offline-') && name !== CACHE) await caches.delete(name);
-      // Bot faces the Vue client drew, which nothing keeps up to date now.
+      // Bot faces the Vue client drew; Rune keeps its own cache.
       if (name === 'patterm-push-avatars') await caches.delete(name);
     }
     await self.clients.claim();
@@ -43,9 +43,9 @@ self.addEventListener('push', (event) => {
   // Every push must show a notification: browsers revoke subscriptions that
   // receive silent pushes. The server already skips pushes while a client is
   // focused.
-  event.waitUntil(self.registration.showNotification(title, {
+  event.waitUntil((async () => self.registration.showNotification(title, {
     body: typeof data.body === 'string' ? data.body : '',
-    icon: '/icons/icon-192.png',
+    icon: (bot && await botFace(bot)) || '/icons/icon-192.png',
     badge: '/icons/badge-96.png',
     tag,
     // Browsers reject renotify without a tag. Each message from a bot buzzes,
@@ -53,8 +53,22 @@ self.addEventListener('push', (event) => {
     renotify: Boolean(tag) && (data.urgency === 'high' || Boolean(bot)),
     requireInteraction: data.urgency === 'high',
     data: { url, id: data.id }
-  }));
+  }))());
 });
+
+// Rune draws each bot's face into this cache (ui/crates/patterm-ui/src/bot_faces.rs).
+// Notification icons can't be read through the worker, so it is passed inline.
+async function botFace(botId) {
+  try {
+    const cached = await (await caches.open('patterm-bot-faces')).match(`/bot-faces/${encodeURIComponent(botId)}`);
+    if (!cached) return null;
+    let binary = '';
+    for (const byte of new Uint8Array(await cached.arrayBuffer())) binary += String.fromCharCode(byte);
+    return `data:image/png;base64,${btoa(binary)}`;
+  } catch {
+    return null;
+  }
+}
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();

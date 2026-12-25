@@ -89,7 +89,7 @@ async function createWindow(): Promise<void> {
       unwrap: (sealed) => Buffer.from(safeStorage.decryptString(sealed), 'base64')
     },
     pagePreviewer: new ElectronPagePreviewer(
-      !app.isPackaged && !isInstalledLaunch() ? path.join(__dirname, '../../../../resources/js/assets/fonts') : path.join(__dirname, '../../../renderer/figure-fonts'),
+      !app.isPackaged && !isInstalledLaunch() ? path.join(__dirname, '../../../../ui/assets/fonts') : path.join(__dirname, '../../../renderer/figure-fonts'),
       () => patterm?.settings.appearanceSettings() ?? { uiFont: { preset: 'inter', customFamily: '' }, terminalFont: { preset: 'jetbrains-nerd', customFamily: '' } }
     ),
     // dist/main/desktop/main/ sits four levels below the install directory.
