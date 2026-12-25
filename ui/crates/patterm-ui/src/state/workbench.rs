@@ -1,5 +1,5 @@
-//! Projections of the held workbench into flat UI lists. The patch store itself,
-//! mirroring `resources/js/lib/workbenchPatch.ts`, lives in `patterm-sync`.
+//! Projections of the held workbench into flat UI lists. The patch store itself
+//! lives in `patterm-sync`.
 
 use patterm_protocol::processes::ProcessKind;
 use patterm_protocol::projects::ProjectKind;

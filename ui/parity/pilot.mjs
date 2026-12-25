@@ -15,7 +15,7 @@ export async function tray({ page, button, click, until }) {
   return { tray: false, add: true };
 }
 
-export async function tasks({ client, page, button, click, until }) {
+export async function tasks({ page, button, click, until }) {
   const trigger = button(/^Background tasks/);
   const region = page.getByRole("region", { name: "Background tasks" });
   await click(trigger);
@@ -27,7 +27,7 @@ export async function tasks({ client, page, button, click, until }) {
   const clip = { x: x + 115, y: Math.round(y), width: Math.floor(width - 215), height: 140 };
   const image = await page.screenshot({ clip });
   if (process.env.ARTIFACTS)
-    await writeFile(process.env.ARTIFACTS + "/" + client + "-tasks.png", image);
+    await writeFile(process.env.ARTIFACTS + "/tasks.png", image);
   const bands = await page.evaluate(async (data) => {
     const bitmap = await createImageBitmap(
       new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: "image/png" }),
@@ -44,7 +44,7 @@ export async function tasks({ client, page, button, click, until }) {
     }
     return bands;
   }, image.toString("base64"));
-  console.log(client, "task text heights", bands);
+  console.log("task text heights", bands);
   assert(
     bands.every((n) => n >= 6 && n <= 16),
     "expected a single visible text line per 28px row: " + bands,
@@ -52,13 +52,9 @@ export async function tasks({ client, page, button, click, until }) {
   return { lines: bands.length };
 }
 
-// Start on the landing page to exercise Vue's hand-off between composer instances.
-export async function arrival({ client, button, page, click, until }) {
-  await click(
-    client === "vue"
-      ? button(/^Working,.*Rune Frontend Rewrite/)
-      : page.getByText("Rune Frontend Rewrite", { exact: true }).first(),
-  );
+// Start on the landing page rather than in the thread.
+export async function arrival({ button, page, click, until }) {
+  await click(page.getByText("Rune Frontend Rewrite", { exact: true }).first());
   await until(() => button(/^Background tasks/).isVisible(), "thread on arrival");
   await until(() => button(/^Attach files/).isVisible(), "composer on arrival");
   return { thread: true, composer: true };
@@ -102,7 +98,7 @@ voice.options = {
   },
 };
 
-export async function permission({ client, page, button, click, until, backend }) {
+export async function permission({ page, button, click, until, backend }) {
   const replies = () => backend.messages.filter(m => m.channel === "patterm:agent:permission");
   const deny = button(/^Deny$/);
   await until(() => deny.isVisible(), "approval card");
@@ -111,7 +107,6 @@ export async function permission({ client, page, button, click, until, backend }
   await page.keyboard.press("Escape");
   assert(await deny.isVisible());
   assert.equal(replies().length, 0);
-  if (client === "vue") await deny.click({ trial: true });
   await click(deny);
   await until(() => replies().length, "denial sent");
   assert.equal(replies().length, 1);
@@ -154,7 +149,7 @@ permission.options = {
 
 export async function waiting(app) {
   const { button, click, until, backend } = app;
-  const thread = app.client === "vue" ? button(/Rune Frontend Rewrite/) : app.page.getByText("Rune Frontend Rewrite", { exact: true }).first();
+  const thread = app.page.getByText("Rune Frontend Rewrite", { exact: true }).first();
   await until(async () => (await thread.isVisible()) || (await button(/patterm-desktop/).isVisible()), "phone home");
   if (!(await thread.isVisible())) await click(button(/patterm-desktop/));
   await click(thread);

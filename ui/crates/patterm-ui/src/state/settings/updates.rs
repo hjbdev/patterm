@@ -102,7 +102,7 @@ pub fn can_apply_here(state: &UpdateState, remote: Option<&str>) -> bool {
     state.can_apply && (remote.is_none() || !state.requires_quit)
 }
 
-/// `relativeTime` in `resources/js/lib/format.ts`.
+/// How long ago `value` was, in words.
 #[must_use]
 pub fn relative_time(value: &str, now: i64) -> String {
     let Some(at) = parse_iso(value) else {

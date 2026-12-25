@@ -15,7 +15,7 @@ pub(crate) fn c_hex(s: &str) -> Color {
     hex(s).expect("valid hex color")
 }
 
-/// Core Dark Zinc semantic colours matching Penpot `"Dark Zinc"` & `resources/js/styles.css`.
+/// Core Dark Zinc semantic colours matching Penpot `"Dark Zinc"`.
 #[derive(Clone, Copy, Debug)]
 pub struct Colors {
     // ── Surfaces ─────────────────────────────────────────────────────────────

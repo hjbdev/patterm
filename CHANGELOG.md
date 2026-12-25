@@ -29,13 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The earlier web client is no longer served, and with it go sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
 - HTML figures and their templates. Older conversations show a note where one was.
+- The source of the earlier web client, the Electron app and the TypeScript server. Upgrading a Linux install from 0.6 or earlier with `--migrate` still works, and so does pairing with computers on earlier versions.
 
 ### Fixed
 
 - Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
 - Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
 - The licence notices in Settings › About now cover every Rust crate shipped on macOS, Windows, Linux, Android and the web, including the ones only the macOS and Windows apps use.
-- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart, except in the Electron app. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
+- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
 
 ## [0.9.0-beta.15] - 2026-12-24
 

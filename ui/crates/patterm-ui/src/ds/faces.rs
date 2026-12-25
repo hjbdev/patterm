@@ -1,5 +1,4 @@
 //! 15-colour OKLCH face palette for `StatusLabelPill` & `StatusLabelSettings`,
-//! ported 1:1 from `resources/js/lib/faces.ts` & `resources/js/lib/statusLabels.ts`
 //! (matching Penpot Page 02 & Page 05's 15-swatch picker), and [`face_svg`], the
 //! `ProfileFace.vue` little character as standalone SVG.
 

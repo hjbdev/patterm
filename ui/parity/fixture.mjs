@@ -865,6 +865,13 @@ export function api(req) {
     });
   }
   if (p === "/health") return json({ ok: true });
+  if (p === "/api/settings/figures") return json({ enabled: true });
+  if (p === "/api/settings/native-figure-templates") return json({ versions: [] });
+  if (p === "/api/settings/usage-plans")
+    return json({
+      currency: "USD", usd_rate: 1, plans: {}, runaway_alerts: false,
+    });
+  if (p === "/api/feed") return json({ posts: [], has_more: false, seen_at: null });
   if (p === "/api/session") return json({ password_set: false, signed_in: true, tailnet: false });
   if (p === "/api/workbench") {
     if (u.searchParams.get("epoch") === EPOCH && Number(u.searchParams.get("version")) === 1) {
@@ -942,7 +949,6 @@ export function api(req) {
       settings: { claude: true, codex: true, opencode: true },
       afterMinutes: { claude: 4, codex: 4, opencode: 4 },
     });
-  if (p === "/api/settings/layout") return json({ terminalWidthPercent: 40 });
   if (p === "/api/settings/sidebar") return json(workbenchSnapshot.sidebarState);
   if (p === "/api/mcp-servers") return json({ servers: [] });
   if (p === "/api/hosts")
@@ -952,9 +958,6 @@ export function api(req) {
       links: [],
     });
   if (p === "/api/commands") return json({ commands: [] });
-  if (p.startsWith("/api/settings/tab-layouts/")) {
-    return json({ revision: 1, order: [], folders: [], filed: {} });
-  }
   if (p === "/api/bots/state") {
     return json({
       bots: botsList.map((b) => ({

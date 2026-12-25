@@ -1,5 +1,5 @@
 //! Diffs workbench snapshots, as JSON, into the keyed patches clients apply
-//! (`resources/js/lib/workbenchPatch.ts`).
+//! (`ui/crates/patterm-sync/src/workbench.rs`).
 
 use std::collections::{HashMap, HashSet};
 

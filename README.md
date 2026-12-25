@@ -238,31 +238,27 @@ to go back to. To roll back an update that migrated the databases:
 
 ## Development
 
-Use Node >=24.11 <27, pnpm v11, Rust/Cargo and Git.
+Use Rust 1.100 or later and Git.
 
 ```sh
-pnpm install
-pnpm run dev           # desktop app
-pnpm run typecheck
-pnpm run check
-pnpm run build:server  # server, renderer, MCP shim and release sidecar
+cargo test --locked                                  # server, hosts and MCP helper
+cargo test --locked --manifest-path ui/Cargo.toml    # Rune client
+./install.sh                                         # build and install on Linux
 ```
 
-[Development](docs/development.md) covers source installs, macOS and Windows
-packaging, the OpenCode bridge and Linux launch troubleshooting.
+[Development](docs/development.md) covers the tools you need, source installs,
+macOS and Windows packaging, and the OpenCode bridge.
 [Running from source](docs/running-from-source.md) covers a background service
 built from a checkout, its settings, updates, backups and rollback.
 
 ```text
-Vue UI → command → action → services/models → events/listeners
-Browser HTTP/WebSocket or Electron IPC → shared validation and dispatch
-Node service → SQLite, local MCP socket, history worker, Rust PTY sidecar
+Rune UI → HTTP, WebSocket → command → action → services/models → events/listeners
+Rust server → SQLite, local MCP socket, supervised agent and terminal hosts
 ```
 
-The Rust sidecar owns terminal parsing, state, scrollback, selection and process
-lifecycle, on `alacritty_terminal`. The custom WebGPU renderer has a WebGL
-fallback, and terminal frames bypass Vue reactive state. See the
-[backend conventions](app/README.md) and [AGENTS.md](AGENTS.md).
+`patterm-terminal` owns terminal parsing, state, scrollback, selection and process
+lifecycle, on `alacritty_terminal`. Rune draws terminals with WebGPU, falling back
+to WebGL. See [AGENTS.md](AGENTS.md) for the conventions.
 
 ## Licence
 

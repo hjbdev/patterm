@@ -26,13 +26,6 @@ test('PWA manifest has standalone scope and valid install icons', () => {
   for (const shortcut of manifest.shortcuts ?? []) assert.match(shortcut.url, /^\/(?:projects|routines|usage|settings)$/);
   const touchIcon = fs.readFileSync('public/icons/apple-touch-icon.png');
   assert.equal(touchIcon.readUInt32BE(16), 180);
-  const html = fs.readFileSync('index.html', 'utf8');
-  const csp = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i.exec(html)?.[1] ?? '';
-  assert.deepEqual(csp.split(';').map((directive) => directive.trim()).filter((directive) => /^frame-src(?:\s|$)/i.test(directive)), ["frame-src 'self' patterm-frame:"], 'desktop frames only Patterm origins');
-  assert.match(html, /rel="manifest"/);
-  const themeColor = /<meta name="theme-color" content="([^"]+)"/.exec(html)?.[1];
-  assert.equal(themeColor, manifest.theme_color, 'the document must not override the manifest with another palette');
-  assert.match(html, /name="apple-mobile-web-app-status-bar-style" content="black-translucent"/);
   // Rune's page, which the Rust server gives browsers at any address.
   const rune = fs.readFileSync('ui/scripts/build-web.sh', 'utf8');
   for (const file of ['manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png']) {
@@ -40,7 +33,7 @@ test('PWA manifest has standalone scope and valid install icons', () => {
     assert(fs.existsSync(path.join('public', file)));
   }
   assert.match(rune, /src="\/boot\.js"/);
-  assert.equal(/<meta name="theme-color" content="([^"]+)"/.exec(rune)?.[1], manifest.theme_color);
+  assert.equal(/<meta name="theme-color" content="([^"]+)"/.exec(rune)?.[1], manifest.theme_color, 'the document must not override the manifest with another palette');
 });
 
 test('service worker caches only offline assets and never intercepts commands or API data', async () => {

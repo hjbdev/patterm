@@ -1,6 +1,6 @@
 //! Shared conversion from protocol `conversation::Message` into UI `ChatRow` records.
 //!
-//! Mirrors `app/Services/TranscriptProjection.ts`: tool family, title, target, status,
+//! Covers tool family, title, target, status,
 //! changes and errors (`buildTranscriptTool`), the sender headers Patterm types into a
 //! user turn (`transcriptMessageOrigin`), `notify_user` requests and quiet memory reads.
 

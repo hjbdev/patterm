@@ -1,7 +1,6 @@
 //! Collapsible right-hand Session Context drawer and the mobile context sheet.
 //!
-//! Mirrors `resources/js/Components/session-context/SessionContextPanel.vue`: the agent's recap,
-//! then flat Worktrees, Todos, Scratchpads and Links sections with plain counts and rows whose
+//! The agent's recap, then flat Worktrees, Todos, Scratchpads and Links sections with plain counts and rows whose
 //! unlink actions appear on hover. The rows here are shared with the header chips' popovers
 //! (`ContextList.vue`), which show them `dense`.
 

@@ -406,8 +406,7 @@ impl Reader<'_> {
 }
 
 /// The WHATWG name of each single-byte Windows code page `\'hh` can use.
-/// Multi-byte ones (Chinese, Japanese and Korean) aren't read. The desktop's
-/// `app/Http/Documents/Rtf.ts` decodes the same names with `TextDecoder`.
+/// Multi-byte ones (Chinese, Japanese and Korean) aren't read.
 fn encoding_name(codepage: u32) -> Option<String> {
     Some(match codepage {
         874 | 1250..=1258 => format!("windows-{codepage}"),

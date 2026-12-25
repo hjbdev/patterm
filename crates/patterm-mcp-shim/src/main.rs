@@ -1032,7 +1032,6 @@ fn parse_catalogue(value: Value) -> Result<Vec<ToolDescriptor>> {
 // Harnesses without native code mode (Antigravity, Codex, Claude) declare
 // Patterm's core orchestration tools directly plus `help` and `execute`,
 // routing peripheral Patterm tools and external MCP servers through code mode.
-// mcp/shim.ts keeps its own copy in step.
 use patterm_protocol::mcp::CORE_TOOLS;
 
 // The tools this session declares to its client.

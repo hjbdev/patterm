@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 
-// Vue renders the transcript as DOM, Rune mirrors it through its a11y layer.
-// Both expose the same role/label pairs and the same text runs, so this case
-// reads the rendered transcript, expands the folded tool calls, and checks
+// Rune mirrors the transcript through its a11y layer. This case reads it, expands the folded tool calls, and checks
 // that collapsing them restores the row rhythm.
 export default async function conversation({ page, click, until, visible, backend }) {
   const seen = (text) => page.getByText(text, { exact: false }).last().isVisible();
@@ -31,8 +29,7 @@ export default async function conversation({ page, click, until, visible, backen
 
   // 3. Expanding the group reveals its calls and pushes the reply down.
   await click(group);
-  // Vue appends each call's duration to its accessible name; Rune keeps the
-  // bare "Title target" label, so match the shared prefix and target only.
+  // Match the prefix and target of each "Title target" label.
   const steps = [
     step(/^Read\b.*\bmod\.rs/),
     step(/^Edit\b.*\bmod\.rs/),
@@ -91,8 +88,7 @@ export default async function conversation({ page, click, until, visible, backen
     await click(page.getByRole("button", { name: /Reviewer/ }).first());
     await until(() => visible(page.getByRole("button", { name: "Back to previous task" })), "drilled Back");
     await until(() => seen("Subagent newest reply"), "agent transcript page");
-    // Vue loads older pages on its own only after the reader scrolls; a short page
-    // offers the button instead.
+    // A short page offers a button for the older ones.
     await click(dialog.getByRole("button", { name: "Load earlier messages" }).first());
     await until(() => seen("Subagent first prompt"), "earlier transcript page");
     const older = outputReads("wf_agent_1").some((r) => new URL(r.url).searchParams.get("cursor") === "1");
