@@ -52,6 +52,9 @@ curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh
 patterm
 ```
 
+The installer starts Patterm's background server, which also starts when you sign
+in. If it can't, it tells you the command to run.
+
 To upgrade a Linux install from 0.6.0 or earlier, finish active work and quit
 Patterm before running the one-time TypeScript-to-Rust migration:
 
@@ -156,11 +159,12 @@ and at most once a minute while the Usage page is open. This native command
 makes no model request and needs no history import. Failed refreshes keep the
 last figures and their Seen time.
 
-To keep agents running on a machine that stays on, run Patterm as a background
-service and open it in any browser:
+To keep agents running on a machine that stays on, leave Patterm's server running
+and open it in any browser, at `http://localhost:8787` on that machine. If the
+server is stopped, start it without opening the app:
 
 ```sh
-patterm --headless  # http://localhost:8787 on that machine
+patterm --headless
 ```
 
 To reach it from your other devices over private HTTPS, choose **Tailscale** in

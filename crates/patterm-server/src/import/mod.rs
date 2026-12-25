@@ -394,6 +394,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_entries_are_refused_unless_the_desktop_app_left_them() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("app.db"), "").unwrap();
+        fs::create_dir(source.path().join("GPUCache")).unwrap();
+        let error = files::plan(source.path()).expect_err("an unknown entry");
+        assert!(error.to_string().contains("GPUCache"));
+
+        fs::write(source.path().join("Local State"), "{}").unwrap();
+        let planned = files::plan(source.path()).unwrap();
+        assert!(planned.contains(&("GPUCache".to_owned(), manifest::File::Skip)));
+        assert!(planned.contains(&("app.db".to_owned(), manifest::File::Database)));
+    }
+
+    #[test]
     fn a_wrong_export_fails_on_existing_carried_ciphertext() {
         let root = tempfile::tempdir().unwrap();
         let mut right_key = [0u8; 32];

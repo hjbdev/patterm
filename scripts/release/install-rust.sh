@@ -203,6 +203,7 @@ PORT="$(env_file_value PATTERM_PORT)"
 ORIGIN="$(env_file_value PATTERM_PUBLIC_ORIGIN)"
 DATA_DIR="$(env_file_value PATTERM_DATA_DIR)"
 DATA_DIR="${DATA_DIR:-${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}}"
+DESKTOP_DATA="${PATTERM_APP_DATA_PATH:-$CONFIG_HOME/patterm-desktop}"
 SERVICE_HOME="$(env_file_value HOME)"
 SERVICE_SHELL="$(env_file_value SHELL)"
 SERVICE_PATH="$(env_file_value PATH)"
@@ -232,6 +233,11 @@ if [[ -f "$UNIT_FILE" ]]; then
 fi
 ADOPTING=false
 [[ -n "$SOURCE_ROOT" ]] && ADOPTING=true
+# The desktop app up to 0.6 kept its own data. It is used where it is, because
+# its database holds absolute paths into that directory.
+if ! $CURRENT_IS_RUST && ! $ADOPTING && [[ -z "${PATTERM_DATA_DIR:-}" && ! -f "$DATA_DIR/app.db" && -f "$DESKTOP_DATA/app.db" ]]; then
+  DATA_DIR="$DESKTOP_DATA"
+fi
 HAS_TS_INSTALL=false
 [[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]] && ! $ADOPTING && HAS_TS_INSTALL=true
 HAS_TS_DATA=false
@@ -694,10 +700,20 @@ fi
 SWAPPED=true
 swap_current "versions/$RELEASE_VERSION"
 render_service
+PORT="$(env_file_value PATTERM_PORT)"
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
 install_launcher
 
-if $SERVICE_STOPPED; then
+# The desktop app needs the server, so a new or migrated install starts it now
+# and at each sign-in. An update leaves a stopped service stopped.
+START_SERVICE=$SERVICE_STOPPED
+if ! $SERVICE_STOPPED && { $MIGRATE || ! $UPDATE; } \
+  && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  systemctl --user enable patterm.service >/dev/null 2>&1 \
+    || printf 'Could not set Patterm to start when you sign in. To do it yourself: systemctl --user enable patterm.service\n' >&2
+  START_SERVICE=true
+fi
+if $START_SERVICE; then
   # A start can migrate databases, so never switch back automatically after it.
   APP_STARTED=true
   systemctl --user start patterm.service
@@ -712,10 +728,13 @@ fi
 # installer's to remove.
 $ADOPTING || remove_unused_versions
 
-if $SERVICE_STOPPED; then
+if $START_SERVICE; then
   printf 'Patterm %s is installed in %s and running.\n' "$RELEASE_VERSION" "$TARGET"
 else
-  printf 'Patterm %s is installed in %s.\n' "$RELEASE_VERSION" "$TARGET"
+  printf 'Patterm %s is installed in %s.\nThe server is not running, and the app needs it. Start it with: %s --headless\n' "$RELEASE_VERSION" "$TARGET" "$BIN_DIR/patterm"
+fi
+if ! $SERVICE_STOPPED; then
+  printf 'Open the app with %s, or a browser at %s\n' "$BIN_DIR/patterm" "http://localhost:${PORT:-8787}"
   case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) printf 'Add %s to your PATH to run patterm by name.\n' "$BIN_DIR" ;;
@@ -723,6 +742,11 @@ else
 fi
 if $DATA_MIGRATED; then
   printf 'Your untouched TypeScript data backup is saved as %s.ts-backup-* — remove it once you have verified the Rust install.\n' "$DATA_DIR"
+  if [[ -f "$DESKTOP_DATA/app.db" && ! -f "$DESKTOP_DATA/.patterm-rust" ]]; then
+    printf 'The old desktop app kept separate projects and conversations in %s. They were not brought across, and uninstall.sh offers to delete them, so copy that directory if you need it.\n' "$DESKTOP_DATA"
+  fi
+elif $MIGRATE; then
+  printf 'No earlier Patterm data was found in %s or %s, so Patterm starts empty.\n' "$DATA_DIR" "$DESKTOP_DATA"
 fi
 if $ADOPTING; then
   printf 'The build you updated from is untouched in %s. Remove it and the *.pre-release-backup files once you have verified this release.\n' "$SOURCE_ROOT"
