@@ -222,6 +222,9 @@ impl ClaudeProjection {
             last_turn_boundary_at: driver.last_turn_boundary_at.map(iso),
             mcp_failures: Vec::new(),
             history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         }
     }
 

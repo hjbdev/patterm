@@ -432,6 +432,9 @@ impl CodexProjection {
                 })
                 .collect(),
             history_unavailable: self.history_unavailable.then_some(true),
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         }
     }
 

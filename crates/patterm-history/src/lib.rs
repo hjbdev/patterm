@@ -49,6 +49,7 @@ pub use read::{
     ImportFile, ImportStatus, ListQuery, Media, Message, ProseConversation, ProseMessage,
     ProseQuery, Provider, Reader, SessionState, Tail, TailView,
 };
+pub use redact::{Redacted, Redactor};
 pub use search::{
     ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,
     MessageSearch, MessageSearchResults, SearchMatch,

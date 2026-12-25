@@ -107,6 +107,7 @@ pub(super) async fn start(
             } else {
                 CollaborationMode::Default
             },
+            auto_approval_managed: launch.auto_approval_managed,
         },
         capture: None,
     })
@@ -633,6 +634,13 @@ impl Live for Codex {
                     }
                 }
                 Command::UpdateQueued { .. } => Err("Codex has no prompt queue".into()),
+                Command::SetAutoApprovalManaged { enabled } => {
+                    self.driver
+                        .get()?
+                        .configure(CodexSetting::AutoApprovalManaged(enabled));
+                    self.changed().await;
+                    Ok(json!({}))
+                }
             }
         })
     }

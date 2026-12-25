@@ -320,6 +320,20 @@ pub struct Permission {
     /// The deny reply carries feedback for the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<bool>,
+    /// Why Patterm Auto mode escalated this permission to the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reason: Option<String>,
+}
+
+/// One permission Patterm Auto mode approved automatically in this session,
+/// shown in a subtle collapsible summary without spamming the transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoApprovedEntry {
+    pub request_id: String,
+    pub action: String,
+    pub reason: String,
+    pub at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -557,6 +571,18 @@ pub struct Snapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub history_unavailable: Option<bool>,
+    /// True while Patterm Auto mode is actively managing this session's
+    /// permissions (forced ask mode + central approver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_managed: Option<bool>,
+    /// True while Patterm Auto mode is reviewing a pending permission request
+    /// (withheld from actionable `permissions` to prevent UI flicker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reviewing: Option<bool>,
+    /// Recent permissions approved automatically by Patterm Auto mode in this
+    /// session, for a subtle collapsible summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_approved: Vec<AutoApprovedEntry>,
 }
 
 /// An MCP server the harness couldn't start, named as the harness knows it.

@@ -58,6 +58,7 @@ pub(super) async fn start(
         settings: launch.settings,
         model: launch.model,
         effort: launch.effort,
+        auto_approval_managed: launch.auto_approval_managed,
         capture: None,
     })
     .map_err(|error| error.to_string())?;
@@ -428,6 +429,9 @@ impl Live for Claude {
                     Err("Voice is only supported on Codex".into())
                 }
                 Command::UpdateQueued { .. } => Err("Claude Code has no prompt queue".into()),
+                Command::SetAutoApprovalManaged { enabled } => {
+                    done(self.driver.get()?.set_auto_approval_managed(enabled))
+                }
             }
         })
     }
