@@ -3783,20 +3783,27 @@ mod verification {
         rt.set_viewport((1280.0, 600.0), 1.0);
         settle(&mut rt);
         assert_eq!(height(&rt), 600.0 - 16.0 - 200.0);
+        let (x, y) = edge(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 60.0);
+        send_key(&mut rt, Key::Escape);
+        rt.pointer_up(x, y + 60.0);
+        settle(&mut rt);
         rt.set_viewport((1280.0, 1000.0), 1.0);
         settle(&mut rt);
         assert_eq!(height(&rt), drawer_height::MAX);
 
+        rt.set_viewport((1280.0, 400.0), 1.0);
+        settle(&mut rt);
         let (x, y) = edge(&rt);
         for _ in 0..2 {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
         }
+        rt.set_viewport((1280.0, 800.0), 1.0);
         settle(&mut rt);
         assert_eq!(height(&rt), drawer_height::DEFAULT);
         assert!(rt.state.shell.drawer_refit_at.is_none());
-        rt.set_viewport((1280.0, 800.0), 1.0);
-        settle(&mut rt);
 
         // Pop-out moves to the full terminal and closes the drawer.
         click(&mut rt, "term-drawer-popout");

@@ -44,9 +44,9 @@ impl AppState {
         self.shell.drawer_height.min(fit(card_h))
     }
 
-    /// Set and store the preferred height, bounded as the card shows it.
-    pub fn set_drawer_height(&mut self, height: f32, card_h: f32) {
-        let height = clamp(height).min(fit(card_h));
+    /// Set and store the preferred height.
+    pub fn set_drawer_height(&mut self, height: f32) {
+        let height = clamp(height);
         if height != self.shell.drawer_height {
             self.shell.drawer_height = height;
             sidebar_width::save(WEB_KEY, height);
@@ -69,7 +69,7 @@ impl AppState {
     /// Follows a drag, sizing the terminal's grid only every so often so its program isn't
     /// sent a resize for every row the edge crosses.
     pub(crate) fn drag_drawer_height(&mut self, height: f32, card_h: f32, now: f64) {
-        self.set_drawer_height(height, card_h);
+        self.set_drawer_height(height.min(fit(card_h)));
         if self.shell.drawer_refit_at.is_some_and(|at| now >= at) {
             self.begin_drawer_resize(now);
             self.refit_terminal();

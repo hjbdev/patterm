@@ -280,7 +280,8 @@ fn resize_handle(s: &AppState, card_h: f32) -> El {
         .on_step(move |st: &mut AppState, steps: i32, tx: &mut Tx| {
             tx.instant();
             let from = st.shown_drawer_height(card_h);
-            st.set_drawer_height(from + steps as f32 * drawer_height::STEP, card_h);
+            let to = from + steps as f32 * drawer_height::STEP;
+            st.set_drawer_height(to.min(drawer_height::fit(card_h)));
         })
         .on_step_limit(move |st: &mut AppState, to_max: bool, tx: &mut Tx| {
             tx.instant();
@@ -289,7 +290,7 @@ fn resize_handle(s: &AppState, card_h: f32) -> El {
             } else {
                 drawer_height::MIN
             };
-            st.set_drawer_height(to, card_h);
+            st.set_drawer_height(to);
         })
         .child(
             el().w_full()
@@ -307,20 +308,23 @@ fn resize_handle(s: &AppState, card_h: f32) -> El {
 fn resize_drag(st: &mut AppState, d: &mut Drag, now: f64, card_h: f32) {
     match d.phase {
         Phase::Down => {
-            d.data = st.shown_drawer_height(card_h);
+            d.data = st.shell.drawer_height;
             st.begin_drawer_resize(now);
         }
-        Phase::Move => st.drag_drawer_height(d.data - d.dy, card_h, now),
+        Phase::Move => {
+            let from = d.data.min(drawer_height::fit(card_h));
+            st.drag_drawer_height(from - d.dy, card_h, now);
+        }
         Phase::Up => {
-            let dragged = st.shell.drawer_height;
+            let dragged = st.shown_drawer_height(card_h);
             if d.cancelled() {
-                st.set_drawer_height(d.data, card_h);
+                st.set_drawer_height(d.data);
             } else if d.clicks >= 2 && d.dy.abs() < 4.0 {
-                st.set_drawer_height(drawer_height::DEFAULT, card_h);
+                st.set_drawer_height(drawer_height::DEFAULT);
             }
             st.end_drawer_resize();
             // Otherwise the new height's layout sizes the terminal.
-            if st.shell.drawer_height == dragged {
+            if st.shown_drawer_height(card_h) == dragged {
                 st.refit_terminal();
             }
         }
