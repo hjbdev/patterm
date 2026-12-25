@@ -523,6 +523,10 @@ fn app_on_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
 /// Window keys unhandled by the focused control: moving between pinned panels, and the palette
 /// (`Cmd+K`, and its keys while open), first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Nothing behind this page may act. Android's Back still leaves the app.
+    if s.quit != crate::state::Quit::No {
+        return !(cfg!(target_os = "android") && ev.key == Key::Escape);
+    }
     if s.waiting() && (!s.startup.ready || s.startup.licences) {
         if s.startup.licences && ev.key == Key::Escape {
             s.startup.licences = false;

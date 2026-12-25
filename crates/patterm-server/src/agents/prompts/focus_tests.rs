@@ -1528,6 +1528,19 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
     sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
         .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
     assert_eq!(activity(&app, "p_old").await, old);
+    let confirmation = async || {
+        let listed = crate::palette::list(&app, &Default::default()).await;
+        let commands = listed.expect("palette").commands;
+        let restart = commands
+            .into_iter()
+            .find(|command| command.id == "app:restart-agents");
+        restart.expect("restart row").confirmation.expect("asks")
+    };
+    assert!(
+        confirmation()
+            .await
+            .starts_with("This restarts 1 idle agent across")
+    );
     let all = app.restarts.restart_all(&app).await.expect("bulk restart");
     assert!(all.skipped.is_empty(), "{:?}", all.skipped);
     let id = &all.restarted[0].to;
@@ -1554,6 +1567,8 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .await
         .expect("new turn");
     assert!(activity(&app, id).await > created);
+    let asked = confirmation().await;
+    assert!(asked.contains("0 idle agents") && asked.ends_with("1 working agent keeps running."));
 }
 
 #[test]

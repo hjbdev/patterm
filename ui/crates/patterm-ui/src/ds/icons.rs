@@ -354,6 +354,13 @@ pub static ROTATE_CW: Icon = Icon {
     body: r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Lucide `log-out` — quit Patterm.
+pub static LOG_OUT: Icon = Icon {
+    name: "log-out",
+    view: 24.0,
+    body: r#"<path d="m16 17 5-5-5-5M21 12H9M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static SETTINGS: Icon = Icon {
     name: "settings",
     view: 24.0,
