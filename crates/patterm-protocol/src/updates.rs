@@ -3,11 +3,9 @@
 //! server sent them.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "updates.ts")]
 pub enum UpdateChannel {
     #[default]
     Stable,
@@ -15,9 +13,8 @@ pub enum UpdateChannel {
 }
 
 /// Release installs check for updates unless the owner turns it off.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[ts(export_to = "updates.ts")]
 pub struct UpdateSettings {
     #[serde(default = "yes")]
     pub auto_check: bool,
@@ -39,15 +36,12 @@ const fn yes() -> bool {
 }
 
 /// A change to the update settings: fields left out keep their value.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "updates.ts")]
 pub struct UpdateSettingsChange {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub auto_check: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub channel: Option<UpdateChannel>,
 }
 
@@ -87,9 +81,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "updates.ts")]
 pub enum UpdateStatus {
     #[default]
     Idle,
@@ -100,9 +93,8 @@ pub enum UpdateStatus {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "updates.ts")]
 pub struct LatestRelease {
     pub version: String,
     pub prerelease: bool,
@@ -113,9 +105,8 @@ pub struct LatestRelease {
     pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "updates.ts")]
 pub struct UpdateState {
     /// False for a copy built from source, which updates with git.
     pub supported: bool,
@@ -136,12 +127,10 @@ pub struct UpdateState {
 
 /// Installs the version the owner confirmed, which must still be the latest.
 /// The browser route checks the confirmation before it becomes this.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[ts(export_to = "updates.ts")]
 pub struct UpdateApply {
     #[serde(default)]
-    #[ts(type = "true")]
     pub confirmed: bool,
     #[serde(default)]
     pub version: String,
@@ -149,8 +138,7 @@ pub struct UpdateApply {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "updates.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApplied {
     /// On the desktop, the caller quits Patterm next; a server restarts itself.
     pub quit: bool,

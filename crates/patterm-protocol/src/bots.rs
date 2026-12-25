@@ -8,7 +8,6 @@
 //! wrote. These types read that shape; the server checks the values.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::harnesses::{
     FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
@@ -21,9 +20,8 @@ pub const ASSISTANT_BOT_ID: &str = "assistant";
 
 /// What stands for a bot: its face, an emoji, a small picture, or
 /// Patterm's sparkle mark. The face is kept while another kind is chosen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotAvatarKind {
     #[default]
     Face,
@@ -32,8 +30,7 @@ pub enum BotAvatarKind {
     Mark,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAvatar {
     #[serde(default)]
     pub kind: BotAvatarKind,
@@ -47,9 +44,8 @@ pub struct BotAvatar {
 }
 
 /// Which user projects a bot works in: none, the ones named, or all.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotPurview {
     #[default]
     None,
@@ -71,9 +67,8 @@ impl BotPurview {
 }
 
 /// GPT-Live (realtime v3) voices, as `thread/realtime/listVoices` lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotVoiceName {
     Cove,
     Juniper,
@@ -115,18 +110,16 @@ impl BotVoiceName {
 }
 
 /// How a voice call starts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotVoiceProfile {
     #[default]
     Codex,
     Patterm,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotVoiceAcknowledgements {
     #[default]
     Default,
@@ -135,9 +128,8 @@ pub enum BotVoiceAcknowledgements {
 }
 
 /// Voice calls on the bot's thread. Only Codex bots have voice.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "bots.ts")]
 pub struct BotVoice {
     pub enabled: bool,
     /// Null keeps Codex's default voice.
@@ -148,23 +140,20 @@ pub struct BotVoice {
 
 /// Discord mentions and DMs the bot answers, from the users listed. The
 /// bot token is saved separately and never part of these settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct BotDiscord {
     pub enabled: bool,
     pub allowed_user_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct Bot {
     pub id: String,
     pub name: String,
     /// The paired host that owns it; absent for this host's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub host: Option<String>,
     /// The CLI the bot runs and its model settings, its own copy of a
     /// profile's. Null keeps the CLI's own configuration.
@@ -228,9 +217,8 @@ pub fn default_assistant_look() -> ProfileLook {
 }
 
 /// Every bot, the assistant first.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct BotSettings {
     #[serde(default)]
     pub bots: Vec<Bot>,
@@ -246,8 +234,7 @@ impl BotSettings {
 }
 
 /// Settings › Bots: the bots, which run, and the voices to pick from.
-#[derive(Clone, Debug, Serialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Serialize)]
 pub struct BotsOverview {
     #[serde(flatten)]
     pub settings: BotSettings,
@@ -261,8 +248,7 @@ pub struct BotsOverview {
 }
 
 /// The bots as saved, with the revision the next save sends.
-#[derive(Clone, Debug, Serialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Serialize)]
 pub struct SavedBots {
     #[serde(flatten)]
     pub settings: BotSettings,
@@ -270,8 +256,7 @@ pub struct SavedBots {
 }
 
 /// A bot's live session, if it runs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotState {
     pub bot_id: String,
     pub process_id: Option<String>,
@@ -279,8 +264,7 @@ pub struct BotState {
 }
 
 /// A bot's session, voice call and Focus mode, as the client shows them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotRelayState {
     pub bot_id: String,
     pub enabled: bool,
@@ -289,28 +273,24 @@ pub struct BotRelayState {
     pub focus: BotFocusState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotVoiceState {
     /// Voice is on and the bot can take a call.
     pub available: bool,
     pub active: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotFocusState {
     pub enabled: bool,
     pub since: Option<String>,
     /// Items held for the next digest.
-    #[ts(type = "number")]
     pub pending: i64,
     /// Whether the bot may use Focus mode at all.
     pub allowed: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotStates {
     pub bots: Vec<BotRelayState>,
     /// Each listed bot's live typing presence as the server holds it now,
@@ -322,31 +302,26 @@ pub struct BotStates {
 
 /// Starts a bot that isn't running: on its latest conversation, or a new
 /// one when `fresh`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "bots.ts")]
 pub struct BotStart {
     #[serde(default)]
-    #[ts(optional, as = "Option<bool>")]
     pub fresh: bool,
 }
 
 /// Restarts the bot running in `process_id`, on its conversation or a new
 /// one when `fresh`. A stale process ID, from before another restart, is
 /// refused.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotRestart {
     pub process_id: String,
     #[serde(default)]
-    #[ts(optional, as = "Option<bool>")]
     pub fresh: bool,
 }
 
 /// A bot's Discord connection, as Settings › Bots shows it. The token is
 /// never part of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordBotStatus {
     pub bot_id: String,
     pub enabled: bool,
@@ -365,9 +340,8 @@ pub struct DiscordBotStatus {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum DiscordState {
     Off,
     Connecting,
@@ -375,32 +349,28 @@ pub enum DiscordState {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordUserStatus {
     pub id: String,
     pub username: String,
 }
 
 /// Saves a Discord bot token, or removes it when null.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct DiscordTokenUpdate {
     pub token: Option<String>,
 }
 
 /// Turns a bot's Focus mode on or off.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotFocusUpdate {
     pub enabled: bool,
 }
 
 /// A change to a bot that clients show live.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "bots.ts")]
 pub enum BotEvent {
     State {
         state: BotRelayState,
@@ -408,7 +378,6 @@ pub enum BotEvent {
     Realtime {
         bot_id: String,
         method: String,
-        #[ts(type = "Record<string, unknown>")]
         params: serde_json::Map<String, serde_json::Value>,
     },
     Message {
@@ -422,90 +391,74 @@ pub enum BotEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotMessageRole {
     User,
     Bot,
     Event,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "bots.ts")]
 pub enum BotMessageChannel {
     Patterm,
     Discord,
     Voice,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct BotMessage {
     pub id: String,
     pub bot_id: String,
     pub role: BotMessageRole,
     pub channel: BotMessageChannel,
     pub text: String,
-    #[ts(type = "Record<string, unknown>")]
     pub metadata: serde_json::Map<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub turn_started_at: Option<String>,
     pub created_at: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct BotMessagesQuery {
     #[serde(default)]
-    #[ts(optional)]
     pub before: Option<String>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct BotMessagesPage {
     pub messages: Vec<BotMessage>,
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub next_before: Option<String>,
 }
 
 /// Sends a message to a bot from the user's chat composer (`patterm:bot:send`).
-#[derive(Clone, Debug, Deserialize, TS)]
-#[ts(export_to = "bots.ts")]
+#[derive(Clone, Debug, Deserialize)]
 pub struct BotSendRequest {
     pub bot_id: String,
     pub text: String,
     #[serde(default)]
-    #[ts(optional, as = "Option<Vec<crate::agents::AgentAttachment>>")]
     pub attachments: Vec<crate::agents::AgentAttachment>,
     #[serde(default)]
-    #[ts(optional)]
     pub process_id: Option<String>,
     /// The client's own ID for this message, a UUID, kept in its metadata as
     /// `clientMessageId` and used as the prompt's message ID. Sending again
     /// with the same ID returns the stored message instead of delivering it
     /// twice, so a send whose reply was lost can be retried safely.
     #[serde(default)]
-    #[ts(optional)]
     pub client_message_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "bots.ts")]
 pub enum BotPresenceCategory {
     Thinking,
     Memory,
@@ -518,19 +471,15 @@ pub enum BotPresenceCategory {
 }
 
 /// Ephemeral WhatsApp-style typing & activity state for direct user turns.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "bots.ts")]
 pub struct BotPresence {
     pub bot_id: String,
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub category: Option<BotPresenceCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub emoji: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub label: Option<String>,
 }

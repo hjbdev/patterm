@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
-use ts_rs::TS;
 
 use crate::link::RESUME_REASON;
 use crate::redact::Redactor;
@@ -15,9 +14,8 @@ use crate::{Result, prose};
 /// Admission checks must not wait behind a long search on the shared pool.
 const PROJECT_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "history.ts")]
 pub enum Provider {
     Claude,
     Codex,
@@ -106,9 +104,8 @@ impl From<String> for Json {
     }
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Conversation {
     pub id: String,
     pub provider: String,
@@ -130,7 +127,6 @@ pub struct Conversation {
     pub link_confidence: Option<f64>,
     pub link_reason: Option<String>,
     #[sqlx(try_from = "String")]
-    #[ts(type = "Record<string, unknown>")]
     pub metadata: Json,
     pub created_at: String,
     pub imported_at: String,
@@ -138,13 +134,11 @@ pub struct Conversation {
     /// Only in resumable listings.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "string | null")]
     pub session_closed_at: Option<Option<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -163,18 +157,15 @@ pub struct Message {
     pub token_count: Option<i64>,
     pub provider_created_at: Option<String>,
     #[sqlx(try_from = "String")]
-    #[ts(type = "Record<string, unknown>")]
     pub metadata: Json,
     pub created_at: String,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional, as = "Option<Vec<Media>>")]
     pub media: Vec<Media>,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Media {
     #[serde(skip)]
     message_seq: i64,
@@ -185,21 +176,18 @@ pub struct Media {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConversationList {
     pub conversations: Vec<Conversation>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConversationPage {
     pub conversation: Option<Conversation>,
     pub messages: Vec<Message>,
     /// The offset actually read, after any anchor; absent when the
     /// conversation does not exist.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub offset: Option<i64>,
 }
 
@@ -261,9 +249,8 @@ pub struct ProseConversation {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct ImportBatch {
     pub id: String,
     pub trigger: String,
@@ -281,9 +268,8 @@ pub struct ImportBatch {
     pub error_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct ImportFile {
     pub id: String,
     pub source_id: Option<String>,
@@ -297,8 +283,7 @@ pub struct ImportFile {
     pub last_imported_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ImportStatus {
     pub batches: Vec<ImportBatch>,
     pub files: Vec<ImportFile>,

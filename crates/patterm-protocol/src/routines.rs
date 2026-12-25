@@ -2,17 +2,15 @@
 //! once at a set instant, and the runs they leave.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use ts_rs::TS;
 
 /// The agent CLIs a routine can start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "routines.ts")]
 pub enum RoutineHarness {
     Claude,
     Codex,
@@ -41,14 +39,13 @@ impl RoutineHarness {
 
 /// Where a run's report goes: a notification, the assistant or a bot to
 /// filter for the user, or nowhere.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "routines.ts")]
 pub enum RoutineDelivery {
     #[default]
     Notification,
@@ -74,9 +71,8 @@ impl RoutineDelivery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "routines.ts")]
 pub enum RoutineRunStatus {
     Running,
     Reported,
@@ -102,14 +98,13 @@ impl RoutineRunStatus {
 }
 
 /// The status a run's agent gave `report_to_parent`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "routines.ts")]
 pub enum RoutineReportStatus {
     #[default]
     Completed,
@@ -140,9 +135,8 @@ impl RoutineReportStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "routines.ts")]
 pub enum RoutineCreatorType {
     User,
     Agent,
@@ -150,8 +144,7 @@ pub enum RoutineCreatorType {
 
 /// Who made a routine. An agent's name and ID are its session's, or for an
 /// agent on a paired host, its name there and its `host:session` address.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineCreator {
     #[serde(rename = "type")]
     pub kind: RoutineCreatorType,
@@ -159,8 +152,7 @@ pub struct RoutineCreator {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineRecord {
     pub routine_id: String,
     pub name: String,
@@ -169,7 +161,6 @@ pub struct RoutineRecord {
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     /// 0 is Sunday.
-    #[ts(type = "number[]")]
     pub days: Vec<i64>,
     /// Local `HH:MM`; a one-off's is its `run_at` in `timezone`.
     pub time: String,
@@ -198,8 +189,7 @@ pub struct RoutineRecord {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineRunRecord {
     pub run_id: String,
     pub routine_id: String,
@@ -225,58 +215,41 @@ pub struct RoutineRunRecord {
 /// `POST /api/routines` and `PUT /api/routines/{id}`: the fields to set.
 /// A new routine needs a name; the rest default as `routine_create`'s do.
 /// An edit leaves out what it keeps, and null clears a nullable field.
-#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "routines.ts")]
 pub struct RoutineChanges {
     #[serde(default)]
-    #[ts(optional)]
     pub name: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub enabled: Option<bool>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub project_id: Option<Option<String>>,
     #[serde(default)]
-    #[ts(optional, type = "number[]")]
     pub days: Option<Vec<i64>>,
     #[serde(default)]
-    #[ts(optional)]
     pub time: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub timezone: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub prompt: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub harness: Option<RoutineHarness>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub preset: Option<Option<String>>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub model: Option<Option<String>>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub reasoning: Option<Option<String>>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub service_tier: Option<Option<String>>,
     #[serde(default)]
-    #[ts(optional)]
     pub delivery: Option<RoutineDelivery>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub delivery_bot_id: Option<Option<String>>,
     /// An ISO time with an offset.
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub run_at: Option<Option<String>>,
     #[serde(default, with = "present")]
-    #[ts(optional, type = "string | null")]
     pub worktree_id: Option<Option<String>>,
 }
 
@@ -291,45 +264,36 @@ mod present {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutineList {
     pub routines: Vec<RoutineRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutineRuns {
     pub runs: Vec<RoutineRunRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoutineDeleted {
     pub ok: bool,
 }
 
 /// `GET /api/routines/{id}/runs`: newest first.
-#[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RoutineRunsQuery {
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<i64>,
 }
 
 /// `GET /api/routine-runs`: runs that did work, newest first, across
 /// routines or for one. Skipped runs are left out.
-#[derive(Clone, Debug, Default, Deserialize, TS)]
-#[ts(export_to = "routines.ts")]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RoutineLogQuery {
     #[serde(default)]
-    #[ts(optional)]
     pub routine_id: Option<String>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<i64>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub offset: Option<i64>,
 }

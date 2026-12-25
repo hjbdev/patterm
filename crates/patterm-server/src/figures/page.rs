@@ -69,7 +69,7 @@ const SUBSETS: &[(&str, &str)] = &[
 ];
 const SANS_WEIGHTS: &[u32] = &[400, 500, 600, 700];
 const MONO_WEIGHTS: &[u32] = &[400, 700];
-/// Vendored under `resources/js/assets/fonts/<slug>`, and copied to the
+/// Vendored under `ui/assets/fonts/<slug>`, and copied to the
 /// build's `figure-fonts`.
 const BUNDLED: &[&str] = &[
     "inter",
