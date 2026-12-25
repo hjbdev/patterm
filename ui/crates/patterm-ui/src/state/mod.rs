@@ -74,7 +74,7 @@ use self::conversation::ConversationUiState;
 pub use self::shell::MobileSection;
 pub use self::types::{
     BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, LaunchTarget, LaunchTargetPin,
-    MobileScreen, ProcessEntry, ProjectEntry, RemoteProjectEntry, SessionEntry, SidebarMode,
+    MobileScreen, ProcessEntry, ProjectEntry, Quit, RemoteProjectEntry, SessionEntry, SidebarMode,
     StatusLabelEntry, Tab, WorktreeEntry,
 };
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -333,6 +333,7 @@ pub struct AppState {
     pub media: images::MediaStore,
     pub net: Option<NetClient>,
     pub next_msg_seq: u64,
+    pub quit: Quit,
     pub pending_reconnect_after_s: Option<f64>,
     pub pending_reconnect_at: Option<f64>,
     /// Browser reconnects tried since the last connection.
@@ -535,6 +536,7 @@ impl AppState {
             media: images::MediaStore::default(),
             net: None,
             next_msg_seq: 1,
+            quit: Quit::No,
             pending_reconnect_after_s: None,
             pending_reconnect_at: None,
             reconnect_attempts: 0,
@@ -860,6 +862,7 @@ impl AppState {
             media: images::MediaStore::default(),
             net: None,
             next_msg_seq: 1,
+            quit: Quit::No,
             pending_reconnect_after_s: None,
             pending_reconnect_at: None,
             reconnect_attempts: 0,
@@ -1470,6 +1473,15 @@ impl AppState {
         }
     }
 
+    /// Quit stopped the server. The desktop window that asked closes, as quitting an app does;
+    /// anywhere else a page says so until the server is back.
+    fn application_stopped(&mut self, tx: &mut rune::Tx) {
+        let asked = std::mem::replace(&mut self.quit, Quit::Stopped) == Quit::Stopping;
+        if asked && cfg!(not(any(target_arch = "wasm32", target_os = "android"))) {
+            tx.quit();
+        }
+    }
+
     pub fn reconnect(&mut self) {
         if let Some(net) = &self.net {
             net.block_writes(true);
@@ -1740,6 +1752,7 @@ impl AppState {
                 // A retry now would take the sign-in form away.
                 self.pending_reconnect_at = None;
                 self.pending_reconnect_after_s = None;
+                self.quit = Quit::No;
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -1753,6 +1766,7 @@ impl AppState {
                 }
                 self.startup.licences = false;
                 self.clear_pending_closes();
+                self.quit = Quit::No;
                 self.conn = ConnState::Live;
                 self.conn_detail = "Connected".into();
                 self.auth_error = None;
@@ -1803,6 +1817,10 @@ impl AppState {
                 }
                 if self.conn == ConnState::AuthRequired {
                     return;
+                }
+                if self.quit == Quit::Stopping {
+                    // Whether it finished isn't known. The server says once it has.
+                    self.quit = Quit::No;
                 }
                 self.invalidate_attachment_picker();
                 self.clear_pending_closes();
@@ -2108,6 +2126,15 @@ impl AppState {
                     self.palette_search_on_reply(&id, ok, result);
                     return;
                 }
+                if id == palette::PALETTE_QUIT_ID {
+                    if ok {
+                        self.application_stopped(tx);
+                    } else if self.quit == Quit::Stopping {
+                        self.quit = Quit::No;
+                        self.action_failed(error, "Patterm couldn’t quit");
+                    }
+                    return;
+                }
                 if id.starts_with(palette::PALETTE_LIST_ID)
                     || id == palette::PALETTE_RUN_ID
                     || id.starts_with(palette::PALETTE_RENAME_ID)
@@ -2282,6 +2309,7 @@ impl AppState {
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
+                "application-stopped" => self.application_stopped(tx),
                 "workbench-patch" => {
                     if let Ok(patch) = serde_json::from_value::<WorkbenchPatch>(payload) {
                         match workbench::apply_patch(&mut self.held_workbench, patch) {

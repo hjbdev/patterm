@@ -374,6 +374,7 @@ pub(crate) fn command_kind(id: &str) -> String {
                 | "usage"
                 | "workspace-search"
         ),
+        "app" => action == "restart-agents",
         "integrated" => matches!(action, "configure" | "interrupt" | "restart" | "selector"),
         "history" => action == "resume",
         "project" => action == "create",

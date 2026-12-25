@@ -44,7 +44,7 @@ use rune_kit::Kit;
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
-use crate::state::{AppState, SidebarMode, Tab};
+use crate::state::{AppState, Quit, SidebarMode, Tab};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = ds::patterm_kit();
@@ -62,6 +62,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.press_cursor(Cursor::Pointer);
     cx.focus_ring(2.0, 1.0, kit.c.border_focus);
 
+    if s.quit != Quit::No {
+        return inset_page(quit_page(s), cx);
+    }
     if s.show_sign_in() {
         return inset_page(sign_in::view(s, kit), cx);
     }
@@ -341,6 +344,39 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
         .pb(bottom)
         .pl(safe[3])
         .child(root)
+}
+
+/// Fills the window while Patterm stops, and until the server is back.
+fn quit_page(s: &AppState) -> El {
+    let c = ds::c();
+    let page = col()
+        .key("quit-page")
+        .role("status")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .center()
+        .gap(8.0)
+        .padding(20.0);
+    if s.quit == Quit::Stopping {
+        return page
+            .child(text("Stopping Patterm…").font(ty::dialog_title()).color(c.primary))
+            .child(text("Stopping agents, commands and timers.").color(c.text_muted).wrap());
+    }
+    page.child(text("Patterm has stopped").font(ty::dialog_title()).color(c.primary))
+        .child(
+            text(
+                "All agents, commands and timers have stopped. Saved conversations remain \
+                 available to resume.",
+            )
+            .color(c.text_muted)
+            .wrap(),
+        )
+        .child(
+            text("Start Patterm on its machine and this page reconnects.")
+                .color(c.text_muted)
+                .wrap(),
+        )
 }
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -3702,6 +3738,42 @@ mod verification {
         });
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_none());
+
+        // Another client quit Patterm: this window says so through the lost connection, and
+        // comes back with the server.
+        for event in [
+            NetEvent::Connected,
+            NetEvent::ServerPush {
+                kind: "application-stopped".into(),
+                payload: serde_json::Value::Null,
+            },
+            NetEvent::Disconnected {
+                reason: "Patterm quit".into(),
+            },
+        ] {
+            rt.update(|s, tx| s.on_net_event(event, tx));
+        }
+        settle(&mut rt);
+        assert!(find_live(&rt, "quit-page").is_some());
+        rt.update(|s, tx| s.on_net_event(NetEvent::Connected, tx));
+        settle(&mut rt);
+        assert!(find_live(&rt, "quit-page").is_none());
+
+        // The window that asked goes back to work if Quit failed.
+        let reply = |ok: bool| NetEvent::RpcReply {
+            id: "palette_quit".into(),
+            ok,
+            result: None,
+            error: None,
+        };
+        for ok in [false, true] {
+            rt.update(|s, tx| {
+                s.quit = crate::state::Quit::Stopping;
+                s.on_net_event(reply(ok), tx);
+            });
+            settle(&mut rt);
+            assert_eq!(find_live(&rt, "quit-page").is_some(), ok);
+        }
     }
 
     #[test]
