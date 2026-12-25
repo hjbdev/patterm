@@ -2,8 +2,7 @@
 
 /// The tools a harness without its own code mode (Antigravity, Codex,
 /// Claude) declares directly, beside `help` and `execute`, which reach the
-/// rest. The deprecated TypeScript helper, `mcp/shim.ts`, keeps its own older
-/// list.
+/// rest.
 pub const CORE_TOOLS: &[&str] = &[
     "help",
     "execute",

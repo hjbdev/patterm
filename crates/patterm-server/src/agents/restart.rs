@@ -50,7 +50,6 @@ pub struct Restarts {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 struct Source {
-    rune_figures: bool,
     session_id: String,
     project_id: String,
     harness: String,
@@ -98,23 +97,8 @@ impl Restarts {
     /// Restarts every idle top-level Integrated agent, one at a time.
     /// Working agents keep running, so no turn is cut short.
     pub async fn restart_all(&self, app: &App) -> AppResult<AgentsRestarted> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            process_id: String,
-            project_id: String,
-            name: String,
-        }
-        let rows = sqlx::query_as::<_, Row>(
-            "select processes.id as process_id, sessions.project_id, processes.name
-             from sessions join processes on processes.id = sessions.process_id
-             where sessions.exited_at is null and processes.status = 'running'
-               and sessions.session_role = 'orchestrator'
-             order by sessions.started_at",
-        )
-        .fetch_all(app.db.read())
-        .await?;
         let mut result = AgentsRestarted::default();
-        for row in rows {
+        for row in running(&app.db).await? {
             match self
                 .restart(app, &row.process_id, &row.project_id, false)
                 .await
@@ -140,6 +124,39 @@ impl Restarts {
         }
         Ok(result)
     }
+}
+
+/// An agent a restart of them all covers.
+#[derive(sqlx::FromRow)]
+struct Running {
+    process_id: String,
+    project_id: String,
+    name: String,
+    activity: Option<String>,
+}
+
+async fn running(db: &Database) -> AppResult<Vec<Running>> {
+    Ok(sqlx::query_as(
+        "select processes.id as process_id, sessions.project_id, processes.name,
+           processes.activity
+         from sessions join processes on processes.id = sessions.process_id
+         where sessions.exited_at is null and processes.status = 'running'
+           and sessions.session_role = 'orchestrator'
+         order by sessions.started_at",
+    )
+    .fetch_all(db.read())
+    .await?)
+}
+
+/// How many agents a restart of them all would restart now, and how many it
+/// would leave working.
+pub async fn idle_and_working(db: &Database) -> AppResult<(usize, usize)> {
+    let agents = running(db).await?;
+    let idle = agents
+        .iter()
+        .filter(|agent| turn_finished(agent.activity.as_deref()))
+        .count();
+    Ok((idle, agents.len() - idle))
 }
 
 async fn restart(
@@ -199,7 +216,7 @@ async fn restart(
                 crate::processes::stop(app, process_id).await?;
             }
             let restore_saved_settings = live.model.is_none() && live.reasoning.is_none();
-            start::start_with_display(
+            start::start(
                 app,
                 Request {
                     harness: HarnessId::parse(&source.harness),
@@ -229,7 +246,6 @@ async fn restart(
                         restart_activity_at: Some(current.activity_at),
                     }),
                 },
-                source.rune_figures,
             )
             .await
         }
@@ -311,7 +327,6 @@ async fn source_row(
         "select sessions.id as session_id, sessions.project_id, sessions.harness,
            sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
            sessions.worktree_id, sessions.resume_id, sessions.session_role,
-           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures,
            sessions.title_set_by_user, sessions.display_name, sessions.last_title,
            processes.activity, processes.status, ",
         activity_at!(),
@@ -351,7 +366,11 @@ fn refusal(source: &Source) -> Option<String> {
 
 /// A failed process has finished even if its last activity says working.
 fn working(source: &Source) -> bool {
-    source.status == "running" && !matches!(source.activity.as_deref(), Some("idle" | "error"))
+    source.status == "running" && !turn_finished(source.activity.as_deref())
+}
+
+fn turn_finished(activity: Option<&str>) -> bool {
+    matches!(activity, Some("idle" | "error"))
 }
 
 /// The model, effort and speed the agent's controls show now.

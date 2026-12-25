@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stages a Linux release tarball for the Rust server, host and MCP helper, the
-# native Rune desktop app and the browser renderer build. It packages existing
+# native Rune desktop app and its web build. It packages existing
 # artefacts only: it never downloads, builds, signs, uploads or installs anything.
 # Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]
 set -euo pipefail
@@ -51,9 +51,9 @@ for name in "${BINARIES[@]}"; do
   [[ -f "$ROOT/$binary" ]] || fail "missing $binary; build the Rust binaries first"
   [[ -x "$ROOT/$binary" ]] || fail "$binary is not executable"
 done
-for file in dist/renderer/index.html LICENSE THIRD_PARTY_NOTICES.md scripts/release/minisign.pub \
+for file in dist/renderer/index.html dist/renderer/app_bg.wasm LICENSE THIRD_PARTY_NOTICES.md scripts/release/minisign.pub \
   scripts/release/install-rust.sh scripts/release/patterm-rust.sh; do
-  [[ -f "$ROOT/$file" ]] || fail "missing $file; build the renderer and keep the release files first"
+  [[ -f "$ROOT/$file" ]] || fail "missing $file; build the web client and keep the release files first"
 done
 
 # The renderer must be self-contained: never archive a linked tree that

@@ -1085,7 +1085,7 @@ pub async fn pairing_blocked(app: &App) -> AppResult<Option<String>> {
     let host = crate::config::hostname(app.config.public_host());
     let tailnet = !matches!(host, "localhost" | "127.0.0.1" | "::1");
     Ok((tailnet && app.config.owner_login.is_none() && !app.access.password_set()).then(|| {
-        "Pairing is off because this server accepts any tailnet user. Set a password in Settings › Remote access, or install the service with --owner-login (sets PATTERM_OWNER_LOGIN) and restart it.".to_owned()
+        "Pairing is off because this server accepts any tailnet user. In Settings › Remote access, set a password or turn on Only me.".to_owned()
     }))
 }
 

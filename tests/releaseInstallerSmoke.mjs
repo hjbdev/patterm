@@ -40,7 +40,7 @@ function signer() {
 }
 
 test('the downgrade guard follows semantic version precedence', { skip: linuxOnly }, () => {
-  const script = fs.readFileSync('scripts/release/install.sh', 'utf8');
+  const script = fs.readFileSync('scripts/release/install-rust.sh', 'utf8');
   const functions = ['identifiers_lt', 'version_lt'].map((name) => new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm').exec(script)[0]).join('\n');
   // Ascending, from semver.org item 11, plus multi-digit numbers.
   const order = ['1.0.0-alpha', '1.0.0-alpha.1', '1.0.0-alpha.beta', '1.0.0-beta', '1.0.0-beta.2', '1.0.0-beta.11', '1.0.0-rc.1', '1.0.0', '1.0.1', '1.2.0', '1.10.0', '2.0.0'];
@@ -63,199 +63,6 @@ function run(command, args, env) {
   });
 }
 
-test('the release installer verifies, swaps versions, updates the service, and uninstalls', { skip: linuxOnly || !arch }, async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-release-'));
-  const server = http.createServer((request, response) => { response.end(); });
-  try {
-    const key = signer();
-    const releases = path.join(root, 'releases');
-    const home = path.join(root, 'home');
-    // ~/.local/share on another disk: /proc then reports paths the installer never spelled.
-    fs.mkdirSync(path.join(root, 'storage'));
-    fs.mkdirSync(path.join(home, '.local'), { recursive: true });
-    fs.symlinkSync(path.join(root, 'storage'), path.join(home, '.local/share'));
-    const share = path.join(root, 'storage');
-    const bin = path.join(root, 'bin');
-    fs.mkdirSync(bin);
-    const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
-    executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; list-units) [[ -z "${LIST_FAIL:-}" ]] || exit 1; printf "%s" "${RUNNING_UNITS:-}" ;; esac');
-    executable(path.join(bin, 'update-desktop-database'), 'exit 0');
-    // Hosts may or may not have minisign; this one checks with the JS verifier.
-    executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
-    // Rendered as package.sh renders it, for the release asset and the tarball's copy.
-    const publicKeyFile = path.join(root, 'minisign.pub');
-    fs.writeFileSync(publicKeyFile, `untrusted comment: test\n${key.publicKey}\n`);
-    const installer = path.join(root, 'install.sh');
-    fs.writeFileSync(installer, execFileSync('scripts/release/render-installer.sh', ['example/patterm', publicKeyFile]));
-    assert.doesNotMatch(fs.readFileSync(installer, 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
-
-    const release = (version, { tamper = false } = {}) => {
-      const directory = path.join(releases, version);
-      const name = `patterm-${version}-linux-${arch}`;
-      const stage = path.join(root, 'stage', name);
-      for (const file of ['scripts/install-service.mjs', 'scripts/patterm.sh', 'deploy/patterm.service', 'deploy/patterm-terminal@.service']) {
-        fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
-        fs.copyFileSync(file, path.join(stage, file));
-      }
-      fs.copyFileSync('scripts/release/verify-minisign.mjs', path.join(stage, 'scripts/verify-minisign.mjs'));
-      fs.copyFileSync(installer, path.join(stage, 'scripts/install-release.sh'));
-      executable(path.join(stage, 'runtime/node'), `exec ${JSON.stringify(process.execPath)} "$@"`);
-      executable(path.join(stage, 'target/release/patterm-terminal-core'), 'exit 0');
-      for (const file of ['dist/server/server/main.js', 'dist/renderer/index.html', 'dist/mcp/patterm-mcp.js']) {
-        fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
-        fs.writeFileSync(path.join(stage, file), version);
-      }
-      fs.writeFileSync(path.join(stage, 'BUILD'), `version=${version}\ncommit=${'a'.repeat(40)}\n`);
-      fs.mkdirSync(directory, { recursive: true });
-      execFileSync('tar', ['-czf', path.join(directory, `${name}.tar.gz`), '-C', path.dirname(stage), name]);
-      fs.rmSync(path.dirname(stage), { recursive: true });
-      execFileSync('bash', ['-c', `cd "${directory}" && sha256sum ${name}.tar.gz > ${name}.tar.gz.sha256`]);
-      const manifest = execFileSync(process.execPath, ['scripts/release/manifest.mjs', version, 'a'.repeat(40), path.join(directory, `${name}.tar.gz.sha256`)]);
-      fs.writeFileSync(path.join(directory, 'manifest.json'), manifest);
-      fs.writeFileSync(path.join(directory, 'manifest.json.minisig'), key.sign(tamper ? Buffer.from('other') : manifest, `patterm ${version}`));
-      return directory;
-    };
-    const calls = path.join(root, 'calls');
-    const install = async (version, args = [], extra = {}) => {
-      fs.writeFileSync(calls, '');
-      const result = await run('bash', [installer, ...args], {
-        PATH: `${bin}:/usr/bin:/bin`, HOME: home, CALLS: calls, PATTERM_RELEASE_URL: `file://${releases}/${version}`, ...extra
-      });
-      return { ...result, calls: fs.readFileSync(calls, 'utf8') };
-    };
-    const current = () => fs.readlinkSync(path.join(home, '.local/share/patterm/current'));
-    const versions = () => fs.readdirSync(path.join(home, '.local/share/patterm/versions')).sort();
-
-    release('1.2.0');
-    let result = await install('1.2.0');
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.calls, /^minisign -q -V -P /m, 'a fresh install checks the signature with minisign');
-    assert.equal(current(), 'versions/1.2.0');
-    assert.equal(fs.realpathSync(path.join(home, '.local/bin/patterm')), path.join(share, 'patterm/versions/1.2.0/scripts/patterm.sh'));
-    assert.match(fs.readFileSync(path.join(home, '.local/share/applications/patterm.desktop'), 'utf8'), /^Exec=.*\/\.local\/bin\/patterm$/m);
-    assert.doesNotMatch(result.calls, /stop|start/);
-    assert.match((await install('1.2.0')).stdout, /already installed/);
-    const holder = spawn('flock', [path.join(share, 'patterm/.install.lock'), process.execPath, '-e', "process.stdout.write('locked'); process.stdin.resume();"], { stdio: ['pipe', 'pipe', 'inherit'] });
-    t.after(() => holder.stdin.end());
-    await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); });
-    const concurrent = await install('1.2.0');
-    assert.notEqual(concurrent.status, 0);
-    assert.match(concurrent.stderr, /another Patterm installer/);
-    assert.equal(current(), 'versions/1.2.0');
-    await new Promise((resolve) => { holder.once('exit', resolve); holder.stdin.end(); });
-
-
-    // A service installed by an earlier version is re-pointed and restarted.
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const port = server.address().port;
-    const configHome = path.join(home, '.config');
-    fs.mkdirSync(path.join(configHome, 'patterm'), { recursive: true });
-    const data = path.join(root, 'data $archive');
-    fs.writeFileSync(path.join(configHome, 'patterm/patterm.env'), `PATTERM_PORT="${port}"\nPATTERM_PUBLIC_ORIGIN="http://localhost:${port}"\nPATTERM_DATA_DIR="${data}"\n`);
-    release('1.3.0', { tamper: true });
-    result = await install('1.3.0', ['--update'], { ACTIVE: '0' });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /signature does not match the installed key/);
-    assert.equal(current(), 'versions/1.2.0');
-    assert.doesNotMatch(result.calls, /stop/);
-    release('1.3.0');
-    result = await install('1.3.0', [], { ACTIVE: '0' });
-    assert.notEqual(result.status, 0, 'a running service needs --update');
-    // A from-source install goes once the new service is healthy, unless something still runs from it.
-    const legacy = path.join(home, '.local/share/patterm-desktop');
-    for (const directory of [legacy, `${legacy}.previous`]) {
-      fs.mkdirSync(path.join(directory, 'dist/server/server'), { recursive: true });
-      fs.writeFileSync(path.join(directory, 'dist/server/server/main.js'), 'legacy');
-    }
-    const host = spawn('sleep', ['60'], { cwd: `${legacy}.previous`, stdio: 'ignore' });
-    result = await install('1.3.0', ['--update'], { ACTIVE: '0' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(fs.existsSync(legacy), false, 'the unused legacy install is removed');
-    assert.ok(fs.existsSync(`${legacy}.previous`), 'a legacy install a process still uses is kept');
-    assert.match(result.stderr, /Kept .*patterm-desktop\.previous: a running process still uses it/);
-    const updateCalls = result.calls;
-    // Once that process ends, rerunning the same update finishes the cleanup.
-    await new Promise((resolve) => { host.once('exit', resolve); host.kill(); });
-    const retry = await install('1.3.0', ['--update'], { ACTIVE: '0' });
-    assert.equal(retry.status, 0, retry.stderr);
-    assert.match(retry.stdout, /already installed/);
-    assert.equal(fs.existsSync(`${legacy}.previous`), false, 'a same-version update removes it once nothing uses it');
-    assert.doesNotMatch(retry.calls, /stop|start/, 'the retry leaves the running service alone');
-    result = { ...result, calls: updateCalls };
-    assert.equal(result.calls, 'systemctl --user is-active --quiet patterm.service\nsystemctl --user stop patterm.service\nsystemctl --user daemon-reload\nsystemctl --user start patterm.service\n');
-    assert.equal(current(), 'versions/1.3.0');
-    assert.deepEqual(versions(), ['1.2.0', '1.3.0']);
-    const unit = fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8');
-    assert.ok(unit.includes(`WorkingDirectory=${share}/patterm/current\n`), unit);
-
-    result = await install('1.2.0', ['--update']);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /newer than 1\.2\.0/);
-
-    const retained = spawn('sleep', ['60'], { cwd: path.join(share, 'patterm/versions/1.2.0'), stdio: 'ignore' });
-    t.after(() => retained.kill());
-    await new Promise((resolve, reject) => { retained.once('spawn', resolve); retained.once('error', reject); });
-    release('1.4.0');
-    result = await install('1.4.0', ['--update'], { ACTIVE: '0' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(versions(), ['1.2.0', '1.3.0', '1.4.0'], 'a version still used by an agent is kept as well');
-    assert.match(result.stderr, /Kept .*1\.2\.0.*running process/);
-    await new Promise((resolve) => { retained.once('exit', resolve); retained.kill(); });
-    release('1.4.1');
-    result = await install('1.4.1', ['--update'], { ACTIVE: '0' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(versions(), ['1.4.0', '1.4.1'], 'unused older versions are removed on the next update');
-
-    // A checksum mismatch changes nothing.
-    release('1.5.0');
-    const tarball = path.join(releases, `1.5.0/patterm-1.5.0-linux-${arch}.tar.gz`);
-    fs.appendFileSync(tarball, 'x');
-    result = await install('1.5.0', ['--update'], { ACTIVE: '0' });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /does not match the release's SHA-256/);
-    assert.equal(current(), 'versions/1.4.1');
-
-    // A failed start keeps the new version: it may have migrated the databases.
-    release('1.5.0');
-    server.close();
-    result = await install('1.5.0', ['--update'], { ACTIVE: '0', FAILED: '0' });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /not healthy/);
-    assert.match(result.stderr, /To roll back, point .* at versions\/1\.4\.1/);
-    assert.equal(current(), 'versions/1.5.0');
-
-    fs.writeFileSync(calls, '');
-    fs.mkdirSync(data, { recursive: true });
-    // The data directory's $ is escaped in patterm.env; a literal backslash path is someone else's.
-    const lookalike = path.join(root, 'data \\$archive');
-    fs.mkdirSync(lookalike);
-    const uninstall = (args, extra = {}) => run('bash', ['scripts/release/uninstall.sh', '--yes', ...args], { PATH: `${bin}:/usr/bin:/bin`, HOME: home, CALLS: calls, ...extra });
-    for (const uncertain of [{ RUNNING_UNITS: 'patterm-terminal@abc.service loaded active running' }, { LIST_FAIL: '1' }]) {
-      const refused = await uninstall(['--delete-data'], uncertain);
-      assert.notEqual(refused.status, 0);
-      assert.match(refused.stderr, /nothing was removed/);
-      assert.ok(fs.existsSync(path.join(home, '.local/share/patterm/current')), 'the install is kept while Patterm may be running');
-      assert.ok(fs.existsSync(data), 'data is kept while Patterm may be running');
-    }
-    let removal = await uninstall(['--keep-data']);
-    assert.equal(removal.status, 0, removal.stderr);
-    for (const removed of ['.local/share/patterm', '.local/bin/patterm', '.local/share/applications/patterm.desktop', '.config/patterm/patterm.env', '.config/systemd/user/patterm.service']) {
-      assert.equal(fs.existsSync(path.join(home, removed)), false, removed);
-    }
-    assert.ok(fs.existsSync(data), 'data is kept');
-    assert.match(fs.readFileSync(calls, 'utf8'), /stop patterm-terminal@\*\.service patterm-integrated-\*/);
-    fs.mkdirSync(path.join(home, '.config/patterm'), { recursive: true });
-    fs.writeFileSync(path.join(home, '.config/patterm/patterm.env'), `PATTERM_DATA_DIR="${data.replaceAll('$', '\\$')}"\n`);
-    removal = await uninstall(['--delete-data']);
-    assert.equal(removal.status, 0, removal.stderr);
-    assert.equal(fs.existsSync(data), false, 'the configured data directory is deleted');
-    assert.ok(fs.existsSync(lookalike), 'a directory whose name matches the escaped text is not');
-  } finally {
-    server.close();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 // A signed Rust release, its rendered installer and fakes for systemd, curl
 // and minisign, all under root. Nothing touches the real services or network.
 function rustReleaseKit(root) {
@@ -270,9 +77,11 @@ function rustReleaseKit(root) {
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(share, { recursive: true });
   const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
-  executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show) echo "${MAIN_PID:-}" ;; esac\nexit 0');
+  executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show-environment) exit "${NO_SESSION:-0}" ;; show) echo "${MAIN_PID:-}" ;; list-units) [[ -z "${LIST_FAIL:-}" ]] || exit 1; printf "%s" "${RUNNING_UNITS:-}" ;; esac\nexit 0');
   executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
   executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
+  // The scripts read their own cgroup with grep. Without this, the tests would fail in a Patterm terminal.
+  executable(path.join(bin, 'grep'), 'for argument; do shift; [[ "$argument" != /proc/self/cgroup ]] || { argument="$CALLS.cgroup"; echo "0::${CGROUP:-/user.slice/session-1.scope}" > "$argument"; }; set -- "$@" "$argument"; done\nexec /usr/bin/grep "$@"');
   const keyFile = path.join(root, 'minisign.pub');
   fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
   const installer = path.join(root, 'install-rust.sh');
@@ -291,7 +100,7 @@ verify-release)
   ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
   ;;
 install-service)
-  port="8787"
+  port="\${PATTERM_PORT:-8787}"
   origin="http://127.0.0.1:8787"
   data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
   while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
@@ -358,7 +167,7 @@ esac
     fs.writeFileSync(calls, '');
     const result = await run('bash', [installer, ...args], {
       PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome,
-      CALLS: calls, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
+      CALLS: calls, TMPDIR: root, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
     });
     return { ...result, calls: fs.readFileSync(calls, 'utf8') };
   };
@@ -368,7 +177,7 @@ esac
 test('the Rust installer verifies, switches, updates in place, and refuses unsafe recovery', { skip: linuxOnly || !arch }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-release-'));
   try {
-    const { release, runInstaller, calls } = rustReleaseKit(root);
+    const { release, runInstaller, calls, bin } = rustReleaseKit(root);
     const releases = path.join(root, 'releases');
     const share = path.join(root, 'share');
     const home = path.join(root, 'home');
@@ -452,12 +261,71 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /already on a Rust release.*--update/);
 
+    // The old desktop app kept its data in the config directory. It is
+    // migrated in place, since its database holds paths into that directory.
+    const desktopHome = path.join(root, 'desktop-home');
+    const desktopConfig = path.join(root, 'desktop-config');
+    const desktopData = path.join(desktopConfig, 'patterm-desktop');
+    const desktop = { HOME: desktopHome, XDG_DATA_HOME: path.join(root, 'desktop-share'), XDG_CONFIG_HOME: desktopConfig };
+    fs.mkdirSync(desktopHome, { recursive: true });
+    fs.mkdirSync(desktopData, { recursive: true });
+    fs.writeFileSync(path.join(desktopData, 'app.db'), 'typescript');
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], desktop);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /the data in .*patterm-desktop was not created by a Rust release; rerun with --migrate/);
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], desktop);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(desktopData, 'app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.readFileSync(`${desktopData}.ts-backup-20261207-120000/app.db`, 'utf8'), 'typescript');
+    assert.ok(fs.readFileSync(path.join(desktopConfig, 'patterm/patterm.env'), 'utf8').includes(`PATTERM_DATA_DIR="${desktopData}"\n`));
+    assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service/, 'the migrated server is started');
+
+    // The old app could be pointed at another directory; with no data at all,
+    // the installer says that it starts empty.
+    const customHome = path.join(root, 'custom-home');
+    const customData = path.join(root, 'custom-data');
+    fs.mkdirSync(customHome);
+    fs.mkdirSync(customData);
+    fs.writeFileSync(path.join(customData, 'app.db'), 'typescript');
+    const custom = { HOME: customHome, XDG_DATA_HOME: path.join(root, 'custom-share'), XDG_CONFIG_HOME: path.join(root, 'custom-config') };
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...custom, PATTERM_APP_DATA_PATH: customData, PATTERM_PORT: '18787' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(customData, 'app.db'), 'utf8'), 'rust-migrated');
+    assert.match(result.calls, /curl .*:18787\/health/, 'the port the service was given is checked');
+    assert.match(result.stdout, /localhost:18787/);
+    const emptyShare = path.join(root, 'empty-share');
+    fs.mkdirSync(path.join(emptyShare, 'patterm/versions/0.6.0'), { recursive: true });
+    fs.symlinkSync('versions/0.6.0', path.join(emptyShare, 'patterm/current'));
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { HOME: path.join(root, 'empty-home'), XDG_DATA_HOME: emptyShare, XDG_CONFIG_HOME: path.join(root, 'empty-config') });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /No earlier Patterm data was found .* starts empty/);
+
+    // With data in both places the server's is migrated, and the other named.
+    const bothHome = path.join(root, 'both-home');
+    const bothConfig = path.join(root, 'both-config');
+    for (const directory of [path.join(bothHome, '.local/share/patterm-server'), path.join(bothConfig, 'patterm-desktop')]) {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'app.db'), 'typescript');
+    }
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { HOME: bothHome, XDG_DATA_HOME: path.join(root, 'both-share'), XDG_CONFIG_HOME: bothConfig });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(bothHome, '.local/share/patterm-server/app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.readFileSync(path.join(bothConfig, 'patterm-desktop/app.db'), 'utf8'), 'typescript');
+    assert.match(result.stdout, /separate projects and conversations in .*both-config\/patterm-desktop\. They were not brought across/);
+
+    // Without a systemd user session the install completes and says how to start it.
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], { HOME: path.join(root, 'bare-home'), XDG_DATA_HOME: path.join(root, 'bare-share'), XDG_CONFIG_HOME: path.join(root, 'bare-config'), NO_SESSION: '1' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /server is not running.*patterm --headless/);
+    assert.doesNotMatch(result.calls, /(enable|start) patterm\.service/);
+
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.calls, /^minisign -q -V -P /m, 'a first install checks the signed manifest');
     assert.equal(current(), 'versions/1.2.0');
     assert.deepEqual(versions(), ['1.2.0']);
-    assert.doesNotMatch(result.calls, /stop|start/);
+    assert.match(result.calls, /enable patterm\.service[\s\S]*start patterm\.service[\s\S]*curl .*\/health/, 'a first install starts the server and checks it answers');
+    assert.match(result.stdout, /and running\./);
     assert.ok(fs.existsSync(path.join(share, 'patterm/versions/1.2.0/scripts/install-release.sh')));
     const unitText = fs.readFileSync(path.join(configHome, 'systemd/user/patterm.service'), 'utf8');
     assert.match(unitText, /patterm-server/);
@@ -521,6 +389,71 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     assert.doesNotMatch(result.stderr, /--rollback/);
     assert.equal(current(), 'versions/1.5.0');
     assert.equal(fs.readFileSync(path.join(share, 'patterm/previous'), 'utf8').trim(), 'versions/1.4.0');
+
+    fs.writeFileSync(calls, '');
+    // The data directory's $ is escaped in patterm.env; a literal backslash path is someone else's.
+    const data = path.join(root, 'data $archive');
+    const lookalike = path.join(root, 'data \\$archive');
+    for (const directory of [data, lookalike]) fs.mkdirSync(directory);
+    const environment = path.join(configHome, 'patterm/patterm.env');
+    const configure = () => { fs.mkdirSync(path.dirname(environment), { recursive: true }); fs.writeFileSync(environment, `PATTERM_DATA_DIR="${data.replaceAll('$', '\\$')}"\n`); };
+    configure();
+    const uninstall = (args, extra = {}) => run('bash', ['scripts/release/uninstall.sh', '--yes', ...args], { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome, CALLS: calls, ...extra });
+    for (const uncertain of [{ RUNNING_UNITS: 'patterm-host-abc.service loaded active running' }, { LIST_FAIL: '1' }]) {
+      const refused = await uninstall(['--delete-data'], uncertain);
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /nothing was removed/);
+      assert.ok(fs.existsSync(path.join(share, 'patterm/current')), 'the install is kept while Patterm may be running');
+      assert.ok(fs.existsSync(data), 'data is kept while Patterm may be running');
+    }
+    // Stopping the service or a host would kill an uninstaller started inside it.
+    const app = '/user.slice/user-1000.slice/user@1000.service/app.slice';
+    for (const unit of ['patterm.service', 'patterm-host-8f8a0f64-terminal-dd49ecd8471d.service', 'patterm-terminal@main.service', 'patterm-integrated-abc.service/child']) {
+      fs.writeFileSync(calls, '');
+      const inside = await uninstall(['--delete-data'], { CGROUP: `${app}/${unit}` });
+      assert.notEqual(inside.status, 0, unit);
+      assert.match(inside.stderr, /inside Patterm.*Nothing was changed/, unit);
+      assert.equal(fs.readFileSync(calls, 'utf8'), '', `nothing is stopped from inside ${unit}`);
+      assert.ok(fs.existsSync(path.join(share, 'patterm/current')) && fs.existsSync(data), unit);
+    }
+    let removal = await uninstall(['--keep-data'], { CGROUP: `${app}/not-patterm.service` });
+    assert.equal(removal.status, 0, removal.stderr);
+    for (const removed of [path.join(share, 'patterm'), path.join(home, '.local/bin/patterm'), path.join(share, 'applications/patterm.desktop'), environment, path.join(configHome, 'systemd/user/patterm.service')]) {
+      assert.equal(fs.existsSync(removed), false, removed);
+    }
+    assert.ok(fs.existsSync(data), 'data is kept');
+    assert.match(fs.readFileSync(calls, 'utf8'), /stop patterm-terminal@\*\.service patterm-integrated-\* patterm-host-\*/);
+    configure();
+    removal = await uninstall(['--delete-data']);
+    assert.equal(removal.status, 0, removal.stderr);
+    assert.equal(fs.existsSync(data), false, 'the configured data directory is deleted');
+    assert.ok(fs.existsSync(lookalike), 'a directory whose name matches the escaped text is not');
+
+    // The launcher names an install somewhere else, so uninstalling needs no
+    // PATTERM_HOME. Files Patterm didn't put there stay.
+    const elsewhere = path.join(root, 'my tools');
+    const launcher = path.join(home, '.local/bin/patterm');
+    for (const shared of [false, true]) {
+      result = await runInstaller(`file://${path.join(releases, '1.5.0')}`, [], { PATTERM_HOME: elsewhere });
+      assert.equal(result.status, 0, result.stderr);
+      if (shared) fs.writeFileSync(path.join(elsewhere, 'notes.txt'), 'mine');
+      removal = await uninstall(['--keep-data']);
+      assert.equal(removal.status, 0, removal.stderr);
+      assert.ok(removal.stdout.includes(`\n  ${elsewhere}\n`), 'it names the directory it removes');
+      assert.deepEqual(fs.existsSync(elsewhere) ? fs.readdirSync(elsewhere) : null, shared ? ['notes.txt'] : null);
+      assert.equal(fs.existsSync(launcher), false);
+    }
+    assert.match(removal.stdout, /Kept .*my tools/);
+
+    // A checkout that happens to be called current isn't an install.
+    const checkout = path.join(root, 'work/current');
+    fs.mkdirSync(path.join(checkout, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'scripts/patterm.sh'), '');
+    fs.mkdirSync(path.join(root, 'work/versions'));
+    fs.symlinkSync(path.join(checkout, 'scripts/patterm.sh'), launcher);
+    removal = await uninstall(['--keep-data']);
+    assert.equal(removal.status, 0, removal.stderr);
+    assert.ok(fs.existsSync(checkout) && fs.existsSync(path.join(root, 'work/versions')), 'a checkout is kept');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -752,7 +685,7 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.mkdirSync(source, { recursive: true });
     for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'licence');
     fs.mkdirSync(path.join(source, 'dist/renderer'), { recursive: true });
-    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), '<html></html>');
+    for (const file of ['index.html', 'app_bg.wasm']) fs.writeFileSync(path.join(source, 'dist/renderer', file), '<html></html>');
     fs.mkdirSync(path.join(source, 'target/release'), { recursive: true });
     for (const name of ['patterm-server', 'patterm-host', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
     fs.mkdirSync(path.join(source, 'ui/target/release'), { recursive: true });

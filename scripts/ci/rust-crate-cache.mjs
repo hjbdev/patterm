@@ -37,10 +37,10 @@ const WORKSPACE_TEST_BINS = /^(contract|mcp_proxy|acp_driver|claude_driver|claud
 // crate directory must be listed here so edits always bust the crate's hash.
 const ROOT_CRATES = {
   alacritty_terminal: ['crates/patterm-terminal/vendor/alacritty_terminal'],
-  'patterm-protocol': ['crates/patterm-protocol', 'resources/js/api/generated'],
+  'patterm-protocol': ['crates/patterm-protocol'],
   'patterm-platform': ['crates/patterm-platform'],
   'patterm-terminal': ['crates/patterm-terminal/Cargo.toml', 'crates/patterm-terminal/src', 'crates/patterm-terminal/tests'],
-  'patterm-history': ['crates/patterm-history', 'resources/js/api/generated'],
+  'patterm-history': ['crates/patterm-history'],
   'patterm-mcp-client': ['crates/patterm-mcp-client'],
   'patterm-harness': ['crates/patterm-harness', 'tests/fixtures'],
   'patterm-mcp-shim': ['crates/patterm-mcp-shim'],
@@ -49,7 +49,7 @@ const ROOT_CRATES = {
 };
 
 const UI_CRATES = {
-  'patterm-protocol': ['crates/patterm-protocol', 'resources/js/api/generated'],
+  'patterm-protocol': ['crates/patterm-protocol'],
   'patterm-sync': ['ui/crates/patterm-sync'],
 };
 

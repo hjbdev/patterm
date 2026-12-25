@@ -1,5 +1,5 @@
-//! `bots.v1`: every bot's settings, read and saved as the TypeScript
-//! `SettingsService.bots` and `updateBots` did (`app/Bots/BotSettings.ts`).
+//! `bots.v1`: every bot's settings, read and saved as the TypeScript server
+//! did.
 //!
 //! Each saved bot reads on its own, so one this version can't read is left
 //! out instead of hiding every bot, and nothing is saved over it. The

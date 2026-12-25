@@ -229,6 +229,7 @@ pub const FILES: &[(&str, File)] = &[
     ("terminal-hosts", File::Skip),
     ("runtime", File::Skip),
     ("debug.log", File::Skip),
+    ("update.log", File::Skip),
     ("backups", File::Skip),
     ("feed-images", File::Skip),
 ];

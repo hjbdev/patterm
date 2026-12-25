@@ -17,7 +17,8 @@ const CHUNK: usize = 1 << 20;
 const FILE_HEADROOM: u64 = 64 << 20;
 
 /// Every entry of `source` with its plan, by relative path. Fails on an
-/// entry the manifest doesn't know.
+/// entry the manifest doesn't know, unless the old desktop app made the
+/// directory: Chromium keeps its profile there too, which nothing reads now.
 pub fn plan(source: &Path) -> anyhow::Result<Vec<(String, File)>> {
     let mut planned = Vec::new();
     let mut unknown = Vec::new();
@@ -31,6 +32,9 @@ pub fn plan(source: &Path) -> anyhow::Result<Vec<(String, File)>> {
                 *plan = File::Skip;
             }
         }
+    }
+    if source.join("Local State").is_file() {
+        planned.extend(unknown.drain(..).map(|path| (path, File::Skip)));
     }
     if !unknown.is_empty() {
         bail!(

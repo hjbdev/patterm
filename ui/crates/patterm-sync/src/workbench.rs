@@ -1,5 +1,4 @@
-//! Incremental `WorkbenchSnapshot` + `WorkbenchPatch` store, mirroring
-//! `resources/js/lib/workbenchPatch.ts` and `useWorkbench.ts`.
+//! Incremental `WorkbenchSnapshot` + `WorkbenchPatch` store.
 //!
 //! A patch is decoded and checked against the held snapshot before anything is
 //! written, then applied infallibly. A malformed patch therefore leaves the held
@@ -341,7 +340,7 @@ fn insert_after<T>(items: &mut Vec<T>, item: T, after: Option<&str>, key: impl F
     items.insert(idx, item);
 }
 
-/// Keep only the listed items, in the listed order, as `workbenchPatch.ts` does.
+/// Keep only the listed items, in the listed order.
 fn reorder_by_key<T>(items: &mut Vec<T>, order: &[String], key: impl Fn(&T) -> &str) {
     let mut by_key: HashMap<String, T> =
         items.drain(..).map(|it| (key(&it).to_owned(), it)).collect();

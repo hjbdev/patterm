@@ -19,18 +19,21 @@ test('PWA manifest has standalone scope and valid install icons', () => {
     assert.equal(png.readUInt32BE(20), size);
   }
   assert(manifest.icons.some((icon) => icon.purpose === 'maskable'));
-  // Reopening the app focuses its window; main.ts routes the launch URL.
+  // The app leaves no room for window buttons over its own page.
+  assert.equal(manifest.display_override, undefined);
+  // Reopening the app focuses its window; the app opens the launch URL.
   assert.equal(manifest.launch_handler?.client_mode, 'focus-existing');
   for (const shortcut of manifest.shortcuts ?? []) assert.match(shortcut.url, /^\/(?:projects|routines|usage|settings)$/);
   const touchIcon = fs.readFileSync('public/icons/apple-touch-icon.png');
   assert.equal(touchIcon.readUInt32BE(16), 180);
-  const html = fs.readFileSync('index.html', 'utf8');
-  const csp = /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i.exec(html)?.[1] ?? '';
-  assert.deepEqual(csp.split(';').map((directive) => directive.trim()).filter((directive) => /^frame-src(?:\s|$)/i.test(directive)), ["frame-src 'self' patterm-frame:"], 'desktop frames only Patterm origins');
-  assert.match(html, /rel="manifest"/);
-  const themeColor = /<meta name="theme-color" content="([^"]+)"/.exec(html)?.[1];
-  assert.equal(themeColor, manifest.theme_color, 'the document must not override the manifest with another palette');
-  assert.match(html, /name="apple-mobile-web-app-status-bar-style" content="black-translucent"/);
+  // Rune's page, which the Rust server gives browsers at any address.
+  const rune = fs.readFileSync('ui/scripts/build-web.sh', 'utf8');
+  for (const file of ['manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png']) {
+    assert.match(rune, new RegExp(`href="/${file}"`));
+    assert(fs.existsSync(path.join('public', file)));
+  }
+  assert.match(rune, /src="\/boot\.js"/);
+  assert.equal(/<meta name="theme-color" content="([^"]+)"/.exec(rune)?.[1], manifest.theme_color, 'the document must not override the manifest with another palette');
 });
 
 test('service worker caches only offline assets and never intercepts commands or API data', async () => {
@@ -39,14 +42,15 @@ test('service worker caches only offline assets and never intercepts commands or
   const deleted = [];
   let online = true;
   let claimed = false;
+  let replaced = false;
   const caches = {
     open: async () => ({ addAll: async (urls) => urls.forEach((url) => stored.set(url, new Response(url))) }),
     match: async (url) => stored.get(url)?.clone(),
-    keys: async () => ['unrelated-cache', 'patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4', 'patterm-offline-v5'],
+    keys: async () => ['unrelated-cache', 'patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4', 'patterm-offline-v5', 'patterm-push-avatars', 'patterm-bot-faces'],
     delete: async (name) => { deleted.push(name); return true; }
   };
   vm.runInNewContext(fs.readFileSync('public/sw.js', 'utf8'), {
-    self: { location: { origin: 'https://patterm.example.ts.net' }, clients: { claim: async () => { claimed = true; } }, addEventListener: (event, handler) => handlers.set(event, handler) },
+    self: { location: { origin: 'https://patterm.example.ts.net' }, clients: { claim: async () => { claimed = true; } }, skipWaiting: async () => { replaced = true; }, addEventListener: (event, handler) => handlers.set(event, handler) },
     caches, URL,
     fetch: async () => { if (!online) throw new Error('offline'); return new Response('live page'); }
   });
@@ -57,8 +61,9 @@ test('service worker caches only offline assets and never intercepts commands or
   };
   await lifetime('install');
   assert.deepEqual([...stored.keys()], ['/offline.html', '/icon.svg', '/icons/icon-192.png']);
+  assert(replaced, 'an update never waits for every window to close');
   await lifetime('activate');
-  assert.deepEqual(deleted, ['patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4']);
+  assert.deepEqual(deleted, ['patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4', 'patterm-push-avatars']);
   assert(claimed);
   const request = (pathname, method = 'GET', mode = 'cors') => {
     let response;
@@ -76,7 +81,7 @@ test('service worker caches only offline assets and never intercepts commands or
   ]) assert.equal(request(url, method, mode), undefined, `${method} ${url} must bypass the worker`);
 });
 
-function loadWorker(avatars = new Map()) {
+function loadWorker(faces = {}) {
   const handlers = new Map();
   const shown = [];
   const opened = [];
@@ -88,7 +93,7 @@ function loadWorker(avatars = new Map()) {
       clients: { claim: async () => {}, matchAll: async () => windows, openWindow: async (url) => { opened.push(url); } },
       addEventListener: (event, handler) => handlers.set(event, handler)
     },
-    caches: { open: async (name) => ({ match: async (path) => name === 'patterm-push-avatars' && avatars.has(path) ? new Response(avatars.get(path)) : undefined }) },
+    caches: { open: async (name) => ({ match: async (path) => name === 'patterm-bot-faces' && faces[path] ? new Response(faces[path]) : undefined }) },
     URL, btoa, fetch: async () => new Response('')
   });
   const dispatch = async (event, payload) => {
@@ -118,18 +123,19 @@ test('service worker shows every push and never leaves the origin', async () => 
   assert.equal(badge.readUInt32BE(16), 96);
 });
 
-test('bot pushes show the bot avatar the app cached and buzz each time', async () => {
-  const worker = loadWorker(new Map([['/push-avatars/bot_fox.png', new Uint8Array([137, 80, 78, 71])]]));
+test('bot pushes buzz each time and show the bot\'s face, or the app icon without one', async () => {
+  const worker = loadWorker({ '/bot-faces/bot_fox': 'fox face' });
   const push = (data) => worker.dispatch('push', { data: { json: () => data } });
   await push({ title: 'Fox', body: 'Build is green', tag: 'bot:bot_fox', urgency: 'normal', bot_id: 'bot_fox' });
   assert.equal(worker.shown[0].title, 'Fox');
-  assert.equal(worker.shown[0].options.icon, 'data:image/png;base64,iVBORw==');
+  assert.equal(worker.shown[0].options.icon, `data:image/png;base64,${btoa('fox face')}`);
   assert.equal(worker.shown[0].options.renotify, true);
   assert.equal(worker.shown[0].options.requireInteraction, false);
-  await push({ title: 'Owl', tag: 'bot:bot_owl', urgency: 'normal', bot_id: 'bot_owl' });
-  assert.equal(worker.shown[1].options.icon, '/icons/icon-192.png', 'bots without a cached picture use the app icon');
   await push({ title: 'Claude', tag: 'process_1', urgency: 'normal' });
-  assert.equal(worker.shown[2].options.renotify, false, 'other normal pushes stay quiet');
+  assert.equal(worker.shown[1].options.renotify, false, 'other normal pushes stay quiet');
+  assert.equal(worker.shown[1].options.icon, '/icons/icon-192.png');
+  await push({ title: 'Owl', tag: 'process_2', urgency: 'normal', bot_id: 'bot_owl' });
+  assert.equal(worker.shown[2].options.icon, '/icons/icon-192.png');
 });
 
 test('notification clicks focus an open window or open the target', async () => {

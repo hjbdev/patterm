@@ -32,7 +32,7 @@ pub async fn connect(
     upgrade: WebSocketUpgrade,
     request: Request<Body>,
 ) -> AppResult<Response> {
-    if !app.sockets.accepting() {
+    if app.lifecycle.stopping() || !app.sockets.accepting() {
         return Err(AppError::http(
             StatusCode::SERVICE_UNAVAILABLE,
             "Patterm can't take another connection now",

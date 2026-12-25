@@ -44,7 +44,7 @@ use rune_kit::Kit;
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::motion;
-use crate::state::{AppState, SidebarMode, Tab};
+use crate::state::{AppState, Quit, SidebarMode, Tab};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = ds::patterm_kit();
@@ -62,6 +62,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.press_cursor(Cursor::Pointer);
     cx.focus_ring(2.0, 1.0, kit.c.border_focus);
 
+    if s.quit != Quit::No {
+        return inset_page(quit_page(s), cx);
+    }
     if s.show_sign_in() {
         return inset_page(sign_in::view(s, kit), cx);
     }
@@ -341,6 +344,39 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
         .pb(bottom)
         .pl(safe[3])
         .child(root)
+}
+
+/// Fills the window while Patterm stops, and until the server is back.
+fn quit_page(s: &AppState) -> El {
+    let c = ds::c();
+    let page = col()
+        .key("quit-page")
+        .role("status")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .center()
+        .gap(8.0)
+        .padding(20.0);
+    if s.quit == Quit::Stopping {
+        return page
+            .child(text("Stopping Patterm…").font(ty::dialog_title()).color(c.primary))
+            .child(text("Stopping agents, commands and timers.").color(c.text_muted).wrap());
+    }
+    page.child(text("Patterm has stopped").font(ty::dialog_title()).color(c.primary))
+        .child(
+            text(
+                "All agents, commands and timers have stopped. Saved conversations remain \
+                 available to resume.",
+            )
+            .color(c.text_muted)
+            .wrap(),
+        )
+        .child(
+            text("Start Patterm on its machine and this page reconnects.")
+                .color(c.text_muted)
+                .wrap(),
+        )
 }
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -847,6 +883,12 @@ fn utility_btn(
         .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted }))
 }
 
+/// The desktop workspace card's height: the window less its insets and the 8 pt above and below.
+fn workspace_height(cx: &Cx<AppState>) -> f32 {
+    let safe = cx.safe_area();
+    cx.window_size().1 - safe[0] - safe[2].max(cx.keyboard_inset()) - 16.0
+}
+
 pub(crate) fn workspace_card(
     s: &AppState,
     k: &Kit,
@@ -886,7 +928,10 @@ pub(crate) fn workspace_card(
                 .w_full()
                 .child(content),
         )
-        .children(drawer.then(|| terminal_drawer::view(s, terminal_touch::shown(cx))));
+        .children(
+            drawer
+                .then(|| terminal_drawer::view(s, terminal_touch::shown(cx), workspace_height(cx))),
+        );
     // The phone uses the same rounded outline as Projects, with only a top hairline.
     if mobile {
         return card_chrome(card, CardEdge::Top, c.border_shell);
@@ -3693,6 +3738,42 @@ mod verification {
         });
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_none());
+
+        // Another client quit Patterm: this window says so through the lost connection, and
+        // comes back with the server.
+        for event in [
+            NetEvent::Connected,
+            NetEvent::ServerPush {
+                kind: "application-stopped".into(),
+                payload: serde_json::Value::Null,
+            },
+            NetEvent::Disconnected {
+                reason: "Patterm quit".into(),
+            },
+        ] {
+            rt.update(|s, tx| s.on_net_event(event, tx));
+        }
+        settle(&mut rt);
+        assert!(find_live(&rt, "quit-page").is_some());
+        rt.update(|s, tx| s.on_net_event(NetEvent::Connected, tx));
+        settle(&mut rt);
+        assert!(find_live(&rt, "quit-page").is_none());
+
+        // The window that asked goes back to work if Quit failed.
+        let reply = |ok: bool| NetEvent::RpcReply {
+            id: "palette_quit".into(),
+            ok,
+            result: None,
+            error: None,
+        };
+        for ok in [false, true] {
+            rt.update(|s, tx| {
+                s.quit = crate::state::Quit::Stopping;
+                s.on_net_event(reply(ok), tx);
+            });
+            settle(&mut rt);
+            assert_eq!(find_live(&rt, "quit-page").is_some(), ok);
+        }
     }
 
     #[test]
@@ -3736,10 +3817,65 @@ mod verification {
             drawer.target,
             card.target
         );
-        assert!((dh - super::terminal_drawer::DRAWER_H).abs() < 1.0);
+        assert!((dh - crate::state::drawer_height::DEFAULT).abs() < 1.0);
         assert!((dy + dh - (cy + ch)).abs() < 2.0, "drawer sits at the card's foot");
         assert!(find_live(&rt, "term-drawer-tab-proc_watch").is_some());
         assert_eq!(rt.state.tab, Tab::Conversation, "the drawer leaves the page in place");
+
+        // Its top edge drags within bounds, and a double-click resets it.
+        use crate::state::drawer_height;
+        let height = |rt: &Runtime<AppState>| find_live(rt, "terminal-drawer").unwrap().rect[3];
+        let edge = |rt: &Runtime<AppState>| {
+            let [x, y, w, h] = find_live(rt, "term-drawer-resize").expect("resize handle").target;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let drag = |rt: &mut Runtime<AppState>, dy: f32| {
+            let (x, y) = edge(rt);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            for i in 1..=4 {
+                rt.pointer_move(x, y + dy * i as f32 / 4.0);
+                rt.frame(1.0 / 60.0);
+                let drawer = find_live(rt, "terminal-drawer").unwrap();
+                assert_eq!(drawer.rect, drawer.target, "it keeps up with the pointer");
+            }
+            rt.pointer_up(x, y + dy);
+            settle(rt);
+        };
+        drag(&mut rt, -100.0);
+        assert_eq!(height(&rt), drawer_height::DEFAULT + 100.0);
+        drag(&mut rt, 600.0);
+        assert_eq!(height(&rt), drawer_height::MIN);
+        rt.set_viewport((1280.0, 1000.0), 1.0);
+        settle(&mut rt);
+        drag(&mut rt, -900.0);
+        assert_eq!(height(&rt), drawer_height::MAX);
+
+        // A shorter window shows less of the preference, and a taller one brings it back.
+        rt.set_viewport((1280.0, 600.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), 600.0 - 16.0 - 200.0);
+        let (x, y) = edge(&rt);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 60.0);
+        send_key(&mut rt, Key::Escape);
+        rt.pointer_up(x, y + 60.0);
+        settle(&mut rt);
+        rt.set_viewport((1280.0, 1000.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), drawer_height::MAX);
+
+        rt.set_viewport((1280.0, 400.0), 1.0);
+        settle(&mut rt);
+        let (x, y) = edge(&rt);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(height(&rt), drawer_height::DEFAULT);
+        assert!(rt.state.shell.drawer_refit_at.is_none());
 
         // Pop-out moves to the full terminal and closes the drawer.
         click(&mut rt, "term-drawer-popout");
@@ -5498,10 +5634,6 @@ module.exports = {
         );
         assert!(find_live(&rt, "figure-fig_demo-0:title").is_some());
         assert!(find_live(&rt, "native-pick").is_some(), "figure script rendered");
-        assert!(
-            find_live(&rt, "conv-figures-unavailable").is_none(),
-            "native figures are not mistaken for legacy HTML figures"
-        );
 
         // An unsolicited answer on load is staged for explicit host
         // confirmation, never sent on its own.
@@ -5562,28 +5694,42 @@ module.exports = {
         settle(&mut rt);
         assert!(find_live(&rt, "figure-fig_demo-0:source-view").is_some());
 
-        // Legacy HTML is never executed or turned into a native card.
+        // An HTML figure from an older conversation is never run; a quiet
+        // note stands where the reply put it.
         rt.update(|s, _| {
-            s.messages = vec![ChatRow {
-                id: "html_tool".into(),
-                role: Role::Assistant,
-                kind: MessageKind::Tool,
-                title: Some("Render figure".into()),
-                tool_name: Some("mcp__patterm__html_render".into()),
-                tool_target: Some("patterm: html_render".into()),
-                tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
-                text: serde_json::json!({
-                    "ok": true,
-                    "ref": "[patterm_figure:html_1]",
-                    "sha256": "a".repeat(64),
-                })
-                .to_string(),
-                ..ChatRow::default()
-            }];
+            s.messages = vec![
+                ChatRow {
+                    id: "html_tool".into(),
+                    role: Role::Assistant,
+                    kind: MessageKind::Tool,
+                    title: Some("Render figure".into()),
+                    tool_name: Some("mcp__patterm__html_render".into()),
+                    tool_target: Some("patterm: html_render".into()),
+                    tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
+                    text: serde_json::json!({
+                        "ok": true,
+                        "ref": "[patterm_figure:html_1]",
+                        "sha256": "a".repeat(64),
+                    })
+                    .to_string(),
+                    ..ChatRow::default()
+                },
+                ChatRow {
+                    id: "html_reply".into(),
+                    role: Role::Assistant,
+                    kind: MessageKind::Text,
+                    text: "Here it is:\n\n[patterm_figure:html_1]".into(),
+                    ..ChatRow::default()
+                },
+            ];
+            s.messages[0].html_figure_id = Some("html_1".into());
             s.figures.reset();
         });
         settle(&mut rt);
-        assert!(find_live(&rt, "figure-html_1-0").is_none());
+        assert_eq!(
+            find_live(&rt, "figure-html_1-0").and_then(|el| el.text).as_deref(),
+            Some(crate::views::figures::HTML_FIGURE_NOTE)
+        );
         assert!(
             find_live(&rt, "html_tool:canvas").is_none(),
             "HTML is never drawn in Rune"

@@ -6,8 +6,8 @@ const actions = gen.array(gen.constantFrom("bell", "add", "escape", "outside"), 
   minLength: 2,
   maxLength: 6,
 });
-async function run(client, steps) {
-  const { page, button, click, backend, close, until } = await open(client);
+async function run(steps) {
+  const { page, button, click, backend, close, until } = await open();
   const add = button(/^Add .*worktree/);
   const bell = button(/^Notifications/);
   const mark = button(/^Mark all read/);
@@ -30,7 +30,7 @@ async function run(client, steps) {
           const adding = (await add.getAttribute("aria-expanded")) === "true";
           return tray === (expected === "bell") && adding === (expected === "add");
         },
-        client + " " + action + " expected " + (expected ?? "closed"),
+        action + " expected " + (expected ?? "closed"),
         1800,
       );
     }
@@ -42,7 +42,7 @@ async function run(client, steps) {
 try {
   const plan = property(actions, async (steps) => {
     console.log("trial", JSON.stringify(steps));
-    for (const client of ["vue", "rune"]) await run(client, steps);
+    await run(steps);
   });
   const report = await plan.check({
     testId: "desktop-overlays",

@@ -921,11 +921,13 @@ fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + 
 }
 
 /// A launch waits for the harness host to boot the CLI, which can take minutes
-/// on a project's first OpenCode start. Every other mutation keeps the default.
+/// on a project's first OpenCode start. Palette commands include restarting every
+/// agent and stopping them all to quit. Every other mutation keeps the default.
 fn mutation_timeout(method: &reqwest::Method, path: &str) -> Option<Duration> {
     let route = path.split('?').next().unwrap_or_default();
-    (method == reqwest::Method::POST && matches!(route, "/api/agents" | "/api/history/resume"))
-        .then_some(LAUNCH_TIMEOUT)
+    (method == reqwest::Method::POST
+        && matches!(route, "/api/agents" | "/api/history/resume" | "/api/commands/run"))
+    .then_some(LAUNCH_TIMEOUT)
 }
 
 async fn http_send(
@@ -1669,9 +1671,13 @@ mod tests {
     }
 
     #[test]
-    fn only_launch_mutations_get_the_longer_timeout() {
+    fn only_launches_and_commands_get_the_longer_timeout() {
         use reqwest::Method;
-        for path in ["/api/agents?figures=rune&host=peer", "/api/history/resume"] {
+        for path in [
+            "/api/agents?figures=rune&host=peer",
+            "/api/history/resume",
+            "/api/commands/run",
+        ] {
             assert_eq!(mutation_timeout(&Method::POST, path), Some(LAUNCH_TIMEOUT));
             assert_eq!(mutation_timeout(&Method::GET, path), None);
         }

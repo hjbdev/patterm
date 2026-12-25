@@ -1,36 +1,35 @@
 # Development
 
-Use Node >=24 <27, pnpm v11, Rust/Cargo, Git, and the agent CLIs you want to run.
-Source builds require Node >=24.11 <27 for the pinned Vite+ renderer toolchain.
-The packaged server retains its Node >=24 <27 runtime requirement.
-Building from source on Linux also requires glibc >=2.35 for the native
-TypeScript checker; Alpine/musl is unsupported. This applies to development
-commands and `./install.sh` from source. Packaged releases omit the compiler
-and do not acquire this requirement.
-The server uses Node's built-in `node:sqlite`; it does not need Electron or a
-graphical session at runtime.
+You need Rust 1.100 or later, Git, and the agent CLIs you want to run. There are
+two Cargo workspaces: the server and its helpers at the root, and the Rune client
+in `ui/`. `AGENTS.md` lists the checks to run on both.
+
+The web client also needs the `wasm32-unknown-unknown` target, and
+`wasm-bindgen` at the version in `ui/Cargo.lock`. Build it with
+`bash ui/scripts/build-web.sh`; a server run from a checkout finds it in
+`ui/target/web`. `./install.sh` builds its own copy.
+
+Node 24 or later runs the release scripts and their tests. Their one dependency
+comes from `pnpm install`, with pnpm 11; in a worktree inside another checkout,
+add `--ignore-workspace`.
+
+To try a server without touching an installed one, give it a data directory and
+port of its own:
 
 ```sh
-pnpm install
-pnpm run typecheck
-pnpm run check
-pnpm run build:server
-node --test tests/serviceInstallerSmoke.mjs
+cargo build
+PATTERM_DATA_DIR=/tmp/patterm-dev PATTERM_PORT=18787 \
+  PATTERM_PUBLIC_ORIGIN=http://localhost:18787 target/debug/patterm-server
+PATTERM_SERVER_URL=http://localhost:18787 cargo run --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
 ```
 
-`build:server` compiles the Node application, renderer, MCP shim, and release
-Rust sidecar. `start:server` runs the built server. For desktop development,
-use `pnpm run dev`; `pnpm run build` builds desktop artefacts.
-Install the desktop app and background server from source with `./install.sh`. Launch the GUI
-with `patterm`, or start the systemd user service without a window:
+Install the desktop app and background server from source with `./install.sh`,
+and update them with `./update.sh`; pass `--debug` for debug builds. Launch the
+app with `patterm`, or start the systemd user service without a window:
 
 ```sh
 patterm --headless
 ```
-
-`install.sh` and `update.sh` install the release build of the terminal sidecar.
-Pass `--debug` to give the desktop app the debug build instead; the service
-always runs the release build.
 
 To open Patterm from your other devices, choose **Tailscale** in Settings ›
 Remote access. Tailscale must already be installed and connected. Restrict the
@@ -47,12 +46,9 @@ The installer prepares `patterm.service`, and `patterm --headless` starts it. La
 launches start the same service; they do not restart it or interrupt its agents.
 Use `systemctl --user stop patterm.service` to stop it. Starting the service does
 not enable startup at login or persistence after logout; see [running from source](running-from-source.md).
-Desktop and server keep separate data directories.
 
-The installer replaces the `patterm-desktop` launcher with `patterm`. It retains
-the existing desktop application and data paths so projects and history remain
-available. Remove any unrelated `/usr/local/bin/patterm` installation before using
-the new command. Stop the background service before reinstalling.
+Remove any unrelated `/usr/local/bin/patterm` installation before using the new
+command. Stop the background service before reinstalling.
 
 ## macOS and Windows
 
@@ -70,9 +66,6 @@ On Windows, from PowerShell:
 ```powershell
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
 ```
-
-Until 0.9.0 is out, `latest` is 0.8.0, with the Electron app. For a beta, use the
-commands in its [release notes](https://github.com/hjbdev/patterm/releases), which name the version.
 
 The installer starts Patterm's service, which also starts when you sign in, and
 adds Patterm to `~/Applications` or the Start menu and a `patterm` command. The
@@ -116,30 +109,14 @@ untouched in `~/Library/Application Support/patterm-desktop` or
   command open the new version. Electron points that entry back at the old app
   when it first shows a notification.
 
-### The Electron app from source
-
-It is deprecated and no longer released. To run it on Windows, install Node 24 or
-later, pnpm 11, Rust with the MSVC toolchain, and Git for Windows, then run from
-PowerShell:
-
-```powershell
-pnpm install
-pnpm run dev
-```
-
-Terminals and commands use PowerShell 7 when it is installed, otherwise Windows
-PowerShell. Development data lives in `%LOCALAPPDATA%\patterm-desktop-dev`. Some
-tests create symbolic links and skip those checks unless Windows allows it
-(Developer Mode or an elevated shell).
-
 ## macOS and Windows: the Rust server
 
 Releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip` and
 `-windows-x64.zip`, with the installers `install-macos.sh` and `install.ps1`,
 which are `install-rust-macos.sh` and `install-rust.ps1` in `scripts/release`.
 The signed manifest names the zips under `macos-rust-<arch>` and
-`windows-rust-<arch>`, which the Electron app doesn't read. The server behaves as on Linux; only how the system is
-asked differs:
+`windows-rust-<arch>`, which the Electron app doesn't read. The server
+behaves as on Linux; only how the system is asked differs:
 
 | Linux | macOS | Windows |
 | --- | --- | --- |
@@ -186,7 +163,7 @@ cargo-zigbuild clippy --workspace --target x86_64-pc-windows-gnu
 
 ## Bot guidance
 
-`AgentContextService` supplies a shared delegation default to every bot,
+Patterm supplies a shared delegation default to every bot,
 including the built-in assistant: delegate substantial implementation,
 investigation, and review to Patterm task agents; handle simple questions, quick
 lookups, trivial actions, and coordination directly. Bots reuse the agent already
@@ -201,8 +178,8 @@ from the user”. The existing OpenCode context size limit still applies; long
 project lists and notes may be trimmed in the delivered context, without changing
 the saved settings.
 
-`BotService.context` builds the context and `HarnessLauncher` passes it through
-the same Integrated launch/resume path for all supported bot harnesses: Codex
+`crates/patterm-server/src/agents/context.rs` builds the context, which reaches
+each harness through the same Integrated launch/resume path for all supported bot harnesses: Codex
 developer instructions, Claude's appended system prompt, and OpenCode's Patterm
 session instruction entry. No harness configuration is changed.
 
@@ -226,39 +203,11 @@ native sessions are rejected. It does not edit global OpenCode configuration.
 
 Stop and Close interrupt the attached session without stopping the shared server
 or unrelated sessions. Imported history remains readable; resuming requires the
-session to exist in OpenCode's server. Run `pnpm run test:opencode` for bridge
-regressions, or set `PATTERM_TEST_OPENCODE` to the absolute binary path for
-temporary-only shared-server acceptance tests without model calls.
-
-
-## Linux launch troubleshooting
-
-Patterm uses Electron's automatic Linux windowing behavior by default. On some Electron/Chromium GPU stacks, native Wayland can create a window but grey-screen before the renderer paints. The default launch path is the supported mode on Electron 42:
-
-```sh
-pnpm run dev
-patterm
-```
-
-Forced native Wayland is available as an experimental opt-in for testing virtual-keyboard tools such as Sotto or `wtype`:
-
-```sh
-PATTERM_ENABLE_WAYLAND=1 pnpm run dev
-PATTERM_ENABLE_WAYLAND=1 patterm
-```
-
-If native Wayland grey-screens, `PATTERM_DISABLE_GPU=1` can help diagnose the compositor path but is not expected to fix every Ozone failure:
-
-```sh
-PATTERM_ENABLE_WAYLAND=1 PATTERM_DISABLE_GPU=1 pnpm run dev
-```
-
-The selected launch mode is written to `debug.log` as `startup` / `launch.windowing`.
-
+session to exist in OpenCode's server.
 
 ## Bot notification replies
 
-`AgentContextService` supplies the same notification rule to every bot, including
+Patterm supplies the same notification rule to every bot, including
 the assistant, independently of digest subscriptions. Process notifications,
 reports, messages and timer callbacks and perform any required internal work;
 only send user-facing text when there is a useful update or user action. Important
@@ -266,7 +215,7 @@ failures, user decisions and substantive progress or results still warrant a
 reply. Silence must never be implemented by muting, dropping or suppressing
 operational notifications.
 
-`BotService.context` builds this application guidance on launch and resume for
+`context.rs` builds this application guidance on launch and resume for
 existing and new bots. Codex receives developer instructions on thread start or
 resume, Claude receives an appended system prompt, and OpenCode receives the
 `patterm` session instruction entry. No saved bot settings need

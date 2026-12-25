@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, FromRow, QueryBuilder, Sqlite};
-use ts_rs::TS;
 
 use crate::sources::{field, node_base64, value_at};
 use crate::{Reader, Result, js};
@@ -49,14 +48,12 @@ pub struct ResumedConversation {
     pub resume_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct MediaItem {
     pub sha256: String,
     pub mime: String,
     pub size_bytes: i64,
-    #[ts(type = "\"pasted\" | \"viewed\"")]
     pub kind: String,
     pub name: Option<String>,
     pub occurred_at: Option<String>,
@@ -66,16 +63,14 @@ pub struct MediaItem {
     pub message_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaList {
     pub items: Vec<MediaItem>,
     pub total: i64,
 }
 
 /// An image's bytes, base64 encoded.
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaData {
     pub mime: String,
     pub data: String,

@@ -3,51 +3,42 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use ts_rs::TS;
 
 use crate::changes::ChangeTopic;
 
 /// A request from the client. `id` comes back on its reply.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[ts(export_to = "socket.ts")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SocketRequest {
-    #[ts(type = "number")]
     pub id: u64,
     pub channel: String,
     #[serde(default)]
-    #[ts(optional, type = "unknown")]
     pub args: Value,
 }
 
 /// The reply to one request: its result, or an error to show.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
-#[ts(export_to = "socket.ts")]
 pub enum SocketReply {
     Result {
-        #[ts(type = "number")]
         id: u64,
-        #[ts(type = "unknown")]
         result: Value,
     },
     /// `id` is absent when the request couldn't be read.
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional, type = "number")]
         id: Option<u64>,
         error: String,
     },
 }
 
 /// Something that happened on the server, sent to every client it concerns.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", content = "payload", rename_all = "kebab-case")]
-#[ts(export_to = "socket.ts")]
 pub enum ServerEvent {
     DataChanged {
         topics: Vec<ChangeTopic>,
     },
-    /// Quit stopped Patterm; clients stop reconnecting.
+    /// Quit stopped Patterm; clients say so until it starts again.
     ApplicationStopped,
     /// One workbench change, for every client.
     WorkbenchPatch(Box<crate::workbench::WorkbenchPatch>),
@@ -73,9 +64,8 @@ pub enum ServerEvent {
 }
 
 /// One PCM chunk returned to the shell's voice call.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "socket.ts")]
 pub struct VoiceAudio {
     pub call_id: String,
     /// Base64 PCM16.
@@ -83,21 +73,18 @@ pub struct VoiceAudio {
     pub sample_rate: u32,
     pub num_channels: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub samples_per_channel: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "socket.ts")]
 pub struct ControlChange {
     pub process_id: String,
     pub controlling: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "socket.ts")]
 pub struct TerminalMouseMode {
     pub process_id: String,
     /// Always `mouse_mode`.
@@ -105,9 +92,8 @@ pub struct TerminalMouseMode {
     pub mouse: MouseReporting,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "socket.ts")]
 pub struct TerminalStreamFailed {
     pub process_id: String,
     /// Always `stream_failed`.
@@ -116,9 +102,8 @@ pub struct TerminalStreamFailed {
 }
 
 /// Which mouse events the terminal program asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "socket.ts")]
 pub struct MouseReporting {
     pub click: bool,
     pub drag: bool,
@@ -126,9 +111,8 @@ pub struct MouseReporting {
     pub sgr: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "socket.ts")]
 pub struct TerminalClipboard {
     pub process_id: String,
     /// Always `clipboard`.

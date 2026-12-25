@@ -1,6 +1,6 @@
 # Patterm Rune UI Guide (`ui/`)
 
-Practical reference for engineers and swarm workers implementing experimental Patterm UI features in `ui/crates/patterm-ui`.
+Practical reference for engineers and swarm workers implementing Patterm UI features in `ui/crates/patterm-ui`.
 
 ## 1. Local Rune Source (Don't Guess APIs!)
 - Use the checkout matching the revision in `ui/Cargo.toml`. After resolving dependencies, find it under `~/.cargo/git/checkouts/rune-*/116a53a/`. Check the revision of any separate clone before relying on its APIs.
@@ -8,7 +8,6 @@ Practical reference for engineers and swarm workers implementing experimental Pa
   - Element & motion builders: `crates/rune/src/el/` (`motion.rs`, `layout.rs`, `visual.rs`, `handlers.rs`, `growth.rs`, `scroll.rs`)
   - Kit widgets (`Button`, `Badge`, `Callout`, `TextInput`, `TextArea`, `Markdown`, `DiffView`, menus/modals): `crates/rune-kit/src/`
   - Motion assertions (`motion_gate`): `crates/rune/src/motion_gate/`
-- Reference Vue implementation in this repo: `resources/js/` (compare visual hierarchy, copy, and protocol calls against the live Vue app).
 - Shared protocol types: `crates/patterm-protocol/src/` (reuse directly; never duplicate DTO structs).
 
 ## 2. Crate Layout & Ownership Boundaries

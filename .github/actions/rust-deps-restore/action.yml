@@ -100,9 +100,10 @@ runs:
         # Key on lockfile + manifest + upstream crate digest so leaf-crate merges
         # (patterm-server/patterm-ui) stay exact hits with zero cache churn while
         # upstream crate merges refresh the cached library artefacts on main.
-        key: rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}-${{ steps.upstream.outputs.hash }}
+        # Include root Cargo.toml for ui/ because patterm-protocol inherits from it.
+        key: rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory), 'Cargo.toml') }}-${{ steps.upstream.outputs.hash }}
         restore-keys: |
-          rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}-
+          rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory), 'Cargo.toml') }}-
           rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-
     - name: Restore mtimes for unchanged local crates
       shell: bash

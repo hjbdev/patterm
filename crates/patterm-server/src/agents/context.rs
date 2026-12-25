@@ -22,23 +22,18 @@ fn code_mode_line(namespaces: &[String]) -> String {
 
 /// The project agent's context. `code_mode` is the external server
 /// namespaces for harnesses that use `help` and `execute`, and `None` for
-/// the rest; `figures` is whether native and HTML figures are enabled, and
-/// `rune` picks which. A `child` reports to its parent.
+/// the rest; `figures` is whether figures are enabled. A `child` reports to
+/// its parent.
 pub fn project(
     project_id: &str,
     figures: bool,
     code_mode: Option<&[String]>,
-    rune: bool,
     child: bool,
 ) -> String {
-    let figure_line = match (figures, rune) {
-        (false, _) => "",
-        (true, true) => {
-            "\n- Show charts, diagrams and mockups with figure_render; put its [patterm_figure:id] on its own line."
-        }
-        (true, false) => {
-            "\n- Show charts, diagrams and mockups with html_render; put its [patterm_figure:id] on its own line."
-        }
+    let figure_line = if figures {
+        "\n- Show charts, diagrams and mockups with figure_render; put its [patterm_figure:id] on its own line."
+    } else {
+        ""
     };
     let tool_line = code_mode.map_or_else(
         || "help gives a tool's usage notes.".to_owned(),

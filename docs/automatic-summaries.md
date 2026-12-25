@@ -161,18 +161,9 @@ Generated text never changes activity state, permission detection, or timers.
 
 ## Verification
 
-Run `pnpm run test:summaries` for temporary-database and synthetic CLI checks.
-`pnpm run check` also covers sidecar output limits and existing application flows.
-The default tests use synthetic CLI fixtures and do not invoke model providers.
-The opt-in native Codex check uses a localhost mock provider and synthetic auth:
+`cargo test -p patterm-server auto_summaries` uses synthetic CLI fixtures and
+does not invoke model providers.
 
-```sh
-pnpm exec tsc -p tsconfig.tests.json
-PATTERM_TEST_CODEX="$(command -v codex)" node --test tests/codexSummaryIsolationSmoke.mjs
-```
-
-It asserts that the actual CLI request contains no tools, global/project
-instructions, or skill instructions. Verified with Codex CLI `0.153.4`.
 OpenCode's stateless contract was checked against the installed
 `0.0.0-beta-19234` OpenAPI schema and bundled generation implementation, which
 constructs an empty tool list. Synthetic live connection tests passed through

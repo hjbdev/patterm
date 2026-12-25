@@ -13,8 +13,8 @@ Do not turn Patterm into an agent harness or direct LLM API client.
 - Do not use `xterm.js`.
 - Do not introduce an `Attempt` or `Lane` model for v1.
 - Do not store raw PTY logs by default.
-- Do not put terminal output or high-frequency cell updates through UI state: Rune's `AppState` or Vue reactive state.
-- Do not put business logic in Rune views, Vue components, route or IPC handlers, or random scripts.
+- Do not put terminal output or high-frequency cell updates through Rune's `AppState`.
+- Do not put business logic in Rune views, route handlers, or random scripts.
 - Do not mediate agent commits or PR creation automatically; agents may use their native CLI workflows.
 - Do not confidently make large decisions without data to back them up. If you need to use a sub-agent to investigate, do so.
 
@@ -34,8 +34,6 @@ Prefer small, direct implementation steps that preserve this flow.
 
 ## Stack
 
-New work goes into the Rust server and the Rune client:
-
 - `crates/patterm-server`: the server, on Axum and SQLx. The installed Linux
   service runs it.
 - `crates/patterm-protocol`: request, reply, and event types shared by the server
@@ -49,16 +47,23 @@ New work goes into the Rust server and the Rune client:
 - `ui/`: the Rune client, in its own Cargo workspace. `ui/RUNE_GUIDE.md` covers
   its layout, motion rules, and known pitfalls.
 
-The Vue renderer (`resources/js`), the Electron shell, and the TypeScript backend
-(`app/`) are deprecated. Browsers still open Vue by default, but no release uses
-Electron or the TypeScript backend. Don't add features there, and don't break the
-endpoints they call. They need Node >=24 <27 and pnpm v11.
+The Rust server gives browsers Rune at `/`, from the web build
+`ui/scripts/build-web.sh` makes (`dist/renderer` in an install). The page must work
+at every address the earlier web client had, and `public/sw.js` keeps its path and root scope: saved
+links, installed apps and push subscriptions depend on them.
+
+Paired hosts can run an earlier version, so keep the endpoints they call: anything
+in `crates/patterm-server/src/relay/allowlist.rs`, even if Rune doesn't use it.
+Linux installs from 0.6 and earlier still import through `--migrate`.
+
+Node is only for release scripts and their tests, and pnpm for their one
+dependency. Rune reads its version from `package.json`.
 
 ## Terminal Implementation
 
 `patterm-terminal` owns PTY/process runtime and terminal state for user shells and command processes. It runs inside a supervised host process, so a server restart doesn't end it. Keep its protocol stable: a new server reconnects to hosts an older version started. PTY recording is debug-only.
 
-Both renderers use WebGPU first with a WebGL fallback. On resize, recompute the fallback's viewport, projection, framebuffer-dependent resources, and cell quad buffers, without visible tearing.
+Rune uses WebGPU first with a WebGL fallback. On resize, recompute the fallback's viewport, projection, framebuffer-dependent resources, and cell quad buffers, without visible tearing.
 
 ## UI Direction
 
@@ -82,6 +87,8 @@ Browser paths are server paths; hide native directory browsing in browser mode.
 - Antigravity, Codex, and Claude get the tools in `CORE_TOOLS`
   (`crates/patterm-protocol/src/mcp.rs`) directly and reach the rest through
   `help` and `execute`; OpenCode has its own code mode and gets every tool.
+- Agents show figures with `figure_render`. To take a tool away, register it as
+  `retired` with what replaced it: agents started before the update still call it.
 - Everything a tool returns or declares costs agents context. Keep descriptions
   to a sentence, give each tool only its own usage notes, and don't repeat them
   in launch instructions (`crates/patterm-server/src/agents/context.rs`).
@@ -153,7 +160,7 @@ branch.
   test files. Where test changes are in scope, exercise observable behavior rather
   than asserting source-code strings, implementation shapes, or that tests exist.
 
-Run affected tests and checks locally; CI runs the full builds and `check:ci`.
+Run affected tests and checks locally; CI runs them all.
 Run anything relevant that CI doesn't cover, and report remaining gaps.
 
 For Rust changes, run the checks CI runs. The server crates and the Rune client
@@ -168,19 +175,17 @@ cargo clippy --locked --all-targets --manifest-path ui/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path ui/Cargo.toml
 ```
 
-For the deprecated TypeScript and Vue code: `pnpm run typecheck`, `check`,
-`build`, `build:server`, and `node --test tests/serviceInstallerSmoke.mjs`.
-
-A test fails when the TypeScript bindings in `resources/js/api/generated/` are out
-of date. Rewrite them with
-`UPDATE_BINDINGS=1 cargo test -p patterm-protocol -p patterm-history export_bindings`.
+For the installers, release scripts and the browser app's files, run
+`node --test tests/*.mjs` after `pnpm install`. `ui/parity` checks Rune in a real
+browser against synthetic data; CI doesn't run it.
 
 ## Licences
 
 Patterm is MIT licensed. After adding, removing, or upgrading a dependency, run
 `pnpm run notices` and commit `THIRD_PARTY_NOTICES.md`. Do not add GPL, LGPL, or
-AGPL dependencies without approval. Code copied from another project, such as
-shadcn-vue components, needs a manual entry in `scripts/third-party-notices.mjs`.
+AGPL dependencies without approval. Code copied or ported from another project,
+such as Lucide icons, needs a manual entry in `scripts/third-party-notices.mjs`,
+and a new release platform needs adding to its `targets`.
 The licence and notices ship inside the app (Settings › About) and must work
 offline. If you vendor or modify an Apache-2.0 dependency such as
 `alacritty_terminal`, keep its NOTICE text and mark the local changes.
@@ -215,14 +220,13 @@ A paired host's UI can use only the routes and socket operations listed in
 `crates/patterm-server/src/relay/allowlist.rs`; anything missing is refused on
 both hosts. Add entries there deliberately, and never push or credential
 channels. Gate every operation that writes to a terminal or Integrated session
-on the client controlling that process, through the socket's `check_control`. In
-the TypeScript server the same rules live in `app/Http/BrowserTools.ts`.
+on the client controlling that process, through the socket's `check_control`.
 Disconnect and resynchronise slow WebSocket consumers instead of buffering
 without a bound. When the connection drops, reject pending requests and never
 retry or replay terminal input or mutating commands; on reconnect, resubscribe
 and request a full terminal refresh before applying incremental frames.
 
-Use `scripts/install-service.mjs --output-dir` for installer tests. Do not change
+Use `patterm-server install-service --output-dir` for installer tests. Do not change
 live services, lingering, or Tailscale routes as a side effect of builds or tests.
 The live service runs `~/.local/share/patterm/current/target/release/patterm-server`,
 so `pkill`/`pgrep` patterns such as `patterm-server` match it.

@@ -22,9 +22,9 @@ use serde_json::{Map, Value, json};
 use super::context::ProjectPageKind;
 use super::harness_names::harness_label;
 use super::settings::access::now_ms;
-use super::shell::{MobileSection, session_attention, session_awaiting_input};
+use super::shell::{Feedback, MobileSection, session_attention, session_awaiting_input};
 use super::tiling::PinKind;
-use super::types::{SessionEntry, native_task_attention, native_task_working};
+use super::types::{Quit, SessionEntry, native_task_attention, native_task_working};
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::activity::AgentActivity;
 use crate::net::NetCommand;
@@ -38,6 +38,13 @@ pub use search::PALETTE_SEARCH_ID;
 pub const PALETTE_LIST_ID: &str = "palette_commands:";
 pub const PALETTE_RUN_ID: &str = "palette_run";
 pub const PALETTE_RENAME_ID: &str = "palette_rename:";
+pub const PALETTE_QUIT_ID: &str = "palette_quit";
+
+const QUIT_COMMAND: &str = "renderer:quit";
+/// Quit stops the server even with nothing running, so it always asks.
+const QUIT_WITH_NOTHING_RUNNING: &str =
+    "This stops the Patterm server on its machine. No agents or commands are running.";
+const RESTART_AGENTS_COMMAND: &str = "app:restart-agents";
 
 /// A `patterm_protocol::palette::Command` as the client reads it back (the protocol type is
 /// serialise-only on the server).
@@ -166,6 +173,7 @@ pub enum PaletteGlyph {
     Pause,
     Resume,
     Restart,
+    Quit,
     /// Plain choices, such as models, leave out the icon column.
     None,
 }
@@ -944,6 +952,10 @@ fn match_score(row: &PaletteRow, query: &str) -> Option<u8> {
     if label.starts_with(&q) {
         return Some(0);
     }
+    // Looking for something else, such as "stop" or "agents", must not offer to stop it all.
+    if row.id == QUIT_COMMAND {
+        return None;
+    }
     if label.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&q)) {
         return Some(1);
     }
@@ -1188,8 +1200,13 @@ fn server_glyph(cmd: &ServerCommand) -> PaletteGlyph {
         PaletteGlyph::Close
     } else if id.starts_with("process:stop") || id.starts_with("integrated:interrupt") {
         PaletteGlyph::Stop
-    } else if id.starts_with("process:restart") || id.starts_with("integrated:restart") {
+    } else if id.starts_with("process:restart")
+        || id.starts_with("integrated:restart")
+        || id == RESTART_AGENTS_COMMAND
+    {
         PaletteGlyph::Restart
+    } else if id == QUIT_COMMAND {
+        PaletteGlyph::Quit
     } else if id.starts_with("timer:pause:") {
         PaletteGlyph::Pause
     } else if id.starts_with("timer:resume:") {
@@ -1533,6 +1550,9 @@ impl AppState {
                     return;
                 }
                 let Some(result) = result else { return };
+                if let Some(message) = result.get("message").and_then(Value::as_str) {
+                    self.shell.feedback = Some((Feedback::Notice(message.to_owned()), None));
+                }
                 if let Some(nav) = result.get("navigate") {
                     self.apply_palette_navigate(nav);
                 }
@@ -2257,9 +2277,9 @@ impl AppState {
         for cmd in &self.nav.palette.server_commands {
             if known.contains(&cmd.id)
                 || (cmd.search_only && !typed)
-                // The client's own project rows and destinations it does not have.
+                // The client's own project rows and a destination it does not have.
                 || cmd.id.starts_with("navigate:project:")
-                || matches!(cmd.id.as_str(), "renderer:workspace-search" | "renderer:quit")
+                || cmd.id == "renderer:workspace-search"
             {
                 continue;
             }
@@ -2294,7 +2314,8 @@ impl AppState {
             server_row.primary = cmd.primary.clone();
             server_row.confirmation = cmd
                 .confirmation
-                .as_ref()
+                .as_deref()
+                .or((cmd.id == QUIT_COMMAND).then_some(QUIT_WITH_NOTHING_RUNNING))
                 .map(|text| palette_confirmation_text(text, cmd.confirm_verb.as_deref()));
             rows.push(server_row);
         }
@@ -3325,6 +3346,10 @@ impl AppState {
             } => self.palette_open_history(project.as_deref(), &conversation, message.as_deref()),
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
+                if id == RESTART_AGENTS_COMMAND {
+                    self.shell.feedback =
+                        Some((Feedback::Notice("Restarting agents…".into()), None));
+                }
                 self.palette_send_run(&id, confirmation.is_some());
             }
             PaletteAction::OpenSettings => {
@@ -3419,8 +3444,14 @@ impl AppState {
         let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
             return;
         };
+        let reply = if id == QUIT_COMMAND {
+            self.quit = Quit::Stopping;
+            PALETTE_QUIT_ID
+        } else {
+            PALETTE_RUN_ID
+        };
         net.send(NetCommand::HttpPost {
-            id: PALETTE_RUN_ID.into(),
+            id: reply.into(),
             path: "/api/commands/run".into(),
             body: Some(json!({
                 "id": id,
@@ -5659,6 +5690,35 @@ mod sidebar_view_tests {
             action: PaletteAction::LaunchAgent,
         });
         assert_eq!(s.usage_telemetry.commands.get("spawn:agent:claude"), Some(&1));
+
+        // Quit is found only by its name, and asks even with nothing running.
+        s.open_palette();
+        s.nav.palette.server_commands = serde_json::from_value(serde_json::json!([
+            { "id": "app:restart-agents", "label": "Restart all agents", "group": "app",
+              "confirmation": "This restarts 1 idle agent.", "confirmVerb": "restart them" },
+            { "id": "renderer:quit", "label": "Quit Patterm", "group": "app",
+              "hint": "Stop agents, commands, and timers on this machine" },
+        ]))
+        .unwrap();
+        let offers_quit = |s: &mut AppState, query: &str| {
+            s.nav.palette.query = TextEdit::new(query);
+            s.palette_visible().iter().any(|row| row.id == "renderer:quit")
+        };
+        assert!(!offers_quit(&mut s, "stop") && !offers_quit(&mut s, "patterm"));
+        for (query, id) in [
+            ("restart all", "app:restart-agents"),
+            ("quit", "renderer:quit"),
+        ] {
+            s.open_palette();
+            s.nav.palette.query = TextEdit::new(query);
+            assert!(s.palette_visible()[0].confirmation.is_some(), "{id} asks");
+            s.palette_run_highlighted();
+            assert_eq!(s.nav.palette.armed.as_deref(), Some(id));
+            let kind = id.to_owned();
+            assert!(!s.usage_telemetry.commands.contains_key(&kind));
+            s.palette_run_highlighted();
+            assert_eq!(s.usage_telemetry.commands.get(&kind), Some(&1));
+        }
     }
 
     #[test]

@@ -2,16 +2,9 @@
 //! tables for `client.api` and `client.socket` on peer protocol v3's owner UI
 //! plane.
 //!
-//! They are ported from the TypeScript server, each entry naming where it
-//! came from:
-//! - `RELAY_CHANNELS` (`app/Services/RemoteClientService.ts`): the UI
-//!   requests that may name a paired host's records;
-//! - the peer `allowedTools` (`app/App.ts`): `BROWSER_TOOLS` minus `hosts_*`,
-//!   plus `timer_cancel`, `timer_pause`, `timer_resume`,
-//!   `integrated_restart`, `bot_restart`, `secret_save` and
-//!   `secret_remove`.
+//! They began as the TypeScript server's tables, and each entry names the
+//! channel or tool there that it replaced.
 //!
-//! Each maps to the Rust route or socket operation that replaced it.
 //! A route or operation missing from these tables is refused with 403,
 //! on both hosts: the originating host doesn't send it and the executing
 //! host doesn't run it.

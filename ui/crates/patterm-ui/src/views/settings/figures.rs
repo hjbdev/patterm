@@ -32,7 +32,7 @@ pub(super) fn figure_sections(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit
         settings_row(
             "Figures in replies",
             Some(
-                "Turning this off removes figure_render, html_render and their template tools from agents. Figures already in conversations still show."
+                "Turning this off removes figure_render and its template tools from agents. Figures already in conversations still show."
                     .into(),
             ),
             toggle,

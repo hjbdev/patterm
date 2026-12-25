@@ -6,6 +6,8 @@ mod android;
 mod desktop;
 
 pub mod activity;
+#[cfg(target_arch = "wasm32")]
+mod bot_faces;
 pub mod comet;
 pub mod components;
 pub mod ds;
@@ -29,6 +31,8 @@ use crate::net::{NetClient, default_server_url};
 use crate::state::context::ProjectPageKind;
 use crate::state::conversation::ConversationUiState;
 use crate::state::settings::SettingsSection;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+use crate::state::settings::notifications::desktop as notifications;
 use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
 use patterm_protocol::conversation::DeliveryStatus;
@@ -523,6 +527,10 @@ fn app_on_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
 /// Window keys unhandled by the focused control: moving between pinned panels, and the palette
 /// (`Cmd+K`, and its keys while open), first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Nothing behind this page may act. Android's Back still leaves the app.
+    if s.quit != crate::state::Quit::No {
+        return !(cfg!(target_os = "android") && ev.key == Key::Escape);
+    }
     if s.waiting() && (!s.startup.ready || s.startup.licences) {
         if s.startup.licences && ev.key == Key::Escape {
             s.startup.licences = false;
@@ -677,6 +685,9 @@ pub fn run_native() {
         if !demo_mode && !rune::is_headless() && !desktop::prepare() {
             return;
         }
+        if !demo_mode && !rune::is_headless() {
+            notifications::register(desktop::shares_window());
+        }
         desktop::name_window();
     }
     let init: fn() -> AppState = if demo_mode {
@@ -688,6 +699,7 @@ pub fn run_native() {
                 let mut state = AppState::live();
                 state.load_prefetch_choice();
                 state.load_sidebar_width();
+                state.load_drawer_height();
                 return state;
             }
             AppState::live()
@@ -709,7 +721,16 @@ pub fn run_native() {
     let app = app
         .trackpad_momentum(false)
         .wheel_curve(rune::WheelCurve::CubicBezier(0.0, 0.0, 0.58, 1.0));
+    #[cfg(not(target_os = "android"))]
+    let app = app.on_window(notifications::window_opened);
+    #[cfg(windows)]
+    let app = app.on_open_url(notifications::open_url);
     let handle = app.handle();
+    // Before the window opens, so a click that started the app on macOS arrives too.
+    #[cfg(not(target_os = "android"))]
+    if !demo_mode {
+        notifications::listen(handle.clone());
+    }
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
     let started = std::sync::Once::new();

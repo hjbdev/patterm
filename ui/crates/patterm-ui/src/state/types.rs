@@ -81,6 +81,17 @@ pub enum ConnState {
     Disconnected,
 }
 
+/// Whether Patterm itself was quit, which stops the server and everything it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quit {
+    #[default]
+    No,
+    /// This client asked and is waiting for the server to finish.
+    Stopping,
+    /// The server said it stopped. It holds until the server answers again.
+    Stopped,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectEntry {
     pub id: String,

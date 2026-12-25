@@ -1527,13 +1527,20 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .bind(old).execute(app.db.write()).await.expect("process");
     sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
         .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
-    sqlx::query(
-        "update sessions set runtime_state = json_object('runeFigures', 1) where id = 's_old'",
-    )
-    .execute(app.db.write())
-    .await
-    .unwrap();
     assert_eq!(activity(&app, "p_old").await, old);
+    let confirmation = async || {
+        let listed = crate::palette::list(&app, &Default::default()).await;
+        let commands = listed.expect("palette").commands;
+        let restart = commands
+            .into_iter()
+            .find(|command| command.id == "app:restart-agents");
+        restart.expect("restart row").confirmation.expect("asks")
+    };
+    assert!(
+        confirmation()
+            .await
+            .starts_with("This restarts 1 idle agent across")
+    );
     let all = app.restarts.restart_all(&app).await.expect("bulk restart");
     assert!(all.skipped.is_empty(), "{:?}", all.skipped);
     let id = &all.restarted[0].to;
@@ -1560,6 +1567,8 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .await
         .expect("new turn");
     assert!(activity(&app, id).await > created);
+    let asked = confirmation().await;
+    assert!(asked.contains("0 idle agents") && asked.ends_with("1 working agent keeps running."));
 }
 
 #[test]
@@ -1599,36 +1608,32 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
 }
 
 #[test]
-fn launch_instructions_follow_the_display_client_and_figure_switch() {
+fn launch_instructions_follow_the_figure_switch() {
     use crate::agents::context::project;
     let servers = ["lifeos".to_owned(), "linear_popdog".to_owned()];
     for code_mode in [None, Some(&[][..]), Some(&servers[..])] {
-        let browser = project("project", true, code_mode, false, false);
-        assert!(browser.contains("html_render") && !browser.contains("figure_render"));
-        let rune = project("project", true, code_mode, true, false);
-        assert!(rune.contains("figure_render"));
-        for native in [true, false] {
-            let disabled = project("project", false, code_mode, native, false);
-            assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
-        }
-        assert_eq!(rune.contains("execute"), code_mode.is_some());
+        let text = project("project", true, code_mode, false);
+        assert!(text.contains("figure_render") && !text.contains("html_render"));
+        let disabled = project("project", false, code_mode, false);
+        assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
+        assert_eq!(text.contains("execute"), code_mode.is_some());
         assert_eq!(
-            rune.contains("lifeos, linear_popdog"),
+            text.contains("lifeos, linear_popdog"),
             code_mode.is_some_and(|servers| !servers.is_empty())
         );
-        assert!(!rune.contains("report_to_parent"));
-        let child = project("project", true, code_mode, true, true);
+        assert!(!text.contains("report_to_parent"));
+        let child = project("project", true, code_mode, true);
         assert!(child.contains("report_to_parent"));
     }
 }
 
 #[tokio::test]
-async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint() {
+async fn waking_an_agent_from_before_the_switch_offers_native_figures() {
     let (app, _data, script) = test_app().await;
     seed_wake(&app).await.unwrap();
     sqlx::query(
         "update sessions set session_role = 'orchestrator', bot_id = null,
-           project_id = 'project_a', runtime_state = json_set(runtime_state, '$.runeFigures', 1)
+           project_id = 'project_a'
          where id = 'session_assistant'",
     )
     .execute(app.db.write())
@@ -1700,7 +1705,6 @@ fn lost_launch_plan(resume_id: &str) -> crate::agents::launch::Plan {
         actor_id: Some("user".to_owned()),
         parent_process_id: None,
         session_role: "orchestrator".to_owned(),
-        rune_figures: false,
         bot_id: None,
         name: Some("Lost launch".to_owned()),
         resume: Some(crate::agents::launch::Resume {

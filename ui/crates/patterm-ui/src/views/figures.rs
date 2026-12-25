@@ -1,5 +1,6 @@
 //! Native Rune figure cards in transcripts and their split from reply Markdown.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use rune::{Cx, El, TextStyle, col, row, text};
@@ -7,8 +8,9 @@ use rune::{Cx, El, TextStyle, col, row, text};
 use crate::components::forms;
 use crate::ds::{self, r};
 use crate::figure::valid_figure_id;
-use crate::state::AppState;
 use crate::state::figures::{FigureAnswerConfirmation, FigureCardData, FigureDef};
+use crate::state::{AppState, ChatRow};
+use patterm_protocol::conversation::Role;
 
 /// One reply part split at top-level `[patterm_figure:id]` lines.
 pub(crate) enum ReplyFigurePart {
@@ -82,6 +84,32 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
     (len >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, len, info))
 }
 
+/// Stands where an HTML figure from before native figures was placed.
+pub(crate) const HTML_FIGURE_NOTE: &str =
+    "There was an HTML figure here. Patterm no longer shows them.";
+const HISTORY_FIGURE_NOTE: &str = "There was a figure here. History doesn't show figures.";
+
+/// History's rows, with a note where a reply placed a figure. They don't record
+/// which kind it was, and the call that made it may be on another page.
+pub(crate) fn with_figure_notes(rows: &[ChatRow]) -> Vec<Cow<'_, ChatRow>> {
+    rows.iter()
+        .map(|row| {
+            if row.role != Role::Assistant || !row.text.contains("[patterm_figure:") {
+                return Cow::Borrowed(row);
+            }
+            let mut row = row.clone();
+            row.text = split_figure_tokens(&row.text)
+                .into_iter()
+                .map(|part| match part {
+                    ReplyFigurePart::Text(text) => text,
+                    ReplyFigurePart::Figure { .. } => format!("\n\n*{HISTORY_FIGURE_NOTE}*\n\n"),
+                })
+                .collect();
+            Cow::Owned(row)
+        })
+        .collect()
+}
+
 /// One transcript figure reference: the resolved native figure card, a
 /// loading placeholder, an error, or the muted missing-page text.
 pub(crate) fn figure_ref(
@@ -99,23 +127,16 @@ pub(crate) fn figure_ref(
     let c = ds::c();
     let key = format!("{key_prefix}figure-{figure_id}-{index}");
     let Some(def) = def else {
-        let legacy = s.html_figure_ids().any(|id| id == figure_id);
-        let hint = if legacy {
-            "Open Patterm in a web browser to view this HTML figure.".to_owned()
+        let note = if s.html_figure_ids().any(|id| id == figure_id) {
+            text(HTML_FIGURE_NOTE)
         } else {
-            format!("No page named {figure_id} in this conversation")
+            text(token.to_owned()).help(format!("No page named {figure_id} in this conversation"))
         };
-        return col().key(key).w_full().min_w(0.0).py(2.0).child(
-            text(if legacy {
-                hint.clone()
-            } else {
-                token.to_owned()
-            })
-            .font(crate::ds::ty::caption())
-            .color(c.text_muted)
-            .help(hint)
-            .wrap(),
-        );
+        return col()
+            .w_full()
+            .min_w(0.0)
+            .py(2.0)
+            .child(note.key(key).font(crate::ds::ty::caption()).color(c.text_muted).wrap());
     };
     let title = match def {
         FigureDef::Inline(create) => create.title.clone(),

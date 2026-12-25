@@ -56,10 +56,9 @@ sending the key somewhere else; the other uses keep it out of transcripts.
   it. It warns instead when git tracks the file or still doesn't ignore it.
 - **Storage.** Values are encrypted with AES-256-GCM, bound to their record ID.
   The data key is in `secrets.key` beside the database, never in it, so database
-  copies and backups hold no usable values. The desktop app seals the key with
-  the system keyring (Electron `safeStorage`; Linux's built-in fallback key is
-  treated as no keyring). The server has no keyring: its key file is protected
-  only by mode 0600.
+  copies and backups hold no usable values. Patterm doesn't use the system
+  keyring for it: the key file is protected only by its permissions, which let
+  only your account read it.
 
 ## Limits
 

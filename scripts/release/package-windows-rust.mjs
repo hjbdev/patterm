@@ -2,7 +2,7 @@
 // Packages a built checkout as the Windows zip of the Rust server, its service
 // and the native desktop app: the Windows counterpart of package-rust.sh. It
 // packages existing artefacts only. Run on Windows, after:
-//   pnpm run build:renderer
+//   RUNE_WEB_OUT=dist/renderer bash ui/scripts/build-web.sh
 //   cargo build --release --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
 //   cargo build --release --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
 // Usage: node scripts/release/package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]
@@ -15,7 +15,7 @@ import { brandWindowsExecutable } from './brand-windows.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const USAGE = 'Usage: package-windows-rust.mjs --version VERSION --repo OWNER/NAME --out DIR [--profile release|debug]';
-// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package.sh).
+// Shiki's GPL-3.0 grammars and theme must stay out of releases (see package-rust.sh).
 const GPL_SHIKI = /\\?"name\\?"\s*:\s*\\?"(ada|gnuplot|nginx|racket|aurora-x)\\?"/;
 
 const options = parseArgs(process.argv.slice(2));
@@ -34,7 +34,9 @@ const BINARIES = {
 };
 
 const renderer = path.join(ROOT, 'dist', 'renderer');
-if (!fs.existsSync(path.join(renderer, 'index.html'))) fail('dist/renderer/index.html is missing; build the renderer first');
+for (const file of ['index.html', 'app_bg.wasm']) {
+  if (!fs.existsSync(path.join(renderer, file))) fail(`dist/renderer/${file} is missing; build the web client first`);
+}
 for (const entry of fs.readdirSync(renderer, { recursive: true, withFileTypes: true })) {
   const file = path.join(entry.parentPath, entry.name);
   if (!entry.isFile() && !entry.isDirectory()) fail(`the renderer contains an unsupported member: ${file}`);

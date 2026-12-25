@@ -1,7 +1,6 @@
 //! A minimal Chrome DevTools Protocol client for Patterm's own use of a
-//! managed browser: the screencast, the user's input and secret fills, and
-//! page previews. Only previews enable the Runtime domain, whose events
-//! pages can detect.
+//! managed browser: the screencast, the user's input and secret fills. It never
+//! enables the Runtime domain, whose events pages can detect.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

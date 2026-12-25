@@ -7,20 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
+- `uninstall.sh` removes an install you put somewhere else with `PATTERM_HOME`. Before, it left it there and said Patterm was uninstalled. It keeps any other files in that directory.
+- `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
+- When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
+
+## [0.9.0] - 2026-12-25
+
+The main changes since 0.8.0. The 0.9.0 beta sections below list every change.
+
 ### Added
 
+- Rune, Patterm’s new interface, on Linux, Windows, macOS, Android and in the browser.
+- The Rust server on Windows and macOS, experimental: nobody has tried it by hand on a real Windows PC or Mac yet.
+- Feed, where agents from every project and paired computer post what they changed and ask questions.
+- Auto mode, which can approve safe agent actions and ask you about the rest. It is off by default.
+
+### Changed
+
+- Browsers open Rune at Patterm’s normal address, and `patterm` on Linux opens a native app instead of a web window.
+- The Windows and macOS downloads are the Rust server and Rune instead of the Electron app. The Electron app can’t update itself to this version, and its projects, conversations and settings aren’t carried over. They stay on disk.
+
+### Removed
+
+- The earlier web client, the Electron app and the TypeScript server.
+- Saved memory. Nothing reads the notes you already have, so copy any you need before updating.
+- Semantic history search, with its model and index. Older versions can’t open the history database afterwards.
+- HTML figures, sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+
+### Fixed
+
+- A new Linux install starts the server, and starts it again when you sign in. Before, the app opened to “Connection lost” until you ran `patterm --headless`.
+- `--migrate` brings across the projects and conversations of the 0.6 desktop app on Linux. Before, it left them in `~/.config/patterm-desktop` without saying so and started empty. If you used the background server too, it migrates that data and names the desktop app’s, which it leaves alone.
+- `--migrate` no longer refuses data from an install that has updated itself.
+
+## [0.9.0-beta.16] - 2026-12-25
+
+### Added
+
+- Rune shows desktop notifications on Windows and macOS, by the same settings and rules as on Linux. macOS asks for your permission with the first one.
+- Rune shows how many notifications are unread on the macOS Dock icon, the Windows taskbar button, and Linux docks that support it, such as Ubuntu’s and KDE’s.
+- Clicking a desktop notification in Rune, on Linux too, brings the window forward and opens what it is about. On Windows that works after Patterm has quit, too.
+- `patterm-ui --check-notifications` shows a notification and says whether the system took it.
 - Built-in Patterm Auto mode: opt-in central permission approver across Claude Code, Codex, Antigravity, and OpenCode sessions (including routines by default). Forces harnesses into per-action ask mode while managed, evaluates requests with deterministic fast-path/escalation rules and a configurable System One classifier, hides native "Always allow" on escalated cards, records a forward-only audit log with JSONL export, and adds Settings › Agents › Auto mode plus conversation status, review, and auto-approved strip UI in Rune.
+- Push notifications from a bot show its face, emoji or picture in Rune, as they did in the earlier web client.
 - Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
+- Rune’s command palette has Quit Patterm, which stops the server and everything it runs on that machine, and Restart all agents, which restarts idle agents so they pick up changed settings. Both ask first. After Quit, the desktop window that asked closes, and other windows and browsers say Patterm has stopped.
+- Drag the top edge of Rune’s terminal drawer to resize it, in the browser and the desktop app, or double-click it to reset it. The height is remembered on each device, and browsers keep the one you set in the earlier web client.
 
 ### Changed
 
 - The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
+- Browsers now open Rune at Patterm’s normal address instead of the earlier web client. Links to pages, `/experimental/` links, installed browser apps and push notifications keep working. Reload any tab that was open during the update.
+- Agents show charts, diagrams and mockups as native figures, including agents resumed after the update. One still running from before is told to use the new tools if it tries the old ones.
+- An installed browser app on a computer always has its title bar.
+- Installing from source with `./install.sh` builds the web client with `wasm-bindgen` and no longer needs pnpm.
+
+### Removed
+
+- The earlier web client is no longer served, and with it go sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+- HTML figures and their templates. Older conversations show a note where one was.
+- The source of the earlier web client, the Electron app and the TypeScript server. Upgrading a Linux install from 0.6 or earlier with `--migrate` still works, and so does pairing with computers on earlier versions.
 
 ### Fixed
 
 - Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
 - Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
-- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart, except in the Electron app. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
+- The licence notices in Settings › About now cover every Rust crate shipped on macOS, Windows, Linux, Android and the web, including the ones only the macOS and Windows apps use.
+- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
 
 ## [0.9.0-beta.15] - 2026-12-24
 

@@ -2,12 +2,10 @@
 //! changes clients hear about, and agents' close requests.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// What raised a notification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationSource {
     /// An agent's own `notify_user` or close request.
     Mcp,
@@ -17,9 +15,8 @@ pub enum NotificationSource {
     System,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationKind {
     Attention,
     Permission,
@@ -29,12 +26,9 @@ pub enum NotificationKind {
     Failure,
 }
 
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationUrgency {
     Low,
     #[default]
@@ -44,9 +38,8 @@ pub enum NotificationUrgency {
 
 /// Where a notification shows: only in the app, or also on the desktop and
 /// subscribed phones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationDelivery {
     InApp,
     All,
@@ -54,16 +47,14 @@ pub enum NotificationDelivery {
 
 /// Child agents' records are for their parent: they mark the tab but never
 /// toast.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationAudience {
     User,
     Parent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub id: String,
     pub project_id: Option<String>,
@@ -80,7 +71,6 @@ pub struct NotificationRecord {
     pub routed_to_process_id: Option<String>,
     pub title: String,
     pub body: String,
-    #[ts(type = "number")]
     pub occurrences: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -94,56 +84,43 @@ pub struct NotificationRecord {
     pub process_name: Option<String>,
     /// The paired host it was relayed from; absent for this host's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub host: Option<String>,
 }
 
 /// `GET /api/notifications`: newest activity first. Pass the previous
 /// page's `next_cursor` to page back; unlike offsets, cursors stay stable
 /// while new records arrive.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationListQuery {
     #[serde(default)]
-    #[ts(optional)]
     pub project_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub process_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub include_resolved: Option<bool>,
     #[serde(default)]
-    #[ts(optional)]
     pub unread_only: Option<bool>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub limit: Option<u32>,
     #[serde(default)]
-    #[ts(optional, type = "number")]
     pub offset: Option<u32>,
     #[serde(default)]
-    #[ts(optional)]
     pub cursor: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationPage {
     pub items: Vec<NotificationRecord>,
-    #[ts(type = "number")]
     pub total: i64,
     pub next_cursor: Option<String>,
 }
 
 /// Unread, unresolved notifications for one process (or a project's
 /// process-less ones), for tab and project indicators.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationUnread {
     pub process_id: Option<String>,
     pub project_id: Option<String>,
-    #[ts(type = "number")]
     pub count: i64,
     pub urgency: NotificationUrgency,
     /// Its project is snoozed: it marks the tab but stays out of the tray's
@@ -154,58 +131,46 @@ pub struct NotificationUnread {
 }
 
 /// `GET /api/notifications/state`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationState {
     pub unread: Vec<NotificationUnread>,
 }
 
 /// `POST /api/notifications/read`: the first of `ids`, `process_id`,
 /// `session_id` and `all` that is set chooses the records.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "notifications.ts")]
 pub struct NotificationRead {
     #[serde(default)]
-    #[ts(optional)]
     pub ids: Option<Vec<String>>,
     #[serde(default)]
-    #[ts(optional)]
     pub process_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub session_id: Option<String>,
     #[serde(default)]
-    #[ts(optional)]
     pub all: Option<bool>,
 }
 
 /// `POST /api/notifications/resolve`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "notifications.ts")]
 pub struct NotificationResolve {
     #[serde(default)]
-    #[ts(optional)]
     pub ids: Option<Vec<String>>,
     #[serde(default)]
-    #[ts(optional)]
     pub process_id: Option<String>,
 }
 
 /// How many records a read or resolve changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationsUpdated {
-    #[ts(type = "number")]
     pub updated: u64,
 }
 
 /// A change to notification records, sent to every client as
 /// `notifications-changed`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum NotificationChange {
     Raised {
         notification: NotificationRecord,
@@ -227,9 +192,8 @@ pub enum NotificationChange {
 }
 
 /// Off, in the app only, or in the app plus desktop and push.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum DeliveryLevel {
     Off,
     InApp,
@@ -238,9 +202,8 @@ pub enum DeliveryLevel {
 
 /// The owner's notification settings (`notifications.v1`). Patterm reads
 /// them to route notifications, and Settings edits them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-#[ts(export_to = "notifications.ts")]
 pub struct NotificationSettings {
     pub sources: NotificationSources,
     pub minimum_urgency: NotificationUrgency,
@@ -267,9 +230,8 @@ impl Default for NotificationSettings {
 }
 
 /// How far each kind of notification goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "notifications.ts")]
 pub struct NotificationSources {
     pub agent_requests: DeliveryLevel,
     pub process_terminal: DeliveryLevel,
@@ -295,36 +257,31 @@ impl Default for NotificationSources {
 }
 
 /// `POST /api/notifications/test`: whether a test notice was raised.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "notifications.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationTested {
     pub raised: bool,
 }
 
 /// `POST /api/processes/{id}/close-request`: the user's answer to an agent
 /// that asked to be closed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "notifications.ts")]
 pub struct CloseRequestAnswer {
     pub decision: CloseRequestDecision,
     /// Typed into the agent when the user keeps it open with a reason.
     #[serde(default)]
-    #[ts(optional)]
     pub feedback: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "notifications.ts")]
 pub enum CloseRequestDecision {
     Close,
     KeepOpen,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[ts(export_to = "notifications.ts")]
 pub enum CloseRequestAnswered {
     Closed { closed: Vec<String> },
     KeptOpen { kept_open: bool },

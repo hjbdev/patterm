@@ -7,70 +7,6 @@ import { spawnSync } from 'node:child_process';
 
 const linuxOnly = process.platform === 'win32' && 'it runs the bash launcher script, which drives systemctl';
 
-test('launcher dispatches GUI and headless launches without restarting services', { skip: linuxOnly }, () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-launcher-'));
-  try {
-    for (const dir of ['scripts', 'bin', 'node_modules/.bin']) fs.mkdirSync(path.join(root, dir), { recursive: true });
-    fs.copyFileSync('scripts/patterm.sh', path.join(root, 'scripts/patterm.sh'));
-    const log = path.join(root, 'calls');
-    const stub = (name, text) => fs.writeFileSync(path.join(root, name), `#!/bin/bash\n${text}\n`, { mode: 0o755 });
-    stub('bin/systemctl', 'echo "systemctl $*" >> "$CALLS"\nif [[ "$2" == cat ]]; then exit "${UNIT_MISSING:-0}"; fi');
-    stub('bin/node', 'echo "node $*" >> "$CALLS"');
-    stub('node_modules/.bin/electron', 'echo "electron $*" >> "$CALLS"\n[[ -z "${ELECTRON_RUN_AS_NODE:-}" ]]');
-    const run = (args, extra = {}) => {
-      fs.writeFileSync(log, '');
-      const result = spawnSync('bash', [path.join(root, 'scripts/patterm.sh'), ...args], {
-        encoding: 'utf8', env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, CALLS: log,
-          PATTERM_PUBLIC_ORIGIN: 'http://localhost:8787', ELECTRON_RUN_AS_NODE: '1', ...extra },
-      });
-      return { ...result, calls: fs.readFileSync(log, 'utf8') };
-    };
-    let result = run(['--headless']);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, 'systemctl --user cat patterm.service\nsystemctl --user start patterm.service\n');
-    result = run(['--headless'], { UNIT_MISSING: '1' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, `systemctl --user cat patterm.service\nnode ${root}/scripts/install-service.mjs --public-origin http://localhost:8787\nsystemctl --user daemon-reload\nsystemctl --user start patterm.service\n`);
-    result = run(['--headless', 'unexpected']);
-    assert.equal(result.status, 1);
-    assert.equal(result.calls, '');
-    result = run(['--headless', '--tailscale-serve']);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, `node ${root}/scripts/start-tailscale-service.mjs\n`);
-    result = run(['--tailscale-serve']);
-    assert.equal(result.status, 1);
-    assert.equal(result.calls, '');
-    result = run(['--help']);
-    assert.equal(result.status, 0);
-    assert.equal(result.calls, '');
-    // --version prints and never opens a window, from a release or a checkout.
-    fs.writeFileSync(path.join(root, 'BUILD'), 'version=1.2.3-beta.4\ncommit=abc\n');
-    result = run(['--version']);
-    assert.deepEqual([result.status, result.stdout, result.calls], [0, '1.2.3-beta.4\n', '']);
-    fs.rmSync(path.join(root, 'BUILD'));
-    fs.writeFileSync(path.join(root, 'package.json'), '{"version":"2.0.0-rc.1"}');
-    stub('bin/node', `exec ${JSON.stringify(process.execPath)} "$@"`);
-    result = run(['--version']);
-    assert.deepEqual([result.status, result.stdout, result.calls], [0, '2.0.0-rc.1\n', '']);
-    stub('bin/node', 'echo "node $*" >> "$CALLS"');
-    result = run(['--disable-gpu']);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, `electron ${root}/dist/main/desktop/main/main.js --disable-gpu\n`);
-    // A release tarball's bundled runtimes win over PATH and node_modules.
-    for (const dir of ['runtime', 'electron']) fs.mkdirSync(path.join(root, dir));
-    stub('runtime/node', 'echo "bundled-node $*" >> "$CALLS"');
-    stub('electron/electron', 'echo "bundled-electron $*" >> "$CALLS"\n[[ -z "${ELECTRON_RUN_AS_NODE:-}" ]]');
-    result = run(['--headless'], { UNIT_MISSING: '1' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.calls, new RegExp(`^bundled-node ${root}/scripts/install-service.mjs `, 'm'));
-    result = run([]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, `bundled-electron ${root}/dist/main/desktop/main/main.js\n`);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('the Rust launcher opens native Rune, and prints its version without a window', { skip: linuxOnly }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-launcher-'));
   try {
@@ -123,7 +59,7 @@ test('updates stage before stopping the app, migrate TypeScript installs, and pr
     }
     fs.writeFileSync(path.join(source, 'package.json'), '{"version":"new"}\n');
     for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'notice');
-    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), 'new');
+    for (const file of ['index.html', 'app_bg.wasm']) fs.writeFileSync(path.join(source, 'dist/renderer', file), 'new');
     fs.writeFileSync(secretsKey, '0123456789abcdef0123456789abcdef', { mode: 0o600 });
 
     const executable = (filename, script) => fs.writeFileSync(filename, `#!/bin/bash\n${script}\n`, { mode: 0o755 });

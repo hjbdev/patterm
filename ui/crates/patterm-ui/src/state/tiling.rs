@@ -1856,6 +1856,42 @@ mod tests {
         assert_eq!(rt.state.drawer_pty(), Some("two"));
         assert_eq!(size(&mut rt.state, "one"), tile);
         assert_eq!(size(&mut rt.state, "two"), drawer);
+
+        // Dragging the drawer's edge up and down for a second resizes its terminal a few
+        // times, not once a row, and leaves it at the size of its final pane.
+        rt.state.on_net_event(control("two", true), tx);
+        let before = rt.state.terminal_resize_seq;
+        let edge = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("term-drawer-resize"));
+        let [x, y, w, h] = edge.unwrap().target;
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        for step in 1..=60 {
+            let up = (step % 30_i32 - 15).abs() - 15;
+            rt.pointer_move(x, y + up as f32 * 16.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_move(x, y - 200.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y - 200.0);
+        settle(&mut rt);
+        let sent_resizes = rt.state.terminal_resize_seq - before;
+        assert!((2..=13).contains(&sent_resizes), "{sent_resizes} resizes");
+        assert_eq!(rt.state.shell.drawer_height, 480.0);
+        let (cell_w, cell_h) = crate::terminal::cell_metrics_pt(rt.state.terminal_size(false));
+        let canvas = crate::state::shortcuts::DRAWER_CANVAS;
+        let pane = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(canvas));
+        let [_, _, w, h] = pane.unwrap().target;
+        let fits = (
+            ((w - 2.0 * crate::terminal::PAD_X) / cell_w) as u16,
+            ((h - 2.0 * crate::terminal::PAD_Y) / cell_h) as u16,
+        );
+        assert_eq!(size(&mut rt.state, "two"), fits);
+        assert!(fits.1 > drawer.1 + 8);
+        assert_eq!(size(&mut rt.state, "one"), tile, "the tiles keep theirs");
         // So does one selected because the drawer's own closed.
         let two = rt.state.processes.remove(1);
         rt.state.bind_pty("one");
