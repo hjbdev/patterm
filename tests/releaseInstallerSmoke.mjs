@@ -104,6 +104,7 @@ install-service)
   origin="http://127.0.0.1:8787"
   data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
   while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
+  (( port > 0 && port <= 65535 )) || { echo "PATTERM_PORT must be between 1 and 65535" >&2; exit 1; }
   if [[ -n "\${INSTALL_SERVICE_FAIL:-}" ]]; then echo "synthetic install-service failure" >&2; exit 1; fi
   # Like default_app_root: the install root, named through current when it is the release current names.
   root="$(dirname "$(dirname "$(dirname "$0")")")"
@@ -273,7 +274,10 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], desktop);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /the data in .*patterm-desktop was not created by a Rust release; rerun with --migrate/);
-    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], desktop);
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], { ...desktop, IMPORT_FAIL: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /data migration failed/);
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate', '--secrets-key', exportedKey], desktop);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.readFileSync(path.join(desktopData, 'app.db'), 'utf8'), 'rust-migrated');
     assert.equal(fs.readFileSync(`${desktopData}.ts-backup-20261207-120000/app.db`, 'utf8'), 'typescript');
@@ -523,6 +527,26 @@ test('the Rust installer verifies, switches, updates in place, and refuses unsaf
   }
 });
 
+test('a first install can be retried after correcting the port', { skip: linuxOnly || !arch }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-first-install-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { release, runInstaller } = rustReleaseKit(root);
+  const url = `file://${release('1.2.0').directory}`;
+  const home = path.join(root, 'my tools');
+  const file = path.join(home, 'my-tool/notes.txt');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'mine');
+
+  const failed = await runInstaller(url, [], { PATTERM_HOME: home, PATTERM_PORT: '80800' });
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /PATTERM_PORT/);
+  assert.equal(fs.existsSync(path.join(home, 'versions')), false);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'mine');
+  const retry = await runInstaller(url, [], { PATTERM_HOME: home, PATTERM_PORT: '8080' });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.calls, /curl .*:8080\/health/);
+});
+
 for (const name of ['versions', 'previous']) {
   test(`a first install leaves an existing ${name} folder alone`, { skip: linuxOnly || !arch }, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-first-install-'));
@@ -735,6 +759,9 @@ test('the Rust installer adopts a source-built Rust install without touching its
 
   // A stopped service with marked data moves over without being started.
   const stopped = machine();
+  result = await stopped.install(['--update'], { INSTALL_SERVICE_FAIL: '1' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /synthetic install-service failure/);
   result = await stopped.install(['--update'], { SCHEMA_PENDING: '1' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /will apply 1 database migration/);

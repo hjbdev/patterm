@@ -211,7 +211,7 @@ for command in tar gzip sha256sum flock curl; do require "$command"; done
 if [[ ! -L "$CURRENT" || ! -d "$CURRENT" ]]; then
   for path in "$PATTERM_HOME"/{versions,previous}; do
     if [[ -e "$path" || -L "$path" ]]; then
-      fail "$path already exists. Choose a different PATTERM_HOME."
+      fail "$path already exists. If it’s all from an interrupted Patterm install, delete it and try again. Otherwise choose a different PATTERM_HOME."
     fi
   done
 fi
@@ -359,13 +359,14 @@ fi
 
 DOWNLOADS="$(mktemp -d)"
 STAGING=""
+CREATED_VERSIONS=false
+CREATED_PATHS=()
 IMPORT_STAGE=""
 DATA_MIGRATED=false
 SWAPPED=false
 APP_STARTED=false
 SERVICE_STOPPED=false
 PREVIOUS_TARGET=""
-TARGET=""
 RELEASE_VERSION=""
 cleanup() {
   local status=$?
@@ -394,6 +395,10 @@ cleanup() {
     fi
   fi
   rm -rf "$DOWNLOADS" ${STAGING:+"$STAGING"}
+  if (( status != 0 )) && $CREATED_VERSIONS && [[ ! -L "$CURRENT" ]]; then
+    rm -rf -- "${CREATED_PATHS[@]}"
+    rmdir "$PATTERM_HOME/versions"
+  fi
   if ! $DATA_MIGRATED && [[ -n "$IMPORT_STAGE" ]]; then
     rm -rf "$IMPORT_STAGE" "${IMPORT_STAGE}.partial"
   fi
@@ -658,7 +663,10 @@ else
   printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum --check --quiet --strict \
     || fail "$(basename "$ARCHIVE") does not match the release's SHA-256"
 fi
-mkdir -p "$PATTERM_HOME/versions"
+if [[ ! -d "$PATTERM_HOME/versions" ]]; then
+  mkdir "$PATTERM_HOME/versions"
+  CREATED_VERSIONS=true
+fi
 STAGING="$(mktemp -d "$PATTERM_HOME/versions/.staging.XXXXXX")"
 tar -xzf "$ARCHIVE" -C "$STAGING" --no-same-owner
 NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
@@ -700,6 +708,7 @@ PREVIOUS_TARGET=""
 if [[ -d "$TARGET" ]] && in_use "$TARGET"; then fail "$TARGET is still used by a running process"; fi
 rm -rf "$TARGET"
 mv "$NEW" "$TARGET"
+CREATED_PATHS+=("$TARGET")
 
 [[ -n "$PREVIOUS_TARGET" ]] || { if [[ -L "$CURRENT" ]]; then PREVIOUS_TARGET="$(readlink "$CURRENT")"; fi; }
 
@@ -743,6 +752,7 @@ fi
 
 if $ADOPTING; then
   write_previous "$SOURCE_ROOT"
+  CREATED_PATHS+=("$PATTERM_HOME/previous")
 elif [[ -n "$PREVIOUS_TARGET" ]]; then
   write_previous "$PREVIOUS_TARGET"
 fi
