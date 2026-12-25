@@ -5,7 +5,9 @@
 //! Built on `rune_kit::headless::Dialog` (modal focus trap, Escape and outside-click dismissal)
 //! with a top-anchored layer box, `rune_kit::TextInput::plain()` for the query, and `ds` tokens.
 
-use rune::{Color, El, Icon, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Color, El, Icon, Key, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, spacer, text,
+};
 use rune_kit::{Kit, TextInput, headless};
 
 use crate::ds::{self, icons, r, sz, ty};
@@ -70,6 +72,10 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
 /// Palette keyboard with scroll-follow for the highlighted row.
 pub fn handle_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let was_open = st.nav.palette.open;
+    // Holding Enter must not also answer the confirmation its first press opened.
+    if was_open && ev.key == Key::Enter && tx.key_repeat() {
+        return true;
+    }
     let consumed = st.palette_key(ev);
     if consumed {
         tx.instant();
@@ -488,7 +494,7 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
 #[cfg(test)]
 mod tests {
     use patterm_protocol::conversation::{ControlOption, ControlSelector};
-    use rune::{Env, Key, Mods, Runtime};
+    use rune::{Env, Mods, Runtime};
 
     use super::*;
     use crate::state::conversation::ConversationUiState;
@@ -825,6 +831,15 @@ mod tests {
             restart.confirmation.is_some(),
             "a responding agent confirms before restarting"
         );
+        let mut rt = rt;
+        rt.state.nav.palette.highlighted = row_index(&rt, "Restart agent");
+        press(&mut rt, Key::Enter);
+        rt.repeat_key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        let palette = &rt.state.nav.palette;
+        assert!(palette.open && palette.armed.is_some(), "holding Enter only asks");
     }
 
     #[test]
