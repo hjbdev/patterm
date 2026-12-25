@@ -522,7 +522,7 @@ impl AppState {
     }
 
     /// Sizes the grid to the same pane again, once its cells change size.
-    pub(super) fn refit_terminal(&mut self) {
+    pub(crate) fn refit_terminal(&mut self) {
         let Some((width, height, mobile)) = self.terminal_pane else {
             return;
         };

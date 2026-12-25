@@ -341,6 +341,11 @@ pub(super) fn canvas(
         .effect_data([terminal_tag(pty), 0.0, 0.0, 0.0])
         .effect_fallback(ds::c().surface)
         .on_layout(move |st: &mut AppState, rect| {
+            if laid_out.is_none() && st.shell.drawer_refit_at.is_some() {
+                // The drag sizes the grid when it is due.
+                st.terminal_pane = Some((rect[2], rect[3], mobile));
+                return;
+            }
             st.on_terminal(laid_out.as_deref(), |st| st.fit_terminal(rect[2], rect[3], mobile));
         })
         .on_drop_file_handles(move |st: &mut AppState, files, _| {
