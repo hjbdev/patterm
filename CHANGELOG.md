@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- With Tailscale set to “Only me” and no password, someone else on your tailnet could get in by naming localhost. Patterm now checks the Tailscale login on localhost too, even if it starts before Tailscale. If switching data folders or reinstalling leaves you without a saved owner, Patterm refuses Tailscale logins on localhost.
+- With Tailscale set to “Only me” and no password, someone else on your tailnet could get in by naming localhost. Patterm now checks the Tailscale login on localhost too, even if it starts before Tailscale. If switching data folders or reinstalling leaves you without a saved owner, Patterm refuses Tailscale logins on localhost. If you updated from 0.8.0 or an early beta to 0.9.0 in Settings › About on Linux, check `~/.config/patterm/patterm.env` for missing lines, including `PATTERM_OWNER_LOGIN`.
 - Auto mode no longer sends your OpenCode Zen key to TypeSafe AI or your own endpoint when you haven’t entered a key. Before, it sent OpenCode’s saved key or the key in `OPENCODE_ZEN_API_KEY`. If you use TypeSafe AI or your own endpoint, enter its key in Settings.
 
 ### Fixed
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` now finds a custom install without `PATTERM_HOME` and no longer deletes the whole folder. In 0.9.0, with `PATTERM_HOME` unset, it left the install behind; with `PATTERM_HOME` set, it deleted everything in the folder, including your own files.
 - On Linux, a first install stops if `PATTERM_HOME` already contains `versions` or `previous`. Your files stay where they are.
 - `uninstall.sh` won’t run in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
-- On Linux, when you install Patterm on a port other than 8787, the installer now points the app at that port, matching macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
+- On Linux, new installs and updates run with the command now point the app at the port you chose, matching macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
 - Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
 - Restarting a busy agent from the command palette now works once you confirm. Before, Patterm asked, then refused.
 - “Reset and re-import…” warns that conversations whose files no longer exist will be lost for good.
