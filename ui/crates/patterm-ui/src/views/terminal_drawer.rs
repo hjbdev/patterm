@@ -2,20 +2,20 @@
 //! a `h-9` tab strip of the project's processes with `+`, pop-out and hide actions, over the
 //! GPU terminal surface.
 
-use rune::{Color, El, TextStyle, col, icon, row, text};
+use rune::{Color, Cursor, Drag, El, Orientation, Phase, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::components;
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
+use crate::state::drawer_height;
 use crate::state::palette::command_port;
 use crate::state::shortcuts::DRAWER_CANVAS;
 use crate::state::tiling::PinKind;
 
-/// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
-pub const DRAWER_H: f32 = 280.0;
-
-pub fn view(s: &AppState, touch: bool) -> El {
+/// `card_h` is the height of the workspace card it docks in.
+pub fn view(s: &AppState, touch: bool, card_h: f32) -> El {
     let c = ds::c();
+    let height = s.shown_drawer_height(card_h);
     let procs = s.project_processes();
     let active_pty = s.drawer_pty();
     let active = procs.iter().find(|p| active_pty == Some(p.pty_process_id.as_str())).copied();
@@ -240,13 +240,91 @@ pub fn view(s: &AppState, touch: bool) -> El {
         .role("region")
         .label("Terminals")
         .w_full()
-        .h(DRAWER_H)
-        .min_h(DRAWER_H)
+        .h(height)
+        .min_h(height)
         .fill(c.surface)
         // `TerminalDrawer.vue:4`: `border-t border-white/[0.08]`.
         .border_sides([1.0, 0.0, 0.0, 0.0], Color::WHITE.alpha(0.08))
         .child(header)
         .child(body)
+        .child(resize_handle(s, card_h))
+}
+
+/// `TerminalDrawer.vue`'s resize handle on the drawer's top edge: drag it, step it with the
+/// arrow keys, Home and End, or double-click it to reset. Escape puts the height back.
+fn resize_handle(s: &AppState, card_h: f32) -> El {
+    let line = Color::WHITE.alpha(if s.shell.drawer_refit_at.is_some() {
+        0.25
+    } else {
+        0.0
+    });
+    row()
+        .key("term-drawer-resize")
+        .role("separator")
+        .orientation(Orientation::Horizontal)
+        .label("Resize terminals drawer")
+        .range_value(
+            f64::from(s.shown_drawer_height(card_h)),
+            f64::from(drawer_height::MIN),
+            f64::from(drawer_height::MAX),
+        )
+        .pin(Some(0.0), Some(-4.0), Some(0.0), None)
+        .h(8.0)
+        .center_y()
+        .cursor(Cursor::ResizeRow)
+        .hover_group()
+        .instant_changes()
+        .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            resize_drag(st, d, tx.clock(), card_h);
+        })
+        .on_step(move |st: &mut AppState, steps: i32, tx: &mut Tx| {
+            tx.instant();
+            let from = st.shown_drawer_height(card_h);
+            st.set_drawer_height(from + steps as f32 * drawer_height::STEP, card_h);
+        })
+        .on_step_limit(move |st: &mut AppState, to_max: bool, tx: &mut Tx| {
+            tx.instant();
+            let to = if to_max {
+                drawer_height::MAX
+            } else {
+                drawer_height::MIN
+            };
+            st.set_drawer_height(to, card_h);
+        })
+        .child(
+            el().w_full()
+                .h(1.0)
+                .fill(line)
+                .group_fill(if s.shell.drawer_refit_at.is_some() {
+                    line
+                } else {
+                    Color::WHITE.alpha(0.15)
+                })
+                .a11y_hidden(),
+        )
+}
+
+fn resize_drag(st: &mut AppState, d: &mut Drag, now: f64, card_h: f32) {
+    match d.phase {
+        Phase::Down => {
+            d.data = st.shown_drawer_height(card_h);
+            st.begin_drawer_resize(now);
+        }
+        Phase::Move => st.drag_drawer_height(d.data - d.dy, card_h, now),
+        Phase::Up => {
+            let dragged = st.shell.drawer_height;
+            if d.cancelled() {
+                st.set_drawer_height(d.data, card_h);
+            } else if d.clicks >= 2 && d.dy.abs() < 4.0 {
+                st.set_drawer_height(drawer_height::DEFAULT, card_h);
+            }
+            st.end_drawer_resize();
+            // Otherwise the new height's layout sizes the terminal.
+            if st.shell.drawer_height == dragged {
+                st.refit_terminal();
+            }
+        }
+    }
 }
 
 /// A 28×28 `rounded-tab` ghost action in the drawer header.

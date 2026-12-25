@@ -733,6 +733,10 @@ pub struct ShellUiState {
     pub sidebar_resizing: bool,
     /// The bottom terminal drawer inside the workspace card (`useTerminalDrawer`).
     pub terminal_drawer_open: bool,
+    /// The drawer's preferred height (see `state::drawer_height`).
+    pub drawer_height: f32,
+    /// While the drawer's edge is dragged, when its terminal may next change size.
+    pub drawer_refit_at: Option<f64>,
     /// The workbench tab a standalone page (Settings, Usage, Routines) returns to.
     pub last_workbench_tab: Tab,
     /// A shell the drawer just asked for, opened once the workbench lists it.
@@ -799,6 +803,8 @@ impl ShellUiState {
             sidebar_width: super::sidebar_width::stored(),
             sidebar_resizing: false,
             terminal_drawer_open: false,
+            drawer_height: super::drawer_height::stored(),
+            drawer_refit_at: None,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
             pending_link: None,
@@ -945,6 +951,8 @@ impl ShellUiState {
             sidebar_width: crate::ds::sz::SIDEBAR_W,
             sidebar_resizing: false,
             terminal_drawer_open: false,
+            drawer_height: super::drawer_height::DEFAULT,
+            drawer_refit_at: None,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
             pending_link: None,
@@ -989,6 +997,7 @@ impl ShellUiState {
         self.wake_error = None;
         self.sidebar_resizing = false;
         self.terminal_drawer_open = false;
+        self.drawer_refit_at = None;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
         self.pending_link = None;
