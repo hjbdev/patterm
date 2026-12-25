@@ -2249,6 +2249,68 @@ async fn remote_access_leaves_tailscale_alone_off_the_service_directory() {
 }
 
 #[tokio::test]
+async fn only_me_checks_loopback_logins_even_if_tailscale_starts_late() {
+    let Server { app, _data: data } = server(Some(json!({
+        "version": 1, "password": null, "secret": NODE_SECRET,
+        "remote": { "mode": "tailscale", "owner_login": "owner@example.com" }
+    })))
+    .await;
+    let mut config = app.config.clone();
+    config.service_data_dir = true;
+    app.db.close().await;
+    drop(app);
+
+    let (running, _) = fake_tailscale(json!({}));
+    let starting = Tailscale::with_runner(|_| async {
+        Ok(
+            json!({ "BackendState": "Starting", "Self": { "DNSName": "box.tail1234.ts.net." } })
+                .to_string(),
+        )
+    });
+    let down = Tailscale::with_runner(|_| async { Err("daemon down".into()) });
+    for (state, tailscale) in [("running", running), ("starting", starting), ("down", down)] {
+        let access = ServerAccess::load(data.path()).expect("reload access");
+        let mut config = config.clone();
+        let plan = remote::plan(
+            access.remote_access().as_ref(),
+            access.password_set(),
+            &config,
+            &tailscale,
+            &[],
+        )
+        .await;
+        config.apply(&plan);
+        let overrides = AppOverrides {
+            tailscale: Some(tailscale),
+            ..Default::default()
+        };
+        let app = TestApp(
+            AppState::build(config, access, overrides)
+                .await
+                .expect("build"),
+        );
+
+        for host in [HOST, &format!("localhost:{PORT}")] {
+            let read = || app.get("/api/settings/sidebar").header("host", host);
+            let write = || {
+                app.put("/api/settings/sidebar")
+                    .header("host", host)
+                    .header("origin", format!("http://{host}"))
+                    .json(json!({ "projects": [] }))
+            };
+            read().await.assert_status(200);
+            write().await.assert_status(200);
+            for request in [read(), write()] {
+                let response = request
+                    .header("tailscale-user-login", "stranger@example.com")
+                    .await;
+                assert_eq!(response.status(), 403, "{state} {host}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_access_plans_routes_and_owner_checks() {
     let data = tempfile::tempdir().expect("data directory");
     let mut config = ServerConfig {
