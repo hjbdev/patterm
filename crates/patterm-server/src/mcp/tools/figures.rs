@@ -1,5 +1,5 @@
-//! HTML figures: `html_render`, and the saved templates it can fill
-//! (`template_list`, `template_get`, `template_publish`).
+//! Native figures: `figure_render`, and the saved templates it can fill. The
+//! HTML tools before them are retired, and only say what replaced them.
 //!
 //! Their input schemas are written out as the TypeScript server's were:
 //! types only, with the limits checked after, so each mistake gets its own
@@ -27,6 +27,10 @@ const THEME_GUIDE: &str = "Theme variables are set on :root: --background, --for
 const BRIDGE_GUIDE: &str = "To ask the user, call patterm.answer(id, { label, value }) (or an array of { item, label, value }) in the handler of their click; it sends at once, and only during a click or key press in the page. The pick reaches you as \"Answer to <id>: <label> (<value>)\", so end your turn to wait. The promise rejects if it was not sent. patterm.answered(id) gives the earlier answer text or null and patterm.canAnswer says whether this window may answer; patterm.onChange(fn) runs when either changes. Clicked http(s) links open in the browser once the user confirms.";
 const NATIVE_GUIDE: &str = "A native figure's `script` is a PsychoScript CommonJS module for Rune's sandboxed `@rune/ui` VM: start with `const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\");` and `module.exports = { render(view) { return ui.col({ pad: 12, gap: 8 }, [...]); } };`. Use @rune/ui layout/text props; host nodes `ui.mermaid({ src })`, `ui.barChart({ bars: [{ label, value }], horizontal, unit, label })` and `ui.badge({ label, variant })` are available. There is no HTML, DOM, network or file access; never send HTML. The figure sits on the transcript background: no outer card/title banner or page background (the title is shown for you), fluid width (320 to 900 px), keep text 12-14 px, and use muted text for secondary detail.";
 const NATIVE_BRIDGE_GUIDE: &str = "With a template, `patterm.data` holds the data it draws; for direct scripts it is null. To ask the user, call `patterm.answer(id, { label, value })` (or an array of `{ item, label, value }`) inside an `onPress` handler; Patterm stages the answer and shows the user its exact message to confirm before sending it as a user message. `patterm.answered(id)` returns the earlier answer text or null and `patterm.canAnswer` says whether this window may answer. The pick reaches you as \"Answer to <id>: <label> (<value>)\", so end your turn to wait.";
+/// Agents started before an update still have the HTML tools in their launch
+/// text, tool list or conversation.
+const NO_HTML: &str = "Patterm no longer shows HTML pages, and nothing was shown. Use figure_render, which draws a native figure from a PsychoScript script; read help for figure_render first.";
+const NO_HTML_TEMPLATES: &str = "Patterm no longer uses HTML templates. Native figures have their own: figure_template_list, figure_template_get and figure_template_publish.";
 const MAX_DESCRIPTION_CHARS: usize = 500;
 
 pub fn register(registry: &mut Registry) {
@@ -45,6 +49,7 @@ pub fn register(registry: &mut Registry) {
             "Or fill a saved template: send template and data instead of html.",
         ])
         .changes(&[])
+        .retired(NO_HTML)
         .unavailable(|caller, availability| off(caller, availability, "html_render"))
         .handle(async |call: Call, args: RenderArgs| {
             switched_on(&call.app.db, "html_render").await?;
@@ -58,6 +63,7 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&["Check a new or changed page once before html_render: fix console errors, overflow, and clipped text. Try width 360 for phones."])
         .changes(&[])
+        .retired(NO_HTML)
         .unavailable(|caller, availability| off(caller, availability, "html_preview"))
         .handle(async |call: Call, args: PreviewArgs| {
             switched_on(&call.app.db, "html_preview").await?;
@@ -71,6 +77,7 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&["Read one with template_get, then call html_render with template and data instead of html."])
         .reads()
+        .retired(NO_HTML_TEMPLATES)
         .unavailable(|caller, availability| off(caller, availability, "template_list"))
         .handle(async |call: Call, ListArgs(_ignored): ListArgs| {
             switched_on(&call.app.db, "template_list").await?;
@@ -83,6 +90,7 @@ pub fn register(registry: &mut Registry) {
             "Read a saved html_render template's JSON Schema and example data, to fill it with html_render's template and data. The page itself is not returned.",
         )
         .reads()
+        .retired(NO_HTML_TEMPLATES)
         .unavailable(|caller, availability| off(caller, availability, "template_get"))
         .handle(async |call: Call, args: GetArgs| {
             switched_on(&call.app.db, "template_get").await?;
@@ -102,6 +110,7 @@ pub fn register(registry: &mut Registry) {
             "Check the page first with html_preview when it is available, using the example in the data block.",
         ])
         .changes(&[ChangeTopic::Settings])
+        .retired(NO_HTML_TEMPLATES)
         .unavailable(|caller, _| caller.and_then(|caller| for_bots(caller, "template_publish")))
         .handle(async |call: Call, args: PublishArgs| {
             let args = Fields::new(

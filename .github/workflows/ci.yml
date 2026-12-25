@@ -313,7 +313,7 @@ jobs:
           $version = Join-Path $root 'versions\ci'
           $bin = Join-Path $version 'target\release'
           New-Item -ItemType Directory -Force $bin, "$version\dist\renderer" | Out-Null
-          Set-Content "$version\dist\renderer\index.html" '<html><body>ok</body></html>'
+          foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "$version\dist\renderer\$file" 'ok' }
           Copy-Item target\debug\patterm-*.exe $bin
           & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $version --data-dir $data --port 18797
           if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
@@ -369,7 +369,7 @@ jobs:
         if: needs.changes.outputs.windows_rust == 'true'
         run: |
           New-Item -ItemType Directory -Force dist\renderer | Out-Null
-          Set-Content dist\renderer\index.html '<html><body>ok</body></html>'
+          foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "dist\renderer\$file" 'ok' }
       - name: Stand in for the desktop app when UI is unchanged
         if: needs.changes.outputs.windows_rust == 'true' && needs.changes.outputs.rust_ui != 'true'
         run: |
@@ -456,7 +456,7 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
         run: |
           mkdir -p dist/renderer
-          echo '<html><body>ok</body></html>' > dist/renderer/index.html
+          echo ok | tee dist/renderer/index.html > dist/renderer/app_bg.wasm
       - name: Package, install and update
         if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
         uses: ./.github/actions/test-macos-release

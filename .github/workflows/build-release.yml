@@ -26,7 +26,7 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Every package ships the same opt-in browser client at /experimental/.
+  # Every package ships the same browser client.
   rune:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -42,16 +42,16 @@ jobs:
       - name: Build the locked Rune browser client
         env:
           RUNE_SKIP_SIZES: '1'
-          RUNE_WEB_OUT: dist/experimental
+          RUNE_WEB_OUT: dist/renderer
         run: |
           version="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' ui/Cargo.lock)"
           cargo install wasm-bindgen-cli --locked --version "=$version"
           bash ui/scripts/build-web.sh
-          test -s dist/experimental/app_bg.wasm
+          test -s dist/renderer/app_bg.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rune
-          path: dist/experimental/
+          path: dist/renderer/
           if-no-files-found: error
           retention-days: 7
 
@@ -165,21 +165,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Build the renderer
-        run: pnpm run build:renderer
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rune
-          path: dist/renderer/experimental
+          path: dist/renderer
       - name: Verify the Rune bundle
         run: |
-          for file in index.html boot.js app.js app_bg.wasm; do test -s "dist/renderer/experimental/$file"; done
+          for file in index.html boot.js app.js app_bg.wasm manifest.webmanifest sw.js offline.html; do test -s "dist/renderer/$file"; done
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: server_${{ matrix.arch }}
@@ -218,22 +210,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Intel macOS has no standalone pnpm v11 binary; install Node first.
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
-      - name: Install the pinned pnpm version through npm
-        run: npm install --global "$(node -p "require('./package.json').packageManager")"
-      - run: pnpm install --frozen-lockfile
-      - name: Build the renderer
-        run: pnpm run build:renderer
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rune
-          path: dist/renderer/experimental
+          path: dist/renderer
       - name: Verify the Rune bundle
         run: |
-          for file in index.html boot.js app.js app_bg.wasm; do test -s "dist/renderer/experimental/$file"; done
+          for file in index.html boot.js app.js app_bg.wasm manifest.webmanifest sw.js offline.html; do test -s "dist/renderer/$file"; done
       - name: Install Rust
         run: rustup update stable --no-self-update
       - name: Build the Rust release binaries
@@ -276,15 +262,13 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Build the renderer
-        run: pnpm run build:renderer
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rune
-          path: dist/renderer/experimental
+          path: dist/renderer
       - name: Verify the Rune bundle
         run: |
-          for file in index.html boot.js app.js app_bg.wasm; do test -s "dist/renderer/experimental/$file"; done
+          for file in index.html boot.js app.js app_bg.wasm manifest.webmanifest sw.js offline.html; do test -s "dist/renderer/$file"; done
       - name: Install Rust
         run: rustup update stable --no-self-update
       - name: Build the Rust release binaries

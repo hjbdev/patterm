@@ -64,6 +64,8 @@ if [[ ! -f "$WASM_IN" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
+# The manifest, icons, offline page and service worker, which belong at the root.
+cp -R "$UI_DIR/../public/." "$OUT_DIR/"
 
 echo "==> Running wasm-bindgen ($CLI_VER) on $WASM_IN..."
 wasm-bindgen \
@@ -123,7 +125,7 @@ cat >"$OUT_DIR/index.html" <<'HTML'
   <body>
     <!-- An external module keeps the bundle compatible with Patterm's CSP
          (`script-src 'self'`), which blocks inline scripts. -->
-    <script type="module" src="./boot.js"></script>
+    <script type="module" src="/boot.js"></script>
   </body>
 </html>
 HTML

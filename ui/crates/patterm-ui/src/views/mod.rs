@@ -5498,10 +5498,6 @@ module.exports = {
         );
         assert!(find_live(&rt, "figure-fig_demo-0:title").is_some());
         assert!(find_live(&rt, "native-pick").is_some(), "figure script rendered");
-        assert!(
-            find_live(&rt, "conv-figures-unavailable").is_none(),
-            "native figures are not mistaken for legacy HTML figures"
-        );
 
         // An unsolicited answer on load is staged for explicit host
         // confirmation, never sent on its own.
@@ -5562,28 +5558,42 @@ module.exports = {
         settle(&mut rt);
         assert!(find_live(&rt, "figure-fig_demo-0:source-view").is_some());
 
-        // Legacy HTML is never executed or turned into a native card.
+        // An HTML figure from an older conversation is never run; a quiet
+        // note stands where the reply put it.
         rt.update(|s, _| {
-            s.messages = vec![ChatRow {
-                id: "html_tool".into(),
-                role: Role::Assistant,
-                kind: MessageKind::Tool,
-                title: Some("Render figure".into()),
-                tool_name: Some("mcp__patterm__html_render".into()),
-                tool_target: Some("patterm: html_render".into()),
-                tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
-                text: serde_json::json!({
-                    "ok": true,
-                    "ref": "[patterm_figure:html_1]",
-                    "sha256": "a".repeat(64),
-                })
-                .to_string(),
-                ..ChatRow::default()
-            }];
+            s.messages = vec![
+                ChatRow {
+                    id: "html_tool".into(),
+                    role: Role::Assistant,
+                    kind: MessageKind::Tool,
+                    title: Some("Render figure".into()),
+                    tool_name: Some("mcp__patterm__html_render".into()),
+                    tool_target: Some("patterm: html_render".into()),
+                    tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
+                    text: serde_json::json!({
+                        "ok": true,
+                        "ref": "[patterm_figure:html_1]",
+                        "sha256": "a".repeat(64),
+                    })
+                    .to_string(),
+                    ..ChatRow::default()
+                },
+                ChatRow {
+                    id: "html_reply".into(),
+                    role: Role::Assistant,
+                    kind: MessageKind::Text,
+                    text: "Here it is:\n\n[patterm_figure:html_1]".into(),
+                    ..ChatRow::default()
+                },
+            ];
+            s.messages[0].html_figure_id = Some("html_1".into());
             s.figures.reset();
         });
         settle(&mut rt);
-        assert!(find_live(&rt, "figure-html_1-0").is_none());
+        assert_eq!(
+            find_live(&rt, "figure-html_1-0").and_then(|el| el.text).as_deref(),
+            Some(crate::views::figures::HTML_FIGURE_NOTE)
+        );
         assert!(
             find_live(&rt, "html_tool:canvas").is_none(),
             "HTML is never drawn in Rune"

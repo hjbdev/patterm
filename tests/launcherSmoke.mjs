@@ -123,7 +123,7 @@ test('updates stage before stopping the app, migrate TypeScript installs, and pr
     }
     fs.writeFileSync(path.join(source, 'package.json'), '{"version":"new"}\n');
     for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'notice');
-    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), 'new');
+    for (const file of ['index.html', 'app_bg.wasm']) fs.writeFileSync(path.join(source, 'dist/renderer', file), 'new');
     fs.writeFileSync(secretsKey, '0123456789abcdef0123456789abcdef', { mode: 0o600 });
 
     const executable = (filename, script) => fs.writeFileSync(filename, `#!/bin/bash\n${script}\n`, { mode: 0o755 });
