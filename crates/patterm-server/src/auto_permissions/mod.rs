@@ -1,7 +1,8 @@
 //! Built-in Patterm Auto mode (central permission approver) service:
 //! settings persistence, Vault-sealed write-only API key, credential
-//! resolution order (`Stored` -> `OPENCODE_ZEN_API_KEY` -> optional read-only
-//! OpenCode Zen key), live toggle across running agents, and decision log APIs.
+//! resolution order (`Stored`, then with OpenCode Zen as the provider
+//! `OPENCODE_ZEN_API_KEY` -> optional read-only OpenCode Zen key), live toggle
+//! across running agents, and decision log APIs.
 
 pub mod broker;
 pub mod classifier;

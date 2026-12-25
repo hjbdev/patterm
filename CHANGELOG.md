@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Auto mode sends your OpenCode Zen key only to OpenCode Zen. Before, if you chose TypeSafe AI or your own endpoint and hadn’t entered a key, it sent them the one OpenCode had saved or the one in `OPENCODE_ZEN_API_KEY`. Enter a key in Settings if you use either.
+- If you choose TypeSafe AI or your own endpoint for Auto mode and haven’t entered a key, Patterm no longer sends them your OpenCode Zen key. Before, it used the one OpenCode had saved or the one in `OPENCODE_ZEN_API_KEY`. Enter a key in Settings if you use either.
 
 ## [0.9.0] - 2026-12-25
 
