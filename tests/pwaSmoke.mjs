@@ -46,7 +46,7 @@ test('service worker caches only offline assets and never intercepts commands or
   const caches = {
     open: async () => ({ addAll: async (urls) => urls.forEach((url) => stored.set(url, new Response(url))) }),
     match: async (url) => stored.get(url)?.clone(),
-    keys: async () => ['unrelated-cache', 'patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4', 'patterm-offline-v5', 'patterm-push-avatars'],
+    keys: async () => ['unrelated-cache', 'patterm-offline-old', 'patterm-offline-v2', 'patterm-offline-v3', 'patterm-offline-v4', 'patterm-offline-v5', 'patterm-push-avatars', 'patterm-bot-faces'],
     delete: async (name) => { deleted.push(name); return true; }
   };
   vm.runInNewContext(fs.readFileSync('public/sw.js', 'utf8'), {
@@ -81,7 +81,7 @@ test('service worker caches only offline assets and never intercepts commands or
   ]) assert.equal(request(url, method, mode), undefined, `${method} ${url} must bypass the worker`);
 });
 
-function loadWorker() {
+function loadWorker(faces = {}) {
   const handlers = new Map();
   const shown = [];
   const opened = [];
@@ -93,7 +93,8 @@ function loadWorker() {
       clients: { claim: async () => {}, matchAll: async () => windows, openWindow: async (url) => { opened.push(url); } },
       addEventListener: (event, handler) => handlers.set(event, handler)
     },
-    URL, fetch: async () => new Response('')
+    caches: { open: async (name) => ({ match: async (path) => name === 'patterm-bot-faces' && faces[path] ? new Response(faces[path]) : undefined }) },
+    URL, btoa, fetch: async () => new Response('')
   });
   const dispatch = async (event, payload) => {
     let work;
@@ -122,16 +123,19 @@ test('service worker shows every push and never leaves the origin', async () => 
   assert.equal(badge.readUInt32BE(16), 96);
 });
 
-test('bot pushes buzz each time and show the app icon', async () => {
-  const worker = loadWorker();
+test('bot pushes buzz each time and show the bot\'s face, or the app icon without one', async () => {
+  const worker = loadWorker({ '/bot-faces/bot_fox': 'fox face' });
   const push = (data) => worker.dispatch('push', { data: { json: () => data } });
   await push({ title: 'Fox', body: 'Build is green', tag: 'bot:bot_fox', urgency: 'normal', bot_id: 'bot_fox' });
   assert.equal(worker.shown[0].title, 'Fox');
-  assert.equal(worker.shown[0].options.icon, '/icons/icon-192.png');
+  assert.equal(worker.shown[0].options.icon, `data:image/png;base64,${btoa('fox face')}`);
   assert.equal(worker.shown[0].options.renotify, true);
   assert.equal(worker.shown[0].options.requireInteraction, false);
   await push({ title: 'Claude', tag: 'process_1', urgency: 'normal' });
   assert.equal(worker.shown[1].options.renotify, false, 'other normal pushes stay quiet');
+  assert.equal(worker.shown[1].options.icon, '/icons/icon-192.png');
+  await push({ title: 'Owl', tag: 'process_2', urgency: 'normal', bot_id: 'bot_owl' });
+  assert.equal(worker.shown[2].options.icon, '/icons/icon-192.png');
 });
 
 test('notification clicks focus an open window or open the target', async () => {
