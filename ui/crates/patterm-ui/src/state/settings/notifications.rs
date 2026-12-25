@@ -1,7 +1,7 @@
 //! Notification settings and delivery state.
 //!
 //! Owns the Settings › Notifications page's draft, load/save/test fencing,
-//! the workday time field, browser push device state, and the native Linux
+//! the workday time field, browser push device state, and the native
 //! desktop notifier. Server writes are pinned to the host the page showed when
 //! the control changed; replies are fenced to the host generation and a
 //! monotonic operation sequence so a host switch, reconnect or sign-in never

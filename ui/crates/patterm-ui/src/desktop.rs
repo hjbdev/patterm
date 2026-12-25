@@ -1,6 +1,7 @@
 //! How the native desktop app starts: which server it opens, the one window it keeps, and the
 //! flags that only print.
 
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 
 use crate::components::forms::primary_button;
 use crate::ds::{self, ty};
+use crate::state::settings::notifications::desktop as notifications;
 
 /// The server a default install runs on this machine (`PATTERM_PORT`).
 const LOCAL_SERVER: &str = "http://127.0.0.1:8787";
@@ -34,11 +36,19 @@ pub(crate) fn print_info() -> bool {
             println!("{}", installed_version().as_deref().unwrap_or("unknown"));
         }
         Some("--help" | "-h") => println!(
-            "Usage: patterm-ui [--version]\n\n\
-             Opens the Patterm desktop window.\n\n\
+            "Usage: patterm-ui [--version | --check-notifications]\n\n\
+             Opens the Patterm desktop window. --check-notifications shows a notification\n\
+             and says whether the system took it.\n\n\
              The server comes from {SERVER_ENV}, then server_url in\n\
              $XDG_CONFIG_HOME/patterm-shell/config.json, then {LOCAL_SERVER}."
         ),
+        Some("--check-notifications") => match notifications::check() {
+            Ok(()) => println!("The system shows Patterm's notifications."),
+            Err(why) => {
+                eprintln!("patterm-ui: no notification was shown: {why}");
+                std::process::exit(1);
+            }
+        },
         _ => return false,
     }
     true
@@ -61,14 +71,16 @@ pub(crate) fn server_is_local() -> bool {
 /// path, so Rune's own relaunch would start this release again; macOS starts the app bundle the
 /// installer replaced, which Rune's relaunch already does.
 pub(crate) fn restart(tx: &mut Tx) {
-    let Some(updated) = updated_exe() else {
+    // Windows reports the path this was started by, usually already under `current`.
+    let this = || cfg!(windows).then(std::env::current_exe)?.ok();
+    let Some(updated) = updated_exe().or_else(this) else {
         tx.relaunch();
         return;
     };
     // `RUNE_RELAUNCH_AFTER` is how `Tx::relaunch` tells the new process to wait for this one to
-    // exit before it claims the single window.
+    // exit before it claims the single window. No arguments go along: the only one a window
+    // starts with is the link of a click it has already followed.
     let started = std::process::Command::new(&updated)
-        .args(std::env::args_os().skip(1))
         .env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -91,7 +103,10 @@ fn updated_exe() -> Option<PathBuf> {
     if versions.file_name()? != "versions" {
         return None;
     }
-    let updated = versions.parent()?.join("current").join(exe.strip_prefix(release).ok()?);
+    // Windows resolves paths to `\\?\C:\…`. The updated window registers its path for
+    // notification clicks, and Windows opens no link with one in that form.
+    let home = versions.parent()?.to_str()?.trim_start_matches(r"\\?\");
+    let updated = PathBuf::from(home).join("current").join(exe.strip_prefix(release).ok()?);
     (updated.canonicalize().ok()? != exe).then_some(updated)
 }
 
@@ -102,15 +117,22 @@ fn installed_version() -> Option<String> {
     build.lines().find_map(|line| line.strip_prefix("version=")).map(str::to_owned)
 }
 
+/// The server named at launch, if any.
+fn named_server() -> Option<OsString> {
+    std::env::var_os(SERVER_ENV)
+        .filter(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()))
+}
+
+/// Whether this is the everyday window. One for a server named at launch runs beside it.
+pub(crate) fn shares_window() -> bool {
+    named_server().is_none()
+}
+
 /// Chooses the server and claims the single window. Returns false when a running Patterm was
 /// brought forward instead. Exits after showing the problem when the choice is invalid, so a
 /// broken setting never connects to a different server.
 pub(crate) fn prepare() -> bool {
-    let explicit = std::env::var_os(SERVER_ENV)
-        .filter(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()));
-    // A window for a server named at launch runs beside the everyday one.
-    let shares_window = explicit.is_none();
-    let server = match explicit {
+    let server = match named_server() {
         Some(value) => value
             .to_str()
             .ok_or_else(|| "it is not valid text".to_owned())
@@ -129,7 +151,7 @@ pub(crate) fn prepare() -> bool {
             std::process::exit(1);
         }
     }
-    !shares_window || rune::single_instance(INSTANCE_ID)
+    !shares_window() || rune::single_instance(INSTANCE_ID)
 }
 
 /// The settings file the previous desktop window used, so an existing choice carries over.

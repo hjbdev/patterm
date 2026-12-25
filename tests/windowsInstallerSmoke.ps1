@@ -54,6 +54,9 @@ function Test-RustReleases {
     function Assert-Installed([string]$Release) {
         Assert (@((Get-Item -LiteralPath $current).Target)[0] -like "*\versions\$Release") "current is not $Release."
         Assert ((& $launcher --version) -eq $Release) 'patterm --version names another version.'
+        # Every install writes the shortcut again. The app's notifications need its ID.
+        $item = (New-Object -ComObject Shell.Application).Namespace($menu).ParseName('Patterm.lnk')
+        Assert ($item.ExtendedProperty('System.AppUserModel.ID') -eq 'Patterm.Desktop') 'The shortcut has no app ID.'
         Assert-EarlierKept
     }
     function Get-Hosts { return @((Get-Process patterm-host).Id | Sort-Object) -join ',' }

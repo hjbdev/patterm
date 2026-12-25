@@ -743,6 +743,8 @@ pub struct ShellUiState {
     pub pending_drawer_process: Option<String>,
     /// A link waiting for the workspace, or the bots, to load.
     pub pending_link: Option<String>,
+    /// A clicked desktop notification to read once the list has loaded.
+    pending_read: Option<String>,
 }
 
 impl ShellUiState {
@@ -808,6 +810,7 @@ impl ShellUiState {
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
             pending_link: None,
+            pending_read: None,
         }
     }
 
@@ -956,6 +959,7 @@ impl ShellUiState {
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
             pending_link: None,
+            pending_read: None,
         }
     }
 
@@ -1001,6 +1005,7 @@ impl ShellUiState {
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
         self.pending_link = None;
+        self.pending_read = None;
     }
 
     /// Unread rows for a process (`unreadUrgency` keys): the server's counts once read,
@@ -1271,7 +1276,8 @@ struct NotificationFeed {
 }
 
 /// Before `App::on_focus` first reports: whether the page has the keyboard focus
-/// (`document.hasFocus()`); natively, a visible window counts as focused until then.
+/// (`document.hasFocus()`). A desktop window hears only that it has the focus, so until then it
+/// opened behind another one, as after an update restarts it.
 #[cfg(target_arch = "wasm32")]
 fn window_focused() -> bool {
     use wasm_bindgen::JsCast;
@@ -1293,7 +1299,7 @@ fn window_focused() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn window_focused() -> bool {
-    true
+    cfg!(target_os = "android")
 }
 
 /// Whether an agent asks for real input: a permission or a question.
@@ -3813,6 +3819,16 @@ impl AppState {
         }
     }
 
+    /// A clicked desktop notification: read it and open its page. The click can come before
+    /// the list has loaded, as when it started the app.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn open_desktop_notification(&mut self, id: &str, url: &str) {
+        let listed = self.shell.notifications.iter().any(|n| n.id == id);
+        self.shell.pending_read = (!listed || !self.notifications_live()).then(|| id.to_owned());
+        self.read_notification(id);
+        self.open_link(url);
+    }
+
     /// Open the agent a process belongs to, when this client lists it.
     pub fn open_notification_target(&mut self, process_id: Option<&str>) {
         let Some(process_id) = process_id else {
@@ -4080,6 +4096,8 @@ impl AppState {
         let changed = self.settings_notifications_poll_push();
         #[cfg(target_arch = "wasm32")]
         crate::history::show_unread(self.shell.unread_total());
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        super::settings::notifications::desktop::show_unread(self.shell.unread_total());
         let visible = tx.window_visible();
         if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
@@ -4813,6 +4831,9 @@ impl AppState {
                             self.shell.notifications.clear();
                         }
                         self.shell.apply_notification_more(page);
+                        if let Some(id) = self.shell.pending_read.take() {
+                            self.read_notification(&id);
+                        }
                     }
                     None => {
                         self.shell.notif.error = Some("Notifications could not be loaded.".into());
@@ -5261,6 +5282,25 @@ mod project_tests {
         assert_eq!(due[0].title, "Hello on work");
         assert_eq!(due[0].body, "Body");
         assert_eq!(due[0].urgency, NotificationUrgency::Normal);
+
+        // Clicking it reads it and opens its page, once the workspace has loaded.
+        assert_eq!(state.shell.unread_total(), 1);
+        state.open_desktop_notification(&due[0].id, &due[0].url);
+        assert_eq!(state.shell.unread_total(), 0);
+        assert_eq!(state.shell.pending_link.as_deref(), Some("/projects/proj_p/agents/s"));
+
+        // A click that started the app is read once the list has loaded. An ID the list doesn't
+        // have, as in a made-up link, reads nothing.
+        let page = json!({ "items": [record(
+            "id0", "all", false, "normal", "integrated", "Hello", "user", false, None,
+        )], "next_cursor": null });
+        for (clicked, unread) in [("made-up", 1), ("id0", 0)] {
+            state.shell.notifications.clear();
+            state.open_desktop_notification(clicked, "/usage");
+            let tag = format!("more:{}", state.shell.notif.generation);
+            state.on_notifications_reply(&tag, true, Some(&page));
+            assert_eq!(state.shell.unread_total(), unread, "{clicked}");
+        }
 
         // A focused window swallows a due notice instead of showing it later.
         raised(
