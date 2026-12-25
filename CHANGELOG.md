@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
-- `uninstall.sh` removes an install you put somewhere else with `PATTERM_HOME`. Before, it left it there and said Patterm was uninstalled. It keeps any other files in that directory.
+- On Linux, a first install stops if `PATTERM_HOME` already contains `versions` or `previous`. Your files stay where they are.
+- `uninstall.sh` now finds a custom install without `PATTERM_HOME`. If you ran 0.9.0’s uninstaller with `PATTERM_HOME` unset, it left the install behind. With it set, it deleted the whole folder, including your own files.
 - `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
 - When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
 - On Linux, if you install Patterm on a port other than 8787, the installer points the app at it, as it does on macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
@@ -22,11 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- With Tailscale set to “Only me” and no password, someone else on your tailnet could get in by naming localhost. Patterm now checks the login on localhost too, even if it starts before Tailscale. If switching data folders or reinstalling leaves you without a saved owner, Patterm refuses Tailscale logins on localhost.
 - If you choose TypeSafe AI or your own endpoint for Auto mode and haven’t entered a key, Patterm no longer sends them your OpenCode Zen key. Before, it used the one OpenCode had saved or the one in `OPENCODE_ZEN_API_KEY`. Enter a key in Settings if you use either.
-
-### Security
-
-- With Tailscale set to “Only me”, Patterm checks the login even if the request names localhost. Before, someone else on your tailnet could get in this way if you hadn’t set a password.
 
 ## [0.9.0] - 2026-12-25
 
