@@ -95,6 +95,24 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.ring]
 opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
+[profile.dev.package.memchr]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.sqlx-sqlite]
+opt-level = 2
+[profile.dev.package.sqlx-core]
+opt-level = 2
 
 # alacritty_terminal with a fix for final PTY output lost at child exit; see
 # crates/patterm-terminal/vendor/alacritty_terminal/Cargo.toml.

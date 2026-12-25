@@ -1,8 +1,8 @@
 name: Restore pruned Rust dependency cache
-description: Set up the pinned Rust toolchain and restore dependency-only Cargo caches.
+description: Set up the pinned Rust toolchain and restore shared Cargo home plus per-crate target caches.
 inputs:
   name:
-    description: Unique cache bucket name (e.g. server-test, ui-android, macos-server).
+    description: Unique cache bucket name (e.g. server-unit, server-contract, ui-android).
     required: true
   directory:
     description: Workspace directory containing Cargo.toml and Cargo.lock.
@@ -16,21 +16,35 @@ inputs:
   target:
     description: Optional rustup target triple to add (e.g. aarch64-linux-android).
     default: ''
+  cargo-home-scope:
+    description: Cargo home cache scope ('auto' for per-workspace, 'all' for combined server+ui jobs).
+    default: 'auto'
+  restore-cargo-home:
+    description: Set to 'false' when a previous step in the same job already restored cargo-home.
+    default: 'true'
 outputs:
   cache-hit:
-    description: Whether the exact dependency cache key matched.
-    value: ${{ steps.cache.outputs.cache-hit }}
+    description: Whether the exact target cache key matched.
+    value: ${{ steps.target-cache.outputs.cache-hit }}
   cache-primary-key:
-    description: The primary cache key for rust-deps-save.
-    value: ${{ steps.cache.outputs.cache-primary-key }}
+    description: Primary target cache key for rust-deps-save.
+    value: ${{ steps.target-cache.outputs.cache-primary-key }}
+  cargo-home-hit:
+    description: Whether the shared cargo-home cache key matched.
+    value: ${{ steps.cargo-home-single.outputs.cache-hit || steps.cargo-home-all.outputs.cache-hit }}
+  cargo-home-key:
+    description: Primary cargo-home cache key for rust-deps-save.
+    value: ${{ steps.cargo-home-single.outputs.cache-primary-key || steps.cargo-home-all.outputs.cache-primary-key }}
 runs:
   using: composite
   steps:
-    - name: Keep debug builds small and deterministic
+    - name: Configure fast, compact debug builds
       shell: bash
       run: |
         echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
         echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+        # Non-incremental builds default to 16 CGUs; 256 restores parallel LLVM codegen.
+        echo 'CARGO_PROFILE_DEV_CODEGEN_UNITS=256' >> "$GITHUB_ENV"
     - name: Install Rust ${{ inputs.rust-version }}
       shell: bash
       env:
@@ -49,17 +63,48 @@ runs:
         if [[ -n "$RUST_TARGET" ]]; then
           rustup target add "$RUST_TARGET"
         fi
-    - name: Restore dependency cache
-      id: cache
+    # One shared registry + git DB cache per OS and scope so parallel jobs don't duplicate ~250 MB each.
+    - name: Restore shared Cargo registry and git cache (workspace)
+      id: cargo-home-single
+      if: inputs.restore-cargo-home == 'true' && inputs.cargo-home-scope != 'all'
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: |
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
           ~/.cargo/git/db
-          ${{ inputs.directory }}/target
-        # Key on lockfile + manifest (profile settings) so dependency artefacts
-        # are reused across all PRs without saving Patterm's own crates.
-        key: rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory)) }}
+        key: cargo-home-v1-${{ runner.os }}-${{ inputs.directory == 'ui' && 'ui' || 'server' }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory)) }}
         restore-keys: |
-          rust-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-
+          cargo-home-v1-${{ runner.os }}-${{ inputs.directory == 'ui' && 'ui' || 'server' }}-
+    - name: Restore shared Cargo registry and git cache (combined)
+      id: cargo-home-all
+      if: inputs.restore-cargo-home == 'true' && inputs.cargo-home-scope == 'all'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-home-v1-${{ runner.os }}-all-${{ hashFiles('Cargo.lock', 'ui/Cargo.lock') }}
+        restore-keys: |
+          cargo-home-v1-${{ runner.os }}-all-
+    - name: Compute upstream crate hash
+      id: upstream
+      shell: bash
+      run: echo "hash=$(node "$GITHUB_WORKSPACE/scripts/ci/rust-crate-cache.mjs" hash "${{ inputs.directory }}")" >> "$GITHUB_OUTPUT"
+    - name: Restore target cache
+      id: target-cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ inputs.directory }}/target
+        # Key on lockfile + manifest + upstream crate digest so leaf-crate merges
+        # (patterm-server/patterm-ui) stay exact hits with zero cache churn while
+        # upstream crate merges refresh the cached library artefacts on main.
+        # Include root Cargo.toml for ui/ because patterm-protocol inherits from it.
+        key: rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory), 'Cargo.toml') }}-${{ steps.upstream.outputs.hash }}
+        restore-keys: |
+          rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.directory), format('{0}/Cargo.toml', inputs.directory), 'Cargo.toml') }}-
+          rust-target-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ inputs.rust-version }}-
+    - name: Restore mtimes for unchanged local crates
+      shell: bash
+      run: node "$GITHUB_WORKSPACE/scripts/ci/rust-crate-cache.mjs" restore "${{ inputs.directory }}"
