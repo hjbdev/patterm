@@ -60,6 +60,9 @@ fn snapshot() -> Snapshot {
         last_turn_boundary_at: None,
         mcp_failures: Vec::new(),
         history_unavailable: None,
+        auto_managed: None,
+        auto_reviewing: None,
+        auto_approved: Vec::new(),
     }
 }
 
@@ -1673,6 +1676,7 @@ async fn a_lost_start_acknowledgement_reconciles_against_the_host_list() {
                     service_tier_explicit: false,
                     plan_mode: false,
                     answered_plan: None,
+                    auto_approval_managed: false,
                 }),
             },
         )
@@ -2007,6 +2011,7 @@ async fn a_lost_start_can_appear_after_the_first_list() {
                     service_tier_explicit: false,
                     plan_mode: false,
                     answered_plan: None,
+                    auto_approval_managed: false,
                 }),
             },
         )

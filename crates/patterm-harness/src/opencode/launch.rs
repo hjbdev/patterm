@@ -43,6 +43,20 @@ pub struct OpenCodeLaunch {
     /// Reconnect the user's MCP servers even when their configs are
     /// unchanged, as after the user fixed one.
     pub reconnect_mcp: bool,
+    /// When true, apply a session-scoped `*: ask` ruleset so OpenCode routes
+    /// permission requests through Patterm Auto mode without editing config.
+    pub auto_approval_managed: bool,
+}
+
+/// Session-scoped OpenCode `Permission.Ruleset` applied on `POST /api/session`
+/// and `PATCH /api/session/:id`. Child subagent sessions inherit the parent's
+/// ruleset automatically.
+pub(crate) fn managed_permissions(enabled: bool) -> Value {
+    if enabled {
+        json!([{ "action": "*", "resource": "*", "effect": "ask" }])
+    } else {
+        json!([])
+    }
 }
 
 /// Identifies one build of a CLI executable, so its version is asked once.
@@ -238,6 +252,15 @@ impl Shared {
                 }
                 None => drop(instructed.await?),
             }
+            if launch.auto_approval_managed {
+                self.api(
+                    &cli,
+                    Method::PATCH,
+                    &route,
+                    Some(json!({ "permissions": managed_permissions(true) })),
+                )
+                .await?;
+            }
             return Ok(session.clone());
         }
 
@@ -248,6 +271,9 @@ impl Shared {
         }
         if let Some(model) = model {
             body["model"] = model;
+        }
+        if launch.auto_approval_managed {
+            body["permissions"] = managed_permissions(true);
         }
         let created = self
             .api(&cli, Method::POST, "/api/session", Some(body))

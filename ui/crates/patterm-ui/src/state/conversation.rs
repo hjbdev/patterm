@@ -488,6 +488,8 @@ pub struct ConversationUiState {
     /// The last failure was OpenCode's shared server running an older version than its
     /// CLI, so recovery offers to restart that server (Vue `restartNeedsServer`).
     pub restart_needs_server: bool,
+    /// Whether the subtle collapsible `N auto-approved` summary strip is expanded.
+    pub auto_approved_open: bool,
     /// A native slash command waiting for the agent's answer (Vue `submission` for a
     /// command). Its draft stays in the editor until the agent accepts it.
     pub command: Option<CommandSend>,
@@ -3293,6 +3295,7 @@ impl ConversationUiState {
                     "Run the workspace tests, then summarise any failures for the parent.".into(),
                 ),
                 feedback: Some(true),
+                auto_reason: None,
             }],
             questions: vec![QuestionRequest {
                 id: "q_demo_1".into(),
@@ -3520,6 +3523,9 @@ impl ConversationUiState {
             last_turn_boundary_at: None,
             mcp_failures: Vec::new(),
             history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         };
 
         Self {

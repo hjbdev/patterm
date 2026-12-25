@@ -109,9 +109,11 @@ or runtime APIs. Never put secrets such as MCP server env values, tokens, or
 headers in harness arguments, where `ps` and the `processes` table show them;
 use the `patterm-mcp --mcp-exec`, `--mcp-headers`, and `--mcp-bridge` shims.
 
-Routines are durable schedules, separate from timers. They have no permission or
-approval setting, so unattended runs keep the harness's native prompts. Quit
-cancels timers but leaves routines, which activate only after runtime
+Routines are durable schedules, separate from timers. They have no per-routine
+permission or approval setting: when Patterm Auto mode is off, unattended runs
+keep the harness's native prompts; when Patterm Auto mode is enabled (with
+`include_routines` on by default), routine sessions participate in Auto mode.
+Quit cancels timers but leaves routines, which activate only after runtime
 reconciliation.
 
 ## Storage

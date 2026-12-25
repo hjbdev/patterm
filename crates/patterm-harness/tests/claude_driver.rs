@@ -52,6 +52,10 @@ fn main() -> ExitCode {
             ("native_agents_carry_lineage", || {
                 Box::pin(native_agents_carry_lineage())
             }),
+            (
+                "auto_approval_managed_forces_manual_and_toggles_live",
+                || Box::pin(auto_approval_managed_forces_manual_and_toggles_live()),
+            ),
         ],
     )
 }
@@ -75,6 +79,7 @@ fn launch(scratch: &Scratch) -> ClaudeLaunch {
         settings: None,
         model: None,
         effort: None,
+        auto_approval_managed: false,
         capture: None,
     }
 }
@@ -304,6 +309,43 @@ async fn exit_then_prompt_resumes() {
     .await;
     let argv = std::fs::read_to_string(scratch.0.join("argv.json")).unwrap();
     assert!(argv.contains("--resume"), "{argv}");
+    driver.stop();
+}
+
+async fn auto_approval_managed_forces_manual_and_toggles_live() {
+    let scratch = Scratch::new("claude-auto-managed");
+    let mut cfg = launch(&scratch);
+    cfg.auto_approval_managed = true;
+    let (driver, mut events) = ClaudeDriver::start(cfg).unwrap();
+    let uuid = prompt(&driver, "hello");
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { prompt: Some(prompt), .. } if *prompt == uuid.to_string())
+    })
+    .await;
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(scratch.0.join("argv.json")).unwrap())
+            .unwrap();
+    let mode_pos = argv
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("passes --permission-mode");
+    assert_eq!(argv[mode_pos + 1], "manual", "{argv:?}");
+
+    let view = driver.snapshot().controls;
+    assert!(view.auto_approval_managed);
+    // Toggle off and verify live mode switches cleanly.
+    driver.set_auto_approval_managed(false).unwrap();
+    assert!(!driver.snapshot().controls.auto_approval_managed);
+    // Explicitly switching an unmanaged session back to manual and calling
+    // set_auto_approval_managed(false) again must be a no-op (never re-enable native auto).
+    driver
+        .configure(patterm_harness::claude::ClaudeSetting::Mode(
+            "default".into(),
+        ))
+        .unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
+    driver.set_auto_approval_managed(false).unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
     driver.stop();
 }
 

@@ -57,6 +57,7 @@ pub struct ClaudeLaunch {
     pub settings: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub auto_approval_managed: bool,
     pub capture: Option<Capture>,
 }
 
@@ -179,6 +180,7 @@ pub struct ClaudeControls {
     pub models: Vec<Value>,
     pub commands: Vec<Value>,
     pub title: Option<String>,
+    pub auto_approval_managed: bool,
 }
 
 /// Everything a reconnecting reader needs, as of `revision`.
@@ -363,15 +365,20 @@ impl ClaudeDriver {
             Mutex::new(State {
                 controls: ClaudeControls {
                     model: launch.model.clone().unwrap_or_else(|| "default".into()),
-                    // Integrated sessions start in auto mode. Claude falls back
-                    // to manual when the model or account lacks auto, so the
-                    // mode shown is the one it reports.
-                    mode: "auto".into(),
+                    // Integrated sessions start in auto mode unless Patterm
+                    // Auto mode centrally owns approvals, in which case Claude
+                    // starts in manual (ask Patterm) mode.
+                    mode: if launch.auto_approval_managed {
+                        "manual".into()
+                    } else {
+                        "auto".into()
+                    },
                     effort: launch.effort.clone(),
                     applied_effort: None,
                     models: Vec::new(),
                     commands: Vec::new(),
                     title: None,
+                    auto_approval_managed: launch.auto_approval_managed,
                 },
                 launch,
                 weak: weak.clone(),
@@ -498,8 +505,46 @@ impl ClaudeDriver {
                 state.request_settings();
             }
             ClaudeSetting::Mode(mode) => {
-                state.control(ControlRequest::SetPermissionMode { mode: mode.clone() })?;
-                state.controls.mode = mode;
+                if state.controls.auto_approval_managed
+                    && matches!(mode.as_str(), "auto" | "acceptEdits" | "dontAsk")
+                {
+                    return Ok(());
+                }
+                let wire = if mode == "manual" {
+                    "default".to_owned()
+                } else {
+                    mode.clone()
+                };
+                state.control(ControlRequest::SetPermissionMode { mode: wire })?;
+                state.controls.mode = native_mode(&mode);
+            }
+        }
+        state.emit(ClaudeEvent::Controls);
+        Ok(())
+    }
+
+    /// Toggles Patterm Auto mode's forced ask-Patterm state on a live session.
+    /// No-ops when the managed state is unchanged so an unmanaged session in
+    /// `manual` mode is never flipped to native `auto`. Preserves `plan` mode.
+    pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        if state.controls.auto_approval_managed == enabled {
+            return Ok(());
+        }
+        state.controls.auto_approval_managed = enabled;
+        if state.controls.mode != "plan" {
+            let (wire, display) = if enabled {
+                ("default", "manual")
+            } else {
+                ("auto", "auto")
+            };
+            if state.controls.mode != display {
+                if state.child.as_ref().is_some_and(Child::writable) {
+                    state.control(ControlRequest::SetPermissionMode {
+                        mode: wire.to_owned(),
+                    })?;
+                }
+                state.controls.mode = display.to_owned();
             }
         }
         state.emit(ClaudeEvent::Controls);
@@ -518,14 +563,16 @@ impl ClaudeDriver {
             return Err(ClaudeError::NotPending("permission request"));
         };
         // Plan approval mirrors the TUI: approve with manual or auto-accepted
-        // edits (a session mode change), or keep planning with feedback.
-        let plan_mode = request
-            .is_plan()
-            .then_some(if reply == PermissionReply::Always {
+        // edits (a session mode change), or keep planning with feedback. When
+        // Patterm Auto mode manages approvals, suppress switching to
+        // `acceptEdits` so Claude stays in manual (`default`) mode.
+        let plan_mode = request.is_plan().then_some(
+            if reply == PermissionReply::Always && !state.controls.auto_approval_managed {
                 "acceptEdits"
             } else {
                 "default"
-            });
+            },
+        );
         let decision = match reply {
             PermissionReply::Once | PermissionReply::Always => PermissionDecision::Allow {
                 updated_input: request.input.clone(),

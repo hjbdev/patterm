@@ -17,6 +17,9 @@ impl CodexDriver {
                 settings.service_tier_explicit = true;
             }
             CodexSetting::Mode(mode) => settings.mode = mode,
+            CodexSetting::AutoApprovalManaged(enabled) => {
+                settings.auto_approval_managed = enabled;
+            }
         }
     }
 
