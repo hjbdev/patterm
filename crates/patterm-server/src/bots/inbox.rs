@@ -319,6 +319,11 @@ pub async fn set_focus_as(
     Ok(view)
 }
 
+/// Whether Focus is on, read in the caller's transaction.
+pub(super) async fn focused_in(tx: &mut SqliteConnection, bot_id: &str) -> AppResult<bool> {
+    Ok(read_focus(tx, &focus_key(bot_id)).await?.enabled)
+}
+
 async fn read_focus(tx: &mut SqliteConnection, key: &str) -> AppResult<StoredFocusView> {
     let stored = crate::settings::read_raw_in(tx, key).await?;
     let focus = stored

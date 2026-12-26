@@ -4,6 +4,7 @@
 //! changes and errors (`buildTranscriptTool`), the sender headers Patterm types into a
 //! user turn (`transcriptMessageOrigin`), `notify_user` requests and quiet memory reads.
 
+use patterm_protocol::bots::without_finished_turns;
 use patterm_protocol::conversation::{Message, MessageKind, Role, Tool};
 use patterm_protocol::tool_family::{ToolFamily, opencode_bridge_tool};
 use serde_json::{Map, Value};
@@ -11,7 +12,13 @@ use serde_json::{Map, Value};
 use super::types::{AttachmentKind, ChatAttachment, ChatRow, RowSender};
 use super::{patterm_tool_view, patterm_tools};
 
-pub fn from_message(m: Message, streaming: bool) -> ChatRow {
+pub fn from_message(mut m: Message, streaming: bool) -> ChatRow {
+    if m.role == Role::User
+        && m.kind == MessageKind::Text
+        && let Some(typed) = without_finished_turns(&m.text)
+    {
+        m.text = typed;
+    }
     let sender = if m.role == Role::User && m.kind == MessageKind::Text {
         sender_of(&m.text)
     } else {
@@ -1870,6 +1877,25 @@ mod tests {
         for (text, next) in cases {
             assert_eq!(hidden(text, next, Some("agy")), text, "{text:?}");
         }
+    }
+
+    #[test]
+    fn finished_turns_patterm_added_are_not_the_senders_words() {
+        let added = "[Patterm finished turns since your last turn.]\n- A / Worker (process process_1): Finished its turn\n[End of finished turns]";
+        let row = from_message(user(&format!("What's new?\n\n{added}")), false);
+        assert_eq!((row.text.as_str(), row.sender), ("What's new?", RowSender::User));
+        let report = format!("[report from process_7: completed]\nDone\n\n{added}");
+        assert!(matches!(
+            from_message(user(&report), false).sender,
+            RowSender::Agent { ref body, .. } if body == "Done"
+        ));
+        let path = "/data/uploads/a.zip";
+        assert_eq!(
+            from_message(user(&format!("Look\n\n{added} {path}")), false).text,
+            format!("Look {path}")
+        );
+        let quoted = "Why does it say [Patterm finished turns]?";
+        assert_eq!(from_message(user(quoted), false).text, quoted);
     }
 
     #[test]

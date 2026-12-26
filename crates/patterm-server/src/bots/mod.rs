@@ -15,6 +15,7 @@
 //! isn't available.
 
 pub mod discord;
+pub(crate) mod finished;
 mod handoff;
 pub mod inbox;
 pub mod messages;
