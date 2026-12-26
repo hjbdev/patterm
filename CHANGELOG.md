@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0-beta.1] - 2026-12-26
+
 ### Added
 
 - Try Sprites in Rune under Settings › Experimental › Sandboxes. Each host has its own token, default placement and concurrency limit. Sandboxes are off by default.
