@@ -1085,7 +1085,7 @@ fn latest_message_text(messages: &[Message], role: Role) -> Option<String> {
         .iter()
         .rev()
         .find(|m| m.role == role && m.kind == MessageKind::Text && !m.text.trim().is_empty())
-        .map(|m| m.text.trim().to_owned())
+        .map(|m| m.sent_text().trim().to_owned())
 }
 
 fn action_summary(ctx: &EvalContext, redactor: &Redactor) -> String {

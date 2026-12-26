@@ -135,7 +135,7 @@ fn row(message: &Message) -> Row {
         })
         .filter(|detail| !detail.is_empty());
     let text = if message.kind == MessageKind::Text {
-        with_attachments(&message.text, &message.attachments)
+        with_attachments(&message.sent_text(), &message.attachments)
     } else {
         message.text.clone()
     };

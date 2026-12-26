@@ -220,8 +220,13 @@ failure and message notices do. Finished turns never do: `bots/finished.rs`
 stores one entry per agent, and the prompt ledger appends the list to the next
 prompt the bot gets, from anyone. The list survives a restart. The bot's current
 projects are checked when it is sent, and it waits while Focus mode is on.
-Prompts and transcripts mark it with `FINISHED_TURNS_OPEN`, which readers remove
-with `without_finished_turns` so it never reads as the sender's words.
+Prompts and native transcripts mark it with `FINISHED_TURNS_OPEN`. History
+imports and live readers remove it with `without_finished_turns`, so it never
+reads as the sender's words.
+
+Digests don't cover a bot's own child agents. Their reports and notices, a
+finished turn included, go straight to it and start a turn: a child that stops
+without reporting has no other way to say so.
 
 `context.rs` builds this application guidance on launch and resume for
 existing and new bots. Codex receives developer instructions on thread start or

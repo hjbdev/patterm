@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use patterm_protocol::bots::without_finished_turns;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -930,7 +931,14 @@ impl Run<'_, '_> {
 
     fn message_row(&self, message: &ParsedMessage, now: &str) -> NewMessage {
         let redactor = &self.history.redactor;
-        let text = redactor.redact_native(Some(&message.text), MESSAGE_TEXT_CAP);
+        // A bot's prompt is kept as its sender wrote it.
+        let typed = (message.role == "user" && message.kind == "message")
+            .then(|| without_finished_turns(&message.text))
+            .flatten();
+        let text = redactor.redact_native(
+            Some(typed.as_deref().unwrap_or(&message.text)),
+            MESSAGE_TEXT_CAP,
+        );
         let input = redactor.redact_native(message.tool_input_summary.as_deref(), TOOL_INPUT_CAP);
         let output =
             redactor.redact_native(message.tool_output_summary.as_deref(), TOOL_OUTPUT_CAP);
@@ -1549,4 +1557,72 @@ fn with_unique_message_ids(
         message.seq = seq as i64;
     }
     conversation
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "contract fixtures must succeed")]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bots_prompt_is_stored_as_its_sender_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("history.db"), crate::Options::default())
+            .await
+            .unwrap();
+        let prompt = "What's new?\n\n[Patterm finished turns since your last turn.]\n- Demo / Worker: Finished its turn\n[End of finished turns]";
+        let transcript = dir.path().join("rollout.jsonl");
+        let write = |replies: &[&str]| {
+            let message = |role: &str, text: &str| {
+                json!({ "type": "response_item", "payload": {
+                    "type": "message", "role": role,
+                    "content": [{ "type": "input_text", "text": text }] } })
+            };
+            let mut rows = vec![
+                json!({ "type": "session_meta", "payload": { "id": "native", "cwd": "/repo" } }),
+                message("user", prompt),
+            ];
+            rows.extend(replies.iter().map(|reply| message("assistant", reply)));
+            let lines: Vec<String> = rows.iter().map(ToString::to_string).collect();
+            std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+        };
+        let path = transcript.to_string_lossy().into_owned();
+        let import = async || {
+            let request = ImportRequest {
+                provider: Some(Provider::Codex),
+                path: Some(path.clone()),
+                ..ImportRequest::default()
+            };
+            let inputs = ImportInputs {
+                sources: vec![Source::for_path(Provider::Codex, &path, None)],
+                ..ImportInputs::default()
+            };
+            history
+                .ingest(&request, &inputs, &mut |_| {})
+                .await
+                .unwrap()
+        };
+        let ids = async || -> Vec<String> {
+            sqlx::query_scalar("select id from conversation_messages order by seq")
+                .fetch_all(&history.writer.pool)
+                .await
+                .unwrap()
+        };
+        write(&["Nothing."]);
+        import().await;
+        let first = ids().await;
+        // A grown transcript still matches the prompt already stored, so it
+        // is added to rather than replaced.
+        *history.prefixes() = Prefixes::default();
+        write(&["Nothing.", "Done."]);
+        import().await;
+        assert_eq!(ids().await[..2], first);
+        let stored: Vec<String> = sqlx::query_scalar(
+            "select history_text(text, dict_id) from conversation_messages order by seq",
+        )
+        .fetch_all(&history.writer.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ["What's new?", "Nothing.", "Done."]);
+    }
 }
