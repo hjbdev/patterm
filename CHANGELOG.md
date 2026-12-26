@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With Tailscale set to “Only me” and no password, someone else on your tailnet could get in by naming localhost. Patterm now checks the Tailscale login on localhost too, even if it starts before Tailscale. If switching data folders or reinstalling leaves you without a saved owner, Patterm refuses Tailscale logins on localhost. If you updated from 0.8.0 or an early beta to 0.9.0 in Settings › About on Linux, check `~/.config/patterm/patterm.env` for missing lines, including `PATTERM_OWNER_LOGIN`.
 - Auto mode no longer sends your OpenCode Zen key to TypeSafe AI or your own endpoint when you haven’t entered a key. Before, it sent OpenCode’s saved key or the key in `OPENCODE_ZEN_API_KEY`. If you use TypeSafe AI or your own endpoint, enter its key in Settings.
 
+### Changed
+
+- An agent finishing a turn no longer wakes a bot that has Digests on. The bot reads about finished turns with the next message or notification it gets, one line for each agent. Requests, failures and messages still wake it straight away, and your own notifications are the same as before.
+
 ### Fixed
 
 - If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, run `--update` first, then `--migrate` to print the commands that switch to the 0.6 data and keep your newer data. Before, `--migrate` only told you to use `--update`, which doesn’t bring the data over.

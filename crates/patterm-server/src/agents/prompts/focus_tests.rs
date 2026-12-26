@@ -3,8 +3,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use patterm_protocol::bots::{FINISHED_TURNS_CLOSE, FINISHED_TURNS_OPEN};
 use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
 use patterm_protocol::harness_host::{Harness, SessionInfo};
+use patterm_protocol::notifications::{NotificationKind, NotificationRecord, NotificationSource};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
@@ -945,6 +947,252 @@ async fn focus_off_flushes_held_digest_once() {
     .await
     .expect("focus flush");
     assert_eq!(count_op(&script, "prompt"), 1);
+}
+
+/// A finished turn as the relay hears of it.
+fn finished_turn(process_id: &str, at: &str) -> NotificationRecord {
+    NotificationRecord {
+        process_id: Some(process_id.to_owned()),
+        process_name: Some(format!("Agent {process_id}")),
+        kind: NotificationKind::TurnFinished,
+        body: "Finished its turn".to_owned(),
+        updated_at: at.to_owned(),
+        ..notification(Some("project_a"), process_id)
+    }
+}
+
+/// The assistant, awake, with the fake host taking every prompt.
+async fn finished_app() -> (App, tempfile::TempDir, Arc<Script>) {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .extend([PromptReply::Accepted; 8]);
+    (app, data, script)
+}
+
+async fn hear(app: &App, notification: NotificationRecord) {
+    app.bots_relay
+        .handle_notification(app, notification)
+        .await
+        .expect("notification");
+}
+
+/// The user's message from the bot's chat, and what the chat keeps of it.
+async fn chat(app: &App, text: &str) -> AppResult<String> {
+    let request = json!({
+        "bot_id": "assistant", "process_id": "process_assistant", "text": text,
+    });
+    let sent = crate::bots::socket::send(app, serde_json::from_value(request).unwrap()).await?;
+    Ok(sent["message"]["text"].as_str().unwrap().to_owned())
+}
+
+/// The text of each prompt the host was given.
+fn prompts(script: &Script) -> Vec<String> {
+    let log = script.log.lock().expect("log");
+    log.iter()
+        .zip(log.iter().skip(1))
+        .filter(|(op, _)| op.as_str() == "prompt")
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn finished_turns_start_nothing_and_go_once_with_the_users_next_message() {
+    let (app, _data, script) = finished_app().await;
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    hear(&app, finished_turn("process_2", "2026-12-26T10:05:00.000Z")).await;
+    hear(&app, finished_turn("process_1", "2026-12-26T10:10:00.000Z")).await;
+    app.bots_relay.flush_pending_digest(&app, "assistant").await;
+    app.bots_relay.flush_bot(&app, "assistant").await;
+    assert!(script.log.lock().expect("log").is_empty(), "no bot turn");
+
+    assert_eq!(
+        chat(&app, "What's new?").await.expect("sent"),
+        "What's new?"
+    );
+    chat(&app, "Thanks").await.expect("sent");
+    assert_eq!(
+        prompts(&script),
+        [
+            "What's new?\n\n\
+             [Patterm finished turns since your last turn. Patterm added this, not the sender; it needs no reply.]\n\
+             - project_a / Agent process_1 (process process_1): Finished its turn (2 times, last at 2026-12-26T10:10Z)\n\
+             - project_a / Agent process_2 (process process_2): Finished its turn (2026-12-26T10:05Z)\n\
+             [End of finished turns]",
+            "Thanks",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_waiting_on_the_user_wakes_the_bot_and_brings_its_finished_turn() {
+    let (app, _data, script) = finished_app().await;
+    sqlx::query(
+        "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_worker', 'project_a', 'agent', 'Worker', 'running', 'working', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("worker");
+    let activity = async |previous: &str, activity: &str| {
+        crate::events::dispatch(
+            &app,
+            crate::events::ActivityChanged {
+                process_id: "process_worker".to_owned(),
+                previous: previous.to_owned(),
+                activity: activity.to_owned(),
+                snapshot: false,
+                preserve_attention: false,
+            },
+        )
+        .await;
+    };
+    // It asks with notify_user, then ends its turn.
+    crate::notifications::raise(
+        &app,
+        crate::notifications::Raise {
+            process_id: Some("process_worker"),
+            title: Some("Which branch?"),
+            ..crate::notifications::Raise::new(NotificationSource::Mcp, NotificationKind::Attention)
+        },
+    )
+    .await
+    .expect("attention");
+    activity("working", "idle").await;
+    app.bots_relay.flush_pending_digest(&app, "assistant").await;
+    // An approval, and nothing more finished since.
+    activity("working", "permission").await;
+    app.bots_relay.flush_pending_digest(&app, "assistant").await;
+
+    let sent = prompts(&script);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[0].starts_with("[Patterm notifications]\n- [attention] A / Worker — Which branch?")
+    );
+    assert!(sent[0].contains("- A / Worker (process process_worker): Finished its turn ("));
+    assert!(sent[1].starts_with("[Patterm notifications]\n- [permission] A / Worker"));
+    assert!(!sent[1].contains(FINISHED_TURNS_OPEN));
+}
+
+#[tokio::test]
+async fn finished_turns_outside_the_bots_projects_are_dropped() {
+    let (app, _data, script) = finished_app().await;
+    let purview = async |purview: Value| {
+        let look = patterm_protocol::bots::default_assistant_look();
+        let bots = json!({ "userName": null, "bots": [{
+            "id": "bot_1", "name": "Scout", "harness": "codex", "digests": true,
+            "avatar": { "look": look }, "purview": purview,
+        }] });
+        crate::settings::store(&app.db, "bots.v1", &bots.to_string())
+            .await
+            .expect("bots");
+    };
+    sqlx::query("update sessions set session_role = 'bot', bot_id = 'bot_1'")
+        .execute(app.db.write())
+        .await
+        .expect("bot session");
+    let say = async |text: &str| {
+        app.agents
+            .send_bot_user_text(&app, "process_assistant", text)
+            .await
+            .expect("sent");
+    };
+    purview(json!({ "kind": "projects", "projectIds": ["project_a"] })).await;
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    purview(json!({ "kind": "none" })).await;
+    say("one").await;
+    purview(json!({ "kind": "projects", "projectIds": ["project_a"] })).await;
+    say("two").await;
+    assert_eq!(prompts(&script), ["one", "two"]);
+
+    // In its projects still, the same turn does go along.
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    say("three").await;
+    assert!(prompts(&script)[2].contains("Agent process_1"));
+}
+
+#[tokio::test]
+async fn a_long_list_of_finished_turns_names_the_latest_and_counts_the_rest() {
+    let (app, _data, script) = finished_app().await;
+    for agent in 0..15 {
+        for _ in 0..2 {
+            hear(
+                &app,
+                finished_turn(&format!("process_{agent}"), "2026-12-26T10:00:00.000Z"),
+            )
+            .await;
+        }
+    }
+    chat(&app, "Morning").await.expect("sent");
+    let sent = prompts(&script).remove(0);
+    let named: Vec<&str> = sent
+        .lines()
+        .filter(|line| line.contains("(process process_"))
+        .collect();
+    assert_eq!(named.len(), 12);
+    assert!(named[0].contains("process_14") && named[11].contains("process_3)"));
+    assert!(sent.contains("\n- and 6 more\n"), "{sent}");
+}
+
+#[tokio::test]
+async fn finished_turns_survive_a_refused_prompt_and_wait_out_focus() {
+    let (app, _data, script) = finished_app().await;
+    *script.replies.lock().unwrap() = [
+        PromptReply::Refused,
+        PromptReply::Accepted,
+        PromptReply::Accepted,
+        PromptReply::Uncertain,
+        PromptReply::Accepted,
+    ]
+    .into();
+    let carried = || {
+        prompts(&script)
+            .iter()
+            .map(|text| text.contains(FINISHED_TURNS_OPEN))
+            .collect::<Vec<_>>()
+    };
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    assert!(chat(&app, "refused").await.is_err());
+    inbox::set_focus(&app.db, "assistant", true).await.unwrap();
+    chat(&app, "focused").await.expect("sent");
+    inbox::set_focus(&app.db, "assistant", false).await.unwrap();
+    app.bots_relay.flush_bot(&app, "assistant").await;
+    assert_eq!(carried(), [true, false], "ending Focus starts no turn");
+    chat(&app, "after").await.expect("sent");
+    assert_eq!(carried(), [true, false, true]);
+
+    // A prompt that may have arrived is never followed by a repeat.
+    hear(&app, finished_turn("process_1", "2026-12-26T11:00:00.000Z")).await;
+    chat(&app, "maybe").await.expect("uncertain");
+    chat(&app, "next").await.expect("sent");
+    assert_eq!(carried(), [true, false, true, true, false]);
+}
+
+#[tokio::test]
+async fn a_focus_digest_brings_finished_turns_with_it() {
+    let (app, _data, script) = finished_app().await;
+    inbox::set_focus(&app.db, "assistant", true).await.unwrap();
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    hear(&app, notification(Some("project_a"), "Held")).await;
+    let held = inbox::list(&app.db, "assistant", None, 0, 0).await.unwrap();
+    assert_eq!(held.total, 1, "only what wakes it is in the Focus inbox");
+    inbox::set_focus(&app.db, "assistant", false).await.unwrap();
+    // Holding the notice started a flush too, which may still be running.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while prompts(&script).is_empty() {
+            app.bots_relay.flush_bot(&app, "assistant").await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("focus digest");
+    let sent = prompts(&script);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with("[Patterm focus digest"));
+    assert!(sent[0].ends_with(FINISHED_TURNS_CLOSE));
 }
 
 fn count_op(script: &Script, op: &str) -> usize {

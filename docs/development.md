@@ -215,6 +215,14 @@ failures, user decisions and substantive progress or results still warrant a
 reply. Silence must never be implemented by muting, dropping or suppressing
 operational notifications.
 
+Digests decide which notifications start a bot's turn. Attention, permission,
+failure and message notices do. Finished turns never do: `bots/finished.rs`
+stores one entry per agent, and the prompt ledger appends the list to the next
+prompt the bot gets, from anyone. The list survives a restart. The bot's current
+projects are checked when it is sent, and it waits while Focus mode is on.
+Prompts and transcripts mark it with `FINISHED_TURNS_OPEN`, which readers remove
+with `without_finished_turns` so it never reads as the sender's words.
+
 `context.rs` builds this application guidance on launch and resume for
 existing and new bots. Codex receives developer instructions on thread start or
 resume, Claude receives an appended system prompt, and OpenCode receives the

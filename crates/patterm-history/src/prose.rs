@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use patterm_protocol::bots::without_finished_turns;
 use regex::Regex;
 use serde_json::Value;
 
@@ -115,8 +116,10 @@ fn notification_from_process(text: &str) -> bool {
 }
 
 /// Prose as summaries read it: no terminal escapes, secrets or control
-/// characters.
+/// characters, and no finished turns Patterm added to a bot's prompt.
 pub(crate) fn text(redactor: &Redactor, text: &str) -> String {
+    let sent = without_finished_turns(text);
+    let text = sent.as_deref().unwrap_or(text);
     let stripped = if text.contains(['\u{1b}', '\u{9b}']) {
         ANSI.replace_all(text, "")
     } else {
@@ -361,6 +364,9 @@ mod tests {
     fn strips_escapes_and_controls() {
         let redactor = Redactor::default();
         assert_eq!(text(&redactor, " \u{1b}[31mred\u{1b}[0m\u{7} "), "red");
+        let prompt =
+            "Hi\n\n[Patterm finished turns since your last turn.]\n- A\n[End of finished turns]";
+        assert_eq!(text(&redactor, prompt), "Hi");
     }
 
     #[test]

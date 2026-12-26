@@ -74,11 +74,23 @@ impl Agents {
         else {
             return Ok(FocusOutcome::NotAdmitted);
         };
+        let voice = app
+            .bots
+            .active_voice_session(process_id, &dispatch.session_id);
+        let finished = if voice {
+            None
+        } else {
+            super::take_finished(app, process_id).await
+        };
+        let mut text = focus_message(&dispatch);
+        if let Some(finished) = &finished {
+            finished.append_to(&mut text);
+        }
         let prompt = Prompt {
             // ACP and Claude require a bare UUID here, not a digest-prefixed
             // string. The digest's UUID suffix is stable across attempts.
             client_message_id: native_id,
-            text: focus_message(&dispatch),
+            text,
             references: Vec::new(),
             attachments: Vec::new(),
         };
@@ -87,10 +99,7 @@ impl Agents {
         // step (notably OpenCode steering); that later step is outside this
         // fence. The separate FocusPrompt op is the deliberate non-mirroring
         // path for that reason, not a generic prompt with an ignored field.
-        let command = if app
-            .bots
-            .active_voice_session(process_id, &dispatch.session_id)
-        {
+        let command = if voice {
             Command::RealtimeAppendText {
                 text: format!(
                     "[System notification, not from the user. Focus mode ended; briefly tell the user what arrived while they were focused.]\n{}",
@@ -103,8 +112,15 @@ impl Agents {
             Command::Prompt(prompt)
         };
         let result = app.harnesses.command(&dispatch.session_id, command).await;
-        self.settle_focus(app, bot_id, process_id, &dispatch, result)
-            .await
+        let outcome = self
+            .settle_focus(app, bot_id, process_id, &dispatch, result)
+            .await?;
+        if let FocusOutcome::Busy(_) | FocusOutcome::Rejected(_) = &outcome
+            && let Some(finished) = finished
+        {
+            finished.put_back(&app.db).await;
+        }
+        Ok(outcome)
     }
 
     /// A prompt acknowledgement is not the generic command outcome: a

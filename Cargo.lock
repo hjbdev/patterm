@@ -2677,6 +2677,7 @@ dependencies = [
  "libsqlite3-sys",
  "notify",
  "patterm-platform",
+ "patterm-protocol",
  "regex",
  "serde",
  "serde_json",

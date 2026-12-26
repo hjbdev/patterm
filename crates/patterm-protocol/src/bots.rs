@@ -18,6 +18,22 @@ use crate::harnesses::{
 /// every project and manages projects.
 pub const ASSISTANT_BOT_ID: &str = "assistant";
 
+/// How the finished turns Patterm adds to a bot's prompt start and end. Each
+/// is on a line of its own.
+pub const FINISHED_TURNS_OPEN: &str = "[Patterm finished turns";
+pub const FINISHED_TURNS_CLOSE: &str = "[End of finished turns]";
+
+/// A prompt as its sender wrote it, without the finished turns Patterm added.
+/// `None` when it has none.
+pub fn without_finished_turns(text: &str) -> Option<String> {
+    let start = text
+        .rfind(FINISHED_TURNS_OPEN)
+        .filter(|&at| at == 0 || text[..at].ends_with('\n'))?;
+    let end = start + text[start..].find(FINISHED_TURNS_CLOSE)? + FINISHED_TURNS_CLOSE.len();
+    // A harness can add file paths after them.
+    Some(format!("{}{}", text[..start].trim_end(), &text[end..]))
+}
+
 /// What stands for a bot: its face, an emoji, a small picture, or
 /// Patterm's sparkle mark. The face is kept while another kind is chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +192,8 @@ pub struct Bot {
     pub enabled: bool,
     #[serde(default)]
     pub voice: BotVoice,
-    /// Notifications raised for the user are summarised to the bot.
+    /// The bot hears of notifications raised for the user. Finished turns
+    /// wait for its next prompt; the rest start a turn.
     #[serde(default)]
     pub digests: bool,
     /// The bot may turn on Focus mode.
