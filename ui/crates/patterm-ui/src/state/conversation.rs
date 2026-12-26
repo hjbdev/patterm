@@ -2418,9 +2418,10 @@ impl AppState {
         }
     }
 
-    /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
+    /// Resume an agent's conversation in a new process (`agentWrite('restart')`). The server
+    /// refuses one that is responding unless `force`, which the person must have confirmed.
     /// For sandboxed sessions, routes explicitly through sandbox resume (never local fallback).
-    pub fn restart_agent(&mut self) {
+    pub fn restart_agent(&mut self, force: bool) {
         if self.conversation.restarting || !self.can_change() {
             return;
         }
@@ -2439,7 +2440,7 @@ impl AppState {
         let sent = self.agent_rpc(
             format!("agent_restart:{origin}"),
             "patterm:agent:restart",
-            serde_json::json!({ "project_id": project_id }),
+            serde_json::json!({ "project_id": project_id, "force": force }),
         );
         if sent {
             self.conversation.restarting = true;
@@ -4159,7 +4160,7 @@ impl AppState {
         }
         match name {
             "new" => self.start_new_session(),
-            "restart" => self.restart_agent(),
+            "restart" => self.restart_agent(false),
             "resume" => self.open_resume(text.trim()),
             _ => {}
         }
@@ -4741,7 +4742,7 @@ impl AppState {
             }
             self.conversation.restarting = false;
             if ok {
-                self.restart_agent();
+                self.restart_agent(false);
             } else {
                 self.conversation.recovery_error = Some(error);
             }

@@ -139,6 +139,29 @@ in_use() {
   return 1
 }
 
+# An earlier installer could start empty beside the old desktop app's data. The
+# two can't be merged and only one can be in use, so the user makes the switch.
+desktop_data_steps() {
+  local source setting options="" env_file="$ENV_DIR/patterm.env"
+  source="$(realpath -e -- "$DESKTOP_DATA")"
+  # Escaped once for patterm.env, then for sed's replacement.
+  setting="$(printf '%s' "$source" | sed 's/[\\"$`]/\\&/g; s/[\\&|]/\\&/g')"
+  [[ -z "$RESERVE_GIB" ]] || options+=" --reserve-gib $RESERVE_GIB"
+  [[ -z "$SECRETS_KEY" ]] || options+=" --secrets-key $(printf '%q' "$(realpath -e -- "$SECRETS_KEY")")"
+  printf 'error: this install is already on a Rust release, with its data in %s. Nothing was changed.\n' "$DATA_DIR"
+  printf "The old desktop app's projects and conversations are still in %s. Patterm can use one or the other, not both together.\n" "$source"
+  printf 'To switch to the old ones, quit Patterm, then run:\n'
+  printf '  systemctl --user stop patterm.service &&\n'
+  printf '  PATTERM_DATA_DIR=%q %q import %q %q --cutover --ts-stopped --swap%s &&\n' \
+    "$source" "$CURRENT/target/release/patterm-server" "$source" "$source.rust-migrate.$$" "$options"
+  printf '  touch %q &&\n' "$source/.patterm-rust"
+  printf "  sed -i 's|^PATTERM_DATA_DIR=.*|PATTERM_DATA_DIR=\"%s\"|' %q\n" "${setting//\'/\'\\\'\'}" "$env_file"
+  printf '  systemctl --user start patterm.service\n'
+  printf 'After switching, set your password again. Leave the Tailscale choice in Settings alone, as it doesn’t work with this folder. Set up Tailscale Serve yourself, as the README describes.\n'
+  printf 'If the import fails, Patterm starts again with the data it has now.\n'
+  printf 'The import keeps an untouched copy in %s.ts-backup-*. To switch back, quit Patterm, set PATTERM_DATA_DIR in %s to %s again and start patterm.service.\n' "$source" "$env_file" "$DATA_DIR"
+}
+
 VERSION="" UPDATE=false MIGRATE=false SECRETS_KEY="" RESERVE_GIB=""
 PACKAGE="" SHA256="" MANIFEST="" SIGNATURE=""
 while (( $# )); do
@@ -183,6 +206,15 @@ case "$(uname -m)" in
   *) fail "no Patterm release for $(uname -m)" ;;
 esac
 for command in tar gzip sha256sum flock curl; do require "$command"; done
+
+# Both Rust and TypeScript releases have a current link. Check before creating the lock.
+if [[ ! -L "$CURRENT" || ! -d "$CURRENT" ]]; then
+  for path in "$PATTERM_HOME"/{versions,previous}; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      fail "$path already exists. If it’s all from an interrupted Patterm install, delete it and try again. Otherwise choose a different PATTERM_HOME."
+    fi
+  done
+fi
 
 mkdir -p "$PATTERM_HOME"
 exec 9> "$PATTERM_HOME/.install.lock"
@@ -311,6 +343,14 @@ if ! $MIGRATE; then
 else
   if ! $HAS_TS_INSTALL && ! $HAS_TS_UNIT && ! $HAS_TS_DATA; then
     if $CURRENT_IS_RUST; then
+      if [[ -f "$DESKTOP_DATA/app.db" && ! -f "$DESKTOP_DATA/.patterm-rust" ]] && ! same_path "$DESKTOP_DATA" "$DATA_DIR"; then
+        # Importers before 0.9.0 refuse the browser files kept beside that data.
+        if version_lt "$(sed -n 's/^version=//p' "$CURRENT/BUILD" 2>/dev/null)" 0.9.0; then
+          fail "the old desktop app's data is still in $DESKTOP_DATA, but this version can't bring it over. Rerun with --update, then with --migrate"
+        fi
+        desktop_data_steps >&2
+        exit 1
+      fi
       fail 'this install is already on a Rust release; rerun with --update instead'
     fi
     fail 'no existing TypeScript Patterm install or data was found to migrate; rerun without --migrate'
@@ -319,13 +359,14 @@ fi
 
 DOWNLOADS="$(mktemp -d)"
 STAGING=""
+CREATED_VERSIONS=false
+CREATED_PATHS=()
 IMPORT_STAGE=""
 DATA_MIGRATED=false
 SWAPPED=false
 APP_STARTED=false
 SERVICE_STOPPED=false
 PREVIOUS_TARGET=""
-TARGET=""
 RELEASE_VERSION=""
 cleanup() {
   local status=$?
@@ -354,6 +395,10 @@ cleanup() {
     fi
   fi
   rm -rf "$DOWNLOADS" ${STAGING:+"$STAGING"}
+  if (( status != 0 )) && $CREATED_VERSIONS && [[ ! -L "$CURRENT" ]]; then
+    rm -rf -- "${CREATED_PATHS[@]}"
+    rmdir "$PATTERM_HOME/versions"
+  fi
   if ! $DATA_MIGRATED && [[ -n "$IMPORT_STAGE" ]]; then
     rm -rf "$IMPORT_STAGE" "${IMPORT_STAGE}.partial"
   fi
@@ -493,6 +538,19 @@ adoption_rollback() {
   printf '  systemctl --user daemon-reload && systemctl --user start patterm.service\n'
 }
 
+# The app opens port 8787 unless this file names another server. An existing
+# file is the user's choice. A terminal's XDG_CONFIG_HOME may be missing when
+# the app is opened from the desktop, so write to both places.
+point_app() {
+  local directory file
+  for directory in "$CONFIG_HOME" "$HOME/.config"; do
+    file="$directory/patterm-shell/config.json"
+    [[ ! -e "$file" ]] || continue
+    mkdir -p "$(dirname "$file")"
+    printf '{"server_url":"http://127.0.0.1:%s"}\n' "$PORT" > "$file"
+  done
+}
+
 health_url() { printf 'http://127.0.0.1:%s/health' "${PORT:-8787}"; }
 
 wait_healthy() {
@@ -605,7 +663,10 @@ else
   printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum --check --quiet --strict \
     || fail "$(basename "$ARCHIVE") does not match the release's SHA-256"
 fi
-mkdir -p "$PATTERM_HOME/versions"
+if [[ ! -d "$PATTERM_HOME/versions" ]]; then
+  mkdir "$PATTERM_HOME/versions"
+  CREATED_VERSIONS=true
+fi
 STAGING="$(mktemp -d "$PATTERM_HOME/versions/.staging.XXXXXX")"
 tar -xzf "$ARCHIVE" -C "$STAGING" --no-same-owner
 NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
@@ -647,6 +708,7 @@ PREVIOUS_TARGET=""
 if [[ -d "$TARGET" ]] && in_use "$TARGET"; then fail "$TARGET is still used by a running process"; fi
 rm -rf "$TARGET"
 mv "$NEW" "$TARGET"
+CREATED_PATHS+=("$TARGET")
 
 [[ -n "$PREVIOUS_TARGET" ]] || { if [[ -L "$CURRENT" ]]; then PREVIOUS_TARGET="$(readlink "$CURRENT")"; fi; }
 
@@ -690,6 +752,7 @@ fi
 
 if $ADOPTING; then
   write_previous "$SOURCE_ROOT"
+  CREATED_PATHS+=("$PATTERM_HOME/previous")
 elif [[ -n "$PREVIOUS_TARGET" ]]; then
   write_previous "$PREVIOUS_TARGET"
 fi
@@ -703,6 +766,7 @@ render_service
 PORT="$(env_file_value PATTERM_PORT)"
 if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
 install_launcher
+if [[ "${PORT:-8787}" != 8787 ]]; then point_app; fi
 
 # The desktop app needs the server, so a new or migrated install starts it now
 # and at each sign-in. An update leaves a stopped service stopped.

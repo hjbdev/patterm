@@ -156,8 +156,9 @@ pub struct AutoPermissionSettings {
     /// Include routine sessions (`session_role === 'routine'`) by default.
     #[serde(default = "default_true")]
     pub include_routines: bool,
-    /// Allow read-only reuse of an existing OpenCode Zen key when no Patterm
-    /// key or `OPENCODE_ZEN_API_KEY` env var is set.
+    /// With OpenCode Zen as the provider, allow read-only reuse of the key
+    /// OpenCode has saved when no Patterm key or `OPENCODE_ZEN_API_KEY` env var
+    /// is set.
     #[serde(default = "default_true")]
     pub reuse_opencode_zen_key: bool,
 }

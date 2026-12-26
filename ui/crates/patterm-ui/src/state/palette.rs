@@ -3417,7 +3417,7 @@ impl AppState {
             PaletteAction::OpenRoutines => self.open_routines_list(),
             PaletteAction::LaunchAgent => self.palette_launch_agent(&text),
             PaletteAction::ResumeConversation(_) => {}
-            PaletteAction::RestartAgent => self.restart_agent(),
+            PaletteAction::RestartAgent => self.restart_agent(row.confirmation.is_some()),
             PaletteAction::SubmitEntry => self.palette_submit_entry(entry.as_ref(), &text, false),
             PaletteAction::SubmitEntryRestart => {
                 self.palette_submit_entry(entry.as_ref(), &text, true);
@@ -5785,6 +5785,28 @@ mod sidebar_view_tests {
             assert!(!s.usage_telemetry.commands.contains_key(&kind));
             s.palette_run_highlighted();
             assert_eq!(s.usage_telemetry.commands.get(&kind), Some(&1));
+        }
+    }
+
+    #[test]
+    fn restarting_a_responding_agent_is_forced_only_once_confirmed() {
+        use crate::state::record_actions::tests::{live, next};
+
+        for (activity, asks) in [("idle", false), ("working", true)] {
+            let (mut s, received) = live();
+            s.tab = Tab::Conversation;
+            s.sessions.retain(|session| session.id == "sess_rune_spike");
+            s.sessions[0].asking = None;
+            s.sessions[0].activity = activity.into();
+            s.open_palette();
+            s.nav.palette.query = TextEdit::new("restart agent");
+            s.palette_run_highlighted();
+            assert_eq!(s.nav.palette.armed.is_some(), asks, "{activity}");
+            if asks {
+                assert!(!s.conversation.restarting, "nothing is sent before the answer");
+                s.palette_run_highlighted();
+            }
+            assert_eq!(next(&received, "patterm:agent:restart")["force"], asks, "{activity}");
         }
     }
 
