@@ -118,6 +118,7 @@ pub struct ActiveSandboxInfo {
     pub pr_url: Option<String>,
     pub has_publish_request: bool,
     pub unsent_prompts: Vec<String>,
+    pub unconfirmed_prompts: Vec<String>,
     pub host: Option<String>,
     pub full: Option<SandboxWorkspace>,
 }
@@ -359,6 +360,7 @@ pub fn demo_sandbox_workspace() -> SandboxWorkspace {
         pr_url: None,
         has_publish_request: Some(true),
         unsent_prompts: Vec::new(),
+        unconfirmed_prompts: Vec::new(),
     }
 }
 
@@ -1020,6 +1022,7 @@ impl AppState {
                             .is_some_and(|r| !r.dismissed)
                     }),
                 unsent_prompts: ws.unsent_prompts.clone(),
+                unconfirmed_prompts: ws.unconfirmed_prompts.clone(),
                 host: ws.host.clone().or_else(|| session.and_then(|s| s.host.clone())),
                 full: Some(ws.clone()),
             });
@@ -1051,6 +1054,7 @@ impl AppState {
             pr_url: s.pr_url.clone(),
             has_publish_request: s.has_publish_request.unwrap_or(false),
             unsent_prompts: Vec::new(),
+            unconfirmed_prompts: Vec::new(),
             host: session.and_then(|sess| sess.host.clone()),
             full: None,
         })

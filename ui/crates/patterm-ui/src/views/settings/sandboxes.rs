@@ -435,6 +435,15 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         } else {
             format!("{count} unsent prompts")
         };
+        title = title.child(Badge::new(label).variant(BadgeVariant::Subtle).build(k));
+    }
+    if !ws.unconfirmed_prompts.is_empty() {
+        let count = ws.unconfirmed_prompts.len();
+        let label = if count == 1 {
+            "1 unconfirmed prompt".to_owned()
+        } else {
+            format!("{count} unconfirmed prompts")
+        };
         title = title.child(Badge::new(label).variant(BadgeVariant::Warning).build(k));
     }
 

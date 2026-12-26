@@ -328,6 +328,19 @@ impl Agents {
             drop(_sending);
             return Box::pin(self.send(app, process_id, resolved)).await;
         }
+        // Recheck persisted sandbox state INSIDE the send lock so a concurrent
+        // failure, cancellation, or destroy that closed admission can never race
+        // with enqueuing a new held prompt.
+        let current_state = crate::sandboxes::store::find_row_by_process(&app.db, process_id)
+            .await?
+            .map(|row| row.state);
+        if current_state.as_deref() != Some("provisioning") {
+            let state_label = current_state.as_deref().unwrap_or("ended");
+            return Err(AppError::http(
+                StatusCode::CONFLICT,
+                format!("Sandbox process {process_id} is {state_label} and cannot accept prompts"),
+            ));
+        }
         let hash = resolved.hash();
         let message_id = resolved
             .message_id

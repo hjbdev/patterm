@@ -2429,3 +2429,156 @@ async fn a_paired_hosts_prompt_never_opens_a_thread_here() {
         assert_eq!(reached.is_some(), opened, "{launched}");
     }
 }
+
+#[tokio::test]
+async fn sandbox_failure_closes_send_admission_and_separates_unconfirmed_prompts() {
+    use patterm_protocol::harnesses::HarnessId;
+    use patterm_protocol::sandboxes::{SandboxPhase, SandboxSourceKind, SandboxState};
+
+    let (app, data, _) = test_app().await;
+    let now = crate::time::now_iso();
+    sqlx::query(
+        "insert into projects (id, name, path, kind, created_at, updated_at)
+         values ('project_sb', 'SB', ?, 'workspace', ?, ?)",
+    )
+    .bind(data.path().to_string_lossy().as_ref())
+    .bind(&now)
+    .bind(&now)
+    .execute(app.db.write())
+    .await
+    .expect("project");
+
+    let reserved = crate::sandboxes::store::reserve_launch(
+        &app.db,
+        app.sandboxes.owned_prefix(),
+        &crate::sandboxes::store::ReserveLaunch {
+            project_id: "project_sb".to_owned(),
+            worktree_id: None,
+            harness: HarnessId::Claude,
+            model: None,
+            reasoning: None,
+            service_tier: None,
+            name: "Sandbox Race".to_owned(),
+            display_name: None,
+            source_kind: SandboxSourceKind::Empty,
+            source_path: data.path().to_string_lossy().into_owned(),
+            base_commit: None,
+            remote_dir: "/home/sprite/patterm-workspace".to_owned(),
+            sandboxes_dir: app.sandboxes.sandboxes_dir(),
+            max_concurrent: 5,
+            initial_prompt: Some("first prompt".to_owned()),
+        },
+    )
+    .await
+    .expect("reserve");
+
+    // Hold the send chain as `finish_failed` does while closing admission.
+    let send_guard = app.agents.hold_send_chain(&reserved.process_id).await;
+
+    // Spawn a racing `send()` that observes `state == 'provisioning'` before
+    // blocking on `send_chain`.
+    let racing_app = app.clone();
+    let racing_pid = reserved.process_id.clone();
+    let racing_send = tokio::spawn(async move {
+        racing_app
+            .agents
+            .send(
+                &racing_app,
+                &racing_pid,
+                Resolved {
+                    text: "racing prompt".to_owned(),
+                    ..Resolved::default()
+                },
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Close admission and archive accepted prompts atomically BEFORE releasing
+    // the send chain (and before any remote cleanup I/O).
+    let archived = crate::sandboxes::store::close_admission_and_archive_prompts(
+        &app.db,
+        &reserved.sandbox_id,
+        &reserved.process_id,
+        SandboxState::Failed,
+        SandboxPhase::Failed,
+        "Provisioning failed",
+        Some("remote error"),
+        false,
+    )
+    .await
+    .expect("close admission");
+    assert_eq!(archived.unsent, vec!["first prompt".to_owned()]);
+    assert!(archived.unconfirmed.is_empty());
+    drop(send_guard);
+
+    // Racing send MUST be rejected (409 Conflict) and leave zero stranded rows.
+    let racing_result = racing_send.await.expect("join racing send");
+    assert!(
+        racing_result.is_err(),
+        "racing send after admission closed must be refused: {racing_result:?}"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("select count(*) from integrated_held_prompts where process_id = ?")
+            .bind(&reserved.process_id)
+            .fetch_one(app.db.read())
+            .await
+            .expect("count held");
+    assert_eq!(remaining, 0);
+
+    // Simulate destroy after a ready session had both a `held` and an
+    // `unconfirmed` prompt: uncertainty MUST remain strictly separate.
+    sqlx::query(
+        "insert into integrated_held_prompts
+           (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+         values
+           (?, ?, '{\"text\":\"still held\"}', 'h1', 'turn', 'held', ?),
+           (?, ?, '{\"text\":\"maybe delivered\"}', 'h2', 'turn', 'unconfirmed', ?)",
+    )
+    .bind(&reserved.process_id)
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&now)
+    .bind(&reserved.process_id)
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&now)
+    .execute(app.db.write())
+    .await
+    .expect("insert held + unconfirmed");
+
+    {
+        let _guard = app.agents.hold_send_chain(&reserved.process_id).await;
+        let archived2 = crate::sandboxes::store::archive_and_clear_held_prompts(
+            &app.db,
+            &reserved.sandbox_id,
+            &reserved.process_id,
+        )
+        .await
+        .expect("archive on destroy");
+        assert_eq!(
+            archived2.unsent,
+            vec!["first prompt".to_owned(), "still held".to_owned()]
+        );
+        assert_eq!(archived2.unconfirmed, vec!["maybe delivered".to_owned()]);
+    }
+
+    let remaining_after: i64 =
+        sqlx::query_scalar("select count(*) from integrated_held_prompts where process_id = ?")
+            .bind(&reserved.process_id)
+            .fetch_one(app.db.read())
+            .await
+            .expect("count held after");
+    assert_eq!(remaining_after, 0);
+
+    let conv = app
+        .agents
+        .conversation(&app, &reserved.process_id)
+        .await
+        .expect("conversation reload");
+    assert!(conv.snapshot.queue.is_empty(), "zero auto-replay queue");
+    let sb = conv.sandbox.expect("sandbox workspace on reload");
+    assert_eq!(
+        sb.unsent_prompts,
+        vec!["first prompt".to_owned(), "still held".to_owned()]
+    );
+    assert_eq!(sb.unconfirmed_prompts, vec!["maybe delivered".to_owned()]);
+}

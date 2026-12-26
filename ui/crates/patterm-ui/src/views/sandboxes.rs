@@ -144,6 +144,7 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
         || is_terminal_or_failed
         || has_publish_request
         || !info.unsent_prompts.is_empty()
+        || !info.unconfirmed_prompts.is_empty()
         || s.sandboxes.conv_details_open;
 
     let mut top = row()
@@ -448,7 +449,7 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             .border(1.0, c.border)
             .child(header)
             .child(
-                text("Provisioning did not complete, so these prompts were not sent and will not be replayed automatically. Copy any prompt below to reuse it.")
+                text("These queued prompts were never sent to the agent and will not be replayed automatically. Copy any prompt below to reuse it.")
                     .font(ty::caption())
                     .color(c.text_muted)
                     .wrap(),
@@ -494,6 +495,100 @@ pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                 .child(prompt_list),
         );
         card = card.child(unsent_box);
+    }
+
+    if !info.unconfirmed_prompts.is_empty() {
+        let copied_key = match s.shell.feedback.as_ref() {
+            Some((crate::state::shell::Feedback::Copied(key), _)) => Some(key.as_str()),
+            _ => None,
+        };
+        let header_title = if info.unconfirmed_prompts.len() == 1 {
+            "Unconfirmed delivery"
+        } else {
+            "Unconfirmed deliveries"
+        };
+        let mut header = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(text(header_title).font(ty::tool_row_medium()).color(c.primary).single_line())
+            .child(
+                Badge::new("May have reached agent · not replayed")
+                    .variant(BadgeVariant::Warning)
+                    .build(k),
+            );
+        if info.unconfirmed_prompts.len() > 1 {
+            let all_key = format!("sandbox-unconfirmed-copy-all-{sandbox_id}");
+            let all_copied = copied_key == Some(all_key.as_str());
+            let all_text = info.unconfirmed_prompts.join("\n\n");
+            header = header.child(spacer()).child(copy_prompt_button(
+                all_key,
+                all_text,
+                if all_copied { "Copied all" } else { "Copy all" },
+                all_copied,
+            ));
+        }
+
+        let mut unconfirmed_box = col()
+            .key("conv-sandbox-unconfirmed-prompts")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(r::LG)
+            .fill(c.warning.alpha(0.10))
+            .border(1.0, c.warning.alpha(0.35))
+            .child(header)
+            .child(
+                text("Delivery started before this sandbox was destroyed, so Patterm cannot confirm whether the agent received these prompts. Check before reusing; they will not be replayed automatically.")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+
+        let mut prompt_list =
+            col().key("conv-sandbox-unconfirmed-list").w_full().min_w(0.0).gap(6.0);
+        for (i, prompt) in info.unconfirmed_prompts.iter().enumerate() {
+            let copy_key = format!("sandbox-unconfirmed-copy-{sandbox_id}-{i}");
+            let is_copied = copied_key == Some(copy_key.as_str());
+            let item = row()
+                .key(format!("conv-sandbox-unconfirmed-item-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .items_start()
+                .radius(r::MD)
+                .fill(c.surface.alpha(0.65))
+                .border(1.0, c.border_subtle)
+                .child(
+                    text(prompt.clone())
+                        .font(ty::caption())
+                        .color(c.text_soft)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(copy_prompt_button(
+                    copy_key,
+                    prompt.clone(),
+                    if is_copied { "Copied" } else { "Copy" },
+                    is_copied,
+                ));
+            prompt_list = prompt_list.child(item);
+        }
+        unconfirmed_box = unconfirmed_box.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_h(if mobile { 120.0 } else { 200.0 })
+                .scroll(ScrollSpec::default())
+                .child(prompt_list),
+        );
+        card = card.child(unconfirmed_box);
     }
 
     if has_publish_request {

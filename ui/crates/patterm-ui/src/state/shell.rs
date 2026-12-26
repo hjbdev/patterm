@@ -1589,6 +1589,7 @@ impl AppState {
                     pr_url: None,
                     has_publish_request: None,
                     unsent_prompts: Vec::new(),
+                    unconfirmed_prompts: Vec::new(),
                 };
                 let summary = super::sandboxes::sandbox_summary_from_workspace(&ws);
                 (Some(ws), Some(summary))

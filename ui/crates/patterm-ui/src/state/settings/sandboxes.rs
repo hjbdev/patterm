@@ -510,6 +510,7 @@ impl AppState {
                 && let Some(view) =
                     result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
+                self.settings.sandboxes.loading = false;
                 self.settings.sandboxes.max_concurrent_input =
                     TextEdit::new(bounded_value(&view.settings.max_concurrent).to_string());
                 self.settings.sandboxes.error = None;
@@ -540,6 +541,7 @@ impl AppState {
                 && let Some(view) =
                     result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
+                self.settings.sandboxes.loading = false;
                 // Never keep the entered token in memory after a successful write.
                 self.settings.sandboxes.token_input = TextEdit::new("");
                 self.settings.sandboxes.token_error = None;
@@ -568,6 +570,7 @@ impl AppState {
                 && let Some(view) =
                     result.and_then(|v| serde_json::from_value::<SandboxSettingsView>(v).ok())
             {
+                self.settings.sandboxes.loading = false;
                 self.settings.sandboxes.token_input = TextEdit::new("");
                 self.settings.sandboxes.token_error = None;
                 self.settings.sandboxes.token_force_confirm = None;

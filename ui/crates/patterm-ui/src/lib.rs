@@ -450,6 +450,30 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.adopt_sandbox_workspace(ws.clone());
         s.sandbox_open_session(&ws.id);
     }),
+    ("conv-sandbox-destroyed-prompts", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+        ws.state = patterm_protocol::sandboxes::SandboxState::Destroyed;
+        ws.phase = patterm_protocol::sandboxes::SandboxPhase::Destroyed;
+        ws.status_message = Some("Sprite destroyed and verified deleted".into());
+        ws.cleanup_verified = true;
+        ws.can_cancel = false;
+        ws.can_retrieve = false;
+        ws.can_resume = false;
+        ws.can_destroy = false;
+        ws.has_publish_request = None;
+        ws.last_retrieval = None;
+        ws.unsent_prompts = vec![
+            "Follow up with clippy --all-targets after the first task finishes.".into(),
+            "Verify mobile viewport layout at 390x844.".into(),
+        ];
+        ws.unconfirmed_prompts = vec!["Run the database migration dry-run before pushing.".into()];
+        s.sandboxes.git_statuses.remove(&ws.id);
+        s.adopt_sandbox_workspace(ws.clone());
+        s.sandbox_open_session(&ws.id);
+    }),
     ("sandbox-git-modal", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Detail;

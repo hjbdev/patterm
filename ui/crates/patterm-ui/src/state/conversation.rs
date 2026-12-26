@@ -1968,6 +1968,16 @@ impl AppState {
         if !self.can_change()
             || !self.conversation_controlling()
             || self.conversation.send_failure(message_id).is_none()
+            || self.active_conversation_sandbox().is_some_and(|info| {
+                matches!(
+                    info.state,
+                    SandboxState::Failed
+                        | SandboxState::Cancelled
+                        | SandboxState::Cancelling
+                        | SandboxState::Destroyed
+                        | SandboxState::Destroying
+                )
+            })
         {
             return;
         }
@@ -2082,10 +2092,59 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_failed(&mut self, message_id: &str, error: String) {
-        let Some((ui, _)) = self.outgoing_owner(message_id) else {
+        if self.conversation.optimistic.contains_key(message_id) {
+            self.conversation.optimistic.insert(message_id.to_owned(), Some(error));
+            let non_ready_sandbox = self
+                .active_conversation_sandbox()
+                .is_some_and(|info| info.state != SandboxState::Ready);
+            if non_ready_sandbox
+                && self.composer.text.trim().is_empty()
+                && let Some(text) = self
+                    .messages
+                    .iter()
+                    .find(|row| row.id == message_id)
+                    .map(|row| row.text.clone())
+                    .filter(|t| !t.trim().is_empty())
+            {
+                self.composer = TextEdit::new(text);
+            }
+            return;
+        }
+        let Some((session_id, rejected_text)) = self
+            .drafts
+            .iter_mut()
+            .find(|(_, d)| d.ui.optimistic.contains_key(message_id))
+            .map(|(sid, d)| {
+                d.ui.optimistic.insert(message_id.to_owned(), Some(error));
+                let text = d
+                    .outgoing
+                    .iter()
+                    .find(|row| row.id == message_id)
+                    .map(|row| row.text.clone())
+                    .filter(|t| !t.trim().is_empty());
+                (sid.clone(), text)
+            })
+        else {
             return;
         };
-        ui.optimistic.insert(message_id.to_owned(), Some(error));
+        let non_ready_sandbox = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.sandbox.as_ref())
+            .is_some_and(|sb| sb.state != SandboxState::Ready)
+            || self
+                .sandboxes
+                .workspaces
+                .values()
+                .any(|ws| ws.session_id == session_id && ws.state != SandboxState::Ready);
+        if non_ready_sandbox
+            && let Some(text) = rejected_text
+            && let Some(draft) = self.drafts.get_mut(&session_id)
+            && draft.editor.text.trim().is_empty()
+        {
+            draft.editor = TextEdit::new(text);
+        }
     }
 
     /// Stop the running turn.

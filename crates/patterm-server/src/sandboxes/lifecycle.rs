@@ -766,6 +766,19 @@ async fn provision_task(
             .await
             .unwrap_or(false)
     {
+        // Close admission and archive accepted prompts while still holding
+        // `send_guard`, then release BEFORE stopping harness / remote cleanup.
+        let _ = store::close_admission_and_archive_prompts(
+            &app.db,
+            &sandbox_id,
+            &process_id,
+            SandboxState::Cancelling,
+            SandboxPhase::Cancelling,
+            "Cancelling provisioning and cleaning up sandbox",
+            None,
+            false,
+        )
+        .await;
         drop(send_guard);
         let _ = app.harnesses.stop(&session_id).await;
         app.sandboxes.close_bridge(&sandbox_id);
@@ -789,6 +802,7 @@ async fn provision_task(
             // A concurrent cancel or destroy already moved the sandbox out of
             // `provisioning`. Stop the newly started host session and let
             // cancellation/destroy own cleanup without flushing held prompts.
+            let _ = store::archive_and_clear_held_prompts(&app.db, &sandbox_id, &process_id).await;
             drop(send_guard);
             let _ = app.harnesses.stop(&session_id).await;
             app.sandboxes.close_bridge(&sandbox_id);
@@ -813,6 +827,18 @@ async fn provision_task(
             return;
         }
         Err(error) => {
+            let sanitized = runtime::sanitize_error(error.to_string(), Some(&token));
+            let _ = store::close_admission_and_archive_prompts(
+                &app.db,
+                &sandbox_id,
+                &process_id,
+                SandboxState::Failed,
+                SandboxPhase::Failed,
+                "Provisioning failed",
+                Some(&sanitized),
+                !sprite_created,
+            )
+            .await;
             drop(send_guard);
             let _ = app.harnesses.stop(&session_id).await;
             app.sandboxes.close_bridge(&sandbox_id);
@@ -824,7 +850,7 @@ async fn provision_task(
                 &sprite_name,
                 sprite_created,
                 Some(&token),
-                runtime::sanitize_error(error.to_string(), Some(&token)),
+                sanitized,
             )
             .await;
             app.sandboxes.clear_cancel(&sandbox_id);
@@ -835,6 +861,18 @@ async fn provision_task(
     // Track the live session while still holding the send chain so any
     // concurrent prompt waits until both `ready` and `track` are settled.
     if let Err(error) = app.agents.track(&app, &session_id).await {
+        let sanitized = runtime::sanitize_error(error.to_string(), Some(&token));
+        let _ = store::close_admission_and_archive_prompts(
+            &app.db,
+            &sandbox_id,
+            &process_id,
+            SandboxState::Failed,
+            SandboxPhase::Failed,
+            "Provisioning failed",
+            Some(&sanitized),
+            !sprite_created,
+        )
+        .await;
         drop(send_guard);
         let _ = app.agents.stop(&app, &process_id).await;
         app.sandboxes.close_bridge(&sandbox_id);
@@ -846,7 +884,7 @@ async fn provision_task(
             &sprite_name,
             sprite_created,
             Some(&token),
-            runtime::sanitize_error(error.to_string(), Some(&token)),
+            sanitized,
         )
         .await;
         app.sandboxes.clear_cancel(&sandbox_id);
@@ -873,7 +911,22 @@ async fn finish_cancelled(
     token: Option<&str>,
 ) {
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, process_id).await;
+    // Atomically close prompt admission and archive any accepted prompts under
+    // the per-process send chain BEFORE awaiting remote cleanup I/O.
+    {
+        let _send_guard = app.agents.hold_send_chain(process_id).await;
+        let _ = store::close_admission_and_archive_prompts(
+            &app.db,
+            sandbox_id,
+            process_id,
+            SandboxState::Cancelling,
+            SandboxPhase::Cancelling,
+            "Cancelling provisioning and cleaning up sandbox",
+            None,
+            !sprite_created,
+        )
+        .await;
+    }
 
     let (verified, cleanup_err) = if sprite_created {
         match token {
@@ -930,7 +983,23 @@ async fn finish_failed(
     error_message: String,
 ) {
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, process_id).await;
+    // Atomically close prompt admission (`state = 'failed'`) and archive all
+    // already-accepted prompts under the per-process send chain BEFORE remote
+    // cleanup I/O so no racing `send()` can enqueue prompts after archiving.
+    {
+        let _send_guard = app.agents.hold_send_chain(process_id).await;
+        let _ = store::close_admission_and_archive_prompts(
+            &app.db,
+            sandbox_id,
+            process_id,
+            SandboxState::Failed,
+            SandboxPhase::Failed,
+            "Provisioning failed",
+            Some(&error_message),
+            !sprite_created,
+        )
+        .await;
+    }
 
     let (verified, full_error) = if sprite_created {
         if let Some(token) = token {
@@ -992,7 +1061,15 @@ pub async fn cancel(app: &App, sandbox_id: &str) -> AppResult<SandboxWorkspace> 
         ));
     }
 
-    let transitioned = store::mark_cancelling_cas(&app.db, sandbox_id).await?;
+    let transitioned = {
+        let _send_guard = app.agents.hold_send_chain(&row.process_id).await;
+        let transitioned = store::mark_cancelling_cas(&app.db, sandbox_id).await?;
+        if transitioned || state == SandboxState::Cancelling {
+            let _ =
+                store::archive_and_clear_held_prompts(&app.db, sandbox_id, &row.process_id).await;
+        }
+        transitioned
+    };
     if !transitioned && state != SandboxState::Cancelling {
         let latest = store::find_row(&app.db, sandbox_id).await?.ok_or_else(|| {
             AppError::http(
@@ -1679,7 +1756,10 @@ pub async fn destroy(
         tracing::debug!(%error, process = %row.process_id, "stopping sandbox agent during destroy");
     }
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, &row.process_id).await;
+    {
+        let _send_guard = app.agents.hold_send_chain(&row.process_id).await;
+        let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, &row.process_id).await;
+    }
 
     if row.sprite_created != 0 {
         let vault = app.secrets.vault();

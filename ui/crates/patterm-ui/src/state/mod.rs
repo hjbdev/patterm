@@ -2286,10 +2286,11 @@ impl AppState {
                         }
                         return;
                     }
-                    if let Some(err) = error
-                        && let Some(message_id) = id.strip_prefix("agent_send:")
-                    {
-                        self.on_agent_send_failed(message_id, err);
+                    if let Some(message_id) = id.strip_prefix("agent_send:") {
+                        self.on_agent_send_failed(
+                            message_id,
+                            error.unwrap_or_else(|| "Could not send prompt.".into()),
+                        );
                     }
                     return;
                 }

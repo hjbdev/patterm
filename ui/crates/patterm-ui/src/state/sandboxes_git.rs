@@ -1352,8 +1352,7 @@ impl AppState {
                         ""
                     }
                 );
-                let seq = self.sandboxes.git_status_seq.entry(sandbox_id.to_owned()).or_insert(0);
-                *seq = seq.wrapping_add(1);
+                self.supersede_git_status(sandbox_id);
                 self.adopt_sandbox_git_status(res.status);
                 if let Some(modal) = self.sandboxes.git_modal.as_mut()
                     && modal.sandbox_id == sandbox_id
@@ -1394,8 +1393,7 @@ impl AppState {
                     res.remote,
                     res.branch
                 );
-                let seq = self.sandboxes.git_status_seq.entry(sandbox_id.to_owned()).or_insert(0);
-                *seq = seq.wrapping_add(1);
+                self.supersede_git_status(sandbox_id);
                 self.adopt_sandbox_git_status(res.status);
                 if let Some(modal) = self.sandboxes.git_modal.as_mut()
                     && modal.sandbox_id == sandbox_id
@@ -1431,8 +1429,7 @@ impl AppState {
                 && res.status.sandbox_id == sandbox_id
             {
                 let note = format!("Created pull request: {}", res.pull_request.url);
-                let seq = self.sandboxes.git_status_seq.entry(sandbox_id.to_owned()).or_insert(0);
-                *seq = seq.wrapping_add(1);
+                self.supersede_git_status(sandbox_id);
                 self.adopt_sandbox_git_status(res.status);
                 if let Some(modal) = self.sandboxes.git_modal.as_mut()
                     && modal.sandbox_id == sandbox_id
@@ -1467,8 +1464,7 @@ impl AppState {
                     result.and_then(|v| serde_json::from_value::<SandboxGitStatus>(v).ok())
                 && status.sandbox_id == sandbox_id
             {
-                let seq = self.sandboxes.git_status_seq.entry(sandbox_id.to_owned()).or_insert(0);
-                *seq = seq.wrapping_add(1);
+                self.supersede_git_status(sandbox_id);
                 self.adopt_sandbox_git_status(status);
                 if let Some(modal) = self.sandboxes.git_modal.as_mut()
                     && modal.sandbox_id == sandbox_id
@@ -1485,5 +1481,16 @@ impl AppState {
         }
 
         false
+    }
+
+    /// Supersede any older in-flight `GET /api/sandboxes/{id}/git` reply when an
+    /// authoritative Git mutation reply (`import`, `push`, `pr`, `dismiss`)
+    /// delivers a newer `SandboxGitStatus`, clearing `git_loading` so `Refresh`
+    /// never stays disabled when the superseded GET reply is discarded.
+    fn supersede_git_status(&mut self, sandbox_id: &str) {
+        let seq = self.sandboxes.git_status_seq.entry(sandbox_id.to_owned()).or_insert(0);
+        *seq = seq.wrapping_add(1);
+        self.sandboxes.git_loading.remove(sandbox_id);
+        self.sandboxes.git_errors.remove(sandbox_id);
     }
 }

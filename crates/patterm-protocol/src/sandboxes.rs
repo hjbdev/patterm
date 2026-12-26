@@ -480,11 +480,17 @@ pub struct SandboxWorkspace {
     /// True when the latest retrieval includes an undismissed agent publish request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_publish_request: Option<bool>,
-    /// Prompt texts queued before/during provisioning that could not be
-    /// delivered because provisioning failed or was cancelled. Preserved
+    /// Prompt texts confirmed never sent to the agent (queued while
+    /// provisioning failed, was cancelled, or was destroyed). Preserved
     /// strictly for user copy/restore after reload; never auto-replayed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsent_prompts: Vec<String>,
+    /// Prompt texts whose delivery to the agent had already started but could
+    /// not be confirmed before the sandbox was destroyed or ended. Kept
+    /// strictly separate from `unsent_prompts` because they may already have
+    /// reached the agent; copy-only, never auto-replayed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_prompts: Vec<String>,
 }
 
 /// `GET /api/sandboxes`.

@@ -64,6 +64,7 @@ pub struct SandboxRow {
     pub pr_opened_at: Option<String>,
     pub pr_reference_id: Option<String>,
     pub failed_prompts_json: String,
+    pub unconfirmed_prompts_json: String,
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -379,18 +380,21 @@ pub async fn delete_verified_for_project_in(
     Ok(())
 }
 
-/// Atomically snapshots any undelivered held prompts for a sandboxed process
-/// into `sandboxes.failed_prompts_json` (for user copy/restore after reload)
-/// and deletes them from `integrated_held_prompts` so they can never be
-/// auto-replayed.
-pub async fn archive_and_clear_held_prompts(
-    db: &Database,
+/// Prompt texts archived out of `integrated_held_prompts`, strictly partitioned
+/// by delivery certainty so unconfirmed deliveries are never presented as never sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchivedPrompts {
+    pub unsent: Vec<String>,
+    pub unconfirmed: Vec<String>,
+}
+
+async fn archive_and_clear_held_prompts_in(
+    tx: &mut sqlx::SqliteConnection,
     sandbox_id: &str,
     process_id: &str,
-) -> AppResult<Vec<String>> {
-    let mut tx = db.begin().await?;
-    let payloads: Vec<String> = sqlx::query_scalar(
-        "select payload from integrated_held_prompts
+) -> AppResult<ArchivedPrompts> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select state, payload from integrated_held_prompts
          where process_id = ?
          order by seq asc",
     )
@@ -398,33 +402,51 @@ pub async fn archive_and_clear_held_prompts(
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut texts: Vec<String> = sqlx::query_scalar::<_, Option<String>>(
-        "select failed_prompts_json from sandboxes where id = ?",
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "select failed_prompts_json, unconfirmed_prompts_json from sandboxes where id = ?",
     )
     .bind(sandbox_id)
     .fetch_optional(&mut *tx)
-    .await?
-    .flatten()
-    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-    .unwrap_or_default();
+    .await?;
 
-    for payload in payloads {
+    let (mut unsent, mut unconfirmed) = existing
+        .map(|(failed_raw, unconfirmed_raw)| {
+            (
+                serde_json::from_str::<Vec<String>>(&failed_raw).unwrap_or_default(),
+                serde_json::from_str::<Vec<String>>(&unconfirmed_raw).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+
+    let mut changed = false;
+    for (state, payload) in rows {
         if let Ok(resolved) = serde_json::from_str::<Resolved>(&payload) {
             let trimmed = resolved.text.trim();
             if !trimmed.is_empty() {
-                texts.push(resolved.text);
+                if state == "unconfirmed" {
+                    unconfirmed.push(resolved.text);
+                } else {
+                    unsent.push(resolved.text);
+                }
+                changed = true;
             }
         }
     }
 
-    if !texts.is_empty() {
-        let encoded = serde_json::to_string(&texts)?;
-        sqlx::query("update sandboxes set failed_prompts_json = ?, updated_at = ? where id = ?")
-            .bind(&encoded)
-            .bind(now_iso())
-            .bind(sandbox_id)
-            .execute(&mut *tx)
-            .await?;
+    if changed {
+        let unsent_json = serde_json::to_string(&unsent)?;
+        let unconfirmed_json = serde_json::to_string(&unconfirmed)?;
+        sqlx::query(
+            "update sandboxes
+             set failed_prompts_json = ?, unconfirmed_prompts_json = ?, updated_at = ?
+             where id = ?",
+        )
+        .bind(&unsent_json)
+        .bind(&unconfirmed_json)
+        .bind(now_iso())
+        .bind(sandbox_id)
+        .execute(&mut *tx)
+        .await?;
     }
 
     sqlx::query("delete from integrated_held_prompts where process_id = ?")
@@ -432,8 +454,70 @@ pub async fn archive_and_clear_held_prompts(
         .execute(&mut *tx)
         .await?;
 
+    Ok(ArchivedPrompts {
+        unsent,
+        unconfirmed,
+    })
+}
+
+/// Atomically snapshots any remaining `integrated_held_prompts` rows for a
+/// sandboxed process into `sandboxes.failed_prompts_json` (`state = 'held'`)
+/// and `sandboxes.unconfirmed_prompts_json` (`state = 'unconfirmed'`), then
+/// deletes all `integrated_held_prompts` rows so zero auto-replay can occur.
+pub async fn archive_and_clear_held_prompts(
+    db: &Database,
+    sandbox_id: &str,
+    process_id: &str,
+) -> AppResult<ArchivedPrompts> {
+    let mut tx = db.begin().await?;
+    let archived = archive_and_clear_held_prompts_in(&mut tx, sandbox_id, process_id).await?;
     tx.commit().await?;
-    Ok(texts)
+    Ok(archived)
+}
+
+/// Atomically closes prompt admission (moving `sandboxes.state` out of
+/// `'provisioning'` without overwriting an in-flight/completed destroy) AND
+/// archives + clears all held/unconfirmed prompts in ONE SQLite transaction.
+///
+/// Must be called while holding `app.agents.hold_send_chain(process_id)` and
+/// BEFORE any remote cleanup I/O so no racing `send()` can enqueue prompts
+/// after archiving.
+#[allow(clippy::too_many_arguments)]
+pub async fn close_admission_and_archive_prompts(
+    db: &Database,
+    sandbox_id: &str,
+    process_id: &str,
+    target_state: SandboxState,
+    target_phase: SandboxPhase,
+    status_message: &str,
+    error: Option<&str>,
+    cleanup_verified: bool,
+) -> AppResult<ArchivedPrompts> {
+    let now = now_iso();
+    let verified_at = cleanup_verified.then(|| now.clone());
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "update sandboxes
+         set state = ?, phase = ?, status_message = ?,
+             error = coalesce(?, error),
+             cleanup_verified = case when ? then 1 else cleanup_verified end,
+             cleanup_verified_at = coalesce(?, cleanup_verified_at),
+             updated_at = ?
+         where id = ? and state not in ('destroying', 'destroyed')",
+    )
+    .bind(target_state.as_str())
+    .bind(target_phase.as_str())
+    .bind(status_message)
+    .bind(error)
+    .bind(cleanup_verified)
+    .bind(verified_at)
+    .bind(&now)
+    .bind(sandbox_id)
+    .execute(&mut *tx)
+    .await?;
+    let archived = archive_and_clear_held_prompts_in(&mut tx, sandbox_id, process_id).await?;
+    tx.commit().await?;
+    Ok(archived)
 }
 
 pub async fn find_row(db: &Database, sandbox_id: &str) -> AppResult<Option<SandboxRow>> {
@@ -621,7 +705,7 @@ pub async fn mark_failed(
              cleanup_verified = case when ? then 1 else cleanup_verified end,
              cleanup_verified_at = coalesce(?, cleanup_verified_at),
              updated_at = ?
-         where id = ?",
+         where id = ? and state not in ('destroying', 'destroyed')",
     )
     .bind(error)
     .bind(cleanup_verified)
@@ -651,7 +735,7 @@ pub async fn mark_cancelled(
              cleanup_verified_at = coalesce(?, cleanup_verified_at),
              destroyed_at = coalesce(?, destroyed_at),
              updated_at = ?
-         where id = ?",
+         where id = ? and state not in ('destroying', 'destroyed')",
     )
     .bind(cleanup_verified)
     .bind(error)
@@ -1061,6 +1145,8 @@ fn build_workspace(
         .is_some_and(|req| !req.dismissed);
     let unsent_prompts: Vec<String> =
         serde_json::from_str(&row.failed_prompts_json).unwrap_or_default();
+    let unconfirmed_prompts: Vec<String> =
+        serde_json::from_str(&row.unconfirmed_prompts_json).unwrap_or_default();
 
     SandboxWorkspace {
         id: row.id,
@@ -1099,6 +1185,7 @@ fn build_workspace(
         pr_url: row.pr_url,
         has_publish_request: has_publish_request.then_some(true),
         unsent_prompts,
+        unconfirmed_prompts,
     }
 }
 
@@ -1344,13 +1431,33 @@ mod tests {
             "mark_ready_cas must never overwrite cancelling"
         );
 
-        // 4b. Archiving held prompts preserves text on SandboxWorkspace while
-        // emptying integrated_held_prompts so zero auto-replay can happen.
-        let archived =
-            archive_and_clear_held_prompts(&db, &reserved.sandbox_id, &reserved.process_id)
-                .await
-                .expect("archive held prompts");
-        assert_eq!(archived, vec!["hello claude".to_owned()]);
+        // 4b. Archiving held prompts strictly separates confirmed-unsent (`held`)
+        // from delivery-unconfirmed (`unconfirmed`) prompts while emptying
+        // `integrated_held_prompts` so zero auto-replay can happen.
+        sqlx::query(
+            "insert into integrated_held_prompts (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+             values (?, ?, '{\"text\":\"maybe arrived\"}', 'h', 'turn', 'unconfirmed', ?)",
+        )
+        .bind(&reserved.process_id)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&now)
+        .execute(db.write())
+        .await
+        .expect("insert unconfirmed prompt");
+        let archived = close_admission_and_archive_prompts(
+            &db,
+            &reserved.sandbox_id,
+            &reserved.process_id,
+            SandboxState::Failed,
+            SandboxPhase::Failed,
+            "Provisioning failed",
+            Some("boom"),
+            false,
+        )
+        .await
+        .expect("close admission and archive prompts");
+        assert_eq!(archived.unsent, vec!["hello claude".to_owned()]);
+        assert_eq!(archived.unconfirmed, vec!["maybe arrived".to_owned()]);
         let remaining_held: i64 =
             sqlx::query_scalar("select count(*) from integrated_held_prompts where process_id = ?")
                 .bind(&reserved.process_id)
@@ -1362,7 +1469,9 @@ mod tests {
             .await
             .expect("get workspace")
             .expect("workspace exists");
+        assert_eq!(ws.state, SandboxState::Failed);
         assert_eq!(ws.unsent_prompts, vec!["hello claude".to_owned()]);
+        assert_eq!(ws.unconfirmed_prompts, vec!["maybe arrived".to_owned()]);
 
         // 5. Anti-cascade trigger prevents deleting unverified sandbox record.
         let delete_unverified = sqlx::query("delete from sandboxes where id = ?")
