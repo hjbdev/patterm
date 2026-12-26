@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- An agent finishing a turn no longer wakes a bot that has Digests on. The bot reads about finished turns with the next message or notification it gets, one line for each agent. Requests, failures, messages and agents the bot started itself still wake it straight away, and your own notifications are the same as before.
+- An agent finishing a turn no longer wakes a bot that has Digests on. The bot reads about finished turns with the next message or notification it gets, one line for each agent. Requests, failures, messages and the bot’s own child agents still wake it straight away, and your own notifications are the same as before.
 
 ### Fixed
 
