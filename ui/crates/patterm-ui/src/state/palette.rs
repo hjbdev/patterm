@@ -5811,6 +5811,36 @@ mod sidebar_view_tests {
     }
 
     #[test]
+    fn a_confirmed_restart_reaches_a_responding_sandboxed_agent() {
+        use crate::state::record_actions::tests::{live, next};
+
+        for loaded in [true, false] {
+            let (mut s, received) = live();
+            s.tab = Tab::Conversation;
+            s.sessions.retain(|session| session.id == "sess_rune_spike");
+            let mut ws = crate::state::sandboxes::demo_sandbox_workspace();
+            ws.session_id = "sess_rune_spike".into();
+            ws.process_id = s.sessions[0].process_id.clone();
+            ws.can_resume = false;
+            s.sessions[0].asking = None;
+            s.sessions[0].activity = "working".into();
+            s.sessions[0].sandbox =
+                Some(crate::state::sandboxes::sandbox_summary_from_workspace(&ws));
+            s.sandboxes.workspaces.clear();
+            if loaded {
+                s.conversation.sandbox = Some(Box::new(ws));
+            }
+            assert!(s.active_conversation_sandbox().is_some());
+            s.open_palette();
+            s.nav.palette.query = TextEdit::new("restart agent");
+            s.palette_run_highlighted();
+            assert!(!s.conversation.restarting, "nothing is sent before the answer");
+            s.palette_run_highlighted();
+            assert_eq!(next(&received, "patterm:agent:restart")["force"], true, "{loaded}");
+        }
+    }
+
+    #[test]
     fn palette_lists_and_opens_native_children_with_keyboard() {
         use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
         use rune::{Key, KeyEvent, Mods};

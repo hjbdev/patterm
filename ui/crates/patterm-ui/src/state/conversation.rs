@@ -2420,12 +2420,13 @@ impl AppState {
 
     /// Resume an agent's conversation in a new process (`agentWrite('restart')`). The server
     /// refuses one that is responding unless `force`, which the person must have confirmed.
-    /// For sandboxed sessions, routes explicitly through sandbox resume (never local fallback).
+    /// A stopped sandboxed agent goes through sandbox resume. The server routes a forced restart
+    /// to the sandbox itself (never local fallback).
     pub fn restart_agent(&mut self, force: bool) {
         if self.conversation.restarting || !self.can_change() {
             return;
         }
-        if let Some(info) = self.active_conversation_sandbox() {
+        if let Some(info) = self.active_conversation_sandbox().filter(|_| !force) {
             if !info.can_resume {
                 return;
             }
