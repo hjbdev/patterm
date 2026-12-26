@@ -6,8 +6,12 @@
 //! (`IntegratedConversationMessage`, `IntegratedPermission` and the rest), so
 //! a field is omitted rather than null when the harness has no value.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::bots::without_finished_turns;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,6 +93,15 @@ impl Message {
             created_at: None,
             completed_at: None,
         }
+    }
+
+    /// The text its sender wrote, without the finished turns Patterm added to
+    /// a bot's prompt.
+    pub fn sent_text(&self) -> Cow<'_, str> {
+        let typed = (self.role == Role::User && self.kind == MessageKind::Text)
+            .then(|| without_finished_turns(&self.text))
+            .flatten();
+        typed.map_or(Cow::Borrowed(&self.text), Cow::Owned)
     }
 
     /// A notice row at `level`.

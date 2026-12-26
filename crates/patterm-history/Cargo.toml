@@ -17,6 +17,7 @@ libsqlite3-sys = { version = "=0.40.0", default-features = false }
 # Watches history sources for new transcripts.
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 patterm-platform = { path = "../patterm-platform" }
+patterm-protocol = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 # preserve_order: metadata is flattened for search in JSON.parse key order.

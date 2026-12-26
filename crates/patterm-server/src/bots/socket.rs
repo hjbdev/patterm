@@ -120,7 +120,7 @@ struct VoiceAudio {
 /// The ID is also the prompt's native message ID, so a repeat after the bot
 /// got the message but before it was stored is answered from the prompt
 /// ledger rather than sent again.
-async fn send(app: &App, request: BotSendRequest) -> AppResult<serde_json::Value> {
+pub(crate) async fn send(app: &App, request: BotSendRequest) -> AppResult<serde_json::Value> {
     let process_id = request
         .process_id
         .as_deref()
