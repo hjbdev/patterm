@@ -38,7 +38,7 @@ pub use claude_mcp::{
 };
 pub use codex::{
     CodexSandboxBridge, DEFAULT_CODEX_CONNECT_TIMEOUT_MS, DEFAULT_PINNED_CODEX_VERSION,
-    RemoteCodexInfo, ensure_remote_codex,
+    RemoteCodexInfo, ensure_remote_codex, probe_remote_codex_exec_server,
 };
 pub use daemon::{
     RemoteDaemonBootstrap, SANDBOX_MCP_BINARY_NAME, UnixIpcServer, WS_DAEMON_BINARY_NAME,
@@ -52,14 +52,15 @@ pub use driver::{
 };
 pub use source::{
     AgentGitPublishRequest, DEFAULT_EMPTY_EXPORT_MAX_BYTES, DEFAULT_MAX_CLEAN_BUNDLE_BYTES,
-    DEFAULT_SANDBOX_GIT_AUTHOR_EMAIL, DEFAULT_SANDBOX_GIT_AUTHOR_NAME, GitAuthorIdentity,
-    MAX_PUBLISH_REQUEST_BYTES, PUBLISH_HELPER_NAME, PreparedWorkspace, PublishRequestAction,
-    RetrievedCommit, RetrievedEmptyArchive, RetrievedGitChanges, RetrievedWorkspace,
-    SNAPSHOT_BUNDLE_REF, WorkspacePrepareOptions, WorkspaceSource, ensure_not_shallow_repo,
-    install_publish_helper, make_sandbox_branch_name, parse_publish_request_bytes,
-    prepare_workspace, prepare_workspace_with_options, publish_request_home_rel_path,
-    publish_request_tmp_path, resolve_host_git_identity, retrieve_empty_workspace,
-    retrieve_git_changes, retrieve_workspace, validate_sandbox_branch_name,
+    DEFAULT_SANDBOX_GIT_AUTHOR_EMAIL, DEFAULT_SANDBOX_GIT_AUTHOR_NAME, DivergedStagedIndexError,
+    GitAuthorIdentity, MAX_PUBLISH_REQUEST_BYTES, PUBLISH_HELPER_NAME, PreparedWorkspace,
+    PublishRequestAction, RetrievedCommit, RetrievedEmptyArchive, RetrievedGitChanges,
+    RetrievedWorkspace, SNAPSHOT_BUNDLE_REF, WorkspacePrepareOptions, WorkspaceSource,
+    ensure_not_shallow_repo, install_publish_helper, is_diverged_staged_index_error,
+    make_sandbox_branch_name, parse_publish_request_bytes, prepare_workspace,
+    prepare_workspace_with_options, publish_request_home_rel_path, publish_request_tmp_path,
+    resolve_host_git_identity, retrieve_empty_workspace, retrieve_git_changes, retrieve_workspace,
+    validate_sandbox_branch_name,
 };
 pub use sprites::{
     DEFAULT_API_URL, DEFAULT_OWNED_PREFIX, MAX_HTTP_RESPONSE_BYTES, PROVIDER_LABEL,

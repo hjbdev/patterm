@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
@@ -25,8 +26,15 @@ use crate::source::shell_quote;
 /// Default Codex `environment/add` connection timeout (milliseconds).
 pub const DEFAULT_CODEX_CONNECT_TIMEOUT_MS: u64 = 20_000;
 
-/// Default pinned Codex CLI version bootstrapped if missing inside a sandbox.
-pub const DEFAULT_PINNED_CODEX_VERSION: &str = "0.118.0";
+/// Default pinned Codex CLI version bootstrapped if missing (or lacking
+/// `exec-server --listen stdio`) inside a sandbox.
+pub const DEFAULT_PINNED_CODEX_VERSION: &str = "0.179.0";
+
+const EXEC_SERVER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROBE_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_PROBE_STDERR_BYTES: usize = 4 * 1024;
+const EXEC_SERVER_PROBE_INIT: &[u8] =
+    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientName\":\"patterm-probe\"}}\n";
 
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRIDGE_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -38,10 +46,179 @@ pub struct RemoteCodexInfo {
     pub bootstrapped: bool,
 }
 
+/// Probes a remote Codex binary by checking executability, reading `--version`,
+/// and verifying a real `exec-server --listen stdio` JSON-RPC `initialize`
+/// handshake over `driver.open_exec_stream`.
+///
+/// Older Codex releases (such as `0.118.0`) parse `exec-server` as a positional
+/// prompt argument when invoked with `--help` and exit `0`, so `--help` is
+/// never trusted as proof of `exec-server` support.
+pub async fn probe_remote_codex_exec_server(
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
+    binary_path: &str,
+) -> Result<String> {
+    let trimmed = binary_path.trim();
+    if trimmed.is_empty() {
+        bail!("remote Codex binary path must be non-empty");
+    }
+
+    let ver_out = driver
+        .exec(
+            instance_name,
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "set -eu; [ -x \"$1\" ] || { echo \"not executable: $1\" >&2; exit 1; }; \
+                 ver=\"$(\"$1\" --version 2>/dev/null | head -n 1 || true)\"; \
+                 [ -n \"$ver\" ] || { echo \"empty --version output: $1\" >&2; exit 1; }; \
+                 printf '%s\\n' \"$ver\""
+                    .to_owned(),
+                "patterm-codex-version".to_owned(),
+                trimmed.to_owned(),
+            ],
+            None,
+            &[],
+            None,
+            Duration::from_secs(15),
+        )
+        .await?;
+    if ver_out.exit_code != 0 {
+        bail!(
+            "remote Codex candidate '{trimmed}' is not runnable (exit {}): {}",
+            ver_out.exit_code,
+            ver_out.stderr_lossy().trim()
+        );
+    }
+    let version = ver_out
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    if version.is_empty() {
+        bail!("remote Codex candidate '{trimmed}' returned an empty --version");
+    }
+
+    let argv = vec![
+        trimmed.to_owned(),
+        "exec-server".to_owned(),
+        "--listen".to_owned(),
+        "stdio".to_owned(),
+    ];
+    let mut stream = driver
+        .open_exec_stream(instance_name, &argv, None, &[])
+        .await
+        .with_context(|| format!("failed to start '{trimmed} exec-server --listen stdio'"))?;
+
+    if let Err(err) = stream.send_stdin(EXEC_SERVER_PROBE_INIT).await {
+        stream.close().await;
+        bail!("failed to send exec-server initialize probe to '{trimmed}': {err}");
+    }
+
+    let probe_result = tokio::time::timeout(EXEC_SERVER_PROBE_TIMEOUT, async {
+        let mut stdout_buf = Vec::<u8>::new();
+        let mut stderr_buf = Vec::<u8>::new();
+        while let Some(ev) = stream.recv().await {
+            match ev {
+                Ok(ExecStreamEvent::Stdout(chunk)) => {
+                    stdout_buf.extend_from_slice(&chunk);
+                    if stdout_buf.len() > MAX_PROBE_STDOUT_BYTES {
+                        bail!(
+                            "remote Codex '{trimmed}' exceeded {MAX_PROBE_STDOUT_BYTES} bytes without an exec-server initialize response"
+                        );
+                    }
+                    while let Some(pos) = stdout_buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = stdout_buf.drain(..=pos).collect();
+                        if let Some(res) = parse_exec_server_init_line(&line, trimmed) {
+                            return res;
+                        }
+                    }
+                }
+                Ok(ExecStreamEvent::Stderr(chunk)) => {
+                    if stderr_buf.len() < MAX_PROBE_STDERR_BYTES {
+                        let remain = MAX_PROBE_STDERR_BYTES - stderr_buf.len();
+                        stderr_buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+                    }
+                }
+                Ok(ExecStreamEvent::Exit(code)) => {
+                    if !stdout_buf.is_empty()
+                        && let Some(res) = parse_exec_server_init_line(&stdout_buf, trimmed)
+                    {
+                        return res;
+                    }
+                    let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+                    if stderr_text.is_empty() {
+                        bail!(
+                            "remote Codex '{trimmed}' ({version}) does not support 'exec-server --listen stdio' (exited {code} without initialize response)"
+                        );
+                    } else {
+                        bail!(
+                            "remote Codex '{trimmed}' ({version}) does not support 'exec-server --listen stdio' (exited {code}): {stderr_text}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    bail!("remote Codex '{trimmed}' exec-server probe stream error: {err}");
+                }
+            }
+        }
+        if !stdout_buf.is_empty()
+            && let Some(res) = parse_exec_server_init_line(&stdout_buf, trimmed)
+        {
+            return res;
+        }
+        let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+        if stderr_text.is_empty() {
+            bail!(
+                "remote Codex '{trimmed}' ({version}) closed exec-server stream without an initialize response"
+            );
+        } else {
+            bail!(
+                "remote Codex '{trimmed}' ({version}) closed exec-server stream without an initialize response: {stderr_text}"
+            );
+        }
+    })
+    .await;
+
+    let _ = stream.send_stdin_eof().await;
+    stream.close().await;
+
+    match probe_result {
+        Ok(Ok(())) => Ok(version),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!(
+            "timed out waiting for '{trimmed} exec-server --listen stdio' initialize handshake"
+        ),
+    }
+}
+
+fn parse_exec_server_init_line(raw_line: &[u8], binary_path: &str) -> Option<Result<()>> {
+    let text = std::str::from_utf8(raw_line).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(text).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("id").and_then(Value::as_i64) != Some(1) {
+        return None;
+    }
+    if let Some(err) = obj.get("error") {
+        return Some(Err(anyhow::anyhow!(
+            "remote Codex '{binary_path}' rejected exec-server initialize: {err}"
+        )));
+    }
+    if obj.get("result").is_some() {
+        return Some(Ok(()));
+    }
+    None
+}
+
 /// Ensures a Codex CLI binary supporting `exec-server --listen stdio` is
-/// available inside the sandbox instance. Never assumes Codex is preinstalled:
-/// if missing (or lacking `exec-server`), bootstraps `pinned_version` for the
-/// instance's architecture without transferring any credentials.
+/// available inside the sandbox instance. Never assumes Codex is preinstalled
+/// or trusts `--help`: every existing or newly bootstrapped binary is probed
+/// with an actual `exec-server --listen stdio` JSON-RPC `initialize` handshake.
 pub async fn ensure_remote_codex(
     driver: &dyn SandboxDriver,
     instance_name: &str,
@@ -56,38 +233,132 @@ pub async fn ensure_remote_codex(
         bail!("invalid pinned Codex version '{pinned_version}'");
     }
 
-    let explicit_check = match override_remote_bin {
-        Some(bin) => format!("CANDIDATE={}", shell_quote(bin)),
-        None => "CANDIDATE=\"\"".to_owned(),
-    };
+    if let Some(explicit_bin) = override_remote_bin {
+        let version = probe_remote_codex_exec_server(driver, instance_name, explicit_bin)
+            .await
+            .with_context(|| {
+                format!("configured remote Codex binary '{explicit_bin}' failed exec-server probe")
+            })?;
+        return Ok(RemoteCodexInfo {
+            binary_path: explicit_bin.to_owned(),
+            version,
+            bootstrapped: false,
+        });
+    }
+
+    let mut last_probe_error: Option<String> = None;
+    let existing_candidates = discover_remote_codex_candidates(driver, instance_name).await?;
+    for candidate in existing_candidates {
+        match probe_remote_codex_exec_server(driver, instance_name, &candidate).await {
+            Ok(version) => {
+                return Ok(RemoteCodexInfo {
+                    binary_path: candidate,
+                    version,
+                    bootstrapped: false,
+                });
+            }
+            Err(err) => {
+                last_probe_error = Some(err.to_string());
+            }
+        }
+    }
+
+    if let Some(installed_bin) =
+        bootstrap_codex_github_release(driver, instance_name, pinned_version).await?
+    {
+        match probe_remote_codex_exec_server(driver, instance_name, &installed_bin).await {
+            Ok(version) => {
+                return Ok(RemoteCodexInfo {
+                    binary_path: installed_bin,
+                    version,
+                    bootstrapped: true,
+                });
+            }
+            Err(err) => {
+                last_probe_error = Some(format!(
+                    "bootstrapped GitHub release Codex {pinned_version} failed probe: {err}"
+                ));
+            }
+        }
+    }
+
+    if let Some(npm_bin) = bootstrap_codex_npm(driver, instance_name, pinned_version).await? {
+        match probe_remote_codex_exec_server(driver, instance_name, &npm_bin).await {
+            Ok(version) => {
+                return Ok(RemoteCodexInfo {
+                    binary_path: npm_bin,
+                    version,
+                    bootstrapped: true,
+                });
+            }
+            Err(err) => {
+                last_probe_error = Some(format!(
+                    "bootstrapped npm Codex {pinned_version} failed probe: {err}"
+                ));
+            }
+        }
+    }
+
+    match last_probe_error {
+        Some(detail) => bail!(
+            "failed to locate or bootstrap a remote Codex {pinned_version} supporting 'exec-server --listen stdio' ({detail})"
+        ),
+        None => bail!(
+            "failed to locate or bootstrap a remote Codex {pinned_version} supporting 'exec-server --listen stdio'"
+        ),
+    }
+}
+
+async fn discover_remote_codex_candidates(
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
+) -> Result<Vec<String>> {
+    let discover_script = "\
+set -eu\n\
+for p in \"$(command -v codex 2>/dev/null || true)\" \
+         \"$HOME/.local/bin/codex\" \
+         \"$HOME/.local/codex-npm/node_modules/.bin/codex\" \
+         \"/usr/local/bin/codex\"; do\n\
+  if [ -n \"$p\" ] && [ -x \"$p\" ]; then\n\
+    printf '%s\\n' \"$p\"\n\
+  fi\n\
+done\n";
+    let out = driver
+        .exec(
+            instance_name,
+            &["sh".to_owned()],
+            None,
+            &[],
+            Some(discover_script.as_bytes()),
+            Duration::from_secs(20),
+        )
+        .await?;
+    if out.exit_code != 0 {
+        bail!(
+            "remote Codex discovery failed (exit {}): {}",
+            out.exit_code,
+            out.stderr_lossy().trim()
+        );
+    }
+    let mut candidates = Vec::new();
+    for line in out.stdout_lossy().lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    Ok(candidates)
+}
+
+async fn bootstrap_codex_github_release(
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
+    pinned_version: &str,
+) -> Result<Option<String>> {
     let script = format!(
         "set -eu\n\
          PINNED={pinned}\n\
-         {explicit_check}\n\
-         probe_bin() {{\n\
-           b=\"$1\"\n\
-           [ -n \"$b\" ] || return 1\n\
-           [ -x \"$b\" ] || return 1\n\
-           \"$b\" exec-server --help >/dev/null 2>&1 || return 1\n\
-           ver=\"$(\"$b\" --version 2>/dev/null | head -n 1 || true)\"\n\
-           [ -n \"$ver\" ] || return 1\n\
-           printf '%s\\n%s\\n' \"$b\" \"$ver\"\n\
-           return 0\n\
-         }}\n\
-         if [ -n \"$CANDIDATE\" ]; then\n\
-           if out=\"$(probe_bin \"$CANDIDATE\")\"; then\n\
-             printf 'existing\\n%s\\n' \"$out\"\n\
-             exit 0\n\
-           fi\n\
-           echo \"configured remote codex binary is not compatible: $CANDIDATE\" >&2\n\
-           exit 1\n\
-         fi\n\
-         for p in \"$(command -v codex 2>/dev/null || true)\" \"$HOME/.local/bin/codex\" \"$HOME/.local/codex-npm/node_modules/.bin/codex\" \"/usr/local/bin/codex\"; do\n\
-           if out=\"$(probe_bin \"$p\")\"; then\n\
-             printf 'existing\\n%s\\n' \"$out\"\n\
-             exit 0\n\
-           fi\n\
-         done\n\
+         command -v curl >/dev/null 2>&1 || exit 0\n\
          mkdir -p \"$HOME/.local/bin\"\n\
          arch=\"$(uname -m)\"\n\
          case \"$arch\" in\n\
@@ -99,30 +370,16 @@ pub async fn ensure_remote_codex(
          trap 'rm -rf \"$tmp\"' EXIT\n\
          tarball=\"codex-$target.tar.gz\"\n\
          url=\"https://github.com/openai/codex/releases/download/rust-v$PINNED/$tarball\"\n\
-         if command -v curl >/dev/null 2>&1 && curl -fsSL \"$url\" -o \"$tmp/$tarball\"; then\n\
+         if curl -fsSL \"$url\" -o \"$tmp/$tarball\"; then\n\
            tar -xzf \"$tmp/$tarball\" -C \"$tmp\"\n\
            bin=\"$(find \"$tmp\" -maxdepth 2 -type f \\( -name \"codex-$target\" -o -name codex \\) | head -n 1)\"\n\
            if [ -n \"$bin\" ]; then\n\
              install -m 0755 \"$bin\" \"$HOME/.local/bin/codex\"\n\
-             if out=\"$(probe_bin \"$HOME/.local/bin/codex\")\"; then\n\
-               printf 'bootstrapped\\n%s\\n' \"$out\"\n\
-               exit 0\n\
-             fi\n\
+             printf '%s\\n' \"$HOME/.local/bin/codex\"\n\
            fi\n\
-         fi\n\
-         if command -v npm >/dev/null 2>&1; then\n\
-           npm install --no-audit --no-fund --prefix \"$HOME/.local/codex-npm\" \"@openai/codex@$PINNED\" >&2\n\
-           npm_bin=\"$HOME/.local/codex-npm/node_modules/.bin/codex\"\n\
-           if out=\"$(probe_bin \"$npm_bin\")\"; then\n\
-             printf 'bootstrapped\\n%s\\n' \"$out\"\n\
-             exit 0\n\
-           fi\n\
-         fi\n\
-         echo \"failed to locate or bootstrap pinned codex $PINNED\" >&2\n\
-         exit 1\n",
+         fi\n",
         pinned = shell_quote(pinned_version),
     );
-
     let out = driver
         .exec(
             instance_name,
@@ -134,26 +391,51 @@ pub async fn ensure_remote_codex(
         )
         .await?;
     if out.exit_code != 0 {
-        bail!(
-            "remote Codex probe/bootstrap failed (exit {}): {}",
-            out.exit_code,
-            out.stderr_lossy().trim()
-        );
+        return Ok(None);
     }
-    let stdout = out.stdout_lossy();
-    let lines: Vec<&str> = stdout
+    Ok(out
+        .stdout_lossy()
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() < 3 {
-        bail!("unexpected remote Codex probe output: '{stdout}'");
+        .find(|line| !line.is_empty())
+        .map(str::to_owned))
+}
+
+async fn bootstrap_codex_npm(
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
+    pinned_version: &str,
+) -> Result<Option<String>> {
+    let script = format!(
+        "set -eu\n\
+         PINNED={pinned}\n\
+         command -v npm >/dev/null 2>&1 || exit 0\n\
+         npm install --no-audit --no-fund --prefix \"$HOME/.local/codex-npm\" \"@openai/codex@$PINNED\" >&2\n\
+         npm_bin=\"$HOME/.local/codex-npm/node_modules/.bin/codex\"\n\
+         if [ -x \"$npm_bin\" ]; then\n\
+           printf '%s\\n' \"$npm_bin\"\n\
+         fi\n",
+        pinned = shell_quote(pinned_version),
+    );
+    let out = driver
+        .exec(
+            instance_name,
+            &["sh".to_owned()],
+            None,
+            &[],
+            Some(script.as_bytes()),
+            Duration::from_secs(180),
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Ok(None);
     }
-    Ok(RemoteCodexInfo {
-        bootstrapped: lines[0] == "bootstrapped",
-        binary_path: lines[1].to_owned(),
-        version: lines[2].to_owned(),
-    })
+    Ok(out
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned))
 }
 
 /// Session-scoped loopback bridge connecting host `codex app-server` to a

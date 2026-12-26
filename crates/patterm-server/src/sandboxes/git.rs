@@ -1002,9 +1002,16 @@ async fn status_for_row(app: &App, row: &SandboxRow) -> AppResult<SandboxGitStat
     } else {
         match &latest {
             None => blocked("Retrieve changes from the sandbox first before importing commits."),
-            Some(ret) if ret.bundle_bytes == 0 || ret.bundle_path.is_none() => blocked(
-                "Latest retrieval has no new commits beyond the base commit (only uncommitted changes or no changes).",
-            ),
+            Some(ret)
+                if ret.bundle_bytes == 0
+                    || ret.bundle_path.is_none()
+                    || ret.remote_head.is_none()
+                    || ret.remote_head.as_deref() == row.base_commit.as_deref() =>
+            {
+                blocked(
+                    "Latest retrieval has no new commits beyond the base commit (only uncommitted changes or no changes).",
+                )
+            }
             Some(_) if !base_is_ancestor => blocked(
                 "Sandbox commits have rewritten or unrelated history relative to the base commit; refusing import.",
             ),
@@ -1041,26 +1048,32 @@ async fn status_for_row(app: &App, row: &SandboxRow) -> AppResult<SandboxGitStat
         match &latest {
             None => blocked("Retrieve and import commits before pushing."),
             Some(ret) => {
-                let imported_matches = row.imported_retrieval_id.as_deref()
-                    == Some(ret.id.as_str())
-                    && row.imported_commit.is_some()
-                    && row.imported_commit.as_deref() == ret.remote_head.as_deref();
-                if !imported_matches {
-                    blocked(
-                        "Import the latest retrieved commit into the host branch before pushing.",
-                    )
-                } else if local_branch_head.as_deref() != row.imported_commit.as_deref() {
-                    blocked(format!(
-                        "Local branch '{assigned_branch}' changed on host since import; refusing push."
-                    ))
-                } else if row.pushed_commit.as_deref() == row.imported_commit.as_deref()
-                    && row.pushed_retrieval_id.as_deref() == Some(ret.id.as_str())
+                if let Some(head) = ret
+                    .remote_head
+                    .as_deref()
+                    .filter(|sha| Some(*sha) != row.base_commit.as_deref())
                 {
-                    blocked(format!(
-                        "Reviewed commit is already pushed to origin/{assigned_branch}."
-                    ))
+                    if !base_is_ancestor {
+                        blocked(
+                            "Sandbox commits have rewritten or unrelated history relative to the base commit; refusing push.",
+                        )
+                    } else if row.imported_commit.as_deref() != Some(head) {
+                        blocked(
+                            "Import the latest retrieved commit into the host branch before pushing.",
+                        )
+                    } else if local_branch_head.as_deref() != Some(head) {
+                        blocked(format!(
+                            "Local branch '{assigned_branch}' changed on host since import; refusing push."
+                        ))
+                    } else if row.pushed_commit.as_deref() == Some(head) {
+                        blocked(format!(
+                            "Reviewed commit is already pushed to origin/{assigned_branch}."
+                        ))
+                    } else {
+                        allowed()
+                    }
                 } else {
-                    allowed()
+                    blocked("Latest retrieval has no new commits beyond the base commit to push.")
                 }
             }
         }
@@ -1093,15 +1106,26 @@ async fn status_for_row(app: &App, row: &SandboxRow) -> AppResult<SandboxGitStat
         match &latest {
             None => blocked("Retrieve, import, and push commits before opening a pull request."),
             Some(ret) => {
-                let pushed_matches = row.pushed_retrieval_id.as_deref() == Some(ret.id.as_str())
-                    && row.pushed_commit.is_some()
-                    && row.pushed_commit.as_deref() == ret.remote_head.as_deref();
-                if !pushed_matches {
-                    blocked(
-                        "Push the latest reviewed commit to origin before opening a pull request.",
-                    )
+                if let Some(head) = ret
+                    .remote_head
+                    .as_deref()
+                    .filter(|sha| Some(*sha) != row.base_commit.as_deref())
+                {
+                    if !base_is_ancestor {
+                        blocked(
+                            "Sandbox commits have rewritten or unrelated history relative to the base commit; refusing pull request.",
+                        )
+                    } else if row.pushed_commit.as_deref() != Some(head) {
+                        blocked(
+                            "Push the latest reviewed commit to origin before opening a pull request.",
+                        )
+                    } else {
+                        allowed()
+                    }
                 } else {
-                    allowed()
+                    blocked(
+                        "Latest retrieval has no new commits beyond the base commit for a pull request.",
+                    )
                 }
             }
         }
@@ -1524,23 +1548,38 @@ pub async fn push_branch(
         return Err(AppError::http(
             StatusCode::CONFLICT,
             format!(
-                "Retrieval '{retrieval_id}' is stale (latest is '{}'). Review and import the latest retrieval before pushing.",
+                "Retrieval '{retrieval_id}' is stale (latest is '{}'). Review the latest retrieval before pushing.",
                 latest.id
             ),
         ));
     }
-    if row.imported_retrieval_id.as_deref() != Some(retrieval_id)
-        || row.imported_commit.as_deref() != Some(expected_commit.as_str())
-    {
+    if latest.remote_head.as_deref() != Some(expected_commit.as_str()) {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Expected commit does not match the latest retrieved HEAD.",
+        ));
+    }
+    let base_commit = row.base_commit.as_deref().ok_or_else(|| {
+        AppError::http(StatusCode::CONFLICT, "Sandbox has no recorded base commit")
+    })?;
+    if expected_commit == base_commit {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Latest retrieval contains no new commits beyond the base commit to push.",
+        ));
+    }
+    if latest.base_is_ancestor == 0 {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Sandbox commits have rewritten or unrelated history relative to the base commit; refusing push.",
+        ));
+    }
+    if row.imported_commit.as_deref() != Some(expected_commit.as_str()) {
         return Err(AppError::http(
             StatusCode::CONFLICT,
             "Import the exact reviewed commit from the latest retrieval before pushing.",
         ));
     }
-
-    let base_commit = row.base_commit.as_deref().ok_or_else(|| {
-        AppError::http(StatusCode::CONFLICT, "Sandbox has no recorded base commit")
-    })?;
     let host_name = host_display_name(app).await;
     let repo_check = inspect_host_repo(Path::new(&row.source_path), Some(base_commit)).await;
     if !repo_check.valid {
@@ -1744,23 +1783,38 @@ pub async fn open_pull_request(
         return Err(AppError::http(
             StatusCode::CONFLICT,
             format!(
-                "Retrieval '{retrieval_id}' is stale (latest is '{}'). Review, import, and push the latest retrieval before opening a PR.",
+                "Retrieval '{retrieval_id}' is stale (latest is '{}'). Review the latest retrieval before opening a PR.",
                 latest.id
             ),
         ));
     }
-    if row.pushed_retrieval_id.as_deref() != Some(retrieval_id)
-        || row.pushed_commit.as_deref() != Some(expected_commit.as_str())
-    {
+    if latest.remote_head.as_deref() != Some(expected_commit.as_str()) {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Expected commit does not match the latest retrieved HEAD.",
+        ));
+    }
+    let base_commit = row.base_commit.as_deref().ok_or_else(|| {
+        AppError::http(StatusCode::CONFLICT, "Sandbox has no recorded base commit")
+    })?;
+    if expected_commit == base_commit {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Latest retrieval contains no new commits beyond the base commit for a pull request.",
+        ));
+    }
+    if latest.base_is_ancestor == 0 {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            "Sandbox commits have rewritten or unrelated history relative to the base commit; refusing pull request.",
+        ));
+    }
+    if row.pushed_commit.as_deref() != Some(expected_commit.as_str()) {
         return Err(AppError::http(
             StatusCode::CONFLICT,
             "Push the exact reviewed commit to origin before opening a pull request.",
         ));
     }
-
-    let base_commit = row.base_commit.as_deref().ok_or_else(|| {
-        AppError::http(StatusCode::CONFLICT, "Sandbox has no recorded base commit")
-    })?;
     let host_name = host_display_name(app).await;
     let repo_check = inspect_host_repo(Path::new(&row.source_path), Some(base_commit)).await;
     if !repo_check.valid {

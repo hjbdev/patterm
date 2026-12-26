@@ -4,6 +4,7 @@
 //! outside-checkout publish-request helper) and atomic change retrieval back
 //! to the host.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -51,6 +52,60 @@ const MAX_GIT_IDENTITY_FIELD_LEN: usize = 256;
 const MAX_PUBLISH_TITLE_LEN: usize = 256;
 const MAX_PUBLISH_BODY_LEN: usize = 32 * 1024;
 const MAX_PUBLISH_SUMMARY_LEN: usize = 1000;
+
+const EXIT_STAGED_INDEX_DIVERGED: i32 = 41;
+const EXIT_UNMERGED_INDEX: i32 = 42;
+const SENTINEL_STAGED_INDEX_DIVERGED: &str = "__PATTERM_STAGED_INDEX_DIVERGED__";
+const SENTINEL_UNMERGED_INDEX: &str = "__PATTERM_UNMERGED_INDEX__";
+
+/// Returned by [`retrieve_git_changes`] when the remote Git staging index
+/// contains staged versions that differ from both `HEAD` and the working tree
+/// (for example `MM`, `AM`, `AD`, `D` + recreated file, or force-staged ignored
+/// files) or unmerged conflict entries. Refusing retrieval prevents silently
+/// losing the staged delta in a working-tree patch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DivergedStagedIndexError {
+    pub paths: Vec<String>,
+    pub total_count: usize,
+    pub unmerged: bool,
+}
+
+impl fmt::Display for DivergedStagedIndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.total_count.max(self.paths.len());
+        let listed = if self.paths.is_empty() {
+            "<unknown>".to_owned()
+        } else if count > self.paths.len() {
+            format!(
+                "{}, and {} more",
+                self.paths.join(", "),
+                count - self.paths.len()
+            )
+        } else {
+            self.paths.join(", ")
+        };
+        if self.unmerged {
+            write!(
+                f,
+                "Cannot retrieve incomplete Git snapshot: {count} file(s) have unmerged merge-conflict index entries ({listed}). Inside the sandbox, resolve the conflicts and stage them (`git add`) or abort the merge (`git merge --abort`) before retrieving."
+            )
+        } else {
+            write!(
+                f,
+                "Cannot retrieve incomplete Git snapshot: {count} file(s) have staged index changes that differ from both HEAD and the working tree ({listed}), which would be lost by a single working-tree patch. Inside the sandbox, either commit the staged changes (`git commit`), re-stage the current working-tree state (`git add -- <paths>`), or unstage them (`git restore --staged -- <paths>`) before retrieving."
+            )
+        }
+    }
+}
+
+impl std::error::Error for DivergedStagedIndexError {}
+
+/// Returns `true` when `err` represents a [`DivergedStagedIndexError`] refusal
+/// from [`retrieve_git_changes`].
+pub fn is_diverged_staged_index_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<DivergedStagedIndexError>())
+}
 
 /// Constructs a unique, Git-safe Patterm branch name `patterm/<slug>` derived
 /// from a sandbox friendly ID or sprite name.
@@ -1047,6 +1102,13 @@ pub async fn retrieve_git_changes(
     let trap_cmd =
         format!("trap 'rm -rf \"$tmp\"; git update-ref -d {snap_ref} 2>/dev/null || true' EXIT");
 
+    let unmerged_exit = format!(
+        "  printf '{SENTINEL_UNMERGED_INDEX}\\n%s\\n' \"$unmerged_total\" >&2; head -n 20 \"$tmp/unmerged\" >&2; exit {EXIT_UNMERGED_INDEX}"
+    );
+    let diverged_exit = format!(
+        "    printf '{SENTINEL_STAGED_INDEX_DIVERGED}\\n%s\\n' \"$staged_total\" >&2; head -n 20 \"$tmp/staged_conflicts\" >&2; exit {EXIT_STAGED_INDEX_DIVERGED}"
+    );
+
     let snapshot_script = [
         "set -eu",
         "tmp=$(mktemp -d)",
@@ -1058,12 +1120,27 @@ pub async fn retrieve_git_changes(
         "pub_home_rel=$3",
         "base_is_ancestor=0",
         "if git cat-file -e \"$base^{commit}\" 2>/dev/null && git merge-base --is-ancestor \"$base\" \"$head\" 2>/dev/null; then base_is_ancestor=1; fi",
+        "git -c core.quotePath=false ls-files --unmerged | cut -f2- | LC_ALL=C sort -u > \"$tmp/unmerged\"",
+        "if [ -s \"$tmp/unmerged\" ]; then",
+        "  unmerged_total=$(wc -l < \"$tmp/unmerged\" | tr -d ' ')",
+        unmerged_exit.as_str(),
+        "fi",
         "has_staged=0",
         "if ! git diff --cached --quiet --no-ext-diff 2>/dev/null; then has_staged=1; fi",
         "has_untracked=0",
         "if [ -n \"$(git ls-files --others --exclude-standard | head -n 1)\" ]; then has_untracked=1; fi",
         "GIT_INDEX_FILE=\"$tmp/index\" git read-tree \"$head\"",
         "GIT_INDEX_FILE=\"$tmp/index\" git add -A",
+        "git -c core.quotePath=false diff --cached --no-renames --no-ext-diff --name-only \"$head\" > \"$tmp/idx_vs_head\"",
+        "if [ -s \"$tmp/idx_vs_head\" ]; then",
+        "  worktree_tree=$(GIT_INDEX_FILE=\"$tmp/index\" git write-tree)",
+        "  git -c core.quotePath=false diff --cached --no-renames --no-ext-diff --name-only \"$worktree_tree\" > \"$tmp/idx_vs_wt\"",
+        "  awk 'NR==FNR{a[$0]=1;next} ($0 in a)' \"$tmp/idx_vs_head\" \"$tmp/idx_vs_wt\" | LC_ALL=C sort -u > \"$tmp/staged_conflicts\"",
+        "  if [ -s \"$tmp/staged_conflicts\" ]; then",
+        "    staged_total=$(wc -l < \"$tmp/staged_conflicts\" | tr -d ' ')",
+        diverged_exit.as_str(),
+        "  fi",
+        "fi",
         "GIT_INDEX_FILE=\"$tmp/index\" git -c core.quotePath=false diff --cached --binary --no-color --no-ext-diff \"$head\" > \"$tmp/patch\"",
         "GIT_INDEX_FILE=\"$tmp/index\" git -c core.quotePath=false diff --cached --name-status --no-color --no-ext-diff \"$base\" > \"$tmp/files\"",
         ": > \"$tmp/bundle\"",
@@ -1124,6 +1201,9 @@ pub async fn retrieve_git_changes(
         )
         .await?;
     if out.exit_code != 0 {
+        if let Some(diverged) = parse_diverged_staged_index_stderr(out.exit_code, &out.stderr) {
+            return Err(anyhow::Error::new(diverged));
+        }
         bail!(
             "remote git snapshot failed (exit {}): {}",
             out.exit_code,
@@ -1216,6 +1296,37 @@ pub async fn retrieve_git_changes(
     let meta_path = output_dir.join("retrieval.json");
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&summary)?)?;
     Ok(summary)
+}
+
+fn parse_diverged_staged_index_stderr(
+    exit_code: i32,
+    stderr: &[u8],
+) -> Option<DivergedStagedIndexError> {
+    let (expected_sentinel, unmerged) = match exit_code {
+        EXIT_STAGED_INDEX_DIVERGED => (SENTINEL_STAGED_INDEX_DIVERGED, false),
+        EXIT_UNMERGED_INDEX => (SENTINEL_UNMERGED_INDEX, true),
+        _ => return None,
+    };
+    let text = String::from_utf8_lossy(stderr);
+    let mut lines = text.lines();
+    let sentinel = lines.find(|line| line.trim() == expected_sentinel)?;
+    let _ = sentinel;
+    let total_count = lines
+        .next()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let paths: Vec<String> = lines
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(20)
+        .map(str::to_owned)
+        .collect();
+    let total_count = total_count.max(paths.len());
+    Some(DivergedStagedIndexError {
+        paths,
+        total_count,
+        unmerged,
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

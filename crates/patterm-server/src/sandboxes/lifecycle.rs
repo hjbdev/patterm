@@ -873,7 +873,7 @@ async fn finish_cancelled(
     token: Option<&str>,
 ) {
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::clear_held_prompts(&app.db, process_id).await;
+    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, process_id).await;
 
     let (verified, cleanup_err) = if sprite_created {
         match token {
@@ -930,7 +930,7 @@ async fn finish_failed(
     error_message: String,
 ) {
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::clear_held_prompts(&app.db, process_id).await;
+    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, process_id).await;
 
     let (verified, full_error) = if sprite_created {
         if let Some(token) = token {
@@ -1477,14 +1477,18 @@ pub async fn retrieve(app: &App, sandbox_id: &str) -> AppResult<SandboxRetrieval
         &output_dir,
     )
     .await
-    .map_err(|error| {
-        AppError::http(
+    .map_err(|error| match error {
+        AppError::Http { status, message } if status == StatusCode::CONFLICT => AppError::Http {
+            status,
+            message: message.map(|m| runtime::sanitize_error(m, Some(&token))),
+        },
+        other => AppError::http(
             StatusCode::BAD_GATEWAY,
             runtime::sanitize_error(
-                format!("Failed to retrieve changes from {PROVIDER_LABEL} sandbox: {error}"),
+                format!("Failed to retrieve changes from {PROVIDER_LABEL} sandbox: {other}"),
                 Some(&token),
             ),
-        )
+        ),
     })?;
 
     let new_retrieval = match outcome {
@@ -1675,7 +1679,7 @@ pub async fn destroy(
         tracing::debug!(%error, process = %row.process_id, "stopping sandbox agent during destroy");
     }
     app.sandboxes.close_bridge(sandbox_id);
-    let _ = store::clear_held_prompts(&app.db, &row.process_id).await;
+    let _ = store::archive_and_clear_held_prompts(&app.db, sandbox_id, &row.process_id).await;
 
     if row.sprite_created != 0 {
         let vault = app.secrets.vault();
@@ -1752,7 +1756,8 @@ pub async fn reconcile(app: &App) -> AppResult<()> {
                     "Server restarted during sandbox provisioning — remote Sprite may exist; destroy to verify cleanup"
                 };
                 store::mark_failed(&app.db, &row.id, msg, verified).await?;
-                let _ = store::clear_held_prompts(&app.db, &row.process_id).await;
+                let _ =
+                    store::archive_and_clear_held_prompts(&app.db, &row.id, &row.process_id).await;
                 let launched = launch::Launched {
                     session_id: row.session_id.clone(),
                     process_id: row.process_id.clone(),

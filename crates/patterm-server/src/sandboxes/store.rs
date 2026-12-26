@@ -63,6 +63,7 @@ pub struct SandboxRow {
     pub pr_draft: i64,
     pub pr_opened_at: Option<String>,
     pub pr_reference_id: Option<String>,
+    pub failed_prompts_json: String,
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -378,14 +379,61 @@ pub async fn delete_verified_for_project_in(
     Ok(())
 }
 
-/// Deletes any undelivered held prompts for a process whose provisioning was
-/// cancelled or failed so they can never be delivered later.
-pub async fn clear_held_prompts(db: &Database, process_id: &str) -> AppResult<()> {
+/// Atomically snapshots any undelivered held prompts for a sandboxed process
+/// into `sandboxes.failed_prompts_json` (for user copy/restore after reload)
+/// and deletes them from `integrated_held_prompts` so they can never be
+/// auto-replayed.
+pub async fn archive_and_clear_held_prompts(
+    db: &Database,
+    sandbox_id: &str,
+    process_id: &str,
+) -> AppResult<Vec<String>> {
+    let mut tx = db.begin().await?;
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "select payload from integrated_held_prompts
+         where process_id = ?
+         order by seq asc",
+    )
+    .bind(process_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut texts: Vec<String> = sqlx::query_scalar::<_, Option<String>>(
+        "select failed_prompts_json from sandboxes where id = ?",
+    )
+    .bind(sandbox_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten()
+    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+    .unwrap_or_default();
+
+    for payload in payloads {
+        if let Ok(resolved) = serde_json::from_str::<Resolved>(&payload) {
+            let trimmed = resolved.text.trim();
+            if !trimmed.is_empty() {
+                texts.push(resolved.text);
+            }
+        }
+    }
+
+    if !texts.is_empty() {
+        let encoded = serde_json::to_string(&texts)?;
+        sqlx::query("update sandboxes set failed_prompts_json = ?, updated_at = ? where id = ?")
+            .bind(&encoded)
+            .bind(now_iso())
+            .bind(sandbox_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     sqlx::query("delete from integrated_held_prompts where process_id = ?")
         .bind(process_id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+
+    tx.commit().await?;
+    Ok(texts)
 }
 
 pub async fn find_row(db: &Database, sandbox_id: &str) -> AppResult<Option<SandboxRow>> {
@@ -1011,6 +1059,8 @@ fn build_workspace(
         .as_ref()
         .and_then(|r| r.publish_request.as_ref())
         .is_some_and(|req| !req.dismissed);
+    let unsent_prompts: Vec<String> =
+        serde_json::from_str(&row.failed_prompts_json).unwrap_or_default();
 
     SandboxWorkspace {
         id: row.id,
@@ -1048,6 +1098,7 @@ fn build_workspace(
         pushed_commit: row.pushed_commit,
         pr_url: row.pr_url,
         has_publish_request: has_publish_request.then_some(true),
+        unsent_prompts,
     }
 }
 
@@ -1292,6 +1343,26 @@ mod tests {
                 .expect("ready cas"),
             "mark_ready_cas must never overwrite cancelling"
         );
+
+        // 4b. Archiving held prompts preserves text on SandboxWorkspace while
+        // emptying integrated_held_prompts so zero auto-replay can happen.
+        let archived =
+            archive_and_clear_held_prompts(&db, &reserved.sandbox_id, &reserved.process_id)
+                .await
+                .expect("archive held prompts");
+        assert_eq!(archived, vec!["hello claude".to_owned()]);
+        let remaining_held: i64 =
+            sqlx::query_scalar("select count(*) from integrated_held_prompts where process_id = ?")
+                .bind(&reserved.process_id)
+                .fetch_one(db.read())
+                .await
+                .expect("count held");
+        assert_eq!(remaining_held, 0);
+        let ws = get_workspace(&db, &reserved.sandbox_id)
+            .await
+            .expect("get workspace")
+            .expect("workspace exists");
+        assert_eq!(ws.unsent_prompts, vec!["hello claude".to_owned()]);
 
         // 5. Anti-cascade trigger prevents deleting unverified sandbox record.
         let delete_unverified = sqlx::query("delete from sandboxes where id = ?")

@@ -30,6 +30,7 @@ Each of the last three steps requires its own confirmation. You can stop after a
 
 ## If an action is blocked
 
+- **Staged and working copies differ** — Retrieval stops if a staged version would be lost in the patch. Check `git diff --cached` and `git diff` inside the Sprite. To keep both versions, commit the staged changes first, then retrieve again. Resolve any merge conflicts before retrying. Keep the Sprite until retrieval succeeds.
 - **Branch collision or divergence** — Inspect the existing branch and preserve its work. Patterm refuses to overwrite an unrelated local or remote branch. Switch any worktree using the assigned branch to another branch before importing.
 - **Rejected push** — Read the hook output, fix the problem in the Sprite, commit and retrieve again. Import the updated commit before retrying.
 - **Changed destination or newer retrieval** — Refresh Git status and review the current commit and destination before confirming again.

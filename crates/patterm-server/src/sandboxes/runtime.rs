@@ -432,10 +432,12 @@ pub async fn retrieve_workspace(
     )
     .await
     .map_err(|error| {
-        AppError::http(
-            StatusCode::BAD_GATEWAY,
-            sanitize_error(error.to_string(), Some(token)),
-        )
+        let status = if patterm_sandbox::is_diverged_staged_index_error(&error) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        AppError::http(status, sanitize_error(error.to_string(), Some(token)))
     })?;
     Ok(match outcome {
         RetrievedWorkspace::Git(git) => {
