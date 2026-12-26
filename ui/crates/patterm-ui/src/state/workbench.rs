@@ -1,5 +1,5 @@
-//! Projections of the held workbench into flat UI lists. The patch store itself,
-//! mirroring `resources/js/lib/workbenchPatch.ts`, lives in `patterm-sync`.
+//! Projections of the held workbench into flat UI lists. The patch store itself
+//! lives in `patterm-sync`.
 
 use patterm_protocol::processes::ProcessKind;
 use patterm_protocol::projects::ProjectKind;
@@ -18,12 +18,7 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
     let mut ids = std::collections::HashMap::new();
     let mut clashes = std::collections::HashSet::new();
     let pairs = snapshot.projects.iter().flat_map(|pw| {
-        let own = pw
-            .project
-            .project
-            .host
-            .as_deref()
-            .zip(pw.project.host_id.as_deref());
+        let own = pw.project.project.host.as_deref().zip(pw.project.host_id.as_deref());
         own.into_iter().chain(
             pw.project
                 .remotes
@@ -32,15 +27,21 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
         )
     });
     for (name, id) in pairs {
-        if ids
-            .insert(name.to_owned(), id.to_owned())
-            .is_some_and(|old| old != id)
-        {
+        if ids.insert(name.to_owned(), id.to_owned()).is_some_and(|old| old != id) {
             clashes.insert(name.to_owned());
         }
     }
     ids.retain(|name, _| !clashes.contains(name));
     ids
+}
+
+/// The name an agent goes by.
+pub(super) fn session_title(s: &SessionDto) -> String {
+    s.title
+        .clone()
+        .or_else(|| s.display_name.clone())
+        .or_else(|| s.last_title.clone())
+        .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()))
 }
 
 /// The agents the workbench lists (`activeAgentSessions` in `agentTabs.ts`): live ones,
@@ -69,11 +70,8 @@ fn listed_sessions<'a>(
         })
         .map(|s| s.id.as_str())
         .collect();
-    let shown: Vec<&SessionDto> = sessions
-        .iter()
-        .copied()
-        .filter(|s| listed.contains(s.id.as_str()))
-        .collect();
+    let shown: Vec<&SessionDto> =
+        sessions.iter().copied().filter(|s| listed.contains(s.id.as_str())).collect();
     for s in shown {
         let mut parent = s.parent_id.as_deref();
         while let Some(id) = parent.filter(|id| !listed.contains(id)) {
@@ -85,6 +83,83 @@ fn listed_sessions<'a>(
         }
     }
     listed
+}
+
+fn session_entry(project_id: &str, s: &SessionDto) -> SessionEntry {
+    SessionEntry {
+        id: s.id.clone(),
+        project_id: project_id.to_owned(),
+        title: session_title(s),
+        process_id: s.process_id.clone().unwrap_or_default(),
+        // A listed agent that exited reads as stopped whatever its process says.
+        status: s
+            .process_status
+            .clone()
+            .filter(|st| s.exited_at.is_none() || super::conversation::session_ended(st))
+            .unwrap_or_else(|| {
+                if s.exited_at.is_some() {
+                    "exited".into()
+                } else {
+                    s.resume_status.clone()
+                }
+            }),
+        activity: s.activity.as_str().into(),
+        harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
+        model: s.model.clone(),
+        host: s.host.clone(),
+        status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
+            name: label.name.clone(),
+            color: label.color,
+        }),
+        asking: s.asking.clone(),
+        close_request: s.close_request.clone(),
+        snooze: s.snooze.clone(),
+        parent_id: s.parent_id.clone(),
+        native_agents: s
+            .native_agents
+            .iter()
+            .filter(|task| task.native_agent.is_some())
+            .cloned()
+            .collect(),
+        activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
+        goal: s.summary.as_ref().and_then(|summary| {
+            summary
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(str::to_owned)
+        }),
+        placement: s.placement.unwrap_or(SessionPlacement::Local),
+        sandbox: s.sandbox.clone(),
+    }
+}
+
+/// Whether a session is the agent of an automation that belongs to no project. Those run in
+/// the assistant's hidden project without being the assistant's.
+fn is_workspace_run(s: &SessionDto) -> bool {
+    s.session_role == "routine"
+}
+
+/// The live agent of an automation that belongs to no project.
+pub fn workspace_run(
+    snapshot: &WorkbenchSnapshot,
+    matches: impl Fn(&SessionDto) -> bool,
+) -> Option<SessionEntry> {
+    snapshot
+        .projects
+        .iter()
+        .filter(|pw| pw.project.project.kind == ProjectKind::Assistant)
+        .flat_map(|pw| pw.project_sessions.iter().map(|s| (&pw.project.project.id, s)))
+        .find(|(_, s)| {
+            is_workspace_run(s)
+                && s.exited_at.is_none()
+                && s.process_status.as_deref() != Some("closed")
+                && s.process_id.as_deref().is_some_and(|id| !id.is_empty())
+                && matches(s)
+        })
+        .map(|(project, s)| session_entry(project, s))
 }
 
 /// Project a `WorkbenchSnapshot` into flat UI lists.
@@ -103,12 +178,7 @@ pub fn project_snapshot(
     let candidates: Vec<&SessionDto> = snapshot
         .projects
         .iter()
-        .filter(|pw| {
-            !matches!(
-                pw.project.project.kind,
-                ProjectKind::Bots | ProjectKind::Assistant
-            )
-        })
+        .filter(|pw| !matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant))
         .flat_map(|pw| &pw.project_sessions)
         .collect();
     let listed = listed_sessions(&candidates, super::routines::now_secs());
@@ -116,10 +186,7 @@ pub fn project_snapshot(
     for pw in &snapshot.projects {
         // Keep hidden bot/assistant container projects out of the main project switcher
         // (matching `useWorkbench.ts`), while preserving user workspace & personal projects.
-        if matches!(
-            pw.project.project.kind,
-            ProjectKind::Bots | ProjectKind::Assistant
-        ) {
+        if matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant) {
             continue;
         }
         let proj_id = pw.project.project.id.clone();
@@ -147,72 +214,26 @@ pub fn project_snapshot(
             if !listed.contains(s.id.as_str()) {
                 continue;
             }
-            let title = s
-                .title
-                .clone()
-                .or_else(|| s.display_name.clone())
-                .or_else(|| s.last_title.clone())
-                .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()));
-            sessions.push(SessionEntry {
-                id: s.id.clone(),
-                project_id: proj_id.clone(),
-                title,
-                process_id: s.process_id.clone().unwrap_or_default(),
-                // A listed agent that exited reads as stopped whatever its process says.
-                status: s
-                    .process_status
-                    .clone()
-                    .filter(|st| s.exited_at.is_none() || super::conversation::session_ended(st))
-                    .unwrap_or_else(|| {
-                        if s.exited_at.is_some() {
-                            "exited".into()
-                        } else {
-                            s.resume_status.clone()
-                        }
-                    }),
-                activity: s.activity.clone(),
-                harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
-                model: s.model.clone(),
-                host: s.host.clone(),
-                status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
-                    name: label.name.clone(),
-                    color: label.color,
-                }),
-                asking: s.asking.clone(),
-                close_request: s.close_request.clone(),
-                snooze: s.snooze.clone(),
-                parent_id: s.parent_id.clone(),
-                activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
-                goal: s.summary.as_ref().and_then(|summary| {
-                    summary
-                        .status
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
-                        .map(str::to_owned)
-                }),
-                placement: s.placement.unwrap_or(SessionPlacement::Local),
-                sandbox: s.sandbox.clone(),
-            });
+            sessions.push(session_entry(&proj_id, s));
         }
 
         for p in &pw.processes {
-            if p.kind == ProcessKind::Command && p.status.as_str() == "running" {
-                if let Some(pty) = &p.pty_process_id {
-                    processes.push(ProcessEntry {
-                        id: p.id.clone(),
-                        owner_process_id: p.parent_process_id.clone(),
-                        project_id: proj_id.clone(),
-                        name: p.name.clone(),
-                        command: p.command.clone(),
-                        status: p.status.as_str().to_owned(),
-                        activity: format!("{:?}", p.activity).to_lowercase(),
-                        pty_process_id: pty.clone(),
-                        worktree_id: p.worktree_id.clone(),
-                        host: p.host.clone(),
-                    });
-                }
+            if p.kind == ProcessKind::Command
+                && p.status.as_str() == "running"
+                && let Some(pty) = &p.pty_process_id
+            {
+                processes.push(ProcessEntry {
+                    id: p.id.clone(),
+                    owner_process_id: p.parent_process_id.clone(),
+                    project_id: proj_id.clone(),
+                    name: p.name.clone(),
+                    command: p.command.clone(),
+                    status: p.status.as_str().to_owned(),
+                    activity: p.activity.into(),
+                    pty_process_id: pty.clone(),
+                    worktree_id: p.worktree_id.clone(),
+                    host: p.host.clone(),
+                });
             }
         }
 
@@ -241,7 +262,7 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
         }
         let project_id = pw.project.project.id.clone();
 
-        for s in &pw.project_sessions {
+        for s in pw.project_sessions.iter().filter(|s| !is_workspace_run(s)) {
             let process_id = s.process_id.clone().unwrap_or_default();
             let bot_id = s.bot_id.clone().or_else(|| {
                 (project_kind == ProjectKind::Assistant).then(|| "assistant".to_owned())
@@ -257,11 +278,8 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
                     .or_else(|| s.display_name.clone())
                     .or_else(|| s.last_title.clone())
                     .unwrap_or_else(|| "Bot".into()),
-                status: s
-                    .process_status
-                    .clone()
-                    .unwrap_or_else(|| s.resume_status.clone()),
-                activity: s.activity.clone(),
+                status: s.process_status.clone().unwrap_or_else(|| s.resume_status.clone()),
+                activity: s.activity.as_str().into(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
@@ -277,14 +295,12 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
 pub fn project_bots(snapshot: &WorkbenchSnapshot) -> Vec<BotEntry> {
     let mut bots = Vec::new();
     for pw in &snapshot.projects {
-        if !matches!(
-            pw.project.project.kind,
-            ProjectKind::Bots | ProjectKind::Assistant
-        ) {
+        if !matches!(pw.project.project.kind, ProjectKind::Bots | ProjectKind::Assistant) {
             continue;
         }
         for s in &pw.project_sessions {
-            if s.exited_at.is_some()
+            if is_workspace_run(s)
+                || s.exited_at.is_some()
                 || s.process_status.as_deref() == Some("closed")
                 || s.process_id.as_deref().unwrap_or("").is_empty()
             {

@@ -11,6 +11,17 @@ use serde_json::json;
 
 pub type AppResult<T> = Result<T, AppError>;
 
+const GONE_MEANWHILE: &str =
+    "Something this needs, such as its project, has been deleted. Refresh and try again.";
+
+/// Whether a write was refused because a record it names is gone, such as a
+/// project deleted after the request checked it.
+fn names_a_missing_record(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|error| error.is_foreign_key_violation())
+}
+
 /// Errors returned by HTTP handlers, services, and background listeners.
 #[derive(Debug)]
 pub enum AppError {
@@ -76,6 +87,7 @@ impl AppError {
         match self {
             Self::Http { status, .. } => *status,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Database(error) if names_a_missing_record(error) => StatusCode::CONFLICT,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -100,6 +112,7 @@ impl AppError {
                 .next()
                 .cloned()
                 .unwrap_or_else(|| "Validation failed".to_owned()),
+            Self::Database(error) if names_a_missing_record(error) => GONE_MEANWHILE.to_owned(),
             Self::Database(_) | Self::Internal(_) => "Internal server error".to_owned(),
         }
     }
@@ -220,6 +233,16 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(json!({ "message": message, "errors": errors })),
+                )
+                    .into_response()
+            }
+            Self::Database(error) if names_a_missing_record(&error) => {
+                tracing::warn!(%error, "a write named a missing record");
+                (
+                    StatusCode::CONFLICT,
+                    Json(ApiError {
+                        message: GONE_MEANWHILE.to_owned(),
+                    }),
                 )
                     .into_response()
             }

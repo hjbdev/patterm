@@ -88,8 +88,10 @@ pub(super) fn stat_fingerprint(path: &str) -> Fingerprint {
 }
 
 /// A digest of each session's last update instead of the files, which change
-/// with every write. OpenCode moves a session's time_updated with its
-/// children, so the multi-gigabyte message and part tables are not scanned.
+/// with every write. The legacy tables move a session's time_updated with its
+/// children. The v2 ones don't, so each session's newest messages are checked
+/// too: no index holds their time_updated, and reading every row takes seconds
+/// on a busy disk.
 pub(super) async fn fingerprint(path: &str) -> Fingerprint {
     match logical_fingerprint(path).await {
         Ok(fingerprint) => fingerprint,
@@ -113,8 +115,13 @@ async fn logical_fingerprint(path: &str) -> sqlx::Result<Fingerprint> {
     if v2 {
         sessions.extend(
             sqlx::query_as(
-                "select s.id, max(s.time_updated, coalesce(max(m.time_updated), 0)) as time_updated, s.time_archived, count(m.id) as message_count
-                from session_v2 s left join session_message m on m.session_id = s.id group by s.id order by s.id",
+                "select s.id,
+                    max(s.time_updated, coalesce((select max(time_updated) from (
+                        select time_updated from session_message where session_id = s.id order by seq desc limit 20
+                    )), 0)) as time_updated,
+                    s.time_archived,
+                    (select count(*) from session_message where session_id = s.id) as message_count
+                 from session_v2 s order by s.id",
             )
             .fetch_all(&mut db)
             .await?,
@@ -1104,5 +1111,44 @@ fn map_role(value: Option<&str>) -> &'static str {
         Some("system") => "system",
         Some("tool") => "tool",
         _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn editing_a_sessions_newest_message_changes_its_fingerprint() {
+        let dir = tempfile::tempdir().expect("folder");
+        let path = dir.path().join("opencode.db");
+        let mut db = SqliteConnection::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .expect("opencode.db");
+        sqlx::raw_sql(
+            "create table session_v2 (id text primary key, time_updated integer, time_archived integer);
+             create table session_message (id text primary key, session_id text, seq integer, time_updated integer);
+             insert into session_v2 values ('a', 5, null), ('empty', 7, 8);
+             insert into session_message values ('m1', 'a', 1, 4), ('m2', 'a', 2, 6);",
+        )
+        .execute(&mut db)
+        .await
+        .expect("sessions");
+        let path = path.to_str().expect("path");
+        // Unwrapped: `fingerprint` hides a failed query behind a hash of the whole file.
+        let before = logical_fingerprint(path).await.expect("fingerprint");
+        let states = &before.metadata["sessionStates"];
+        assert_eq!(states[0]["maxUpdated"], 6);
+        assert_eq!(states[1]["maxUpdated"], 7);
+
+        sqlx::raw_sql("update session_message set time_updated = 9 where id = 'm2'")
+            .execute(&mut db)
+            .await
+            .expect("edit");
+        let after = logical_fingerprint(path).await.expect("fingerprint");
+        assert_ne!(after.digest, before.digest);
+        let after = &after.metadata["sessionStates"];
+        assert_ne!(after[0]["digest"], states[0]["digest"]);
+        assert_eq!(after[1]["digest"], states[1]["digest"]);
     }
 }

@@ -32,7 +32,6 @@ pub fn mount_git_modal(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         "sandbox-git-dialog",
         title,
         subtitle,
-        true,
         if mobile { 366.0 } else { 680.0 },
         body,
         Some(footer),
@@ -588,9 +587,8 @@ fn overview_view(
             GitDiffTab::Committed => 0,
             GitDiffTab::Uncommitted => 1,
         };
-        let diff_tabs = forms::segmented(
+        let diff_tabs = forms::segmented_tabs(
             &["Committed diff", "Uncommitted patch"],
-            None,
             Some(tab_idx),
             "Diff preview",
             |app: &mut AppState, i, _| {
@@ -600,7 +598,6 @@ fn overview_view(
                     GitDiffTab::Uncommitted
                 });
             },
-            k,
         )
         .key("sandbox-git-diff-tabs");
 
@@ -942,7 +939,7 @@ fn confirm_view(
                 .gap(6.0)
                 .child(forms::field_label("Base branch"))
                 .child(
-                    TextInput::new(base_branch)
+                    TextInput::new(base_branch.as_ref())
                         .placeholder("main")
                         .label("Base branch")
                         .width(None)
@@ -954,7 +951,9 @@ fn confirm_view(
                             .as_mut()
                             .and_then(|m| m.confirm_step.as_mut())
                         {
-                            Some(GitConfirmStep::OpenPr { base_branch, .. }) => base_branch,
+                            Some(GitConfirmStep::OpenPr { base_branch, .. }) => {
+                                base_branch.as_mut()
+                            }
                             _ => unreachable!("OpenPr confirm step active"),
                         })
                         .build(k)
@@ -986,7 +985,7 @@ fn confirm_view(
                         .gap(6.0)
                         .child(forms::field_label("Pull request title"))
                         .child(
-                            TextInput::new(title)
+                            TextInput::new(title.as_ref())
                                 .placeholder("Short summary of the changes")
                                 .label("Pull request title")
                                 .width(None)
@@ -999,7 +998,7 @@ fn confirm_view(
                                     .as_mut()
                                     .and_then(|m| m.confirm_step.as_mut())
                                 {
-                                    Some(GitConfirmStep::OpenPr { title, .. }) => title,
+                                    Some(GitConfirmStep::OpenPr { title, .. }) => title.as_mut(),
                                     _ => unreachable!("OpenPr confirm step active"),
                                 })
                                 .build(k)
@@ -1013,7 +1012,7 @@ fn confirm_view(
                         .gap(6.0)
                         .child(forms::field_label("Description"))
                         .child(
-                            TextArea::new(body)
+                            TextArea::new(body.as_ref())
                                 .placeholder("Describe what changed and how it was verified…")
                                 .label("Pull request description")
                                 .width(None)
@@ -1024,7 +1023,7 @@ fn confirm_view(
                                     .as_mut()
                                     .and_then(|m| m.confirm_step.as_mut())
                                 {
-                                    Some(GitConfirmStep::OpenPr { body, .. }) => body,
+                                    Some(GitConfirmStep::OpenPr { body, .. }) => body.as_mut(),
                                     _ => unreachable!("OpenPr confirm step active"),
                                 })
                                 .build(k)

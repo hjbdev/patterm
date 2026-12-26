@@ -203,6 +203,9 @@ pub fn notification_url(
     {
         return format!("/routines?automation={}", encode(automation_id));
     }
+    if dedupe_key.is_some_and(|key| key.starts_with(crate::feed::NOTICE_KEY)) {
+        return "/feed".to_owned();
+    }
     if dedupe_key.is_some_and(|key| key.starts_with(UPDATE_NOTICE_KEY)) {
         return "/settings?tab=about".to_owned();
     }

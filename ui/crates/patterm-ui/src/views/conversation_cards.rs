@@ -16,8 +16,8 @@ use patterm_protocol::notifications::CloseRequestDecision;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, SelectOption, TextInput};
 
-use crate::components::forms;
-use crate::ds::{r, ty};
+use crate::components::{self, forms};
+use crate::ds::{self, icons, r, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
@@ -25,7 +25,7 @@ use crate::state::conversation::{
     task_count_parts, task_inline_detail, task_kind_label, task_latest,
 };
 use crate::state::types::ConnState;
-use crate::theme::{self, icons};
+use crate::views::message_text;
 
 /// Every card above the composer, in Vue's order (`IntegratedConversation.vue:14-228`):
 /// recovery → permission → questions → forms → snooze → close → held queue → reconnecting →
@@ -41,7 +41,31 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
     }
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
-        out.push(crate::motion::reveal(permission_card(s, k, first_perm, perms.len(), mobile), 5.0));
+        out.push(crate::motion::reveal(
+            permission_card(s, k, first_perm, perms.len(), mobile),
+            5.0,
+        ));
+    } else if s.conversation.snapshot().is_some_and(|snap| snap.auto_reviewing == Some(true)) {
+        out.push(
+            row()
+                .key("conv-auto-reviewing")
+                .role("status")
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::SHIELD_CHECK, 12.0).color(ds::c().text_muted))
+                .child(
+                    text("Reviewing permission…")
+                        .font(ty::caption())
+                        .color(ds::c().text_muted)
+                        .single_line(),
+                ),
+        );
+    }
+    if let Some(approved_strip) = auto_approved_strip(s) {
+        out.push(approved_strip);
     }
     for request in s.conversation.questions() {
         out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
@@ -69,7 +93,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El
                 .role("status")
                 .w_full()
                 .font(ty::caption())
-                .color(theme::c().text_muted)
+                .color(ds::c().text_muted)
                 .single_line(),
         );
     }
@@ -93,7 +117,7 @@ pub(crate) enum Tone {
 }
 
 fn shell(key: impl Into<String>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(key.into())
         .w_full()
@@ -115,7 +139,7 @@ pub(crate) fn button(
     disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = label.into();
     let (fill, fg) = match tone {
         Tone::Primary => (c.primary, c.primary_fg),
@@ -132,12 +156,7 @@ pub(crate) fn button(
         .radius(r::MD)
         .center()
         .fill(fill)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                .color(fg)
-                .single_line(),
-        );
+        .child(text(label).font(TextStyle::new(12.0, 500.0).lh(16.0)).color(fg).single_line());
     if tone == Tone::Outline {
         b = b.border(1.0, c.border);
     }
@@ -153,7 +172,7 @@ pub(crate) fn button(
 }
 
 fn caption(key: impl Into<String>, body: impl Into<String>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     text(body.into())
         .key(key.into())
         .w_full()
@@ -167,7 +186,7 @@ fn caption(key: impl Into<String>, body: impl Into<String>) -> El {
 /// Vue `IntegratedConversation.vue:66`: `pre rounded-lg bg-muted/40 px-3 py-2 font-mono
 /// text-xs leading-5`, scrolling inside `max_h`.
 fn mono_block(key: impl Into<String>, body: impl Into<String>, color: Color, max_h: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = key.into();
     col()
         .key(key.clone())
@@ -201,7 +220,7 @@ fn inline_input(
     on_edit: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
     on_submit: Option<fn(&mut AppState)>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut input = TextInput::new(draft)
         .plain()
         .placeholder(placeholder.to_owned())
@@ -230,7 +249,7 @@ fn inline_input(
 // ---------------------------------------------------------------------------
 
 fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let ended = s.conversation_ended();
     let error = s.conversation.recovery_error.clone();
     let needs_server = s.conversation.restart_needs_server;
@@ -301,7 +320,11 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
         if local {
             actions = actions.child(button(
                 "conv-recovery-server-restart",
-                if restarting { "Recovering…" } else { "Restart server and resume" },
+                if restarting {
+                    "Recovering…"
+                } else {
+                    "Restart server and resume"
+                },
                 Tone::Primary,
                 32.0,
                 restarting,
@@ -326,16 +349,14 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
         } else {
             "Restart agent"
         };
-        block = block.child(
-            row().mt(12.0).gap(8.0).flex_wrap().child(button(
-                "conv-recovery-resume",
-                label,
-                Tone::Outline,
-                32.0,
-                restarting,
-                |st: &mut AppState| st.restart_agent(),
-            )),
-        );
+        block = block.child(row().mt(12.0).gap(8.0).flex_wrap().child(button(
+            "conv-recovery-resume",
+            label,
+            Tone::Outline,
+            32.0,
+            restarting,
+            |st: &mut AppState| st.restart_agent(),
+        )));
     }
     if let Some(error) = error {
         let open = s.conversation.recovery_details_open;
@@ -353,8 +374,15 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
                     st.conversation.recovery_details_open = !st.conversation.recovery_details_open;
                 })
                 .child(
-                    icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0)
-                        .color(c.text_muted),
+                    icon(
+                        if open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        12.0,
+                    )
+                    .color(c.text_muted),
                 )
                 .child(text("Details").font(ty::caption()).color(c.text_muted).single_line()),
         );
@@ -379,7 +407,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
 
 /// `patchLineClass`: headers muted, hunks primary, additions green, removals red.
 fn patch_line_color(line: &str) -> Color {
-    let c = theme::c();
+    let c = ds::c();
     if line.starts_with("+++") || line.starts_with("---") {
         c.text_muted
     } else if line.starts_with("@@") {
@@ -395,7 +423,7 @@ fn patch_line_color(line: &str) -> Color {
 
 /// The full patch, one coloured line per row, in a `max-h-56` scroller.
 fn patch_block(id: &str, patch: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(format!("perm-patch-{id}"))
         .label("Proposed change")
@@ -406,20 +434,22 @@ fn patch_block(id: &str, patch: &str) -> El {
         .radius(r::LG)
         .fill(c.muted.alpha(0.40))
         .scroll(ScrollSpec::default())
-        .child(
-            col().w_full().min_w(0.0).px(12.0).py(8.0).children(
-                patch.split('\n').enumerate().map(|(index, line)| {
-                    text(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
-                        .key(format!("perm-patch-line-{index}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .font(ty::mono_xs())
-                        .color(patch_line_color(line))
-                        .wrap()
-                        .selectable(true)
-                }),
-            ),
-        )
+        .child(col().w_full().min_w(0.0).px(12.0).py(8.0).children(
+            patch.split('\n').enumerate().map(|(index, line)| {
+                text(if line.is_empty() {
+                    " ".to_owned()
+                } else {
+                    line.to_owned()
+                })
+                .key(format!("perm-patch-line-{index}"))
+                .w_full()
+                .min_w(0.0)
+                .font(ty::mono_xs())
+                .color(patch_line_color(line))
+                .wrap()
+                .selectable(true)
+            }),
+        ))
 }
 
 /// A tool called without input has nothing worth showing.
@@ -431,6 +461,89 @@ fn shown_resources(resources: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Subtle collapsible summary of permissions Patterm Auto mode approved
+/// automatically in this session (no chat spam, no notifications).
+fn auto_approved_strip(s: &AppState) -> Option<El> {
+    let entries = s
+        .conversation
+        .snapshot()
+        .map(|snap| snap.auto_approved.as_slice())
+        .filter(|items| !items.is_empty())?;
+    let c = ds::c();
+    let open = s.conversation.auto_approved_open;
+    let count = entries.len();
+    let label = format!("{count} auto-approved");
+    let mut strip = col().key("conv-auto-approved").w_full().min_w(0.0).px(4.0).child(
+        row()
+            .key("conv-auto-approved-toggle")
+            .role("button")
+            .focusable(true)
+            .label(label.clone())
+            .gap(4.0)
+            .py(2.0)
+            .center_y()
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.conversation.auto_approved_open = !st.conversation.auto_approved_open;
+            })
+            .child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(c.text_muted),
+            )
+            .child(icon(&icons::SHIELD_CHECK, 12.0).color(c.text_muted))
+            .child(text(label).font(ty::caption()).color(c.text_muted).single_line()),
+    );
+    if open {
+        strip = strip.child(
+            col()
+                .key("conv-auto-approved-list")
+                .w_full()
+                .min_w(0.0)
+                .mt(4.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(4.0)
+                .max_h(140.0)
+                .radius(r::LG)
+                .fill(c.muted.alpha(0.30))
+                .border(1.0, c.border.alpha(0.60))
+                .scroll(ScrollSpec::default())
+                .children(entries.iter().rev().take(20).map(|entry| {
+                    row()
+                        .key(format!("conv-auto-approved-{}", entry.request_id))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(entry.action.clone())
+                                .font(ty::caption())
+                                .color(c.text_soft)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(entry.reason.clone())
+                                .font(ty::caption())
+                                .color(c.text_muted)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                })),
+        );
+    }
+    Some(strip)
+}
+
 fn permission_card(
     s: &AppState,
     k: &Kit,
@@ -438,7 +551,7 @@ fn permission_card(
     total_count: usize,
     mobile: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let request_id = permission.id.clone();
     let busy = s.conversation.is_responding(&permission.id) || s.conversation.observing;
 
@@ -483,6 +596,11 @@ fn permission_card(
         .selectable(true),
     );
     // The detail sits right under the action (`mt-0.5`).
+    if let Some(auto_reason) = permission.auto_reason.as_ref().filter(|r| !r.trim().is_empty()) {
+        body.push(
+            caption("perm-auto-reason", format!("Auto mode asked you · {auto_reason}")).mt(2.0),
+        );
+    }
     if let Some(detail) = permission.detail.as_ref().filter(|d| !d.is_empty()) {
         body.push(caption("perm-detail", detail.clone()).mt(2.0));
     }
@@ -539,7 +657,7 @@ fn permission_card(
         }
         if let Some(plan) = &permission.plan {
             // Vue `:70`: the plan as rendered headings at the card's text size.
-            let md_style = theme::patterm_markdown_style(k);
+            let md_style = ds::patterm_markdown_style(k);
             body.push(
                 col()
                     .key("perm-plan")
@@ -555,7 +673,7 @@ fn permission_card(
                     .scroll(ScrollSpec::default())
                     .child(
                         col().w_full().min_w(0.0).px(12.0).py(8.0).child(
-                            crate::components::overlay::markdown(plan, mobile)
+                            message_text::markdown(plan, mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&md_style),
@@ -603,7 +721,9 @@ fn permission_card(
                 placeholder,
                 &format!("Feedback if you deny {}", permission.action),
                 k,
-                move |st: &mut AppState| st.conversation.reject_notes.entry(id.clone()).or_default(),
+                move |st: &mut AppState| {
+                    st.conversation.reject_notes.entry(id.clone()).or_default()
+                },
                 None,
             )
             .key(format!("perm-feedback-{}", permission.id))
@@ -612,18 +732,9 @@ fn permission_card(
     }
 
     let always_allowed = permission.always != Some(false);
-    let once_label = permission
-        .once_label
-        .clone()
-        .unwrap_or_else(|| "Allow once".into());
-    let always_label = permission
-        .always_label
-        .clone()
-        .unwrap_or_else(|| "Always allow".into());
-    let reject_label = permission
-        .reject_label
-        .clone()
-        .unwrap_or_else(|| "Deny".into());
+    let once_label = permission.once_label.clone().unwrap_or_else(|| "Allow once".into());
+    let always_label = permission.always_label.clone().unwrap_or_else(|| "Always allow".into());
+    let reject_label = permission.reject_label.clone().unwrap_or_else(|| "Deny".into());
 
     // Vue `:83-87`: `justify-end gap-2`, so a desktop groups ghost `Deny` · secondary
     // `Always allow` · primary `Allow once` on the right (`h-7`). A phone stacks them full
@@ -756,7 +867,7 @@ fn phone_button_sized(
     disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let (fill, hover, fg) = match tone {
         Tone::Primary => (c.primary, None, c.primary_fg),
         Tone::Secondary => (c.muted, Some(c.muted_hover), c.primary),
@@ -818,7 +929,11 @@ fn permission_ask(permission: &Permission) -> String {
             format!("Allow {}?", parts.join(" "))
         }
     };
-    if subagent { format!("Subagent: {ask}") } else { ask }
+    if subagent {
+        format!("Subagent: {ask}")
+    } else {
+        ask
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -829,7 +944,7 @@ fn permission_ask(permission: &Permission) -> String {
 /// desktop steps with header chips (`✓` when answered), a phone counts `Question 1 of N`;
 /// Back / Next / Send answers move through them, and Send stops at the first unanswered one.
 fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let total = request.questions.len();
     let step = s.conversation.question_step(request);
     let mut body: Vec<El> = Vec::new();
@@ -873,7 +988,11 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                         .gap(6.0)
                         .radius(r::MD)
                         .center_y()
-                        .fill(if current { c.muted.alpha(0.60) } else { rune::Color::TRANSPARENT })
+                        .fill(if current {
+                            c.muted.alpha(0.60)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
                         .hover_fill(c.muted.alpha(0.40))
                         .on_press(move |st: &mut AppState| st.question_go(&id, index))
                         .children(answered.then(|| {
@@ -899,12 +1018,15 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
     // Footer: the validation note, then Back, Next or Send.
     let last = step + 1 >= total;
     let attempted = s.conversation.question_attempted.contains(&request.id);
-    let unanswered = request
-        .questions
-        .get(step)
-        .is_some_and(|q| !s.conversation.ready(request, q));
+    let unanswered = request.questions.get(step).is_some_and(|q| !s.conversation.ready(request, q));
     // `flex-1` is `flex: 1 1 0%`: the buttons share the row whatever their labels' widths.
-    let grow = |el: El| if mobile { el.grow(1.0).flex_basis(0.0) } else { el };
+    let grow = |el: El| {
+        if mobile {
+            el.grow(1.0).flex_basis(0.0)
+        } else {
+            el
+        }
+    };
     let mut footer = row()
         .key(format!("question-footer-{}", request.id))
         .w_full()
@@ -947,7 +1069,11 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
         });
     } else {
         let copy = request.clone();
-        let label = if total > 1 { "Send answers" } else { "Send answer" };
+        let label = if total > 1 {
+            "Send answers"
+        } else {
+            "Send answer"
+        };
         let send = move |st: &mut AppState| st.question_send(&copy);
         let key = format!("question-send-{}", request.id);
         footer = footer.child(if mobile {
@@ -979,7 +1105,7 @@ fn question_block(
     key: &str,
     mobile: bool,
 ) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let mut out = Vec::new();
     if let Some(header) = question.header.as_ref().filter(|_| request.questions.len() == 1) {
         out.push(
@@ -1035,8 +1161,7 @@ fn question_block(
                 mobile,
                 &option.label,
                 move |st: &mut AppState| {
-                    st.conversation
-                        .choose_question_option(&toggle_key, &label, multiple);
+                    st.conversation.choose_question_option(&toggle_key, &label, multiple);
                 },
             )
             .child(
@@ -1049,9 +1174,12 @@ fn question_block(
                             .color(c.primary)
                             .wrap(),
                     )
-                    .children(option.description.clone().map(|d| {
-                        text(d).font(ty::caption()).color(c.text_muted).wrap()
-                    })),
+                    .children(
+                        option
+                            .description
+                            .clone()
+                            .map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()),
+                    ),
             ),
         );
     }
@@ -1073,7 +1201,11 @@ fn question_block(
             .label(format!("Your own answer to {}", question.question))
             .width(None)
             .height(if no_options { 32.0 } else { 18.0 })
-            .text_style(if no_options { ty::ui_row() } else { ty::caption() })
+            .text_style(if no_options {
+                ty::ui_row()
+            } else {
+                ty::caption()
+            })
             .on_edit(move |st: &mut AppState| {
                 st.conversation.drafts.entry(edit_key.clone()).or_default()
             })
@@ -1147,7 +1279,7 @@ fn option_row(
     label: &str,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role(if multiple { "checkbox" } else { "radio" })
@@ -1162,7 +1294,11 @@ fn option_row(
         .gap(12.0)
         .radius(if mobile { r::XL } else { r::LG })
         .items_start()
-        .fill(if chosen { c.muted.alpha(0.40) } else { rune::Color::TRANSPARENT })
+        .fill(if chosen {
+            c.muted.alpha(0.40)
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .hover_fill(c.muted.alpha(0.40))
         .on_press(on_press)
         .child(choice_mark(multiple, chosen))
@@ -1171,7 +1307,7 @@ fn option_row(
 /// `Checkbox.vue` (`#FAFAFA` square + `#18181B` check) or `RADIO_CLASS` (filled ring with a
 /// dark centre), unchecked `white/25` hairline.
 fn choice_mark(multiple: bool, chosen: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mark = col()
         .w(16.0)
         .h(16.0)
@@ -1180,9 +1316,7 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
         .center()
         .a11y_hidden();
     match (multiple, chosen) {
-        (true, true) => mark
-            .fill(c.primary)
-            .child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
+        (true, true) => mark.fill(c.primary).child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
         (false, true) => mark
             .fill(c.primary)
             .child(el().w(6.0).h(6.0).radius(r::FULL).fill(c.primary_fg)),
@@ -1198,23 +1332,17 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
 /// `Urgent` pill and time), then a `rounded-lg border bg-card p-4` box with the message and,
 /// when a child's request went to its parent, `GitFork` "Sent to the parent agent".
 pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
-    let c = theme::c();
-    let md_style = theme::patterm_markdown_style(k);
+    let c = ds::c();
+    let md_style = ds::patterm_markdown_style(k);
     let id = request.id.clone();
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .mb(6.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(request.title.clone())
-                .font(ty::ui_control())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        );
+    let mut header = row().w_full().min_w(0.0).mb(6.0).gap(8.0).center_y().child(
+        text(request.title.clone())
+            .font(ty::ui_control())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap(),
+    );
     if request.urgent {
         header = header.child(
             row()
@@ -1224,21 +1352,11 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
                 .radius(r::FULL)
                 .center()
                 .fill(c.warning.alpha(0.12))
-                .child(
-                    text("Urgent")
-                        .font(ty::caption())
-                        .color(c.warning)
-                        .single_line(),
-                ),
+                .child(text("Urgent").font(ty::caption()).color(c.warning).single_line()),
         );
     }
     if let Some(time) = request.time_label() {
-        header = header.child(
-            text(time)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        header = header.child(text(time).font(ty::caption()).color(c.text_muted).single_line());
     }
     header = header.child(
         crate::components::icon_button(
@@ -1261,11 +1379,15 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         .fill(c.surface)
         .border(
             1.0,
-            if request.urgent { c.warning.alpha(0.40) } else { c.border },
+            if request.urgent {
+                c.warning.alpha(0.40)
+            } else {
+                c.border
+            },
         );
     if !request.message.is_empty() {
         panel = panel.child(
-            crate::components::overlay::markdown(&request.message, cfg!(target_os = "android"))
+            message_text::markdown(&request.message, cfg!(target_os = "android"))
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(&md_style),
@@ -1302,14 +1424,8 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
 // Forms (`IntegratedConversation.vue:103-202`)
 // ---------------------------------------------------------------------------
 
-fn form_card(
-    s: &AppState,
-    k: &Kit,
-    form: &FormRequest,
-    mobile: bool,
-    layer: &mut Vec<El>,
-) -> El {
-    let c = theme::c();
+fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool, layer: &mut Vec<El>) -> El {
+    let c = ds::c();
     let busy = s.conversation.is_responding(&form.id) || s.conversation.observing;
     let mut body: Vec<El> = vec![
         text(form.title.clone())
@@ -1333,14 +1449,10 @@ fn form_card(
 
     if let Some(error) = s.conversation.form_errors.get(&form.id) {
         body.push(
-            text(error.clone())
+            components::error_line(error.clone())
                 .key(format!("form-error-{}", form.id))
-                .role("alert")
                 .w_full()
-                .mt(8.0)
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
+                .mt(8.0),
         );
     }
 
@@ -1391,35 +1503,30 @@ fn form_field(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let key = field_key(&form.id, &field.key);
     let title = field.title.clone().unwrap_or_else(|| field.key.clone());
-    let mut out = col()
-        .key(format!("form-field-{key}"))
-        .w_full()
-        .min_w(0.0)
-        .mt(12.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    text(title.clone())
-                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                        .color(c.primary)
-                        .min_w(0.0)
-                        .shrink()
-                        .wrap(),
-                )
-                .children(field.required.then(|| {
-                    text(" *")
-                        .key(format!("form-required-{key}"))
-                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                        .color(c.danger)
-                        .a11y_hidden()
-                        .single_line()
-                })),
-        );
+    let mut out = col().key(format!("form-field-{key}")).w_full().min_w(0.0).mt(12.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .child(
+                text(title.clone())
+                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                    .color(c.primary)
+                    .min_w(0.0)
+                    .shrink()
+                    .wrap(),
+            )
+            .children(field.required.then(|| {
+                text(" *")
+                    .key(format!("form-required-{key}"))
+                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                    .color(c.danger)
+                    .a11y_hidden()
+                    .single_line()
+            })),
+    );
     if let Some(description) = field.description.as_ref().filter(|d| !d.is_empty()) {
         out = out.child(caption(format!("form-desc-{key}"), description.clone()).mt(2.0));
     }
@@ -1532,16 +1639,10 @@ fn form_field(
 
 /// A 14px checkbox square (`Checkbox.vue` at the form's `text-xs` size).
 fn small_check(chosen: bool) -> El {
-    let c = theme::c();
-    let mark = col()
-        .w(14.0)
-        .h(14.0)
-        .radius(r::BASE)
-        .center()
-        .a11y_hidden();
+    let c = ds::c();
+    let mark = col().w(14.0).h(14.0).radius(r::BASE).center().a11y_hidden();
     if chosen {
-        mark.fill(c.primary)
-            .child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
+        mark.fill(c.primary).child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
     } else {
         mark.border(1.0, c.checkbox_border)
     }
@@ -1556,7 +1657,7 @@ fn form_select(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let chosen = s
         .conversation
         .answers
@@ -1587,16 +1688,16 @@ fn form_select(
                 st.conversation.form_select_open = (!open).then(|| toggle.clone());
             })
             .child(
-                text(
-                    chosen
-                        .map(|o| o.label.clone())
-                        .unwrap_or_else(|| "Select an answer".into()),
-                )
-                .font(TextStyle::new(14.0, 400.0).lh(20.0))
-                .color(if chosen.is_some() { c.primary } else { c.text_muted })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+                text(chosen.map(|o| o.label.clone()).unwrap_or_else(|| "Select an answer".into()))
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .color(if chosen.is_some() {
+                        c.primary
+                    } else {
+                        c.text_muted
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
             )
             .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60))),
     );
@@ -1682,7 +1783,7 @@ fn form_select(
 // ---------------------------------------------------------------------------
 
 fn close_card(s: &AppState, k: &Kit) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let session = s.active_session()?;
     let request = session.close_request.clone()?;
     let busy = s.conversation.is_responding("close");
@@ -1694,17 +1795,14 @@ fn close_card(s: &AppState, k: &Kit) -> Option<El> {
             child.parent_id.as_deref() == Some(session.id.as_str()) && !session_ended(&child.status)
         })
         .count();
-    let mut card = shell("close-request-card")
-        .role("region")
-        .label("Close request")
-        .child(
-            text("Ready to close")
-                .key("close-title")
-                .w_full()
-                .font(TextStyle::new(14.0, 500.0).lh(20.0))
-                .color(c.primary)
-                .single_line(),
-        );
+    let mut card = shell("close-request-card").role("region").label("Close request").child(
+        text("Ready to close")
+            .key("close-title")
+            .w_full()
+            .font(TextStyle::new(14.0, 500.0).lh(20.0))
+            .color(c.primary)
+            .single_line(),
+    );
     if !request.summary.trim().is_empty() {
         card = card.child(
             col()
@@ -1776,7 +1874,7 @@ fn close_card(s: &AppState, k: &Kit) -> Option<El> {
 /// `SnoozeCard.vue`: `Moon` 16px, the caption and reminder, then ghost `Wake` (snoozed) or
 /// `Dismiss` (woken with a reminder still showing).
 fn snooze_card(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let snooze = s.active_session()?.snooze.clone()?;
     let snoozed = snooze.snoozed_at.is_some();
     let reminder = snooze.reminder.filter(|r| !r.trim().is_empty());
@@ -1787,7 +1885,11 @@ fn snooze_card(s: &AppState) -> Option<El> {
         row()
             .key("snooze-card")
             .role("region")
-            .label(if snoozed { "Snoozed" } else { "Snooze reminder" })
+            .label(if snoozed {
+                "Snoozed"
+            } else {
+                "Snooze reminder"
+            })
             .w_full()
             .min_w(0.0)
             .px(16.0)
@@ -1835,9 +1937,14 @@ fn snooze_card(s: &AppState) -> Option<El> {
                     })),
             )
             .child(if snoozed {
-                button("snooze-wake", "Wake", Tone::Ghost, 28.0, false, |st: &mut AppState| {
-                    st.wake_agent()
-                })
+                button(
+                    "snooze-wake",
+                    "Wake",
+                    Tone::Ghost,
+                    28.0,
+                    false,
+                    |st: &mut AppState| st.wake_agent(),
+                )
             } else {
                 button(
                     "snooze-dismiss",
@@ -1856,7 +1963,7 @@ fn snooze_card(s: &AppState) -> Option<El> {
 // ---------------------------------------------------------------------------
 
 fn queue_list(s: &AppState, mobile: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let held = s.conversation.held_queue();
     if held.is_empty() {
         return None;
@@ -1898,7 +2005,7 @@ pub(crate) fn queue_summary(value: &str) -> String {
 }
 
 fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let busy = s.conversation.is_responding(&format!("queue:{}", entry.id));
     let cannot_reply = s.conversation.observing || s.conversation_ended();
     let unconfirmed = entry.delivery == QueueDelivery::Unconfirmed;
@@ -1907,7 +2014,11 @@ fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
         text(queue_label(entry))
             .key(format!("queue-label-{}", entry.id))
             .font(ty::caption())
-            .color(if entry.error.is_some() { c.danger } else { c.text_muted })
+            .color(if entry.error.is_some() {
+                c.danger
+            } else {
+                c.text_muted
+            })
     };
     let summary = || {
         text(queue_summary(&entry.text))
@@ -1999,7 +2110,7 @@ fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
 
 /// `Delivery uncertain` (`IntegratedConversation.vue:220-228`).
 fn uncertain_box(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let uncertain = s.conversation.uncertain.as_ref()?;
     Some(
         col()
@@ -2079,7 +2190,7 @@ fn uncertain_box(s: &AppState) -> Option<El> {
 /// `IntegratedTaskStatusIcon`: a spinning loader while it runs, `X` when it failed, a check
 /// when done, `Pause`, or a square once stopped.
 pub(crate) fn task_status_icon(status: TaskStatus) -> El {
-    let c = theme::c();
+    let c = ds::c();
     match status {
         TaskStatus::Running | TaskStatus::Pending => icon(&icons::LOADER_CIRCLE, 14.0)
             .color(c.primary)
@@ -2106,8 +2217,14 @@ fn task_kind_icon(task: &Task) -> &'static rune::Icon {
 /// The shelf docked flush on the composer's top edge (`mx-3 rounded-t-lg border border-b-0
 /// bg-muted/25`). Its list opens upwards, above the `h-8` trigger.
 pub fn task_shelf(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    let tasks = s.conversation.tasks();
+    let c = ds::c();
+    // Native children live in the agent family sidebar, not the shell/job shelf.
+    let tasks: Vec<&Task> = s
+        .conversation
+        .tasks()
+        .iter()
+        .filter(|task| task.native_agent.is_none())
+        .collect();
     if tasks.is_empty() || s.conversation_ended() {
         return None;
     }
@@ -2119,7 +2236,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
     } else {
         TaskStatus::Completed
     };
-    let latest = task_latest(tasks);
+    let latest = task_latest(tasks.iter().copied());
 
     let mut trigger = row()
         .key("conv-tasks-hdr")
@@ -2162,7 +2279,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
     };
     trigger = trigger
         .child(
-            text(task_count_parts(tasks).join(" · "))
+            text(task_count_parts(tasks.iter().copied()).join(" · "))
                 .key("conv-tasks-count")
                 .font(ty::caption())
                 .color(c.text_muted)
@@ -2231,11 +2348,16 @@ const TASK_ROW_H: f32 = 28.0;
 
 // Rune truncates to the available width but still honours explicit line breaks.
 pub(crate) fn task_preview(value: &str) -> String {
-    value.replace(['\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}'], " ")
+    value.replace(
+        [
+            '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ],
+        " ",
+    )
 }
 
 fn task_row(s: &AppState, task: &Task) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
     let can_open = s.task_output_supported();
     // Vue's `<li>` holds the open button and, beside it, Stop or the chevron. A pressable
@@ -2312,8 +2434,8 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .child(open);
     if task.stoppable {
         let id = task.id.clone();
-        let busy = s.conversation.is_responding(&format!("task:{}", task.id))
-            || s.conversation.observing;
+        let busy =
+            s.conversation.is_responding(&format!("task:{}", task.id)) || s.conversation.observing;
         line.child(
             button(
                 format!("task-stop-{}", task.id),
@@ -2368,10 +2490,7 @@ pub fn usage_rows(usage: &patterm_protocol::conversation::Usage) -> Vec<(String,
         rows.push(("Cost".into(), format_cost(cost)));
     }
     for limit in &usage.limits {
-        rows.push((
-            limit.label.clone(),
-            format!("{}% used", limit.used_percent.round()),
-        ));
+        rows.push((limit.label.clone(), format!("{}% used", limit.used_percent.round())));
     }
     rows
 }
@@ -2403,22 +2522,6 @@ pub fn compact_tokens(value: u64) -> String {
     }
 }
 
-/// The agent's state as this view shows it: a pending card outranks the streamed status, so
-/// answering one immediately updates the composer.
-pub fn effective_status(s: &AppState) -> &'static str {
-    if s.conversation_status == "working" {
-        "working"
-    } else if s.conversation_status == "error" {
-        "error"
-    } else if !s.conversation.permissions().is_empty() {
-        "permission"
-    } else if !s.conversation.questions().is_empty() || !s.conversation.forms().is_empty() {
-        "question"
-    } else {
-        "idle"
-    }
-}
-
 /// Vue `docked`: on a phone a pending permission, question or form takes the composer's place,
 /// within a thumb's reach; the composer returns once it is answered.
 pub fn docked(s: &AppState, mobile: bool) -> bool {
@@ -2432,14 +2535,13 @@ pub fn docked(s: &AppState, mobile: bool) -> bool {
 
 /// The usage ring's fill colour: calm until the context runs low.
 pub fn usage_tone(percent: Option<u32>) -> rune::Color {
-    let c = theme::c();
+    let c = ds::c();
     match percent {
         Some(percent) if percent >= 90 => c.danger,
         Some(percent) if percent >= 75 => c.warning,
         _ => c.text_soft,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2457,9 +2559,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn step(rt: &Runtime<AppState>) -> usize {
@@ -2569,11 +2669,23 @@ mod tests {
         let deny = rect(&rt, &format!("perm-reject-{P}"));
         let always = rect(&rt, &format!("perm-always-{P}"));
         let once = rect(&rt, &format!("perm-once-{P}"));
-        assert!(deny[0] > card_x + card_w * 0.35, "Deny sits with the others: {deny:?}");
-        assert!(deny[0] < always[0] && always[0] < once[0], "Deny · Always allow · Allow once");
+        assert!(
+            deny[0] > card_x + card_w * 0.35,
+            "Deny sits with the others: {deny:?}"
+        );
+        assert!(
+            deny[0] < always[0] && always[0] < once[0],
+            "Deny · Always allow · Allow once"
+        );
         assert!((deny[1] - once[1]).abs() < 1.0, "one row");
-        assert!(live(&rt, "conv-composer-card"), "desktop keeps the composer below the card");
-        assert!(!live(&rt, "perm-eyebrow"), "a single request has no eyebrow on desktop");
+        assert!(
+            live(&rt, "conv-composer-card"),
+            "desktop keeps the composer below the card"
+        );
+        assert!(
+            !live(&rt, "perm-eyebrow"),
+            "a single request has no eyebrow on desktop"
+        );
     }
 
     #[test]
@@ -2585,12 +2697,21 @@ mod tests {
         let deny = rect(&rt, &format!("perm-reject-{P}"));
         for (name, b) in [("once", once), ("always", always), ("deny", deny)] {
             assert!(b[3] >= 44.0, "{name} is a 48px touch target: {b:?}");
-            assert!(b[2] >= card[2] - 2.0 * 16.0 - 1.0, "{name} spans the card: {b:?} in {card:?}");
+            assert!(
+                b[2] >= card[2] - 2.0 * 16.0 - 1.0,
+                "{name} spans the card: {b:?} in {card:?}"
+            );
             assert!(b[0] + b[2] <= 390.0, "{name} stays on screen");
         }
-        assert!(once[1] < always[1] && always[1] < deny[1], "Allow once on top, Deny at the bottom");
+        assert!(
+            once[1] < always[1] && always[1] < deny[1],
+            "Allow once on top, Deny at the bottom"
+        );
         assert!(live(&rt, "perm-eyebrow"), "the muted Permission eyebrow");
-        assert!(!live(&rt, "conv-composer-card"), "the docked card takes the composer's place");
+        assert!(
+            !live(&rt, "conv-composer-card"),
+            "the docked card takes the composer's place"
+        );
 
         // The full working directory, not a shortened tail.
         let cwd = rt
@@ -2625,7 +2746,10 @@ mod tests {
     fn multiline_shell_commands_stay_inside_task_rows() {
         let long = "x".repeat(400);
         let commands = [
-            format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43)),
+            format!(
+                "bash -c 'echo first\r\n{}echo last'",
+                "echo another line\n".repeat(43)
+            ),
             // One unbreakable token, and the rarer line and paragraph separators.
             format!("{long}/{long}"),
             format!("printf 'a\tb'\u{2028}sleep 1\u{0085}done\u{000b}{long}"),
@@ -2676,11 +2800,20 @@ mod tests {
         let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
         let shelf = rect(&rt, "conv-task-shelf");
         let card = rect(&rt, "conv-composer-card");
-        assert!((shelf[1] + shelf[3] - card[1]).abs() < 0.5, "no gap: {shelf:?} over {card:?}");
+        assert!(
+            (shelf[1] + shelf[3] - card[1]).abs() < 0.5,
+            "no gap: {shelf:?} over {card:?}"
+        );
         let inner = rect(&rt, "conv-task-shelf-box");
-        assert!((inner[0] - card[0] - 12.0).abs() < 0.5, "mx-3 inset: {inner:?} in {card:?}");
+        assert!(
+            (inner[0] - card[0] - 12.0).abs() < 0.5,
+            "mx-3 inset: {inner:?} in {card:?}"
+        );
         assert!(!live(&rt, "conv-tasks-list"));
-        assert!(live(&rt, "conv-tasks-latest"), "the collapsed shelf previews live work");
+        assert!(
+            live(&rt, "conv-tasks-latest"),
+            "the collapsed shelf previews live work"
+        );
         let count = rt
             .elements()
             .into_iter()
@@ -2694,7 +2827,10 @@ mod tests {
         assert!(rt.state.conversation.task_shelf_open);
         let list = rect(&rt, "conv-tasks-list");
         let trigger = rect(&rt, "conv-tasks-hdr");
-        assert!(list[1] + list[3] <= trigger[1] + 0.5, "the list sits above the trigger");
+        assert!(
+            list[1] + list[3] <= trigger[1] + 0.5,
+            "the list sits above the trigger"
+        );
         assert!((trigger[3] - 32.0).abs() < 0.5, "h-8 trigger");
         let latest_open = rt
             .elements()
@@ -2726,7 +2862,11 @@ mod tests {
         let mut conversation = ConversationUiState::demo_interactive();
         conversation.notifies = ConversationUiState::demo_notifies();
         let rt = open(conversation, (1280.0, 2600.0));
-        for gone in ["conv-goal-card", "conv-usage-details", "notify-card-notify_demo_1"] {
+        for gone in [
+            "conv-goal-card",
+            "conv-usage-details",
+            "notify-card-notify_demo_1",
+        ] {
             assert!(!live(&rt, gone), "{gone} no longer sits above the composer");
         }
         let y = |key: &str| rect(&rt, key)[1];
@@ -2734,14 +2874,20 @@ mod tests {
         let question = y(&format!("question-card-{Q}"));
         let form = y("form-card-form_demo_1");
         let queue = y("conv-queue");
-        assert!(perm < question && question < form && form < queue, "permission → question → form → queue");
+        assert!(
+            perm < question && question < form && form < queue,
+            "permission → question → form → queue"
+        );
         assert!(queue < y("conv-composer-card"));
     }
 
     #[test]
     fn queue_lists_only_held_and_unconfirmed_prompts() {
         let rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
-        assert!(!live(&rt, "queue-row-queued_demo_1"), "a plain queued prompt stays out");
+        assert!(
+            !live(&rt, "queue-row-queued_demo_1"),
+            "a plain queued prompt stays out"
+        );
         assert!(live(&rt, "queue-row-queued_demo_2") && live(&rt, "queue-row-queued_demo_3"));
         let label = |key: &str| {
             rt.elements()
@@ -2760,7 +2906,10 @@ mod tests {
     fn queued_timer_prompt_is_one_aligned_line_with_accessible_actions() {
         let original = "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met]\nSecond line\nThird line";
         let summary = super::queue_summary(original);
-        assert_eq!(summary, "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met] Second line Third line");
+        assert_eq!(
+            summary,
+            "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met] Second line Third line"
+        );
         assert!(!summary.contains(['\n', '\r']));
         for (width, mobile) in [(648.0, false), (390.0, true)] {
             let mut conversation = ConversationUiState::demo_shell();
@@ -2818,10 +2967,21 @@ mod tests {
                 "status and summary are aligned at {width}"
             );
             if mobile {
-                assert!(check.target[3] >= 44.0, "Check delivery is a touch target: {:?}", check.target);
-                assert!(dismiss.target[3] >= 44.0, "Dismiss is a touch target: {:?}", dismiss.target);
+                assert!(
+                    check.target[3] >= 44.0,
+                    "Check delivery is a touch target: {:?}",
+                    check.target
+                );
+                assert!(
+                    dismiss.target[3] >= 44.0,
+                    "Dismiss is a touch target: {:?}",
+                    dismiss.target
+                );
                 assert!(check.target[0] >= 0.0 && check.target[0] + check.target[2] <= width + 0.5);
-                assert!(dismiss.target[0] >= 0.0 && dismiss.target[0] + dismiss.target[2] <= width + 0.5);
+                assert!(
+                    dismiss.target[0] >= 0.0
+                        && dismiss.target[0] + dismiss.target[2] <= width + 0.5
+                );
                 assert!(
                     text.target[1] + text.target[3] <= check.target[1] + 0.5,
                     "actions sit below the single-line summary"
@@ -2884,7 +3044,10 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
         settle(&mut rt);
         assert!(live(&rt, "conv-recovery"));
-        assert!(!live(&rt, "conv-queue") && !live(&rt, "conv-task-shelf"), "ended hides live work");
+        assert!(
+            !live(&rt, "conv-queue") && !live(&rt, "conv-task-shelf"),
+            "ended hides live work"
+        );
         assert!(!live(&rt, "conv-send-btn") || rt.state.conversation_ended());
         rt.click("conv-recovery-resume");
         settle(&mut rt);
@@ -2905,6 +3068,25 @@ mod tests {
             s.conversation
                 .drafts
                 .insert("form_demo_1:endpoint".into(), rune::TextEdit::new("http://x"));
+            let form = &mut s.conversation.snapshot.as_mut().unwrap().forms[0];
+            let mut port = form.fields[0].clone();
+            port.key = "port".into();
+            port.kind = patterm_protocol::conversation::FormFieldType::Integer;
+            port.options.clear();
+            port.when.clear();
+            port.required = false;
+            form.fields.push(port);
+            s.conversation
+                .drafts
+                .insert("form_demo_1:port".into(), rune::TextEdit::new("80a"));
+        });
+        rt.click("form-send-form_demo_1");
+        settle(&mut rt);
+        assert!(live(&rt, "form-error-form_demo_1"), "a number that isn't one stays");
+        rt.update(|s, _| {
+            s.conversation
+                .drafts
+                .insert("form_demo_1:port".into(), rune::TextEdit::new("80"));
         });
         rt.click("form-send-form_demo_1");
         settle(&mut rt);
@@ -2930,12 +3112,12 @@ mod tests {
 
     #[test]
     fn permission_ask_reads_as_a_question() {
-        let mut permission = ConversationUiState::demo_interactive()
-            .snapshot
-            .unwrap()
-            .permissions
-            .remove(0);
-        assert_eq!(super::permission_ask(&permission), "Run mbx test --manifest-path ui/Cargo.toml?");
+        let mut permission =
+            ConversationUiState::demo_interactive().snapshot.unwrap().permissions.remove(0);
+        assert_eq!(
+            super::permission_ask(&permission),
+            "Run mbx test --manifest-path ui/Cargo.toml?"
+        );
         permission.command = None;
         permission.detail = None;
         permission.action = "Edit".into();
@@ -2959,10 +3141,16 @@ mod tests {
             let drawer = rect(&rt, "task-drawer");
             let body = rect(&rt, "conv-body");
             for i in 0..4 {
-                assert!((drawer[i] - body[i]).abs() < 0.5, "{size:?}: {drawer:?} covers {body:?}");
+                assert!(
+                    (drawer[i] - body[i]).abs() < 0.5,
+                    "{size:?}: {drawer:?} covers {body:?}"
+                );
             }
             assert!(drawer[2] > 560.0 || size.0 < 560.0, "full width: {drawer:?}");
-            assert!(rect(&rt, "conv-header")[1] < drawer[1], "the context header stays above");
+            assert!(
+                rect(&rt, "conv-header")[1] < drawer[1],
+                "the context header stays above"
+            );
             let header = rect(&rt, "task-drawer-header");
             assert!((header[3] - 44.0).abs() < 1.5, "h-11 header: {header:?}");
             let output = rect(&rt, "task-drawer-body");
@@ -2980,7 +3168,10 @@ mod tests {
             rt.pointer_down(x + w / 2.0, y + h / 2.0);
             rt.pointer_up(x + w / 2.0, y + h / 2.0);
             settle(&mut rt);
-            assert!(rt.state.conversation.task_shelf_open, "{size:?}: covered controls stay put");
+            assert!(
+                rt.state.conversation.task_shelf_open,
+                "{size:?}: covered controls stay put"
+            );
 
             rt.click("task-drawer-back");
             settle(&mut rt);
@@ -2997,12 +3188,18 @@ mod tests {
             assert_eq!(row.role, "button", "{size:?}");
             assert!(!row.inert, "{size:?}: the composer is no longer inert");
             assert!(
-                rt.elements().into_iter().any(|e| e.key.as_deref() == Some("conv-tasks-list") && !e.exiting && !e.inert),
+                rt.elements()
+                    .into_iter()
+                    .any(|e| e.key.as_deref() == Some("conv-tasks-list") && !e.exiting && !e.inert),
                 "{size:?}: the list is back in the tree"
             );
             rt.click("task-task_demo_3");
             settle(&mut rt);
-            assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_3"), "{size:?}");
+            assert_eq!(
+                rt.state.conversation.task_open.as_deref(),
+                Some("task_demo_3"),
+                "{size:?}"
+            );
             rt.click("task-drawer-back");
             settle(&mut rt);
         }
@@ -3047,14 +3244,22 @@ mod tests {
             );
         });
         settle(&mut rt);
-        for key in ["task-wf-title", "task-wf-phase-1", "task-wf-phase-unphased", "task-wf-output"] {
+        for key in [
+            "task-wf-title",
+            "task-wf-phase-1",
+            "task-wf-phase-unphased",
+            "task-wf-output",
+        ] {
             assert!(live(&rt, key), "{key}");
         }
 
         rt.click("task-wf-agent-a");
         settle(&mut rt);
         assert_eq!(rt.state.conversation.task_drawer.stack.len(), 1);
-        assert!(rt.state.conversation.task_drawer.format.is_none(), "the leaf reads afresh");
+        assert!(
+            rt.state.conversation.task_drawer.format.is_none(),
+            "the leaf reads afresh"
+        );
         assert!(live(&rt, "task-crumb-0") && !live(&rt, "task-drawer-stop"));
         let title = rt
             .elements()
@@ -3063,7 +3268,9 @@ mod tests {
             .and_then(|e| e.text);
         assert_eq!(title.as_deref(), Some("Reviewer"));
         // A reply for the root, still in flight when the reader drilled, never lands.
-        rt.update(|s, _| s.task_output_reply("wf", Some(serde_json::json!({"format": "missing"})), None));
+        rt.update(|s, _| {
+            s.task_output_reply("wf", Some(serde_json::json!({"format": "missing"})), None)
+        });
         assert!(rt.state.conversation.task_drawer.format.is_none());
 
         rt.click("task-crumb-0");
@@ -3084,15 +3291,19 @@ mod tests {
             s.conversation.task_drawer.read = Some("t1".into());
             s.task_output_reply(
                 "t1",
-                Some(serde_json::json!({ "format": "messages", "version": "v1", "cursor": "2",
-                    "messages": [row("m3"), row("m4")] })),
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v1", "cursor": "2",
+                    "messages": [row("m3"), row("m4")] }),
+                ),
                 None,
             );
             s.conversation.task_drawer.read = Some("t2".into());
             s.task_output_reply(
                 "t2",
-                Some(serde_json::json!({ "format": "messages", "version": "v2", "cursor": "3",
-                    "messages": [row("m4"), row("m5")] })),
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v2", "cursor": "3",
+                    "messages": [row("m4"), row("m5")] }),
+                ),
                 None,
             );
             s.conversation.task_drawer.older = Some("o1".into());
@@ -3106,7 +3317,11 @@ mod tests {
         settle(&mut rt);
         let drawer = &rt.state.conversation.task_drawer;
         let ids: Vec<_> = drawer.rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["m1", "m3", "m4", "m5"], "refreshes keep shown rows, older pages prepend");
+        assert_eq!(
+            ids,
+            ["m1", "m3", "m4", "m5"],
+            "refreshes keep shown rows, older pages prepend"
+        );
         assert!(drawer.older_cursor.is_none() && !live(&rt, "task-out-earlier"));
         assert!(live(&rt, "task-drawer-transcript"));
 
@@ -3133,7 +3348,11 @@ mod tests {
                 None,
             );
             s.conversation.task_drawer.read = Some("x2".into());
-            s.task_output_reply("x2", Some(serde_json::json!({ "format": "unchanged", "version": "x" })), None);
+            s.task_output_reply(
+                "x2",
+                Some(serde_json::json!({ "format": "unchanged", "version": "x" })),
+                None,
+            );
         });
         settle(&mut rt);
         assert_eq!(rt.state.conversation.task_drawer.text, "ok");
@@ -3143,12 +3362,17 @@ mod tests {
     #[test]
     fn task_drawer_rereads_once_when_the_task_settles_during_a_read() {
         let text = |body: &str, version: &str| {
-            Some(serde_json::json!({ "format": "text", "version": version, "text": body, "truncated": false }))
+            Some(
+                serde_json::json!({ "format": "text", "version": version, "text": body, "truncated": false }),
+            )
         };
         let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
         rt.update(|s, _| {
             // Port 9 discards: nothing live answers, replies are fed by hand.
-            s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
             s.conn = crate::state::types::ConnState::Live;
             s.open_task("task_demo_1");
         });
@@ -3165,17 +3389,309 @@ mod tests {
                 snapshot.tasks[0].status = patterm_protocol::conversation::TaskStatus::Completed;
             }
             s.task_drawer_poll(2.1, tx);
-            assert_eq!(s.conversation.task_drawer.read.as_deref(), Some(poll.as_str()), "no second read races the first");
+            assert_eq!(
+                s.conversation.task_drawer.read.as_deref(),
+                Some(poll.as_str()),
+                "no second read races the first"
+            );
             s.task_output_reply(&poll, text("running", "v1"), None);
             s.task_drawer_poll(2.2, tx);
         });
-        let settle = rt.state.conversation.task_drawer.read.clone().expect("one final read on settle");
+        let settle = rt
+            .state
+            .conversation
+            .task_drawer
+            .read
+            .clone()
+            .expect("one final read on settle");
         rt.update(|s, tx| {
             s.task_output_reply(&settle, text("running\ndone", "v2"), None);
             s.task_drawer_poll(9.0, tx);
-            assert!(s.conversation.task_drawer.read.is_none(), "a settled task stops polling");
+            assert!(
+                s.conversation.task_drawer.read.is_none(),
+                "a settled task stops polling"
+            );
         });
         assert_eq!(rt.state.conversation.task_drawer.text, "running\ndone");
+    }
+
+    #[test]
+    fn native_child_opens_read_only_over_parent_and_back_keeps_draft() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("parent draft");
+            s.tab = Tab::Bots;
+            s.mobile_screen = MobileScreen::Home;
+            s.drawer_open = true;
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_1".into()],
+                        readable: true,
+                    }),
+                    id: "child_1".into(),
+                    label: "Audit composer".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: false,
+                });
+            }
+            s.open_native_agent("sess_rune_spike", "child_1");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_1"));
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+        assert_eq!(
+            rt.state.tab,
+            Tab::Conversation,
+            "opening a child navigates to the conversation"
+        );
+        assert_eq!(
+            rt.state.mobile_screen,
+            MobileScreen::Detail,
+            "and into its mobile detail"
+        );
+        assert!(!rt.state.drawer_open, "closing the phone library");
+        assert_eq!(rt.state.composer.text, "parent draft");
+        assert_eq!(
+            rt.state.task_drawer_root().map(|t| t.label.as_str()),
+            Some("Audit composer")
+        );
+        assert!(live(&rt, "task-drawer"));
+        // The parent conversation keeps its own task shelf; only the child is open above it.
+        assert_eq!(rt.state.conversation.tasks().len(), 3);
+        let elements = rt.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key}"))
+        };
+        assert_eq!(find("task-drawer-kind").text.as_deref(), Some("Native agent"));
+        assert_eq!(
+            find("task-drawer-back").label.as_deref(),
+            Some("Back to parent conversation")
+        );
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("Read-only") && !e.exiting));
+        assert_eq!(find("task-drawer-stop").label.as_deref(), Some("Interrupt"));
+        assert!(
+            find("conv-composer-card").inert,
+            "the parent composer cannot take input"
+        );
+
+        rt.click("task-drawer-stop");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state
+                .sessions
+                .iter()
+                .find(|x| x.id == "sess_rune_spike")
+                .unwrap()
+                .native_agents[0]
+                .status,
+            TaskStatus::Stopped
+        );
+        assert_eq!(
+            rt.state.conversation.snapshot.as_ref().unwrap().tasks[0].status,
+            TaskStatus::Running,
+            "the parent's shell tasks stay untouched"
+        );
+
+        rt.click("task-drawer-back");
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), None);
+        assert_eq!(rt.state.conversation.task_open, None);
+        assert!(!live(&rt, "task-drawer"));
+        assert_eq!(rt.state.composer.text, "parent draft");
+    }
+
+    #[test]
+    fn native_child_from_fresh_snapshot_opens_before_workbench_catches_up() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(snapshot) = &mut s.conversation.snapshot {
+                snapshot.tasks.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_fresh".into()],
+                        readable: true,
+                    }),
+                    id: "fresh_child".into(),
+                    label: "Fresh child".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: false,
+                });
+            }
+            // Another session's conversation cannot claim this snapshot task.
+            s.open_native_agent("sess_review", "fresh_child");
+            assert_eq!(s.selected_native_agent(), None);
+            s.open_native_agent("sess_rune_spike", "fresh_child");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("fresh_child"));
+        assert_eq!(
+            rt.state.task_drawer_root().map(|t| t.label.as_str()),
+            Some("Fresh child")
+        );
+        assert!(
+            !rt.state.native_agent_can_interrupt("fresh_child"),
+            "interrupt waits for the owner's listing"
+        );
+        assert!(live(&rt, "task-drawer") && !live(&rt, "task-drawer-unreadable"));
+    }
+
+    #[test]
+    fn native_child_rejects_non_agents_and_drops_a_stale_owner() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: Some("child_a".into()),
+                        tool_ids: vec!["spawn_row_2".into()],
+                        readable: false,
+                    }),
+                    id: "child_2".into(),
+                    label: "Offline check".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: true,
+                    stops_all: true,
+                });
+            }
+            s.open_native_agent("sess_rune_spike", "task_demo_1");
+            s.open_native_agent("missing_session", "child_2");
+        });
+        assert_eq!(rt.state.selected_native_agent(), None);
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("keep me");
+            s.open_native_agent("sess_rune_spike", "child_2");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_native_agent(), Some("child_2"));
+        assert!(!rt.state.task_output_supported(), "an unreadable child is never read");
+        assert!(live(&rt, "task-drawer-unreadable"));
+        assert!(!live(&rt, "task-drawer-stop"), "stops_all is not a scoped interrupt");
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        rt.update(|s, _| {
+            for id in ["child_2:shared", "sibling:shared"] {
+                s.messages.push(crate::state::ChatRow {
+                    id: id.into(),
+                    parent_id: Some("child_a:spawn_row_2".into()),
+                    text: format!("captured {id}"),
+                    ..Default::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "task-drawer-transcript"));
+        assert!(live(&rt, "task-out-row-child_2:shared"));
+        assert!(!live(&rt, "task-out-row-sibling:shared"));
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.process_id = "agent_replaced".into();
+            }
+            assert_eq!(s.selected_native_agent(), None);
+            assert!(s.task_drawer_root().is_none());
+        });
+        rt.update(|s, tx| assert!(s.task_drawer_poll(0.0, tx)));
+        assert_eq!(rt.state.conversation.task_open, None);
+        assert_eq!(rt.state.conversation.native_agent, None);
+        assert_eq!(rt.state.composer.text, "keep me");
+    }
+
+    #[test]
+    fn native_child_reads_owner_output_and_pages_with_stale_reply_guard() {
+        use patterm_protocol::conversation::{NativeAgent, Task, TaskStatus};
+
+        let row = |id: &str| serde_json::json!({ "id": id, "role": "assistant", "kind": "text", "text": format!("Row {id}") });
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike") {
+                session.process_id = "desk:process_7".into();
+                session.native_agents.push(Task {
+                    native_agent: Some(NativeAgent {
+                        parent_native_id: None,
+                        tool_ids: vec!["spawn_row_3".into()],
+                        readable: true,
+                    }),
+                    id: "child_3".into(),
+                    label: "Paged child".into(),
+                    kind: Some("subagent".into()),
+                    status: TaskStatus::Running,
+                    detail: None,
+                    stoppable: false,
+                    stops_all: false,
+                });
+            }
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = crate::state::types::ConnState::Live;
+            s.open_native_agent("sess_rune_spike", "child_3");
+        });
+        let first =
+            rt.state.conversation.task_drawer.read.clone().expect("opening reads the child");
+        rt.update(|s, _| {
+            s.task_output_reply(
+                &first,
+                Some(
+                    serde_json::json!({ "format": "messages", "version": "v1", "cursor": "older",
+                    "messages": [row("m2")] }),
+                ),
+                None,
+            );
+        });
+        assert_eq!(
+            rt.state.conversation.task_drawer.older_cursor.as_deref(),
+            Some("older")
+        );
+        rt.update(|s, _| s.task_drawer_load_older());
+        let older = rt
+            .state
+            .conversation
+            .task_drawer
+            .older
+            .clone()
+            .expect("loads the previous page");
+        rt.update(|s, _| {
+            s.task_output_reply(
+                &older,
+                Some(serde_json::json!({ "format": "messages", "version": "v0", "messages": [row("m1")] })),
+                None,
+            );
+        });
+        let ids: Vec<_> =
+            rt.state.conversation.task_drawer.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        rt.update(|s, _| {
+            if let Some(session) = s.sessions.iter_mut().find(|id| id.id == "sess_rune_spike") {
+                session.process_id = "process_replaced".into();
+            }
+            s.task_output_reply(
+                &first,
+                Some(serde_json::json!({ "format": "text", "version": "v2", "text": "late", "truncated": false })),
+                None,
+            );
+        });
+        assert_eq!(rt.state.selected_native_agent(), None);
+        assert!(rt.state.conversation.task_drawer.rows.is_empty());
+        assert_eq!(rt.state.conversation.task_drawer.text, "");
     }
 
     #[test]
@@ -3185,10 +3701,16 @@ mod tests {
         let mut rt = open(conversation, (1280.0, 1800.0));
         rt.click("conv-tasks-hdr");
         settle(&mut rt);
-        assert!(live(&rt, "task-detail-task_demo_1"), "the inline detail stays visible");
+        assert!(
+            live(&rt, "task-detail-task_demo_1"),
+            "the inline detail stays visible"
+        );
         rt.click("task-label-task_demo_2");
         settle(&mut rt);
-        assert!(rt.state.conversation.task_open.is_none(), "rows are not buttons (Vue `canOpen`)");
+        assert!(
+            rt.state.conversation.task_open.is_none(),
+            "rows are not buttons (Vue `canOpen`)"
+        );
         // Opened anyway, it shows the task's own detail and starts no read or poll.
         rt.update(|s, _| {
             s.conn = crate::state::types::ConnState::Live;
@@ -3218,7 +3740,12 @@ mod tests {
         assert_eq!(open.role, "button");
         assert_eq!(open.label.as_deref(), Some("Open Review composer parity"));
         assert_eq!(stop.label.as_deref(), Some("Stop Review composer parity"));
-        assert!(!stop.path.starts_with(&format!("{}/", open.path)), "{} inside {}", stop.path, open.path);
+        assert!(
+            !stop.path.starts_with(&format!("{}/", open.path)),
+            "{} inside {}",
+            stop.path,
+            open.path
+        );
         for id in ["task_demo_1", "task_demo_2", "task_demo_3"] {
             let row = rect(&rt, &format!("task-{id}"));
             assert!((row[3] - super::TASK_ROW_H).abs() < 0.5, "{id}: {row:?}");
@@ -3229,8 +3756,14 @@ mod tests {
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
         rt.pointer_up(x + w / 2.0, y + h / 2.0);
         settle(&mut rt);
-        assert!(rt.state.conversation.task_open.is_none(), "Stop does not open its task");
-        assert_eq!(rt.state.conversation.tasks()[0].status, patterm_protocol::conversation::TaskStatus::Stopped);
+        assert!(
+            rt.state.conversation.task_open.is_none(),
+            "Stop does not open its task"
+        );
+        assert_eq!(
+            rt.state.conversation.tasks()[0].status,
+            patterm_protocol::conversation::TaskStatus::Stopped
+        );
         // Without a Stop, a tap on the chevron glyph opens the task.
         let [x, y, w, h] = rect(&rt, "task-chev-task_demo_3");
         rt.pointer_down(x + w / 2.0, y + h / 2.0);
@@ -3265,7 +3798,13 @@ mod tests {
         let send = rect(&rt, &format!("question-send-{Q}"));
         assert!((back[3] - super::PHONE_BUTTON_H).abs() < 0.5);
         assert!((send[3] - super::PHONE_BUTTON_H).abs() < 0.5);
-        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row: {back:?} {send:?}");
-        assert!((back[2] + 8.0 + send[2] - next[2]).abs() < 0.5, "and fill the row Next filled: {back:?} {send:?} {next:?}");
+        assert!(
+            (back[2] - send[2]).abs() < 0.5,
+            "Back and Send split the row: {back:?} {send:?}"
+        );
+        assert!(
+            (back[2] + 8.0 + send[2] - next[2]).abs() < 0.5,
+            "and fill the row Next filled: {back:?} {send:?} {next:?}"
+        );
     }
 }

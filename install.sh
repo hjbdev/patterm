@@ -79,6 +79,12 @@ HAS_TS_UNIT=false
 if [[ -f "$UNIT_DIR/patterm.service" ]] && ! grep -q 'target/release/patterm-server' "$UNIT_DIR/patterm.service"; then
   HAS_TS_UNIT=true
 fi
+# The desktop app up to 0.6 kept its own data. It is used where it is, because
+# its database holds absolute paths into that directory.
+DESKTOP_DATA="${PATTERM_APP_DATA_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/patterm-desktop}"
+if ! $INSTALLED_IS_RUST && [[ -z "${PATTERM_DATA_DIR:-}" && ! -f "$DATA_DIR/app.db" && -f "$DESKTOP_DATA/app.db" ]]; then
+  DATA_DIR="$DESKTOP_DATA"
+fi
 HAS_TS_DATA=false
 if [[ -f "$DATA_DIR/app.db" && $INSTALLED_IS_RUST == false && ! -f "$DATA_DIR/.patterm-rust" ]]; then
   HAS_TS_DATA=true
@@ -108,8 +114,8 @@ done
 if [[ ! -x "$SCRIPT_DIR/ui/target/$PROFILE/patterm-ui" ]]; then
   fail "ui/target/$PROFILE/patterm-ui was not built"
 fi
-if [[ ! -f "$SCRIPT_DIR/dist/renderer/index.html" ]]; then
-  fail 'renderer build not found at dist/renderer/index.html'
+if [[ ! -f "$SCRIPT_DIR/dist/renderer/app_bg.wasm" ]]; then
+  fail 'web client build not found in dist/renderer'
 fi
 if [[ ! -f "$SCRIPT_DIR/scripts/release/patterm-rust.sh" ]]; then
   fail 'launcher script not found at scripts/release/patterm-rust.sh'

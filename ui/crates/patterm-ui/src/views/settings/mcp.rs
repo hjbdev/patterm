@@ -8,11 +8,10 @@ use patterm_protocol::mcp_servers::{
 };
 use rune::{Color, El, Span, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, Switch, TextArea,
-    TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
-use super::{Fit, settings_list};
+use super::{Fit, item_shell, settings_list};
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -42,14 +41,7 @@ pub(super) fn panel_actions(s: &AppState, k: &Kit) -> Option<El> {
         k,
     )
     .key("settings-mcp-add");
-    Some(
-        row()
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .child(import)
-            .child(add),
-    )
+    Some(row().gap(8.0).center_y().flex_wrap().child(import).child(add))
 }
 
 pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -65,11 +57,7 @@ fn servers_section(s: &AppState, k: &Kit, fit: Fit) -> El {
     if let Some(result) = &st.import_result {
         content = content.child(import_result_card(result, k));
     }
-    let items: Vec<El> = st
-        .servers
-        .iter()
-        .map(|server| server_item(s, server, k, fit))
-        .collect();
+    let items: Vec<El> = st.servers.iter().map(|server| server_item(s, server, k, fit)).collect();
     let empty = if !st.loaded && st.servers.is_empty() {
         "Loading MCP servers…"
     } else {
@@ -138,11 +126,8 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
     if !result.added.is_empty() {
         let mut list = col().w_full().gap(4.0);
         for item in &result.added {
-            let from: Vec<String> = item
-                .from
-                .iter()
-                .map(|harness| harness_label_for_import(harness))
-                .collect();
+            let from: Vec<&str> =
+                item.from.iter().map(|harness| harness_label_for_import(harness)).collect();
             list = list.child(
                 row()
                     .w_full()
@@ -150,10 +135,7 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
                     .gap(6.0)
                     .flex_wrap()
                     .child(
-                        text(item.name.clone())
-                            .font(ty::compact())
-                            .color(c.primary)
-                            .single_line(),
+                        text(item.name.clone()).font(ty::compact()).color(c.primary).single_line(),
                     )
                     .child(
                         text(format!("from {}", from.join(", ")))
@@ -166,12 +148,10 @@ fn import_result_card(result: &McpImportResult, k: &Kit) -> El {
         card = card.child(list);
     }
     if !result.skipped.is_empty() {
-        let mut skipped = col().w_full().gap(4.0).child(
-            text("Skipped")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        let mut skipped = col()
+            .w_full()
+            .gap(4.0)
+            .child(text("Skipped").font(ty::caption()).color(c.text_muted).single_line());
         for item in &result.skipped {
             let harness = item
                 .harness
@@ -213,38 +193,6 @@ fn sign_in_status(server: &McpServerView) -> Option<(&'static str, Color)> {
     }
 }
 
-fn row_item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
-    let actions_row =
-        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
-    let header = if fit.roomy {
-        row()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .center_y()
-                    .child(main)
-                    .children(control),
-            )
-            .children(actions_row.map(|actions| actions.ml(-8.0)))
-    };
-    col().key(key).w_full().min_w(0.0).child(header)
-}
-
 fn xs_ghost(
     key: String,
     label: impl Into<String>,
@@ -279,12 +227,7 @@ fn xs_danger(
         .radius(r::MD)
         .center()
         .opacity(if disabled { 0.5 } else { 1.0 })
-        .child(
-            text(label)
-                .font(ty::compact())
-                .color(c.danger)
-                .single_line(),
-        );
+        .child(text(label).font(ty::compact()).color(c.danger).single_line());
     if !disabled {
         button = button
             .hover_fill(c.danger.alpha(0.10))
@@ -297,14 +240,14 @@ fn xs_danger(
 
 fn toggle_switch(server: &McpServerView, busy: bool, k: &Kit) -> El {
     let id = server.id.clone();
-    Switch::new(server.enabled)
-        .flat()
-        .label(format!("Give {} to agents", server.name))
-        .hide_label()
-        .disabled(busy)
-        .on_toggle(move |st: &mut AppState| st.settings_toggle_mcp(&id))
-        .build(k)
-        .key(format!("settings-mcp-toggle-{}", server.id))
+    forms::switch_only(
+        server.enabled,
+        format!("Give {} to agents", server.name),
+        busy,
+        move |st: &mut AppState| st.settings_toggle_mcp(&id),
+        k,
+    )
+    .key(format!("settings-mcp-toggle-{}", server.id))
 }
 
 fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
@@ -326,20 +269,10 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
         title = title.child(text(label).font(ty::meta_11()).color(color).single_line());
     }
     if server.delivery == McpDelivery::Direct {
-        title = title.child(
-            text("Direct")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        title = title.child(text("Direct").font(ty::meta_11()).color(c.text_muted).single_line());
     }
     if !server.enabled {
-        title = title.child(
-            text("Disabled")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        title = title.child(text("Disabled").font(ty::meta_11()).color(c.text_muted).single_line());
     }
 
     let summary = transport_summary(&server.transport);
@@ -438,25 +371,15 @@ fn server_item(s: &AppState, server: &McpServerView, k: &Kit, fit: Fit) -> El {
     ));
 
     let control = toggle_switch(server, busy, k);
-    let mut item = row_item_shell(
+    let mut item = item_shell(
         format!("settings-mcp-{}", server.id),
         main,
         actions,
         Some(control),
         fit,
     );
-    if server
-        .sign_in
-        .as_ref()
-        .is_some_and(|state| state.pending.is_some())
-    {
-        item = item.child(
-            col()
-                .w_full()
-                .px(14.0)
-                .pb(12.0)
-                .child(sign_in_panel(s, server, k)),
-        );
+    if server.sign_in.as_ref().is_some_and(|state| state.pending.is_some()) {
+        item = item.child(col().w_full().px(14.0).pb(12.0).child(sign_in_panel(s, server, k)));
     }
     item
 }
@@ -490,11 +413,7 @@ fn underline_action(
 
 fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
     let c = ds::c();
-    let Some(pending) = server
-        .sign_in
-        .as_ref()
-        .and_then(|state| state.pending.as_ref())
-    else {
+    let Some(pending) = server.sign_in.as_ref().and_then(|state| state.pending.as_ref()) else {
         return col();
     };
     let st = &s.settings.mcp;
@@ -553,12 +472,7 @@ fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
         busy,
         move |st: &mut AppState| st.mcp_cancel_sign_in(&cancel_id),
     );
-    let mut footer = row()
-        .w_full()
-        .gap(12.0)
-        .flex_wrap()
-        .center_y()
-        .child(cancel);
+    let mut footer = row().w_full().gap(12.0).flex_wrap().center_y().child(cancel);
     if st.redirect == McpRedirect::Origin && !pending.loopback {
         let loop_id = server.id.clone();
         footer = footer.child(underline_action(
@@ -582,12 +496,7 @@ fn sign_in_panel(s: &AppState, server: &McpServerView, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(2.0)
-                .child(
-                    text(explanation)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .wrap(),
-                )
+                .child(text(explanation).font(ty::caption()).color(c.text_muted).wrap())
                 .child(open_row),
         )
         .child(
@@ -619,12 +528,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text("Patterm tools")
-                .font(ty::tool_row_medium())
-                .color(c.primary)
-                .truncate(),
-        )
+        .child(text("Patterm tools").font(ty::tool_row_medium()).color(c.primary).truncate())
         .child(
             text("Peripheral Patterm tools invoked via code mode")
                 .font(ty::caption())
@@ -638,13 +542,7 @@ fn patterm_permissions_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         |st: &mut AppState| st.mcp_open_permissions("patterm", "Patterm"),
         k,
     );
-    let item = row_item_shell(
-        "settings-mcp-patterm-tools".into(),
-        main,
-        vec![action],
-        None,
-        fit,
-    );
+    let item = item_shell("settings-mcp-patterm-tools".into(), main, vec![action], None, fit);
     let content = settings_list("mcp-patterm-tools", vec![item], "");
     super::settings_section(
         "mcp-permissions",
@@ -687,10 +585,7 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let mut picker_layer = Vec::new();
     let editing = ed.original.is_some();
     let name_for_title = if ed.name.text.trim().is_empty() {
-        ed.original
-            .as_ref()
-            .map(|server| server.name.clone())
-            .unwrap_or_default()
+        ed.original.as_ref().map(|server| server.name.clone()).unwrap_or_default()
     } else {
         ed.name.text.trim().to_owned()
     };
@@ -705,18 +600,17 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     };
 
     let body = if ed.loading {
-        col().key("mcp-editor").w_full().gap(12.0).child(
-            text("Loading server details…")
-                .font(ty::body())
-                .color(c.text_muted)
-                .wrap(),
-        )
+        col()
+            .key("mcp-editor")
+            .w_full()
+            .gap(12.0)
+            .child(text("Loading server details…").font(ty::body()).color(c.text_muted).wrap())
     } else if !ed.loaded {
         col()
             .key("mcp-editor")
             .w_full()
             .gap(12.0)
-            .children(error_line(&ed.error))
+            .children(ed.error.clone().map(components::error_line))
             .child(
                 text("Close this dialog and try opening the server again.")
                     .font(ty::caption())
@@ -766,7 +660,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         "mcp-dialog",
         title,
         Some("Agents see this server under the name you give it.".into()),
-        true,
         super::dialog_width(mobile),
         body,
         footer,
@@ -775,11 +668,6 @@ fn editor_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         layer,
     );
     layer.extend(picker_layer);
-}
-
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone()
-        .map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
 }
 
 fn editor_body(
@@ -813,24 +701,19 @@ fn editor_body(
 
     let labels = ["Remote URL", "Local command"];
     let selected = if ed.kind == McpKind::Http { 0 } else { 1 };
-    let transport = if ed.busy {
-        forms::segmented_disabled(&labels, Some(selected), "Server type", k)
-    } else {
-        forms::segmented(
-            &labels,
-            None,
-            Some(selected),
-            "Server type",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_kind(if index == 0 {
-                    McpKind::Http
-                } else {
-                    McpKind::Stdio
-                })
-            },
-            k,
-        )
-    }
+    let transport = forms::segmented(
+        &labels,
+        Some(selected),
+        "Server type",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_kind(if index == 0 {
+                McpKind::Http
+            } else {
+                McpKind::Stdio
+            })
+        },
+    )
     .key("mcp-server-transport");
     body = body.child(super::field("Type", transport));
 
@@ -864,50 +747,21 @@ fn editor_body(
             "none"
         };
         let key = "mcp-server-auth";
-        let auth_select = if mobile {
-            components::inline_select_mobile(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .mcp
-                        .editor
-                        .as_mut()
-                        .expect("mcp editor")
-                        .auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::inline_select(
-                key,
-                &ed.auth_select,
-                &options,
-                |st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .mcp
-                        .editor
-                        .as_mut()
-                        .expect("mcp editor")
-                        .auth_select
-                },
-                Some(current),
-                "Authentication",
-                Placement::BottomStart,
-                |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
-                k,
-                picker_layer,
-            )
-        };
+        let auth_select = components::inline_select(
+            key,
+            &ed.auth_select,
+            &options,
+            |st: &mut AppState| {
+                &mut st.settings.mcp.editor.as_mut().expect("mcp editor").auth_select
+            },
+            Some(current),
+            "Authentication",
+            Placement::BottomStart,
+            |st: &mut AppState, value: &str, _: &mut Tx| st.settings_mcp_editor_set_auth(value),
+            k,
+            picker_layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        );
         body = body.child(super::field("Authentication", auth_select));
 
         body = body.child(key_value_editor(
@@ -942,12 +796,7 @@ fn editor_body(
                         })
                         .rotate_motion(crate::motion::ACCORDION),
                 )
-                .child(
-                    text("Advanced")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
+                .child(text("Advanced").font(ty::caption()).color(c.text_muted).single_line());
             let mut advanced = col().w_full().gap(10.0).child(toggle);
             if ed.advanced_open {
                 let client_id = TextInput::new(&ed.oauth_client_id)
@@ -1039,14 +888,10 @@ fn editor_body(
             })
             .build(k)
             .key("mcp-server-args");
-        body = body.child(
-            super::field("Arguments", args).child(
-                text("One argument per line.")
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .wrap(),
-            ),
-        );
+        body =
+            body.child(super::field("Arguments", args).child(
+                text("One argument per line.").font(ty::caption()).color(c.text_muted).wrap(),
+            ));
         body = body.child(key_value_editor(
             ed,
             RowKind::Env,
@@ -1065,24 +910,19 @@ fn editor_body(
     } else {
         1
     };
-    let delivery = if ed.busy {
-        forms::segmented_disabled(&delivery_labels, Some(delivery_selected), "Delivery", k)
-    } else {
-        forms::segmented(
-            &delivery_labels,
-            None,
-            Some(delivery_selected),
-            "Delivery",
-            |st: &mut AppState, index, _| {
-                st.settings_mcp_editor_set_delivery(if index == 1 {
-                    McpDelivery::Direct
-                } else {
-                    McpDelivery::Codemode
-                })
-            },
-            k,
-        )
-    }
+    let delivery = forms::segmented(
+        &delivery_labels,
+        Some(delivery_selected),
+        "Delivery",
+        ed.busy,
+        |st: &mut AppState, index, _| {
+            st.settings_mcp_editor_set_delivery(if index == 1 {
+                McpDelivery::Direct
+            } else {
+                McpDelivery::Codemode
+            })
+        },
+    )
     .key("mcp-server-delivery");
     body = body.child(
         super::field("Delivery", delivery).child(
@@ -1104,7 +944,7 @@ fn editor_body(
         .key("mcp-enabled"),
     );
 
-    body = body.children(error_line(&ed.error));
+    body = body.children(ed.error.clone().map(components::error_line));
     body
 }
 
@@ -1183,15 +1023,13 @@ fn key_value_editor(
 ) -> El {
     let c = ds::c();
     let rows = kind.rows(ed);
-    let mut editor = col().w_full().min_w(0.0).gap(8.0).child(
-        text(label.to_owned())
-            .font(ty::caption())
-            .color(c.text_muted)
-            .single_line(),
-    );
+    let mut editor = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(text(label.to_owned()).font(ty::caption()).color(c.text_muted).single_line());
     let mut row_elements = col().w_full().gap(8.0);
-    for index in 0..rows.len() {
-        let row_state = &rows[index];
+    for (index, row_state) in rows.iter().enumerate() {
         let key_edit = kind.key(row_state);
         let value_edit = kind.value(row_state);
         let key_input = TextInput::new(key_edit)
@@ -1339,26 +1177,11 @@ fn policy_wire(policy: McpToolPolicy) -> &'static str {
 
 fn tool_annotation(tool: &McpToolPermission) -> (&'static str, Color) {
     let c = ds::c();
-    if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.destructive_hint)
-        == Some(true)
-    {
+    if tool.annotations.as_ref().and_then(|hints| hints.destructive_hint) == Some(true) {
         ("Destructive", c.danger)
-    } else if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.read_only_hint)
-        == Some(true)
-    {
+    } else if tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(true) {
         ("Read-only", c.success)
-    } else if tool
-        .annotations
-        .as_ref()
-        .and_then(|hints| hints.read_only_hint)
-        == Some(false)
-    {
+    } else if tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(false) {
         ("Write", c.text_muted)
     } else {
         ("Unannotated", c.text_muted)
@@ -1377,13 +1200,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         .width(None)
         .height(32.0)
         .on_edit(|st: &mut AppState| {
-            &mut st
-                .settings
-                .mcp
-                .permissions
-                .as_mut()
-                .expect("mcp permissions")
-                .filter
+            &mut st.settings.mcp.permissions.as_mut().expect("mcp permissions").filter
         })
         .build(k)
         .key("mcp-permissions-filter");
@@ -1413,7 +1230,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         .min_w(0.0)
         .gap(12.0)
         .child(filter_row)
-        .children(error_line(&perms.error));
+        .children(perms.error.clone().map(components::error_line));
 
     let query = perms.filter.text.trim().to_lowercase();
     let tools: Vec<&McpToolPermission> = perms
@@ -1451,12 +1268,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                 .wrap(),
         );
     } else {
-        let mut list = col()
-            .w_full()
-            .min_w(0.0)
-            .gap(0.0)
-            .radius(r::MD)
-            .border(1.0, c.border_shell);
+        let mut list = col().w_full().min_w(0.0).gap(0.0).radius(r::MD).border(1.0, c.border_shell);
         let count = tools.len();
         for (index, tool) in tools.iter().enumerate() {
             let saving = perms.saving.as_deref() == Some(tool.name.as_str());
@@ -1479,52 +1291,28 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             let choose = move |st: &mut AppState, value: &str, _: &mut Tx| {
                 st.mcp_set_tool_policy(&choose_name, value)
             };
-            let select = if mobile {
-                components::inline_select_mobile(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                    s.sheet_bottom_inset(),
-                )
-            } else {
-                components::inline_select(
-                    select_key,
-                    state_ref,
-                    &options,
-                    move |st: &mut AppState| {
-                        st.settings
-                            .mcp
-                            .permissions
-                            .as_mut()
-                            .expect("mcp permissions")
-                            .selects
-                            .entry(access_name.clone())
-                            .or_default()
-                    },
-                    Some(current),
-                    format!("Permission for {}", tool.name),
-                    Placement::BottomEnd,
-                    choose,
-                    k,
-                    &mut picker_layer,
-                )
-            };
+            let select = components::inline_select(
+                select_key,
+                state_ref,
+                &options,
+                move |st: &mut AppState| {
+                    st.settings
+                        .mcp
+                        .permissions
+                        .as_mut()
+                        .expect("mcp permissions")
+                        .selects
+                        .entry(access_name.clone())
+                        .or_default()
+                },
+                Some(current),
+                format!("Permission for {}", tool.name),
+                Placement::BottomEnd,
+                choose,
+                k,
+                &mut picker_layer,
+                mobile.then(|| s.sheet_bottom_inset()),
+            );
             let left = col().grow(1.0).min_w(0.0).gap(4.0).child(
                 row()
                     .min_w(0.0)
@@ -1532,10 +1320,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                     .center_y()
                     .flex_wrap()
                     .child(
-                        text(tool.name.clone())
-                            .font(ty::mono_sm())
-                            .color(c.primary)
-                            .single_line(),
+                        text(tool.name.clone()).font(ty::mono_sm()).color(c.primary).single_line(),
                     )
                     .child(
                         text(annotation)
@@ -1552,10 +1337,7 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
                 left
             } else {
                 left.child(
-                    text(tool.description.clone())
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .wrap(),
+                    text(tool.description.clone()).font(ty::caption()).color(c.text_muted).wrap(),
                 )
             };
             let mut entry = row()
@@ -1587,13 +1369,11 @@ fn permissions_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
             "Control how code-mode scripts may call each tool. Rules apply across all projects and harnesses."
                 .into(),
         ),
-        true,
         width,
         body,
         None,
         |st: &mut AppState| st.mcp_close_permissions(),
         k,
-        layer,
-    );
+        layer);
     layer.extend(picker_layer);
 }

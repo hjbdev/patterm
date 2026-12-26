@@ -12,9 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::sprites::{
-    MAX_EXEC_OUTPUT_BYTES, PROVIDER_LABEL, STRIPPED_SANDBOX_ENV_VARS, SpritesClient,
-};
+use crate::driver::{MAX_EXEC_OUTPUT_BYTES, STRIPPED_SANDBOX_ENV_VARS, SandboxDriver};
 
 /// Ref written inside `commits.bundle` by [`retrieve_git_changes`].
 pub const SNAPSHOT_BUNDLE_REF: &str = "refs/patterm/sb-snap";
@@ -212,7 +210,7 @@ pub fn ensure_not_shallow_repo(local_repo: &Path) -> Result<()> {
     let is_shallow = run_local_git(local_repo, &["rev-parse", "--is-shallow-repository"])?;
     if is_shallow.eq_ignore_ascii_case("true") {
         bail!(
-            "cannot bundle shallow Git repository '{}' for a {PROVIDER_LABEL} sandbox without rewriting history; fetch full history first (for example: `git fetch --unshallow`) or use an empty folder",
+            "cannot bundle shallow Git repository '{}' for a remote sandbox without rewriting history; fetch full history first (for example: `git fetch --unshallow`) or use an empty folder",
             local_repo.display()
         );
     }
@@ -397,14 +395,14 @@ fn sanitize_path_segment(raw: &str) -> String {
 /// safe fallback, and installing the declarative `patterm-publish` helper for
 /// Git workspaces).
 pub async fn prepare_workspace(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     source: &WorkspaceSource,
     remote_dir: &str,
 ) -> Result<PreparedWorkspace> {
     prepare_workspace_with_options(
-        client,
-        sprite_name,
+        driver,
+        instance_name,
         source,
         remote_dir,
         &WorkspacePrepareOptions::default(),
@@ -422,8 +420,8 @@ pub async fn prepare_workspace(
 ///   credential/remote copying), and installs the declarative `patterm-publish`
 ///   helper outside the checkout.
 pub async fn prepare_workspace_with_options(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     source: &WorkspaceSource,
     remote_dir: &str,
     options: &WorkspacePrepareOptions,
@@ -437,9 +435,9 @@ pub async fn prepare_workspace_with_options(
                  mkdir -p {dir}\n",
                 dir = shell_quote(remote_dir),
             );
-            let out = client
+            let out = driver
                 .exec(
-                    sprite_name,
+                    instance_name,
                     &["sh".to_owned()],
                     None,
                     &[],
@@ -488,9 +486,9 @@ pub async fn prepare_workspace_with_options(
                 dir = shell_quote(remote_dir),
                 url = shell_quote(repo_url),
             );
-            let out = client
+            let out = driver
                 .exec(
-                    sprite_name,
+                    instance_name,
                     &["sh".to_owned()],
                     None,
                     &[],
@@ -538,7 +536,7 @@ pub async fn prepare_workspace_with_options(
                     validate_sandbox_branch_name(explicit)?;
                     explicit.clone()
                 }
-                None => make_sandbox_branch_name(sprite_name)?,
+                None => make_sandbox_branch_name(instance_name)?,
             };
 
             let identity = match &options.git_identity {
@@ -596,9 +594,9 @@ pub async fn prepare_workspace_with_options(
 
             let remote_bundle = format!("/tmp/patterm-sb-{}.bundle", uuid::Uuid::new_v4());
             let upload_cmd = format!("cat > {}", shell_quote(&remote_bundle));
-            let upload = client
+            let upload = driver
                 .exec_with_stdin_file(
-                    sprite_name,
+                    instance_name,
                     &["sh".to_owned(), "-c".to_owned(), upload_cmd],
                     None,
                     &[],
@@ -635,9 +633,9 @@ pub async fn prepare_workspace_with_options(
                 author_name = shell_quote(&identity.name),
                 author_email = shell_quote(&identity.email),
             );
-            let unpack = client
+            let unpack = driver
                 .exec(
-                    sprite_name,
+                    instance_name,
                     &["sh".to_owned()],
                     None,
                     &[],
@@ -671,8 +669,8 @@ pub async fn prepare_workspace_with_options(
             let publish_helper_path = if options.install_publish_helper {
                 Some(
                     install_publish_helper(
-                        client,
-                        sprite_name,
+                        driver,
+                        instance_name,
                         options.publish_helper_dir.as_deref(),
                     )
                     .await?,
@@ -700,15 +698,15 @@ pub async fn prepare_workspace_with_options(
 /// checkout. The helper never carries credentials and never executes `git push`,
 /// `gh`, or `tea`.
 pub async fn install_publish_helper(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     explicit_dir: Option<&str>,
 ) -> Result<String> {
     if let Some(dir) = explicit_dir {
         validate_remote_dir(dir)?;
     }
-    let tmp_req = publish_request_tmp_path(sprite_name);
-    let home_rel = publish_request_home_rel_path(sprite_name);
+    let tmp_req = publish_request_tmp_path(instance_name);
+    let home_rel = publish_request_home_rel_path(instance_name);
     let helper_body = render_publish_helper_script(&tmp_req, &home_rel);
 
     let install_script = match explicit_dir {
@@ -766,9 +764,9 @@ pub async fn install_publish_helper(
         ),
     };
 
-    let out = client
+    let out = driver
         .exec(
-            sprite_name,
+            instance_name,
             &["sh".to_owned(), "-c".to_owned(), install_script],
             None,
             &[],
@@ -1020,8 +1018,8 @@ echo "Recorded publish request ($ACTION) for owner review in Patterm. Nothing ha
 /// optional outside-checkout publish request from a single atomic snapshot into
 /// `output_dir`.
 pub async fn retrieve_git_changes(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     remote_dir: &str,
     base_commit: &str,
     output_dir: &Path,
@@ -1032,8 +1030,8 @@ pub async fn retrieve_git_changes(
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
 
-    let pub_tmp = publish_request_tmp_path(sprite_name);
-    let pub_home_rel = publish_request_home_rel_path(sprite_name);
+    let pub_tmp = publish_request_tmp_path(instance_name);
+    let pub_home_rel = publish_request_home_rel_path(instance_name);
 
     let cap_check = format!(
         "if [ \"$total_len\" -gt {MAX_GIT_SNAPSHOT_PAYLOAD_BYTES} ]; then echo \"retrieved git changes exceed {MAX_GIT_SNAPSHOT_PAYLOAD_BYTES} byte limit (bundle=$bundle_len patch=$patch_len combined=$combined_len files=$files_len commits=$commits_len)\" >&2; exit 2; fi"
@@ -1107,9 +1105,9 @@ pub async fn retrieve_git_changes(
     ]
     .join("\n");
 
-    let out = client
+    let out = driver
         .exec(
-            sprite_name,
+            instance_name,
             &[
                 "sh".to_owned(),
                 "-c".to_owned(),
@@ -1382,8 +1380,8 @@ fn validate_safe_base_branch(branch: &str) -> Result<()> {
 /// Exports files from a zero-git empty remote workspace as a bounded `tar.gz`
 /// archive (default cap 16 MiB) without requiring `git` inside the Sprite.
 pub async fn retrieve_empty_workspace(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     remote_dir: &str,
     output_dir: &Path,
     max_bytes: Option<usize>,
@@ -1407,9 +1405,9 @@ find . \
   \( -name .git -o -name node_modules -o -name target -o -name .venv \) -prune -o \
   -type f -print | LC_ALL=C sort | sed 's|^\./||'
 "#;
-    let listed = client
+    let listed = driver
         .exec(
-            sprite_name,
+            instance_name,
             &["sh".to_owned()],
             Some(remote_dir),
             &[],
@@ -1443,9 +1441,9 @@ find . \
          cat \"$tmp\"",
         shell_quote(remote_dir)
     );
-    let out = client
+    let out = driver
         .exec(
-            sprite_name,
+            instance_name,
             &["sh".to_owned(), "-c".to_owned(), tar_cmd],
             None,
             &[],
@@ -1486,8 +1484,8 @@ find . \
 /// Unified workspace retrieval dispatching between committed Git recovery and
 /// zero-git empty archive export based on `base_commit`.
 pub async fn retrieve_workspace(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     remote_dir: &str,
     base_commit: Option<&str>,
     output_dir: &Path,
@@ -1497,8 +1495,8 @@ pub async fn retrieve_workspace(
     match base_commit {
         Some(base) => Ok(RetrievedWorkspace::Git(
             retrieve_git_changes(
-                client,
-                sprite_name,
+                driver,
+                instance_name,
                 remote_dir,
                 base,
                 output_dir,
@@ -1507,8 +1505,14 @@ pub async fn retrieve_workspace(
             .await?,
         )),
         None => Ok(RetrievedWorkspace::Empty(
-            retrieve_empty_workspace(client, sprite_name, remote_dir, output_dir, empty_max_bytes)
-                .await?,
+            retrieve_empty_workspace(
+                driver,
+                instance_name,
+                remote_dir,
+                output_dir,
+                empty_max_bytes,
+            )
+            .await?,
         )),
     }
 }

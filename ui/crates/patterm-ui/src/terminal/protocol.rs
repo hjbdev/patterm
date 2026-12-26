@@ -15,8 +15,8 @@ pub const DEFAULT_BG: u32 = 0x151515;
 pub const MUTED_FG: u32 = 0xa1a1aa;
 
 const ANSI_16: [u32; 16] = [
-    0x18181b, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xd946ef, 0x06b6d4, 0xe4e4e7,
-    0x71717a, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xe879f9, 0x22d3ee, 0xfafafa,
+    0x18181b, 0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xd946ef, 0x06b6d4, 0xe4e4e7, 0x71717a,
+    0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xe879f9, 0x22d3ee, 0xfafafa,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,10 +98,6 @@ pub struct TerminalGrid {
     pub cells: Vec<TermCell>,
     pub cursor: TermCursor,
     pub generation: u64,
-    pub frames_applied: u64,
-    /// Selection and search state; its revision invalidates the compositor independently
-    /// of frame damage.
-    pub ui: super::TerminalUiState,
 }
 
 impl TerminalGrid {
@@ -118,8 +114,6 @@ impl TerminalGrid {
             cells: vec![TermCell::default(); usize::from(cols) * usize::from(rows)],
             cursor: TermCursor::default(),
             generation: 1,
-            frames_applied: 0,
-            ui: super::TerminalUiState::default(),
         }
     }
 
@@ -131,14 +125,11 @@ impl TerminalGrid {
         }
     }
 
-    pub fn clear_for_process(&mut self, process_id: &str) {
-        self.process_id = process_id.to_owned();
+    /// Keeps the screen as it is until a new subscription's first snapshot replaces it.
+    pub fn expect_snapshot(&mut self) {
         self.epoch = 0;
         self.last_frame_seq = None;
         self.last_resize_seq = 0;
-        self.cells.fill(TermCell::default());
-        self.ui = super::TerminalUiState::default();
-        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Parses a binary v2/v3 frame and applies it if not stale. Returns `true` if grid changed.
@@ -155,12 +146,12 @@ impl TerminalGrid {
         if same_process && frame.resize_seq < self.last_resize_seq {
             return false;
         }
-        if same_process && self.epoch == frame.epoch {
-            if let Some(prev) = self.last_frame_seq {
-                if frame.frame_seq <= prev {
-                    return false;
-                }
-            }
+        if same_process
+            && self.epoch == frame.epoch
+            && let Some(prev) = self.last_frame_seq
+            && frame.frame_seq <= prev
+        {
+            return false;
         }
         if !frame.is_snapshot
             && (!same_process
@@ -172,15 +163,10 @@ impl TerminalGrid {
         }
 
         if frame.is_snapshot || self.cols != frame.cols || self.rows != frame.rows {
-            let size_changed = self.cols != frame.cols || self.rows != frame.rows;
             self.cols = frame.cols;
             self.rows = frame.rows;
             self.cells =
                 vec![TermCell::default(); usize::from(frame.cols) * usize::from(frame.rows)];
-            if size_changed {
-                self.ui.selection = None;
-                self.ui.touch();
-            }
         }
 
         self.process_id = frame.process_id;
@@ -202,10 +188,6 @@ impl TerminalGrid {
         }
 
         self.generation = self.generation.wrapping_add(1);
-        self.frames_applied = self.frames_applied.wrapping_add(1);
-        if self.ui.search.open && !self.ui.search.query().is_empty() {
-            self.refresh_search();
-        }
         true
     }
 
@@ -252,43 +234,127 @@ impl TerminalGrid {
 
         put(1, 2, badge_bg, green, FLAG_BOLD, " PATTERM ");
         put(1, 11, DEFAULT_FG, 0x27272a, 0, " patterm/rune-ui-spike ");
-        put(1, 35, cyan, DEFAULT_BG, FLAG_BOLD, "~/Dev/patterm-desktop/.worktrees/rune-ui-spike");
+        put(
+            1,
+            35,
+            cyan,
+            DEFAULT_BG,
+            FLAG_BOLD,
+            "~/Dev/patterm-desktop/.worktrees/rune-ui-spike",
+        );
 
         put(3, 2, green, DEFAULT_BG, FLAG_BOLD, "$");
-        put(3, 4, DEFAULT_FG, DEFAULT_BG, 0, "cargo test --manifest-path ui/Cargo.toml");
+        put(
+            3,
+            4,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "cargo test --manifest-path ui/Cargo.toml",
+        );
 
         put(5, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
         put(5, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-protocol v0.1.0");
         put(6, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
-        put(6, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-ui v0.1.0 (rune rev 116a53ac)");
+        put(
+            6,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "patterm-ui v0.1.0 (rune rev 116a53ac)",
+        );
         put(7, 5, green, DEFAULT_BG, FLAG_BOLD, "Finished");
-        put(7, 14, DEFAULT_FG, DEFAULT_BG, 0, "`test` profile [unoptimized + debuginfo] in 4.18s");
+        put(
+            7,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "`test` profile [unoptimized + debuginfo] in 4.18s",
+        );
         put(8, 6, blue, DEFAULT_BG, FLAG_BOLD, "Running");
-        put(8, 14, DEFAULT_FG, DEFAULT_BG, 0, "unittests src/lib.rs (target/debug/deps/patterm_ui)");
+        put(
+            8,
+            14,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "unittests src/lib.rs (target/debug/deps/patterm_ui)",
+        );
 
-        put(10, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::decodes_v3_snapshot_and_links ... ");
+        put(
+            10,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::decodes_v3_snapshot_and_links ... ",
+        );
         put(10, 68, green, DEFAULT_BG, FLAG_BOLD, "ok");
-        put(11, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::applies_damage_and_rejects_stale ... ");
+        put(
+            11,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::applies_damage_and_rejects_stale ... ",
+        );
         put(11, 71, green, DEFAULT_BG, FLAG_BOLD, "ok");
-        put(12, 2, DEFAULT_FG, DEFAULT_BG, 0, "test terminal::protocol::tests::decodes_indexed_rgb_and_dim_colors ... ");
+        put(
+            12,
+            2,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            "test terminal::protocol::tests::decodes_indexed_rgb_and_dim_colors ... ",
+        );
         put(12, 73, green, DEFAULT_BG, FLAG_BOLD, "ok");
 
         put(14, 2, DEFAULT_FG, DEFAULT_BG, 0, "test result: ");
         put(14, 15, green, DEFAULT_BG, FLAG_BOLD, "ok.");
-        put(14, 19, DEFAULT_FG, DEFAULT_BG, 0, " 6 passed; 0 failed; 0 ignored; 0 measured; finished in 0.01s");
+        put(
+            14,
+            19,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            0,
+            " 6 passed; 0 failed; 0 ignored; 0 measured; finished in 0.01s",
+        );
 
         put(16, 2, amber, DEFAULT_BG, FLAG_BOLD, "WASM");
         put(16, 7, muted, DEFAULT_BG, 0, "|");
         put(16, 9, cyan, DEFAULT_BG, 0, "http://127.0.0.1:8787/api/events");
-        put(16, 42, muted, DEFAULT_BG, FLAG_DIM, "v3 binary stream (WebGPU + WebGL2)");
+        put(
+            16,
+            42,
+            muted,
+            DEFAULT_BG,
+            FLAG_DIM,
+            "v3 binary stream (WebGPU + WebGL2)",
+        );
 
         put(17, 2, lilac, DEFAULT_BG, FLAG_BOLD, "DIFF");
         put(17, 7, muted, DEFAULT_BG, 0, "|");
         put(17, 9, green, DEFAULT_BG, 0, "+184 ");
         put(17, 14, red, DEFAULT_BG, 0, "-12 ");
-        put(17, 18, DEFAULT_FG, DEFAULT_BG, FLAG_UNDERLINE, "crates/patterm-protocol/src/workbench.rs");
+        put(
+            17,
+            18,
+            DEFAULT_FG,
+            DEFAULT_BG,
+            FLAG_UNDERLINE,
+            "crates/patterm-protocol/src/workbench.rs",
+        );
 
-        put(19, 2, muted, DEFAULT_BG, FLAG_DIM, "[17:42:09] terminal compositor: 1024x1024 R8Unorm atlas @ 2.0x HiDPI, 0% idle GPU");
+        put(
+            19,
+            2,
+            muted,
+            DEFAULT_BG,
+            FLAG_DIM,
+            "[17:42:09] terminal compositor: 1024x1024 R8Unorm atlas @ 2.0x HiDPI, 0% idle GPU",
+        );
         put(21, 2, green, DEFAULT_BG, FLAG_BOLD, "rune-ui-spike");
         put(21, 16, cyan, DEFAULT_BG, FLAG_BOLD, ">");
         put(21, 18, DEFAULT_FG, DEFAULT_BG, 0, "ls -la ui/target/web/");
@@ -363,35 +429,31 @@ impl<'a> Reader<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, &'static str> {
-        let slice: [u8; 2] = self
-            .buf
-            .get(self.pos..self.pos + 2)
-            .ok_or("truncated u16")?
-            .try_into()
-            .unwrap();
+        let slice: [u8; 2] =
+            self.buf.get(self.pos..self.pos + 2).ok_or("truncated u16")?.try_into().unwrap();
         self.pos += 2;
         Ok(u16::from_le_bytes(slice))
     }
 
     fn u32(&mut self) -> Result<u32, &'static str> {
-        let slice: [u8; 4] = self
-            .buf
-            .get(self.pos..self.pos + 4)
-            .ok_or("truncated u32")?
-            .try_into()
-            .unwrap();
+        let slice: [u8; 4] =
+            self.buf.get(self.pos..self.pos + 4).ok_or("truncated u32")?.try_into().unwrap();
         self.pos += 4;
         Ok(u32::from_le_bytes(slice))
     }
 
     fn str_bytes(&mut self, len: usize) -> Result<String, &'static str> {
-        let slice = self
-            .buf
-            .get(self.pos..self.pos + len)
-            .ok_or("truncated utf8 slice")?;
+        let slice = self.buf.get(self.pos..self.pos + len).ok_or("truncated utf8 slice")?;
         self.pos += len;
         Ok(String::from_utf8_lossy(slice).into_owned())
     }
+}
+
+/// The process a frame is for, without reading the rest of it.
+pub fn frame_process(payload: &[u8]) -> Option<&str> {
+    // Version, kind, frame, epoch and resize numbers, then the name and its length.
+    let (len, rest) = payload.get(15..)?.split_first_chunk::<2>()?;
+    std::str::from_utf8(rest.get(..usize::from(u16::from_le_bytes(*len)))?).ok()
 }
 
 pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
@@ -515,10 +577,9 @@ pub fn parse_frame(payload: &[u8]) -> Result<ParsedFrame, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_test_frame(
         version: u16,
         kind: u8,
@@ -570,6 +631,12 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A 4×2 screen of one character.
+    pub(crate) fn snapshot(process_id: &str, frame_seq: u32, ch: char) -> Vec<u8> {
+        let cell = [(0, 0, vec![(ch, 0, 0, 256, 0, 257)])];
+        encode_test_frame(3, 0, frame_seq, 1, 1, process_id, 4, 2, &cell, &[])
     }
 
     #[test]
@@ -672,10 +739,25 @@ mod tests {
     #[test]
     fn adversarial_late_snapshot_cannot_replace_the_selected_terminal() {
         let mut grid = TerminalGrid::empty(4, 2);
-        grid.clear_for_process("pty_2");
+        grid.process_id = "pty_2".into();
         let old = encode_test_frame(3, 0, 10, 1, 2, "pty_1", 4, 2, &[], &[]);
         assert!(!grid.apply_bytes(&old).unwrap());
         assert_eq!(grid.process_id, "pty_2");
+    }
+
+    #[test]
+    fn a_new_subscription_keeps_the_screen_until_its_snapshot() {
+        let cell = |ch| [(0, 0, vec![(ch, 0, 0, 256, 0, 257)])];
+        let mut grid = TerminalGrid::empty(4, 2);
+        let before = encode_test_frame(3, 0, 50, 7, 9, "pty", 4, 2, &cell('A'), &[]);
+        assert!(grid.apply_bytes(&before).unwrap());
+        grid.expect_snapshot();
+        assert_eq!(grid.cells[0].ch, 'A');
+        let damage = encode_test_frame(3, 1, 51, 7, 9, "pty", 4, 2, &cell('B'), &[]);
+        assert!(!grid.apply_bytes(&damage).unwrap(), "damage needs a snapshot first");
+        let snapshot = encode_test_frame(3, 0, 1, 2, 1, "pty", 4, 2, &cell('C'), &[]);
+        assert!(grid.apply_bytes(&snapshot).unwrap());
+        assert_eq!(grid.cells[0].ch, 'C');
     }
 
     #[test]

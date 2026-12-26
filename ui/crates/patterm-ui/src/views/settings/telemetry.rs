@@ -33,29 +33,25 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         TelemetryHost::Us => 0,
         TelemetryHost::Eu => 1,
     };
-    let region = if loaded {
-        forms::segmented(
-            &["US", "EU"],
-            None,
-            Some(region_idx),
-            "PostHog region",
-            |st: &mut AppState, i, _| {
-                st.settings_telemetry_set_host(if i == 0 {
-                    TelemetryHost::Us
-                } else {
-                    TelemetryHost::Eu
-                });
-            },
-            k,
-        )
-    } else {
-        forms::segmented_disabled(&["US", "EU"], Some(region_idx), "PostHog region", k)
-    }
+    let region = forms::segmented(
+        &["US", "EU"],
+        Some(region_idx),
+        "PostHog region",
+        !loaded,
+        |st: &mut AppState, i, _| {
+            st.settings_telemetry_set_host(if i == 0 {
+                TelemetryHost::Us
+            } else {
+                TelemetryHost::Eu
+            });
+        },
+    )
     .key("settings-telemetry-region");
     let enable_disabled = !loaded || (!telemetry.enabled && !telemetry.can_enable());
-    let mut enabled_switch = forms::switch_only(
+    let enabled_switch = forms::switch_only(
         telemetry.enabled,
         "Send usage telemetry",
+        enable_disabled,
         |st: &mut AppState| {
             let on = st.settings.telemetry.enabled;
             st.settings_telemetry_set_enabled(!on);
@@ -63,9 +59,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         k,
     )
     .key("settings-telemetry-enabled");
-    if enable_disabled {
-        enabled_switch = enabled_switch.disabled(true).opacity(0.5);
-    }
     let posthog = col()
         .w_full()
         .gap(20.0)

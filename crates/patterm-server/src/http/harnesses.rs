@@ -42,15 +42,16 @@ async fn list(State(app): State<App>) -> AppResult<Json<HarnessList>> {
 }
 
 async fn discover(State(app): State<App>) -> AppResult<Json<Discovery>> {
-    let environment = crate::shell_environment::resolved().await;
-    Ok(Json(harnesses::discover(&app, &environment).await?))
+    Ok(Json(harnesses::rediscover(&app).await?))
 }
 
 async fn models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
     Ok(Json(models::read(&app.db).await?))
 }
 
+/// Finds the CLIs again before asking them, since one may have moved.
 async fn refresh_models(State(app): State<App>) -> AppResult<Json<HarnessModelCatalog>> {
+    harnesses::rediscover(&app).await?;
     Ok(Json(app.model_catalog.refresh(&app).await?))
 }
 
@@ -75,8 +76,13 @@ async fn transcript_image(
     Path(sha256): Path<String>,
 ) -> AppResult<Json<TranscriptImage>> {
     let directory = transcript_images::directory(&app.config.data_dir);
-    transcript_images::read(&directory, &sha256)
-        .await
+    let mut image = transcript_images::read(&directory, &sha256).await;
+    if image.is_none() {
+        // Feed posts keep their images past the transcript store's week.
+        let feed = crate::feed::image_directory(&app.config.data_dir);
+        image = transcript_images::read(&feed, &sha256).await;
+    }
+    image
         .map(Json)
         .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This image is no longer stored"))
 }

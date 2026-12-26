@@ -3,16 +3,15 @@
 //!
 //! Only the plain `GET /api/agents/{process}/preview` read is used: it
 //! returns a hibernated agent's saved snapshot without waking it, and never
-//! subscribes, claims control or sends anything. Its result passes through
-//! `patterm_sync::cache` so only plain user and assistant text survives, and
-//! lands in `previews` alone: nothing is persisted, and a preview the user
-//! left behind is never replaced or evicted by a warmed one.
+//! subscribes, claims control or sends anything. Its result is bounded like a
+//! tail the user left behind and lands in `previews` alone: nothing is
+//! persisted, and such a tail is never replaced or evicted by a warmed one.
 use super::{
     AgentConversation, AppState, ConnState, NetCommand, SessionEntry, chat_row,
-    conversation::{TranscriptPreview, session_ended},
+    conversation::{TranscriptPreview, saved_tail, session_ended, window_rows},
     url_encode_component, uuid,
 };
-use patterm_sync::cache;
+use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
 
 /// Threads warmed per project and selection, one at a time.
 const MAX_WARM: usize = 2;
@@ -39,11 +38,9 @@ pub(super) struct Warm {
 
 impl Warm {
     pub(super) fn eviction_slot(&self, previews: &[TranscriptPreview]) -> Option<usize> {
-        previews.iter().position(|p| {
-            self.filled
-                .iter()
-                .any(|(s, id)| p.session == *s && p.process == *id)
-        })
+        previews
+            .iter()
+            .position(|p| self.filled.iter().any(|(s, id)| p.session == *s && p.process == *id))
     }
 
     pub(super) fn visited(&mut self, session: &str) {
@@ -84,10 +81,7 @@ fn waiting(s: &SessionEntry) -> bool {
 
 impl AppState {
     fn warm_scope(&self) -> Option<(String, Option<String>)> {
-        Some((
-            self.selected_project_id.clone()?,
-            self.selected_session_id.clone(),
-        ))
+        Some((self.selected_project_id.clone()?, self.selected_session_id.clone()))
     }
 
     /// The open thread has finished loading, or no thread is open.
@@ -109,9 +103,7 @@ impl AppState {
     }
 
     fn warm_has_preview(&self, s: &SessionEntry) -> bool {
-        self.previews
-            .iter()
-            .any(|p| p.session == s.id || p.process == s.process_id)
+        self.previews.iter().any(|p| p.session == s.id || p.process == s.process_id)
     }
 
     fn warm_next(&self, project: &str) -> Option<&SessionEntry> {
@@ -175,12 +167,7 @@ impl AppState {
 
     /// Takes a `preview:warm:` reply. Anything stale or superseded is dropped.
     pub(crate) fn warm_reply(&mut self, id: &str, result: Option<serde_json::Value>) {
-        if self
-            .warm
-            .reading
-            .as_ref()
-            .is_none_or(|(request, _, _)| request != id)
-        {
+        if self.warm.reading.as_ref().is_none_or(|(request, _, _)| request != id) {
             return;
         }
         let Some((_, session, process)) = self.warm.reading.take() else {
@@ -208,18 +195,24 @@ impl AppState {
         else {
             return;
         };
-        let Some(messages) = cache::encode(&conv).and_then(|json| cache::decode(&json, &process))
-        else {
+        self.fill_preview(session, process, &conv.snapshot);
+    }
+
+    /// Holds a window read ahead as a thread's saved tail, if there is room.
+    pub(super) fn fill_preview(&mut self, session: String, process: String, window: &Snapshot) {
+        let mut rows = window_rows(&window.messages, window.status == DeliveryStatus::Working);
+        let harness = self.sessions.iter().find(|s| s.id == session).map(|s| s.harness.as_str());
+        chat_row::hide_agy_timer_tails(&mut rows, harness, |_| true);
+        let rows = saved_tail(rows);
+        if rows.is_empty() {
             return;
-        };
+        }
         // Keep only fills that are still in the list, then make room by
         // evicting the oldest of them; never a remembered tail.
         let previews = &self.previews;
-        self.warm.filled.retain(|(sid, pid)| {
-            previews
-                .iter()
-                .any(|p| p.session == *sid && p.process == *pid)
-        });
+        self.warm
+            .filled
+            .retain(|(sid, pid)| previews.iter().any(|p| p.session == *sid && p.process == *pid));
         if self.previews.len() >= MAX_PREVIEWS {
             let Some(at) = self.warm.eviction_slot(&self.previews) else {
                 return;
@@ -232,10 +225,7 @@ impl AppState {
         self.previews.push(TranscriptPreview {
             session: session.clone(),
             process: process.clone(),
-            rows: messages
-                .into_iter()
-                .map(|m| chat_row::from_message(m, false))
-                .collect(),
+            rows,
         });
         self.warm.filled.push((session, process));
     }
@@ -244,7 +234,10 @@ impl AppState {
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 impl AppState {
     pub(crate) fn load_prefetch_choice(&mut self) {
-        self.desktop_prefetch = match super::preference_path("prefetch").and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
+        self.desktop_prefetch = match super::preference_path("prefetch")
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .as_deref()
+        {
             Some("always") => 1,
             Some("never") => 2,
             _ => 0,
@@ -256,18 +249,25 @@ impl AppState {
     }
 
     pub(crate) fn set_prefetch_choice(&mut self, choice: usize) {
-        let Some(value) = ["auto", "always", "never"].get(choice) else { return };
+        let Some(value) = ["auto", "always", "never"].get(choice) else {
+            return;
+        };
         self.desktop_prefetch = choice;
         self.warm.suspend();
         if !self.can_warm() {
-            self.previews.retain(|p| !self.warm.filled.iter().any(|(s, id)| s == &p.session && id == &p.process));
+            self.previews.retain(|p| {
+                !self.warm.filled.iter().any(|(s, id)| s == &p.session && id == &p.process)
+            });
             self.warm.filled.clear();
         }
-        if self.net.is_some() && !super::preference_path("prefetch").is_some_and(|path| {
-            path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
-                && std::fs::write(path, value).is_ok()
-        }) {
-            self.settings.error = Some("Couldn’t save this preference. It applies until you close the app.".into());
+        if self.net.is_some()
+            && !super::preference_path("prefetch").is_some_and(|path| {
+                path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                    && std::fs::write(path, value).is_ok()
+            })
+        {
+            self.settings.error =
+                Some("Couldn’t save this preference. It applies until you close the app.".into());
         }
     }
 

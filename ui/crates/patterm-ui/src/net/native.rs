@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::{COOKIE, ORIGIN, SET_COOKIE};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -21,7 +21,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{
-    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, reject_unsent, ws_url_of,
+    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, reject_unsent,
+    ws_url_of,
 };
 
 #[cfg(not(target_os = "android"))]
@@ -48,17 +49,11 @@ fn raster_image(file: &rune::FileHandle, cover: bool) -> Option<String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     const SIZE: u32 = 64;
     let mut bytes = Vec::new();
-    file.reader()
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.reader().ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
@@ -157,7 +152,11 @@ impl NativeNet {
                 ));
             })
             .expect("spawn patterm-ui-net thread");
-        Self { tx, socket, sink: events }
+        Self {
+            tx,
+            socket,
+            sink: events,
+        }
     }
 
     pub fn send(&self, cmd: NetCommand) {
@@ -222,7 +221,9 @@ struct SharedHttp {
     launch: i64,
     server_url: String,
     origin: String,
-    http: reqwest::Client,
+    /// Replaced when the connection is lost: its idle connections may be just as dead, and
+    /// each would hold a request up until it timed out.
+    http: Mutex<reqwest::Client>,
     sink: EventSink,
     timings: Timings,
     /// The session cookie for this server, restored from the Android Keystore or the desktop
@@ -248,8 +249,13 @@ impl SharedHttp {
         }
     }
 
+    fn http(&self) -> reqwest::Client {
+        self.http.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn disconnected(&self, reason: String) {
         self.drop_reads();
+        *self.http.lock().unwrap_or_else(|e| e.into_inner()) = http_client(&self.origin);
         (self.sink)(NetEvent::Disconnected { reason });
     }
 
@@ -303,11 +309,7 @@ impl SharedHttp {
             }
             return;
         }
-        for raw in headers
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-        {
+        for raw in headers.get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok()) {
             match parse_session_cookie(raw) {
                 Some(SessionCookie::Set(pair)) => self.replace_cookie(sent, Some(pair.to_owned())),
                 Some(SessionCookie::Cleared) => self.replace_cookie(sent, None),
@@ -316,6 +318,51 @@ impl SharedHttp {
             break;
         }
     }
+}
+
+/// Ordinary HTTP requests are bounded. A launch is not a short read: the host
+/// may take up to 120s to start the harness and another 120s to reconcile it,
+/// so give the launch mutation the same 300s budget as the web client.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// The server pings every 15 seconds, so this long without a word is a missed ping.
+const SERVER_SILENCE: Duration = Duration::from_secs(25);
+/// A large message can take a slow network longer than that to send.
+const SEND_TIMEOUT: Duration = Duration::from_secs(50);
+/// The first retry after losing a connection; each failure doubles it, up to five seconds.
+const FIRST_RETRY_MS: u64 = 250;
+
+/// A client with no connections yet.
+fn http_client(origin: &str) -> reqwest::Client {
+    let builder = || {
+        let redirect_origin = origin.to_owned();
+        reqwest::Client::builder()
+            // Never hand the session to another origin, and never follow a redirect that would.
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "too many redirects",
+                    ));
+                }
+                if same_origin(&redirect_origin, attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refused a redirect off the server origin",
+                    ))
+                }
+            }))
+            .timeout(REQUEST_TIMEOUT)
+    };
+    let http = builder().build();
+    // A system store with no readable certificate fails the build; the bundled roots still work.
+    #[cfg(not(target_os = "android"))]
+    let http = http.or_else(|_| builder().tls_built_in_native_certs(false).build());
+    http.expect("reqwest client")
 }
 
 /// How long the keyring may take before the sign-in form is shown.
@@ -338,34 +385,7 @@ async fn run_loop(
     #[cfg(target_os = "android")] launch: i64,
 ) {
     let origin = origin_of(&server_url);
-    let ws_url = ws_url_of(&server_url);
-    let http_client = || {
-        let redirect_origin = origin.clone();
-        reqwest::Client::builder()
-            // Never hand the session to another origin, and never follow a redirect that would.
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "too many redirects",
-                    ));
-                }
-                if same_origin(&redirect_origin, attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.error(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "refused a redirect off the server origin",
-                    ))
-                }
-            }))
-            .timeout(Duration::from_secs(15))
-    };
-    let http = http_client().build();
-    // A system store with no readable certificate fails the build; the bundled roots still work.
-    #[cfg(not(target_os = "android"))]
-    let http = http.or_else(|_| http_client().tls_built_in_native_certs(false).build());
-    let http = http.expect("reqwest client");
+    let ws_url = ws_url_of(&server_url, &crate::state::uuid::new_v4());
     #[cfg(target_os = "android")]
     let restored = crate::android::load_cookie(&origin);
     // The keyring can ask to be unlocked, so it is read only once the server wants a sign-in.
@@ -380,8 +400,8 @@ async fn run_loop(
         #[cfg(target_os = "android")]
         launch,
         server_url: server_url.trim_end_matches('/').to_owned(),
+        http: Mutex::new(http_client(&origin)),
         origin,
-        http,
         sink: sink.clone(),
         timings: Timings::from_env(),
         auth: tokio::sync::watch::channel(()).0,
@@ -424,7 +444,7 @@ async fn run_loop(
 
     #[cfg(target_os = "android")]
     let cache_serial = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-    let mut backoff_ms = 1_000u64;
+    let mut backoff_ms = FIRST_RETRY_MS;
     let mut next_ws_id = 1u64;
 
     // A saved Android session can authenticate directly at the socket. Fall back to the
@@ -484,7 +504,7 @@ async fn run_loop(
                         NetCommand::SignIn { password } => {
                             if let Some(new_cookie) = perform_sign_in(&shared, &password).await {
                                 shared.signed_in(new_cookie);
-                                backoff_ms = 1_000;
+                                backoff_ms = FIRST_RETRY_MS;
                                 break;
                             }
                         }
@@ -502,9 +522,7 @@ async fn run_loop(
             Ok(_) => {}
             Err(err) => {
                 shared.disconnected(format!("Server unreachable: {err}"));
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 if !wait_or_command(&mut rx, &shared, backoff_ms).await {
                     break 'outer;
                 }
@@ -521,18 +539,22 @@ async fn run_loop(
             req.headers_mut().insert(ORIGIN, origin_hdr);
         }
         let sent = shared.cookie_header();
-        if let Some(cookie) = sent.as_deref() {
-            if let Ok(cookie_hdr) = HeaderValue::from_str(cookie) {
-                req.headers_mut().insert(COOKIE, cookie_hdr);
-            }
+        if let Some(cookie) = sent.as_deref()
+            && let Ok(cookie_hdr) = HeaderValue::from_str(cookie)
+        {
+            req.headers_mut().insert(COOKIE, cookie_hdr);
         }
 
-        match connect_async(req).await {
+        // A server that accepts the connection but never answers must not hold up the retry.
+        // No delay: keystrokes and pongs go at once.
+        let connecting = connect_async_with_config(req, None, true);
+        let connected = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()));
+        match connected {
             Ok((ws_stream, _)) => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, true);
-                backoff_ms = 1_000;
+                shared.timings.record("connection", connection_started, None, true);
+                backoff_ms = FIRST_RETRY_MS;
                 let generation = socket.fetch_add(1, Ordering::AcqRel) + 1;
                 (sink)(NetEvent::Connected);
                 #[cfg(target_os = "android")]
@@ -593,11 +615,15 @@ async fn run_loop(
                 // Subscribe replies still in flight, for the debug timing record only.
                 let mut subscribe_started: HashMap<u64, Instant> = HashMap::new();
 
+                let silence = tokio::time::sleep(SERVER_SILENCE);
+                tokio::pin!(silence);
+
                 loop {
                     tokio::select! {
                         biased;
                         _ = writes.next(), if !writes.is_empty() => {}
                         msg = ws_read.next() => {
+                            silence.as_mut().reset(tokio::time::Instant::now() + SERVER_SILENCE);
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
                                     if !subscribe_started.is_empty()
@@ -619,8 +645,8 @@ async fn run_loop(
                                     (sink)(NetEvent::TerminalFrame(bytes.to_vec()));
                                 }
                                 Some(Ok(Message::Ping(p))) => {
-                                    if ws_write.send(Message::Pong(p)).await.is_err() {
-                                        shared.disconnected("Connection lost".into());
+                                    if let Err(err) = send(&mut ws_write, Message::Pong(p)).await {
+                                        shared.disconnected(err);
                                         break;
                                     }
                                 }
@@ -641,6 +667,10 @@ async fn run_loop(
                                 }
                                 _ => {}
                             }
+                        }
+                        _ = &mut silence => {
+                            shared.disconnected("The server stopped responding".to_owned());
+                            break;
                         }
                         cmd = rx.recv() => {
                             let Some((issued,cmd)) = cmd else {
@@ -692,8 +722,8 @@ async fn run_loop(
                                             subscribe_started.insert(ws_id, started);
                                         }
                                         pending.insert(ws_id, client_id.clone());
-                                        if let Err(err) = ws_write.send(Message::Text(payload.into())).await {
-                                            shared.disconnected(err.to_string());
+                                        if let Err(err) = send(&mut ws_write, Message::Text(payload.into())).await {
+                                            shared.disconnected(err);
                                             break;
                                         }
                                     }
@@ -705,17 +735,13 @@ async fn run_loop(
                 super::reject_pending(&mut pending, &sink);
             }
             Err(_) if skip_probe => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 continue;
             }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp))
                 if resp.status() == StatusCode::UNAUTHORIZED =>
             {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 if !shared.replace_cookie(sent.as_deref(), None) {
                     continue;
                 }
@@ -724,9 +750,7 @@ async fn run_loop(
                 });
             }
             Err(err) => {
-                shared
-                    .timings
-                    .record("connection", connection_started, None, false);
+                shared.timings.record("connection", connection_started, None, false);
                 shared.disconnected(err.to_string());
             }
         }
@@ -735,6 +759,19 @@ async fn run_loop(
             break;
         }
         backoff_ms = (backoff_ms * 2).min(5_000);
+    }
+}
+
+/// Sends one message, unless the server stops taking them.
+async fn send(
+    socket: &mut (
+             impl futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin
+         ),
+    message: Message,
+) -> Result<(), String> {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await {
+        Ok(sent) => sent.map_err(|err| err.to_string()),
+        Err(_) => Err("The server stopped responding".to_owned()),
     }
 }
 
@@ -772,7 +809,7 @@ async fn check_session(
     sent: Option<&str>,
 ) -> Result<Option<ServerSession>, String> {
     let url = format!("{}/api/session", shared.server_url);
-    let mut request = shared.http.get(&url);
+    let mut request = shared.http().get(&url);
     if let Some(cookie) = sent {
         request = request.header(COOKIE, cookie);
     }
@@ -780,17 +817,14 @@ async fn check_session(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let session = resp
-        .json::<ServerSession>()
-        .await
-        .map_err(|e| e.to_string())?;
+    let session = resp.json::<ServerSession>().await.map_err(|e| e.to_string())?;
     Ok(Some(session))
 }
 
 async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> {
     let url = format!("{}/api/login", shared.server_url);
     let resp = shared
-        .http
+        .http()
         .post(&url)
         .header(ORIGIN, &shared.origin)
         .json(&json!({ "password": password }))
@@ -886,6 +920,18 @@ fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + 
     }
 }
 
+/// A launch waits for the harness host to boot the CLI, which can take minutes
+/// on a project's first OpenCode start. Palette commands include restarting every
+/// agent and stopping them all to quit, and sandbox lifecycle/Git mutations talk
+/// to remote Sprites or host Git/PR CLIs. Every other mutation keeps the default.
+fn mutation_timeout(method: &reqwest::Method, path: &str) -> Option<Duration> {
+    let route = path.split('?').next().unwrap_or_default();
+    (method == reqwest::Method::POST
+        && (matches!(route, "/api/agents" | "/api/history/resume" | "/api/commands/run")
+            || route.starts_with("/api/sandboxes/")))
+    .then_some(LAUNCH_TIMEOUT)
+}
+
 async fn http_send(
     shared: &SharedHttp,
     method: reqwest::Method,
@@ -893,12 +939,13 @@ async fn http_send(
     path: String,
     body: Option<Value>,
 ) {
+    let timeout = mutation_timeout(&method, &path);
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let mut req = shared
-        .http
-        .request(method, &url)
-        .header(ORIGIN, &shared.origin);
+    let mut req = shared.http().request(method, &url).header(ORIGIN, &shared.origin);
+    if let Some(timeout) = timeout {
+        req = req.timeout(timeout);
+    }
     let sent = trusted.then(|| shared.cookie_header()).flatten();
     if let Some(cookie) = sent.as_deref() {
         req = req.header(COOKIE, cookie);
@@ -980,7 +1027,7 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     let trusted = same_origin_url(shared, &url);
     let body = upload_body(reader, size);
     let mut req = shared
-        .http
+        .http()
         .post(&url)
         .timeout(Duration::from_millis(UPLOAD_TIMEOUT_MS))
         .header(ORIGIN, &shared.origin)
@@ -1076,12 +1123,7 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
 
 fn launch_gets(shared: &std::sync::Arc<SharedHttp>, starts: Vec<schedule::Start>) {
     for start in starts {
-        let task = tokio::spawn(run_http_get(
-            shared.clone(),
-            start.ticket,
-            start.id,
-            start.path,
-        ));
+        let task = tokio::spawn(run_http_get(shared.clone(), start.ticket, start.id, start.path));
         // The task cannot run before this returns: the runtime is single-threaded.
         shared.gets().attach(start.ticket, task.abort_handle());
     }
@@ -1100,10 +1142,7 @@ async fn run_http_get(shared: std::sync::Arc<SharedHttp>, ticket: u64, id: Strin
 async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
     #[cfg(target_os = "android")]
     if id.starts_with("preview:")
-        && tokio::task::spawn_blocking(|| crate::android::prefetch(-2))
-            .await
-            .unwrap_or(2)
-            == 2
+        && tokio::task::spawn_blocking(|| crate::android::prefetch(-2)).await.unwrap_or(2) == 2
     {
         return NetEvent::RpcReply {
             id,
@@ -1112,13 +1151,10 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
             error: None,
         };
     }
-    let timing = shared
-        .timings
-        .start()
-        .and_then(|at| get_kind(&path).map(|kind| (kind, at)));
+    let timing = shared.timings.start().and_then(|at| get_kind(&path).map(|kind| (kind, at)));
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let mut request = shared.http.get(&url);
+    let mut request = shared.http().get(&url);
     let sent = trusted.then(|| shared.cookie_header()).flatten();
     if let Some(cookie) = sent.as_deref() {
         request = request.header(COOKIE, cookie);
@@ -1131,9 +1167,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if let Some((kind, at)) = timing {
-                shared
-                    .timings
-                    .record(kind, Some(at), Some(text.len()), status.is_success());
+                shared.timings.record(kind, Some(at), Some(text.len()), status.is_success());
             }
             if status.is_success() {
                 match serde_json::from_str::<Value>(&text) {
@@ -1177,7 +1211,7 @@ async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
 /// The debug timing label for a measured GET, or `None` for unrelated reads.
 /// Matches only the path shape; the record never includes the path itself.
 fn get_kind(path: &str) -> Option<&'static str> {
-    let path = path.split(|c| c == '?' || c == '#').next().unwrap_or(path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     if path == "/api/workbench" {
         Some("workbench")
     } else if path.starts_with("/api/agents/") && path.ends_with("/conversation") {
@@ -1265,15 +1299,20 @@ mod tests {
         use base64::Engine;
         let mut bytes = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
-            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
         let file = rune::FileHandle::from_bytes("logo.png", bytes.into_inner());
         let data = raster_image(&file, false).unwrap();
-        let png = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (64, 64));
         assert_eq!(image.get_pixel(32, 0).0[3], 0);
         assert_eq!(image.get_pixel(32, 32).0, [1, 2, 3, 255]);
-        assert!(raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none());
+        assert!(
+            raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none()
+        );
     }
 
     #[test]
@@ -1291,10 +1330,10 @@ mod tests {
         image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
             .write_to(&mut logo_bytes, image::ImageFormat::Png)
             .unwrap();
-        let logo = raster_image(&rune::FileHandle::from_bytes(
-            "logo.png",
-            logo_bytes.into_inner(),
-        ), false)
+        let logo = raster_image(
+            &rune::FileHandle::from_bytes("logo.png", logo_bytes.into_inner()),
+            false,
+        )
         .expect("logo");
         let logo = decode(&logo);
         assert_eq!(logo.dimensions(), (64, 64));
@@ -1310,13 +1349,11 @@ mod tests {
             }
         }
         let mut avatar_bytes = std::io::Cursor::new(Vec::new());
-        avatar
-            .write_to(&mut avatar_bytes, image::ImageFormat::Png)
-            .unwrap();
-        let cropped = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.png",
-            avatar_bytes.into_inner(),
-        ), true)
+        avatar.write_to(&mut avatar_bytes, image::ImageFormat::Png).unwrap();
+        let cropped = raster_image(
+            &rune::FileHandle::from_bytes("avatar.png", avatar_bytes.into_inner()),
+            true,
+        )
         .expect("avatar");
         let cropped = decode(&cropped);
         assert_eq!(cropped.dimensions(), (64, 64));
@@ -1329,10 +1366,10 @@ mod tests {
         image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]))
             .write_to(&mut webp_bytes, image::ImageFormat::WebP)
             .unwrap();
-        let webp = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.webp",
-            webp_bytes.into_inner(),
-        ), true)
+        let webp = raster_image(
+            &rune::FileHandle::from_bytes("avatar.webp", webp_bytes.into_inner()),
+            true,
+        )
         .expect("webp avatar");
         let webp = decode(&webp);
         assert_eq!(webp.dimensions(), (64, 64));
@@ -1343,10 +1380,10 @@ mod tests {
         image::RgbImage::from_pixel(40, 20, image::Rgb([90, 120, 150]))
             .write_to(&mut jpeg_bytes, image::ImageFormat::Jpeg)
             .unwrap();
-        let jpeg = raster_image(&rune::FileHandle::from_bytes(
-            "avatar.jpg",
-            jpeg_bytes.into_inner(),
-        ), true)
+        let jpeg = raster_image(
+            &rune::FileHandle::from_bytes("avatar.jpg", jpeg_bytes.into_inner()),
+            true,
+        )
         .expect("jpeg avatar");
         let jpeg = decode(&jpeg);
         assert_eq!(jpeg.dimensions(), (64, 64));
@@ -1364,7 +1401,7 @@ mod tests {
             launch: 0,
             server_url: "https://example.invalid".into(),
             origin: "https://example.invalid".into(),
-            http: reqwest::Client::new(),
+            http: Mutex::new(reqwest::Client::new()),
             sink: std::sync::Arc::new(|_| {}),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
@@ -1375,43 +1412,81 @@ mod tests {
         assert!(shared.replace_cookie(sent.as_deref(), Some("patterm_session=new".into())));
         assert!(!shared.replace_cookie(sent.as_deref(), None));
         assert!(!shared.replace_cookie(None, None));
-        assert_eq!(
-            shared.cookie_header().as_deref(),
-            Some("patterm_session=new")
-        );
+        assert_eq!(shared.cookie_header().as_deref(), Some("patterm_session=new"));
         assert!(shared.replace_cookie(Some("patterm_session=new"), None));
         assert!(shared.cookie_header().is_none());
         shared.signed_in("patterm_session=login".into());
         assert!(!shared.replace_cookie(sent.as_deref(), None));
-        assert_eq!(
-            shared.cookie_header().as_deref(),
-            Some("patterm_session=login")
-        );
+        assert_eq!(shared.cookie_header().as_deref(), Some("patterm_session=login"));
     }
 
     #[test]
     fn upload_stream_preserves_large_files_and_rejects_size_changes() {
         use http_body_util::BodyExt;
         use std::io::{Cursor, Read};
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let size = 11 * 1024 * 1024 + 17;
+            let reader = std::io::repeat(0x5a).take(size);
+            let mut body = upload_body(Box::new(reader), Some(size));
+            let mut total = 0;
+            while let Some(frame) = body.frame().await {
+                let bytes = frame.unwrap().into_data().unwrap();
+                assert!(bytes.len() <= 128 * 1024);
+                assert!(bytes.iter().all(|&b| b == 0x5a));
+                total += bytes.len() as u64;
+            }
+            assert_eq!(total, size);
+            for expected in [1, 3] {
+                let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
+                assert!(body.collect().await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn a_lost_connection_takes_its_idle_http_connections_with_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let size = 11 * 1024 * 1024 + 17;
-                let reader = std::io::repeat(0x5a).take(size);
-                let mut body = upload_body(Box::new(reader), Some(size));
-                let mut total = 0;
-                while let Some(frame) = body.frame().await {
-                    let bytes = frame.unwrap().into_data().unwrap();
-                    assert!(bytes.len() <= 128 * 1024);
-                    assert!(bytes.iter().all(|&b| b == 0x5a));
-                    total += bytes.len() as u64;
-                }
-                assert_eq!(total, size);
-                for expected in [1, 3] {
-                    let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
-                    assert!(body.collect().await.is_err());
-                }
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let shared = SharedHttp {
+                    #[cfg(target_os = "android")]
+                    launch: 0,
+                    server_url: url.clone(),
+                    origin: url,
+                    http: Mutex::new(reqwest::Client::builder().no_proxy().build().unwrap()),
+                    sink: Arc::new(|_| {}),
+                    timings: Timings::disabled(),
+                    auth: tokio::sync::watch::channel(()).0,
+                    cookie: Mutex::new(None),
+                    gets: Mutex::new(GetScheduler::default()),
+                };
+                // Each connection answers once, then goes quiet, like one whose network has gone.
+                tokio::spawn(async move {
+                    let mut quiet = Vec::new();
+                    loop {
+                        let (mut peer, _) = listener.accept().await.unwrap();
+                        let mut request = [0; 1024];
+                        let _ = peer.read(&mut request).await;
+                        let body = r#"{"password_set":false,"signed_in":false,"tailnet":false}"#;
+                        let head =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:";
+                        let reply = format!("{head} {}\r\n\r\n{body}", body.len());
+                        peer.write_all(reply.as_bytes()).await.unwrap();
+                        quiet.push(peer);
+                    }
+                });
+                let check =
+                    || tokio::time::timeout(Duration::from_secs(2), check_session(&shared, None));
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
+                assert!(check().await.is_err(), "the idle connection should have been reused");
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
+                shared.disconnected("The server stopped responding".into());
+                assert!(matches!(check().await, Ok(Ok(Some(_)))));
             });
     }
 
@@ -1426,7 +1501,7 @@ mod tests {
             launch: 0,
             server_url: url.clone(),
             origin: url,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            http: Mutex::new(reqwest::Client::builder().no_proxy().build().unwrap()),
             sink: Arc::new(move |event| tx.send(event).unwrap()),
             timings: Timings::disabled(),
             auth: tokio::sync::watch::channel(()).0,
@@ -1462,17 +1537,19 @@ mod tests {
                 ));
                 let listener=tokio::net::TcpListener::from_std(listener).unwrap();
                 // Accept the DELETE but withhold its acknowledgement until after socket loss.
-                // If the cancelled upload had reached the server it would be first.
+                // If the cancelled upload had reached the server it would be first. It may have
+                // connected before it was cancelled, so skip connections that sent nothing.
                 let peer=tokio::select!{
                     _=writes.next()=>panic!("write completed before the response"),
                     _=tokio::time::sleep(Duration::from_secs(3))=>panic!("missing DELETE"),
                     peer=async {
-                        let (peer,_)=listener.accept().await.unwrap();
+                        let (mut peer,_)=listener.accept().await.unwrap();
                         let mut bytes=[0;512];
                         let mut n=0;
                         while n<12{
                             peer.readable().await.unwrap();
                             match peer.try_read(&mut bytes[n..]){
+                                Ok(0) if n==0=>(peer,_)=listener.accept().await.unwrap(),
                                 Ok(0)=>panic!("early EOF"),
                                 Ok(size)=>n+=size,
                                 Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>continue,
@@ -1500,19 +1577,13 @@ mod tests {
     #[test]
     fn timing_labels_cover_only_the_measured_gets() {
         assert_eq!(get_kind("/api/workbench"), Some("workbench"));
-        assert_eq!(
-            get_kind("/api/workbench?epoch=4&version=9"),
-            Some("workbench")
-        );
+        assert_eq!(get_kind("/api/workbench?epoch=4&version=9"), Some("workbench"));
         assert_eq!(
             get_kind("/api/agents/process_1/conversation"),
             Some("conversation_http")
         );
         assert_eq!(get_kind("/api/agents/process_1/older?cursor=x"), None);
-        assert_eq!(
-            get_kind("/api/agents/process_1/delivery?message_id=x"),
-            None
-        );
+        assert_eq!(get_kind("/api/agents/process_1/delivery?message_id=x"), None);
         assert_eq!(get_kind("/api/agents"), None);
         assert_eq!(get_kind("/api/projects"), None);
     }
@@ -1524,28 +1595,16 @@ mod tests {
     #[test]
     fn reads_are_laned_by_what_the_user_is_looking_at() {
         use schedule::{Lane, lane};
-        assert_eq!(
-            lane("workbench:3", "/api/workbench?epoch=a&version=2"),
-            Lane::Active
-        );
+        assert_eq!(lane("workbench:3", "/api/workbench?epoch=a&version=2"), Lane::Active);
         assert_eq!(lane("conv:1:p", "/api/agents/p/conversation"), Lane::Active);
-        assert_eq!(
-            lane("older:x", "/api/agents/p/older?cursor=c"),
-            Lane::Active
-        );
+        assert_eq!(lane("older:x", "/api/agents/p/older?cursor=c"), Lane::Active);
         assert_eq!(
             lane("delivery:m", "/api/agents/p/delivery?message_id=m"),
             Lane::Active
         );
-        assert_eq!(
-            lane("preview:u", "/api/agents/p/conversation"),
-            Lane::Preview
-        );
+        assert_eq!(lane("preview:u", "/api/agents/p/conversation"), Lane::Preview);
         assert_eq!(lane("settings:x", "/api/settings/x"), Lane::Background);
-        assert_eq!(
-            lane("bot_conv:p", "/api/agents//conversation"),
-            Lane::Background
-        );
+        assert_eq!(lane("bot_conv:p", "/api/agents//conversation"), Lane::Background);
     }
 
     #[test]
@@ -1557,10 +1616,7 @@ mod tests {
         assert_eq!(started(&first), ["settings:a"]);
         for name in ["b", "c", "d", "e"] {
             let s = gets.submit(format!("settings:{name}"), format!("/api/{name}"));
-            assert!(
-                s.start.is_empty(),
-                "{name} should queue while the workbench loads"
-            );
+            assert!(s.start.is_empty(), "{name} should queue while the workbench loads");
         }
         // An active read is never held back by the queue.
         let conv = gets.submit("conv:1:p".into(), "/api/agents/p/conversation".into());
@@ -1617,19 +1673,28 @@ mod tests {
     }
 
     #[test]
+    fn only_launches_and_commands_get_the_longer_timeout() {
+        use reqwest::Method;
+        for path in [
+            "/api/agents?figures=rune&host=peer",
+            "/api/history/resume",
+            "/api/commands/run",
+        ] {
+            assert_eq!(mutation_timeout(&Method::POST, path), Some(LAUNCH_TIMEOUT));
+            assert_eq!(mutation_timeout(&Method::GET, path), None);
+        }
+        assert_eq!(mutation_timeout(&Method::POST, "/api/settings"), None);
+        assert!(LAUNCH_TIMEOUT > REQUEST_TIMEOUT);
+    }
+
+    #[test]
     fn subscribe_replies_are_identified_without_their_content() {
         assert_eq!(
             subscribe_reply(r#"{"id":7,"result":{"subscribed":true}}"#),
             Some((7, true))
         );
-        assert_eq!(
-            subscribe_reply(r#"{"id":8,"error":"unavailable"}"#),
-            Some((8, false))
-        );
-        assert_eq!(
-            subscribe_reply(r#"{"event":"agent:delta","payload":{}}"#),
-            None
-        );
+        assert_eq!(subscribe_reply(r#"{"id":8,"error":"unavailable"}"#), Some((8, false)));
+        assert_eq!(subscribe_reply(r#"{"event":"agent:delta","payload":{}}"#), None);
         assert_eq!(subscribe_reply("not json"), None);
     }
 }

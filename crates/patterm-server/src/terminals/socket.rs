@@ -203,19 +203,18 @@ async fn resize(terminals: &Terminals, process_id: &str, size: &TerminalSize) ->
     }
     params["resize_seq"] = json!(terminals.next_resize_seq(process_id, size.resize_seq));
     terminals
-        .request("terminal.process.resize", process_id, params)
+        .request_reattaching("terminal.process.resize", process_id, || params.clone())
         .await
         .map_err(super::HostError::into_http)
 }
 
 /// The host streams a terminal's damage while any client subscribes to it.
 pub async fn sync(terminals: &Terminals, sockets: &Sockets, process_id: &str) -> AppResult<()> {
-    let subscribed = sockets.subscribed(process_id);
     terminals
-        .request(
+        .request_reattaching(
             "terminal.process.subscribe",
             process_id,
-            json!({ "subscribed": subscribed }),
+            || json!({ "subscribed": sockets.subscribed(process_id) }),
         )
         .await
         .map_err(super::HostError::into_http)?;
@@ -237,6 +236,27 @@ pub fn release_on_leave(app: &App) {
                 {
                     tracing::debug!(process_id, %error, "a terminal's subscription could not be released");
                 }
+            }
+        });
+    });
+}
+
+/// Asks for a fresh screen when a client that missed frames has caught up.
+pub fn refresh_missed(app: &App) {
+    let hook_app = app.clone();
+    app.sockets.on_refresh(move |process_id| {
+        if process_id.contains(':') {
+            crate::relay::terminals::refresh(&hook_app.peers, &process_id);
+            return;
+        }
+        let task_app = hook_app.clone();
+        tokio::spawn(async move {
+            let asked = task_app
+                .terminals
+                .request("terminal.process.refresh", &process_id, json!({}))
+                .await;
+            if let Err(error) = asked {
+                tracing::debug!(process_id, %error, "a terminal could not be refreshed");
             }
         });
     });

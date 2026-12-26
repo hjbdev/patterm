@@ -15,8 +15,8 @@ use crate::claude::{
 use crate::elicitation::{self, Elicitation};
 use crate::projection::{
     ControlOption, ControlSelector, Controls, DeliveryStatus, FormRequest, GoalSupport,
-    NativeCommand, Permission, Question, QuestionOption, QuestionRequest, Task, TaskStatus, Usage,
-    UsageLimit, iso,
+    NativeAgent, NativeCommand, Permission, Question, QuestionOption, QuestionRequest, Task,
+    TaskStatus, Usage, UsageLimit, iso,
 };
 
 const FALLBACK_MODELS: [&str; 5] = ["default", "fable", "opus", "sonnet", "haiku"];
@@ -315,6 +315,11 @@ pub(super) fn tasks(tasks: &[ClaudeTask], workflow_details: &HashMap<String, Str
                 })
             });
             Task {
+                native_agent: task.native_agent.as_ref().map(|native| NativeAgent {
+                    parent_native_id: native.parent_id.clone(),
+                    tool_ids: native.tool_ids.clone(),
+                    readable: native.readable,
+                }),
                 id: task.id.clone(),
                 label: if task.label.is_empty() {
                     "Background task".into()
@@ -483,24 +488,24 @@ fn effort_selector(state: &ClaudeControls, current: Option<&Value>) -> Option<Co
 }
 
 // Claude Code marks the models that can run in auto mode. Sandboxed sessions
-// keep normal interactive permissions (`manual` and `plan` only).
+// and Patterm Auto mode hide native auto-approval modes (`auto`,
+// `acceptEdits`, `dontAsk`) so Claude only runs in `manual` or `plan`.
 fn mode_selector(state: &ClaudeControls, current: Option<&Value>, remote: bool) -> ControlSelector {
-    let options = if remote {
-        MODES
-            .iter()
-            .filter(|(value, _)| matches!(*value, "manual" | "plan"))
-            .map(|(value, label)| option(value, label))
-            .collect()
-    } else {
-        let auto = current
-            .is_none_or(|model| model.get("supportsAutoMode") == Some(&Value::Bool(true)))
-            || state.mode == "auto";
-        MODES
-            .iter()
-            .filter(|(value, _)| *value != "auto" || auto)
-            .map(|(value, label)| option(value, label))
-            .collect()
-    };
+    let restricted = remote || state.auto_approval_managed;
+    let auto = !restricted
+        && (current.is_none_or(|model| model.get("supportsAutoMode") == Some(&Value::Bool(true)))
+            || state.mode == "auto");
+    let options = MODES
+        .iter()
+        .filter(|(value, _)| {
+            if restricted {
+                matches!(*value, "manual" | "plan")
+            } else {
+                *value != "auto" || auto
+            }
+        })
+        .map(|(value, label)| option(value, label))
+        .collect();
     selector("mode", "Mode", &state.mode, options)
 }
 
@@ -514,6 +519,7 @@ fn revision(state: &ClaudeControls, salt: Uuid) -> String {
         state.mode,
         state.effort,
         state.applied_effort,
+        state.auto_approval_managed,
         state.models,
         state.commands
     ]);

@@ -20,6 +20,7 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::callers::bot_purview;
 use crate::mcp::{Availability, Call, Caller, Registry};
+use crate::mentions::{self, Reach};
 use crate::notifications::{self, Dedupe, Raise, Selection};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -33,17 +34,15 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "send_message",
             "cli.coordination",
-            "Send a terminal message to another visible process, to the global assistant, or to a bot that works in your project.",
+            "Send a message to another visible process, the user's global assistant, a bot that works in your project, or an agent the user mentions from another project.",
         )
         .usage(&[
-            "Messages are delivered to the target terminal. Only messages to or from the assistant, and messages to other hosts, are recorded.",
-            "Agents on a paired host are addressed as host:process, such as workstation:process_7, as list_processes shows them. A message to another host waits while that host is offline, and is delivered when it reconnects. status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message.",
-            "Child agents may pass target_process_id \"parent\" to message their parent agent.",
-            "Any agent may pass target_process_id \"assistant\" to message the user's global assistant, for example to answer a question it sent you. Messages to the assistant are limited to 8 KB and a few per minute.",
-            "A bot whose projects include yours, such as one the user mentions, is messaged by its process ID under the same limits.",
-            "Do not message a running child to check its status, hurry it, or ask it to wrap up. Wait for its report instead.",
-            "Message a running child only with genuinely new task information or to cancel at the user's request.",
-            "After a child reports, it stays available. Send follow-ups, fixes to re-check, or re-review requests to that same child rather than spawning a new agent, then wait with timer_fire_when_reported_any. Only reports made after the timer was created count.",
+            "target_process_id is a process ID, \"parent\" for your parent agent, \"assistant\" for the user's global assistant, or host:process for an agent on a paired host, as list_processes shows it.",
+            "Once the user names an agent of another project in a message to you, you can message it, and it can reply to you. No other tool but get_conversation_output works on it.",
+            "Messages to the assistant or a bot are limited to 8 KB and a few per minute. One to another host waits while that host is offline.",
+            "For another host, status says delivered, queued, uncertain, or bounced; a bounce also reaches you as a message. On this host, delivery appears only when the message is queued or uncertain.",
+            "Message a running child only with new task information or to cancel at the user's request, never to check on it or hurry it.",
+            "Send follow-ups and re-reviews to the child that reported instead of spawning a replacement, then wait with timer_fire_when_reported_any. Only reports made after your message count.",
         ])
         .changes(&[])
         .handle(send_message);
@@ -52,13 +51,12 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "report_to_parent",
             "cli.coordination",
-            "Report a child agent final result to its parent agent and persist the completion signal.",
+            "Send your result to your parent agent and mark the delegated work as reported.",
         )
         .usage(&[
-            "Child agents should call this once per delegated request when done, blocked, failed, or when they have no findings. If the parent sends a follow-up, report again when that is done.",
-            "Include URLs of any PRs or issues you opened so the parent can attach them to its todos.",
-            "Parents should wait for child completion with timer_fire_when_reported_any/all instead of treating terminal idle as completion.",
-            "Agents without a parent, such as user-opened or detached agents, cannot report; the call fails without side effects. Reply to the user in your conversation instead, and use notify_user if you need their attention.",
+            "Call it once per delegated request, when it is done, blocked or failed, or has no findings, and again after each follow-up.",
+            "Include the URLs of any PRs or issues you opened.",
+            "If the user opened you or you were spawned detached, it fails and changes nothing. Reply to the user in your conversation instead, and use notify_user if you need their attention. Routine and automation runs report with it too.",
         ])
         // The report is a timeline event, which no client view shows; report
         // timers announce their own firing.
@@ -69,12 +67,11 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "stay_quiet",
             "cli.coordination",
-            "End this turn without a reply of your own. It only stops your own turn from raising a \"turn finished\" notice. It never hides, dismisses or delays anything else: other agents' notifications, permission prompts, questions and failures stay open and reach the user as before. Call this when an incoming notification digest, helper report, agent message, timer callback, or routine report needs no extra update from you.",
+            "End your turn without a reply or a \"turn finished\" notice. Use it when an incoming report, message, digest or timer needs no update from you. Other agents' notifications, questions and failures still reach the user.",
         )
         .changes(&[])
         .usage(&[
-            "Call this only on unsolicited wakeups (digests, reports, agent messages, timer callbacks, routine reports) that need no user-facing update, then end your turn without prose.",
-            "Never use this to ignore a direct message from the user or to suppress important failures or decisions.",
+            "Use it only on wakeups the user didn't send, then end your turn without prose. Never use it to ignore a direct message from the user or to suppress important failures or decisions.",
         ])
         .idempotent()
         .open_world(false)
@@ -88,9 +85,9 @@ pub fn register(registry: &mut Registry) {
             "Send a message to the user in Patterm's bot chat UI.",
         )
         .usage(&[
-            "Only bots and the global assistant can call this. Your regular assistant text stays in your private work session and is not shown in the main chat view.",
-            "Call this once you have something worth telling the user, or call stay_quiet on background wakeups when no user update is needed.",
-            "Do not use this to answer Discord messages when discord_reply was requested for that turn.",
+            "Only bots and the global assistant can call this. Your ordinary reply text stays in your work session; the main chat view doesn't show it.",
+            "On background wakeups with nothing to tell the user, call stay_quiet instead.",
+            "Do not use it to answer Discord messages when discord_reply was requested for that turn.",
         ])
         .open_world(false)
         .unavailable(not_bot_caller)
@@ -138,11 +135,13 @@ async fn send_chat_message(call: Call, args: SendChatMessage) -> AppResult<Value
         ));
     };
     let turn_started_at: Option<String> = match sender.process_id.as_deref() {
-        Some(process_id) => sqlx::query_scalar("select turn_started_at from processes where id = ?")
-            .bind(process_id)
-            .fetch_optional(call.app.db.read())
-            .await?
-            .flatten(),
+        Some(process_id) => {
+            sqlx::query_scalar("select turn_started_at from processes where id = ?")
+                .bind(process_id)
+                .fetch_optional(call.app.db.read())
+                .await?
+                .flatten()
+        }
         None => None,
     };
     let message = crate::bots::messages::append(
@@ -300,6 +299,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     // aliases and bot lookup; a paired host's address was handled above.
     let target = crate::cross_host::local_process_id(&call.app.db, &args.target_process_id).await?;
     let target = target.as_str();
+    let mut mentioned = false;
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
             return Err(AppError::refused(
@@ -336,7 +336,11 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
         if target == "parent" {
             named
         } else {
-            sender.process_for(&call.app.db, target).await?
+            let (thread, outside) = sender
+                .thread_for(&call.app.db, target, Reach::Message)
+                .await?;
+            mentioned = outside;
+            thread
         }
     };
     if assistant.as_deref() == Some(target_id.as_str()) {
@@ -348,7 +352,6 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
         return to_bot(&call.app, sender, ASSISTANT_BOT_ID, &args.message).await;
     }
 
-    let hint = if sender_is_assistant { REPLY_HINT } else { "" };
     // Reports the target makes from now on answer the sender's report
     // timers. Noted before dispatch: a fast reply may land before the
     // acknowledgement, and an uncertain delivery may still have started work.
@@ -357,8 +360,24 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     }
     let clears_notice = parent_of(&call.app.db, &target_id).await? == sender.process_id;
     let from = sender.process_id.as_deref().unwrap_or("unknown");
+    let hint = if sender_is_assistant {
+        REPLY_HINT.to_owned()
+    } else if mentioned {
+        format!(
+            "\n\n(From an agent in another project. Reply with send_message target_process_id \"{from}\".)"
+        )
+    } else {
+        String::new()
+    };
     let text = format!("[message from {from}]\n{}{hint}", args.message);
-    match agent_messages::type_into(&call.app, &target_id, &text, !clears_notice).await? {
+    // Before dispatch, so a fast reply isn't refused.
+    let opened = mentioned
+        && mentions::set_messaged(&call.app.db, &sender.session_id, &target_id, true).await?;
+    let typed = agent_messages::type_into(&call.app, &target_id, &text, !clears_notice).await;
+    if typed.is_err() && opened {
+        mentions::set_messaged(&call.app.db, &sender.session_id, &target_id, false).await?;
+    }
+    match typed? {
         // It may or may not have arrived: never resent, and it doesn't
         // count as answering the agent.
         Typed::Uncertain => Ok(json!({

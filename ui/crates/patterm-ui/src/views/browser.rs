@@ -2,29 +2,19 @@
 //! bar, the tab list, the agent's request for help with Done and Decline, and the
 //! streamed page. The user's pointer, wheel, keys and paste go to the page, so they
 //! can solve a CAPTCHA or sign in for the agent. On a phone the peek fills the screen;
-//! elsewhere it opens as a sheet on the right, as Vue does without room to pin it.
+//! elsewhere it opens in a tile beside the conversation (`views::tiling`), or as a sheet on
+//! the right without room for one.
 
 use patterm_protocol::browser::{BrowserInput, KeyEventType, MouseButton, MouseEventType};
 use rune::{Color, Cx, El, Icon, Key, KeyEvent, Phase, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextInput};
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
-use crate::state::browser::{placeholder, short_url};
-use crate::theme::{self, icons};
-
-pub static GLOBE: Icon = Icon {
-    name: "globe",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>"#,
-};
-
-pub static EXTERNAL_LINK: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
-};
+use crate::state::browser::{BROWSER_FRAME, placeholder, short_url};
+use crate::state::tiling::PinKind;
+use crate::views::message_text;
 
 /// The Browser chip in the context strip (`ContextHeader.vue`): shown once the selected
 /// agent's browser runs, with a dot while it needs the user.
@@ -33,14 +23,17 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     if !state.running {
         return None;
     }
-    let open = s.browser.is_open();
+    let pinned = s.pins_tiled() && s.pins.holds(&PinKind::Browser);
+    let open = s.browser.is_open() && !pinned;
     let mut trigger = components::chips::context_chip_state(
-        &GLOBE,
+        &icons::GLOBE,
         "Browser",
         open,
-        false,
-        |st: &mut AppState| {
-            if st.browser.is_open() {
+        pinned,
+        move |st: &mut AppState| {
+            if pinned {
+                st.locate_pin(&PinKind::Browser);
+            } else if st.browser.is_open() {
                 st.close_browser_peek();
             } else {
                 st.open_browser_peek(None);
@@ -57,11 +50,15 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
                 .w(6.0)
                 .h(6.0)
                 .radius(r::FULL)
-                .fill(theme::c().primary)
+                .fill(ds::c().primary)
                 .label("needs you"),
         );
     }
-    Some(trigger)
+    Some(if mobile {
+        trigger
+    } else {
+        super::tiling::draggable(s, trigger, PinKind::Browser)
+    })
 }
 
 /// A server opened on a phone (`PhoneServerCard.vue`): its page, which opens in the
@@ -72,7 +69,7 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
         return None;
     }
     let card = s.browser.card.as_ref()?;
-    let c = theme::c();
+    let c = ds::c();
     let button = |key: &'static str, label: String| {
         row()
             .key(key)
@@ -96,48 +93,37 @@ pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
             .map_or(url.as_str(), |(_, rest)| rest)
             .trim_end_matches('/')
             .to_owned();
-        button(
-            "browser-card-page",
-            format!("Open {address} in the agent's browser"),
-        )
-        .on_press(|st: &mut AppState, tx: &mut Tx| {
+        button("browser-card-page", format!("Open {address} in the agent's browser"))
+            .on_press(|st: &mut AppState, tx: &mut Tx| {
+                tx.instant();
+                st.open_server_card_page();
+            })
+            .child(icon(&icons::GLOBE, 16.0).color(c.text_muted))
+            .child(
+                text(address)
+                    .font(ty::mono_sm())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    });
+    let owner = card.owner_session.clone();
+    let started_by = button("browser-card-owner", format!("Started by {}", card.owner_label))
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
             tx.instant();
-            st.open_server_card_page();
+            st.select_session(&owner);
         })
-        .child(icon(&GLOBE, 16.0).color(c.text_muted))
+        .child(text("Started by").font(ty::body()).color(c.text_muted).single_line())
         .child(
-            text(address)
-                .font(ty::mono_sm())
+            text(card.owner_label.clone())
+                .font(ty::body())
                 .color(c.primary)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         )
-    });
-    let owner = card.owner_session.clone();
-    let started_by = button(
-        "browser-card-owner",
-        format!("Started by {}", card.owner_label),
-    )
-    .on_press(move |st: &mut AppState, tx: &mut Tx| {
-        tx.instant();
-        st.select_session(&owner);
-    })
-    .child(
-        text("Started by")
-            .font(ty::body())
-            .color(c.text_muted)
-            .single_line(),
-    )
-    .child(
-        text(card.owner_label.clone())
-            .font(ty::body())
-            .color(c.primary)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    )
-    .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_muted));
+        .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_muted));
     Some(
         col()
             .key("browser-card")
@@ -163,13 +149,55 @@ pub fn peek(
     if !s.browser.is_open() || s.browser.process != s.browser_owner() {
         return None;
     }
-    let c = theme::c();
+    // A tile shows it instead.
+    if s.pin_shown(&PinKind::Browser) {
+        return None;
+    }
     let (window_w, _) = cx.window_size();
     let width = if mobile {
         window_w
     } else {
         (window_w * 0.85).min(896.0)
     };
+    let panel = panel(s, k, mobile, cx.touch_controls(), true, layer)
+        .role("dialog")
+        .label("Peek: browser")
+        .w(width)
+        .h_full()
+        .border(1.0, ds::c().border);
+    Some(
+        crate::motion::apply_backdrop(row())
+            .key("browser-peek")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(if mobile { 0.0 } else { 0.5 }))
+            .focusable(true)
+            .autofocus()
+            .on_escape(|st: &mut AppState, tx| {
+                tx.animated();
+                st.close_browser_peek();
+            })
+            .child(el().key("browser-peek-scrim").grow(1.0).h_full().on_press(
+                |st: &mut AppState, tx: &mut Tx| {
+                    tx.animated();
+                    st.close_browser_peek();
+                },
+            ))
+            .child(panel),
+    )
+}
+
+/// The browser itself, for the peek and for a tile, which has its own way to close.
+pub(super) fn panel(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    touch: bool,
+    closes: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = ds::c();
     let browser = &s.browser;
     let state = browser.state.as_ref();
 
@@ -207,57 +235,36 @@ pub fn peek(
             })
             .collect();
         let choose_tab = |st: &mut AppState, id: &str, _tx: &mut Tx| st.browser_select_tab(id);
-        header = header.child(if mobile {
-            components::select::inline_select_mobile(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::select::inline_select(
-                "browser-tabs",
-                &browser.tabs_select,
-                &options,
-                |st: &mut AppState| &mut st.browser.tabs_select,
-                state.and_then(|s| s.active_target_id.as_deref()),
-                format!("{} tabs", tabs.len()),
-                Placement::BottomEnd,
-                choose_tab,
-                k,
-                layer,
-            )
-        });
+        header = header.child(components::select::inline_select(
+            "browser-tabs",
+            &browser.tabs_select,
+            &options,
+            |st: &mut AppState| &mut st.browser.tabs_select,
+            state.and_then(|s| s.active_target_id.as_deref()),
+            format!("{} tabs", tabs.len()),
+            Placement::BottomEnd,
+            choose_tab,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
-        let button = action(
-            "browser-open-external",
-            &EXTERNAL_LINK,
-            "Open in your browser",
-        );
-        header = header.child(
-            components::overlay::link_hold(button, &url, mobile).on_press(
-                move |_: &mut AppState, tx: &mut Tx| {
-                    let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
-                },
-            ),
-        );
+        let button = action("browser-open-external", &icons::EXTERNAL_LINK, "Open in your browser");
+        header = header.child(message_text::link_hold(button, &url, mobile).on_press(
+            move |_: &mut AppState, tx: &mut Tx| {
+                let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
+            },
+        ));
     }
-    header = header.child(
-        action("browser-close", &icons::CLOSE, "Close peek").on_press(
+    if closes {
+        header = header.child(action("browser-close", &icons::CLOSE, "Close peek").on_press(
             |st: &mut AppState, tx: &mut Tx| {
                 tx.animated();
                 st.close_browser_peek();
             },
-        ),
-    );
+        ));
+    }
 
     let help = state.and_then(|s| s.help.as_ref()).map(|help| {
         let decline = Button::new("Decline")
@@ -300,68 +307,71 @@ pub fn peek(
 
     let [sw, sh] = browser.stage;
     let [fw, fh] = browser.frame_size;
-    let frame = browser
-        .frame
-        .as_ref()
-        .filter(|_| sw > 0.0 && sh > 0.0)
-        .map(|image| {
-            let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
-            el().key("browser-frame")
-                .role("img")
-                .label("The agent's browser")
-                .focusable(true)
-                .focus_on_press()
-                .self_center()
-                .w((fw as f32 * scale).floor().max(1.0))
-                .h((fh as f32 * scale).floor().max(1.0))
-                .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-                    pointer_drag(st, drag, tx)
-                })
-                .on_pointer_move_local(|st: &mut AppState, ev: rune::PointerEvent, _tx: &mut Tx| {
-                    // Touches scroll or tap through the drag handler; only a hovering mouse moves.
-                    if !ev.pressing && !ev.touch() {
-                        let (x, y) = st.browser_point(ev.x, ev.y, ev.w, ev.h);
-                        st.browser_input(
-                            mouse(MouseEventType::Moved, x, y, MouseButton::None, None),
-                            true,
-                        );
-                    }
-                })
-                .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                    let [w, h] = st.browser.stage;
-                    let (x, y) = st.browser_point(ev.x, ev.y, w, h);
-                    // Rune reports content motion; CDP takes the page's scroll delta.
-                    let mut input = mouse(MouseEventType::Wheel, x, y, MouseButton::None, None);
-                    if let BrowserInput::Mouse {
-                        delta_x,
-                        delta_y,
-                        modifiers,
-                        ..
-                    } = &mut input
-                    {
-                        *delta_x = Some(f64::from(-ev.dx).clamp(-10_000.0, 10_000.0));
-                        *delta_y = Some(f64::from(-ev.dy).clamp(-10_000.0, 10_000.0));
-                        *modifiers = Some(modifier_bits(&ev.mods));
-                    }
-                    st.browser_input(input, true)
-                })
-                .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
-                    // Paste arrives as its own event, carrying the clipboard's text.
-                    if ev.is_command('v') {
-                        return false;
-                    }
-                    let events = key_events(ev);
-                    if events.is_empty() {
-                        return false;
-                    }
-                    for input in events {
-                        st.browser_input(input, false);
-                    }
-                    true
-                })
-                .on_paste(|st: &mut AppState, pasted: &str, _tx: &mut Tx| st.browser_paste(pasted))
-        });
+    let frame = browser.frame.as_ref().filter(|_| sw > 0.0 && sh > 0.0).map(|image| {
+        let scale = (sw / fw as f32).min(sh / fh as f32).min(1.0);
+        super::terminal::follow_typing(el(), BROWSER_FRAME)
+            .role("img")
+            .label("The agent's browser")
+            .focusable(true)
+            .focus_on_press()
+            .self_center()
+            .w((fw as f32 * scale).floor().max(1.0))
+            .h((fh as f32 * scale).floor().max(1.0))
+            .pixels_fit(image.pixels(), SurfaceFit::Fit)
+            .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                pointer_drag(st, drag, tx)
+            })
+            .on_pointer_move_local(|st: &mut AppState, ev: rune::PointerEvent, _tx: &mut Tx| {
+                // Touches scroll or tap through the drag handler; only a hovering mouse moves.
+                if !ev.pressing && !ev.touch() {
+                    let (x, y) = st.browser_point(ev.x, ev.y, ev.w, ev.h);
+                    st.browser_input(
+                        mouse(MouseEventType::Moved, x, y, MouseButton::None, None),
+                        true,
+                    );
+                }
+            })
+            .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                let [w, h] = st.browser.stage;
+                let (x, y) = st.browser_point(ev.x, ev.y, w, h);
+                // Rune reports content motion; CDP takes the page's scroll delta.
+                let mut input = mouse(MouseEventType::Wheel, x, y, MouseButton::None, None);
+                if let BrowserInput::Mouse {
+                    delta_x,
+                    delta_y,
+                    modifiers,
+                    ..
+                } = &mut input
+                {
+                    *delta_x = Some(f64::from(-ev.dx).clamp(-10_000.0, 10_000.0));
+                    *delta_y = Some(f64::from(-ev.dy).clamp(-10_000.0, 10_000.0));
+                    *modifiers = Some(modifier_bits(&ev.mods));
+                }
+                st.browser_input(input, true)
+            })
+            .on_key(|st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| {
+                // The view's root hears the paste, with the clipboard's text.
+                if ev.is_command('v') {
+                    return false;
+                }
+                let events = key_events(ev);
+                if events.is_empty() {
+                    return false;
+                }
+                for input in events {
+                    st.browser_input(input, false);
+                }
+                true
+            })
+            // Asks the browser Patterm runs in for native pastes and composed text. A touch
+            // screen would open its keyboard at every tap on the page.
+            .children(
+                (super::terminal::TAKES_IME
+                    && !touch
+                    && s.typing_into.as_deref() == Some(BROWSER_FRAME))
+                .then(|| el().key("browser-caret").w(1.0).h(1.0).ime_cursor()),
+            )
+    });
     let showing = frame.is_some();
     let stage = col()
         .key("browser-stage")
@@ -373,10 +383,7 @@ pub fn peek(
         })
         .children(frame)
         .children((!showing).then(|| {
-            let line = browser
-                .frame_error
-                .clone()
-                .unwrap_or_else(|| placeholder(state));
+            let line = browser.frame_error.clone().unwrap_or_else(|| placeholder(state));
             col()
                 .key("browser-placeholder")
                 .w_full()
@@ -386,54 +393,20 @@ pub fn peek(
                 .child(text(line).font(ty::body()).color(c.text_muted).wrap())
         }));
 
-    let panel = col()
+    col()
         .key("browser-peek-panel")
-        .role("dialog")
-        .label("Peek: browser")
-        .w(width)
-        .h_full()
         .min_h(0.0)
         .fill(c.surface)
-        .border(1.0, c.border)
         .child(header)
         .children(help)
         .child(stage)
         .children(browser.error.as_ref().map(|error| {
-            text(error.clone())
-                .key("browser-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .px(16.0)
-                .py(8.0)
-                .wrap()
-        }));
-
-    Some(
-        crate::motion::apply_backdrop(row())
-            .key("browser-peek")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .w_full()
-            .h_full()
-            .fill(Color::BLACK.alpha(if mobile { 0.0 } else { 0.5 }))
-            .focusable(true)
-            .autofocus()
-            .on_escape(|st: &mut AppState, tx| {
-                tx.animated();
-                st.close_browser_peek();
-            })
-            .child(el().key("browser-peek-scrim").grow(1.0).h_full().on_press(
-                |st: &mut AppState, tx: &mut Tx| {
-                    tx.animated();
-                    st.close_browser_peek();
-                },
-            ))
-            .child(panel),
-    )
+            components::error_line(error.clone()).key("browser-error").px(16.0).py(8.0)
+        }))
 }
 
 fn action(key: &'static str, glyph: &'static Icon, label: &'static str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
@@ -528,10 +501,7 @@ fn pointer_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx) {
             );
         }
         Phase::Move => {
-            st.browser_input(
-                mouse(MouseEventType::Moved, x, y, MouseButton::Left, None),
-                true,
-            );
+            st.browser_input(mouse(MouseEventType::Moved, x, y, MouseButton::Left, None), true);
             tx.instant();
         }
         Phase::Up => {
@@ -575,8 +545,7 @@ pub(crate) fn key_events(ev: &KeyEvent) -> Vec<BrowserInput> {
         }
         Key::Command(ch) => (
             ch.to_string(),
-            ch.is_ascii_alphanumeric()
-                .then(|| ch.to_ascii_uppercase() as u8),
+            ch.is_ascii_alphanumeric().then(|| ch.to_ascii_uppercase() as u8),
             None,
         ),
         Key::Enter => ("Enter".into(), Some(13), Some("\r".into())),

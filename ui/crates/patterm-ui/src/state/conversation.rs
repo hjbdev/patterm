@@ -8,10 +8,10 @@ use patterm_protocol::agents::{
     PermissionChoice, QueueAction,
 };
 use patterm_protocol::conversation::{
-    Change, ControlOption, ControlSelector, Controls, NativeCommand, DeliveryStatus, FormConditionOp, FormField,
-    FormFieldType, FormOption, FormRequest, Goal, GoalStatus, Message, MessageKind, Permission,
-    Question, QuestionOption, QuestionRequest, QueueDelivery, QueuedMessage, Role, Snapshot,
-    Task, TaskStatus, Usage, UsageLimit,
+    Change, ControlOption, ControlSelector, Controls, DeliveryStatus, FormConditionOp, FormField,
+    FormFieldType, FormOption, FormRequest, Goal, GoalStatus, Message, MessageKind, NativeCommand,
+    Permission, Question, QuestionOption, QuestionRequest, QueueDelivery, QueuedMessage, Role,
+    Snapshot, Task, TaskStatus, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
 use patterm_protocol::sandboxes::{SandboxState, SandboxWorkspace, SessionPlacement};
@@ -20,7 +20,10 @@ use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Map, Value};
 
-use super::types::{ChatRow, ConnState};
+use super::history_source::{
+    HISTORY_SEARCH_DEBOUNCE_SECS, HistoryList, HistoryRead, HistorySource, history_host_of,
+};
+use super::types::{ChatRow, ConnState, SessionEntry};
 use super::{AppState, url_encode_component, uuid};
 use crate::net::{NetClient, NetCommand};
 
@@ -37,12 +40,82 @@ pub(super) struct TranscriptPreview {
     pub(super) rows: Vec<ChatRow>,
 }
 
+/// Rows as a thread first draws them, the last one streaming while its agent works.
+pub(super) fn window_rows(messages: &[Message], working: bool) -> Vec<ChatRow> {
+    messages
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, m)| chat_row_from_message(m, working && i + 1 == messages.len()))
+        .collect()
+}
+
+/// Top-level rows a saved tail keeps: enough to fill a screen of collapsed tool calls.
+const TAIL_ROWS: usize = 60;
+
+/// The end of a thread, bounded so leaving one never holds on to its large tool output.
+pub(super) fn saved_tail(mut rows: Vec<ChatRow>) -> Vec<ChatRow> {
+    let mut budget = 256 * 1024usize;
+    let mut kept = 0;
+    let mut start = rows.len();
+    for (i, row) in rows.iter().enumerate().rev() {
+        let bytes = row.text.len()
+            + row.notify_message.len()
+            + [
+                &row.tool_command,
+                &row.tool_patch,
+                &row.tool_args_json,
+                &row.tool_plan,
+                &row.tool_error,
+                &row.title,
+            ]
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(String::len)
+            .sum::<usize>()
+            + row.tool_view.iter().flatten().map(|section| section.bytes()).sum::<usize>();
+        let Some(left) = budget.checked_sub(bytes) else {
+            break;
+        };
+        budget = left;
+        start = i;
+        kept += usize::from(row.parent_id.is_none());
+        if kept == TAIL_ROWS {
+            break;
+        }
+    }
+    // Half a tool group would be counted and keyed differently from the live one, so a cut
+    // tail starts at a message where it can.
+    if start > 0
+        && let Some(message) = rows[start..]
+            .iter()
+            .position(|r| r.parent_id.is_none() && r.kind == MessageKind::Text)
+    {
+        start += message;
+    }
+    rows.drain(..start);
+    // Subagent rows draw inside the call that started them, so they stay only with it.
+    let mut ids = HashSet::new();
+    rows.retain(|r| {
+        let keep = r.parent_id.as_ref().is_none_or(|parent| ids.contains(parent));
+        if keep {
+            ids.insert(r.id.clone());
+        }
+        keep
+    });
+    rows
+}
+
 impl AppState {
     // Reuse only the displayed tail, never permissions, controls, draft input or
     // pending sends. A preview has no revision and cannot affect reconciliation.
     fn remember_transcript(&mut self) {
-        let Some(session) = self.selected_session_id.as_ref() else { return };
-        let Some(process) = self.conversation.snapshot_owner.take() else { return };
+        let Some(session) = self.selected_session_id.as_ref() else {
+            return;
+        };
+        let Some(process) = self.conversation.snapshot_owner.take() else {
+            return;
+        };
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
         if (self.conn != ConnState::Live && !self.reconnecting())
@@ -56,25 +129,20 @@ impl AppState {
         // prompt the agent accepted or held before the server echoed it.
         let server = self.conversation.server_rows();
         self.messages.retain(|r| server.contains(r.id.as_str()));
-        // Move at most four short tails. Skip large tool dumps instead of
-        // retaining their payloads in the browser after leaving a thread.
-        let mut budget = 256 * 1024usize;
-        let mut count = 0;
-        for row in self.messages.iter().rev().take(16) {
-            let bytes = row.text.len() + row.notify_message.len() + [
-                &row.tool_command, &row.tool_patch, &row.tool_args_json,
-                &row.tool_plan, &row.tool_error, &row.title,
-            ].iter().filter_map(|s| s.as_ref()).map(String::len).sum::<usize>();
-            let Some(left) = budget.checked_sub(bytes) else { break };
-            budget = left;
-            count += 1;
+        let mut rows = std::mem::take(&mut self.conversation.older.rows);
+        rows.append(&mut self.messages);
+        let rows = saved_tail(rows);
+        if rows.is_empty() {
+            return;
         }
-        if count == 0 { return; }
         if self.previews.len() >= 4 {
             self.previews.remove(0);
         }
-        let rows = self.messages.split_off(self.messages.len() - count);
-        self.previews.push(TranscriptPreview { session: session.clone(), process, rows });
+        self.previews.push(TranscriptPreview {
+            session: session.clone(),
+            process,
+            rows,
+        });
     }
 
     pub(crate) fn transcript_rows(&self) -> &[ChatRow] {
@@ -83,9 +151,8 @@ impl AppState {
             && self.messages.is_empty()
             && let Some(s) = self.active_session()
             && !session_ended(&s.status)
-            && let Some(preview) = self.previews.iter().find(|p| {
-                p.session == s.id && p.process == s.process_id
-            })
+            && let Some(preview) =
+                self.previews.iter().find(|p| p.session == s.id && p.process == s.process_id)
         {
             return &preview.rows;
         }
@@ -99,6 +166,7 @@ impl AppState {
         }
         self.invalidate_attachment_picker();
         self.figures.reset();
+        let resume_next_token = self.conversation.resume_next_token;
         // Leaving a thread keeps what streamed since the last checkpoint.
         #[cfg(target_os = "android")]
         self.checkpoint();
@@ -106,6 +174,7 @@ impl AppState {
         self.remember_transcript();
         self.unsubscribe_agent();
         if let Some(id) = self.selected_session_id.take() {
+            self.composer.finish_composition();
             let ui = &mut self.conversation;
             if !self.composer.text.is_empty()
                 || !ui.attachments.is_empty()
@@ -113,6 +182,7 @@ impl AppState {
                 || !ui.pending_interactions.is_empty()
                 || ui.command.is_some()
                 || ui.uncertain.is_some()
+                || !ui.queue_then.is_empty()
                 || ui.goal_mode
             {
                 // Don't retain the transcript, control snapshot or interaction cards.
@@ -121,8 +191,7 @@ impl AppState {
                     .drain(..)
                     .filter(|row| ui.optimistic.contains_key(&row.id))
                     .collect();
-                ui.sent_attachments
-                    .retain(|id, _| ui.optimistic.contains_key(id));
+                ui.sent_attachments.retain(|id, _| ui.optimistic.contains_key(id));
                 let draft = SessionDraft {
                     editor: std::mem::take(&mut self.composer),
                     outgoing,
@@ -131,6 +200,7 @@ impl AppState {
                         sent_attachments: std::mem::take(&mut ui.sent_attachments),
                         optimistic: std::mem::take(&mut ui.optimistic),
                         uncertain: ui.uncertain.take(),
+                        queue_then: std::mem::take(&mut ui.queue_then),
                         command: ui.command.take(),
                         pending_interactions: std::mem::take(&mut ui.pending_interactions),
                         goal_mode: ui.goal_mode,
@@ -142,26 +212,43 @@ impl AppState {
                 self.drafts.insert(id, draft);
             }
         }
-        let draft = next
-            .as_ref()
-            .and_then(|id| self.drafts.remove(id))
-            .unwrap_or_default();
+        let draft = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
+        if self.workspace_run != next {
+            self.drop_workspace_run();
+        }
         self.selected_session_id = next;
         self.composer = draft.editor;
         self.messages = draft.outgoing;
         self.conversation = draft.ui;
+        self.conversation.resume_next_token = resume_next_token;
         // Vue's `answered` is component state: a different thread starts unanswered.
         self.conversation.answered_interaction = false;
         self.conversation.observing = self.conn != ConnState::Demo;
         self.conversation_error = None;
         self.conversation_loading = false;
-        self.conversation_status = "idle".into();
+        self.conversation_status = DeliveryStatus::Idle;
         self.expanded_rows.clear();
         self.clear_session_context();
         self.ensure_mention_host_data();
     }
 
+    /// Nobody knows whether the agent gave a prompt up, so the queue may no longer have it. Its
+    /// text goes to its thread's draft rather than being lost. Without an ID, every one does.
+    pub(super) fn keep_unanswered_queued(&mut self, message_id: Option<&str>) {
+        let open = (&mut self.composer, &mut self.conversation);
+        let drafts = self.drafts.values_mut().map(|d| (&mut d.editor, &mut d.ui));
+        for (editor, ui) in std::iter::once(open).chain(drafts) {
+            let editor = ui.goal_stash.as_mut().unwrap_or(editor);
+            let unanswered = ui.queue_then.extract_if(|id, _| message_id.is_none_or(|m| m == id));
+            for (_, QueueThen::Edit(text) | QueueThen::Resend(text)) in unanswered {
+                editor.finish_composition();
+                append_draft(editor, &text);
+            }
+        }
+    }
+
     pub(super) fn mark_delivery_interrupted(&mut self) {
+        self.keep_unanswered_queued(None);
         for ui in std::iter::once(&mut self.conversation)
             .chain(self.drafts.values_mut().map(|d| &mut d.ui))
         {
@@ -173,6 +260,13 @@ impl AppState {
             }
             ui.responding.clear();
             ui.pending_interactions.clear();
+            if let Some(command) = ui.command.take() {
+                ui.uncertain = Some(command.uncertain("Connection lost.".into()));
+            }
+            if std::mem::take(&mut ui.restarting) | std::mem::take(&mut ui.starting_new) {
+                ui.recovery_error =
+                    Some("Connection lost. Check your agents before trying again.".into());
+            }
         }
         self.bots.interrupted();
     }
@@ -181,10 +275,7 @@ impl AppState {
         if self.conversation.optimistic.contains_key(id) {
             return Some((&mut self.conversation, &self.messages));
         }
-        let draft = self
-            .drafts
-            .values_mut()
-            .find(|d| d.ui.optimistic.contains_key(id))?;
+        let draft = self.drafts.values_mut().find(|d| d.ui.optimistic.contains_key(id))?;
         Some((&mut draft.ui, &draft.outgoing))
     }
 }
@@ -197,8 +288,6 @@ pub(crate) struct OlderRows {
     pub cursor: Option<String>,
     pub pending: Option<String>,
     pub error: Option<String>,
-    /// Pages received so far.
-    pub pages: usize,
     loaded: bool,
 }
 
@@ -208,11 +297,9 @@ impl AppState {
         if self.conn != ConnState::Live || older.pending.is_some() {
             return;
         }
-        let (Some(cursor), Some(process), Some(net)) = (
-            older.cursor.as_deref(),
-            self.active_agent_process_id(),
-            &self.net,
-        ) else {
+        let (Some(cursor), Some(process), Some(net)) =
+            (older.cursor.as_deref(), self.active_agent_process_id(), &self.net)
+        else {
             return;
         };
         let request = uuid::new_v4();
@@ -251,40 +338,47 @@ impl AppState {
             }
             return;
         };
-        let seen: HashSet<_> = self
-            .messages
-            .iter()
-            .chain(&older.rows)
-            .map(|row| row.id.as_str())
-            .collect();
+        let seen: HashSet<_> = self.messages.iter().map(|row| row.id.as_str()).collect();
         let mut rows: Vec<_> = page
             .archived_messages
             .into_iter()
             .filter_map(|v| serde_json::from_value::<super::context::HistoryMessage>(v).ok())
             .filter_map(|m| m.to_row())
-            .chain(
-                page.messages
-                    .into_iter()
-                    .map(|m| super::chat_row::from_message(m, false)),
-            )
+            .chain(page.messages.into_iter().map(|m| super::chat_row::from_message(m, false)))
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
-        let added = rows.len();
+        let start = older.rows.first().or(self.messages.first()).map(|row| row.id.clone());
+        // The page is the server's own: it replaces rows kept from a saved copy, which may
+        // have gaps and shortened tool output.
+        older.rows.retain(|row| !unique.contains(&row.id));
         rows.append(&mut older.rows);
         older.rows = rows;
         let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
-        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
-            && self.expanded_rows.remove(&old)
+        let added = all.iter().position(|row| Some(&row.id) == start.as_ref()).unwrap_or(0);
+        if let Some((old, new)) = crate::views::transcript::renamed_group(
+            &all,
+            added,
+            self.settings.appearance.conversation_agent_messages,
+        ) && self.expanded_rows.remove(&old)
         {
             self.expanded_rows.insert(new);
         }
         older.loaded = true;
-        older.pages += 1;
-        older.cursor = page
-            .cursor
-            .filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
+        older.cursor = page.cursor.filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
     }
+}
+
+/// Put text after any draft already there, as OpenCode's own clients do.
+fn append_draft(editor: &mut TextEdit, text: &str) {
+    let mut draft = std::mem::take(&mut editor.text);
+    if draft.trim().is_empty() {
+        draft.clear();
+    } else {
+        draft.push_str(if draft.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    draft.push_str(text);
+    *editor = TextEdit::new(draft);
 }
 
 /// The row a prompt shows as until the harness's own arrives. Its attachments leave out the
@@ -339,8 +433,11 @@ pub struct ConversationUiState {
     pub(super) subscription: String,
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
-    epoch: Option<String>,
+    pub(crate) epoch: Option<String>,
     restart_wake: RestartWake,
+    /// Failed reads of this thread in a row, and when to try again.
+    pub(crate) read_failures: u8,
+    read_retry_at: Option<f64>,
     buffered: Vec<ConversationEvents>,
     refresh_again: bool,
     /// Chosen labels per `request:question` key (radio choice or checked boxes).
@@ -353,6 +450,16 @@ pub struct ConversationUiState {
     pub close_feedback: TextEdit,
     /// Send outcomes by message id: `None` while in flight, `Some(error)` once it failed.
     pub optimistic: HashMap<String, Option<String>>,
+    /// Prompts the agent accepted that the server has not listed yet, by message id. Their
+    /// rows stay in the transcript until the native row arrives.
+    accepted: HashSet<String>,
+    /// This client's copies of prompts the queue lists. The queue shows those itself, so the
+    /// copies wait here in case a prompt leaves the queue before its native row arrives.
+    queued_copies: Vec<ChatRow>,
+    /// Prompts waiting in the agent's own queue, drawn after the transcript.
+    pub queued_rows: Vec<ChatRow>,
+    /// What follows once a queued prompt is taken back, by its queue id.
+    queue_then: HashMap<String, QueueThen>,
     /// Rows a live stream wrote since the last snapshot. With the snapshot's
     /// own rows these are everything the server sent; see [`Self::server_rows`].
     pub(super) streamed: HashSet<String>,
@@ -361,6 +468,8 @@ pub struct ConversationUiState {
     pub task_open: Option<String>,
     /// The open drawer's output, drill trail and reads in flight (`state::task_drawer`).
     pub task_drawer: super::task_drawer::TaskDrawer,
+    /// The harness-owned native child open read-only over this conversation.
+    pub native_agent: Option<super::task_drawer::NativeAgentSelection>,
     /// The harness reads background task output (`capabilities.features.taskOutput`);
     /// `None` before a conversation names it.
     pub(crate) task_output: Option<bool>,
@@ -384,6 +493,8 @@ pub struct ConversationUiState {
     /// The last failure was OpenCode's shared server running an older version than its
     /// CLI, so recovery offers to restart that server (Vue `restartNeedsServer`).
     pub restart_needs_server: bool,
+    /// Whether the subtle collapsible `N auto-approved` summary strip is expanded.
+    pub auto_approved_open: bool,
     /// A native slash command waiting for the agent's answer (Vue `submission` for a
     /// command). Its draft stays in the editor until the agent accepts it.
     pub command: Option<CommandSend>,
@@ -391,6 +502,9 @@ pub struct ConversationUiState {
     pub starting_new: bool,
     /// `/resume`'s picker (`ResumeConversationDialog.vue`), open for this agent only.
     pub resume: Option<ResumePicker>,
+    /// Monotonic token across picker lifetimes, so a late reply cannot collide with a
+    /// reopened dialog.
+    resume_next_token: u64,
     /// The recovery block's Details disclosure.
     pub recovery_details_open: bool,
     /// A prompt whose delivery the host could not confirm (Vue `submission.state === 'uncertain'`).
@@ -474,6 +588,18 @@ pub struct CommandSend {
     pub raw: String,
 }
 
+impl CommandSend {
+    /// The command as one that may or may not have arrived: never resent unasked.
+    fn uncertain(self, message: String) -> UncertainSend {
+        UncertainSend {
+            message_id: format!("command:{}", self.token),
+            text: self.raw,
+            message,
+            command: Some((self.name, self.text)),
+        }
+    }
+}
+
 /// `/resume`'s picker: this harness's resumable conversations in the agent's project,
 /// on the agent's host (`ResumeConversationDialog.vue`).
 #[derive(Clone, Default)]
@@ -490,6 +616,8 @@ pub struct ResumePicker {
     /// The agent had stopped, so its own conversation is offered too.
     pub current_ended: bool,
     pub results: Vec<ResumeEntry>,
+    // The server counts rows before Rune removes live sessions and duplicates.
+    next_offset: usize,
     pub has_more: bool,
     pub loading: bool,
     pub busy: bool,
@@ -497,86 +625,46 @@ pub struct ResumePicker {
     pub highlighted: usize,
     /// Only the newest read may land (Vue `loadToken`).
     pub seq: u64,
+    /// The paired host named by the qualified project/process, and its permanent id
+    /// when the picker opened. Reads and activation belong to that identity.
+    pub(super) host: Option<String>,
+    pub(super) peer_id: Option<String>,
+    /// Query change waiting for the shared search debounce, and when the first poll lands.
+    search_pending: bool,
+    search_due_at: Option<f64>,
+    /// The activation request sent by this picker, if its reply may still update it.
+    pub(super) activation: Option<u64>,
+}
+
+/// A search preview segment. Markers 0x02/0x03 fence matched spans, alternating.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchSegment {
+    pub text: String,
+    pub matched: bool,
+}
+
+pub fn match_segments(preview: &str) -> Vec<MatchSegment> {
+    preview
+        .split(['\u{2}', '\u{3}'])
+        .enumerate()
+        .filter(|(_, part)| !part.is_empty())
+        .map(|(index, part)| MatchSegment {
+            text: part.to_owned(),
+            matched: index % 2 == 1,
+        })
+        .collect()
+}
+
+impl ConversationUiState {
+    fn next_resume_token(&mut self) -> u64 {
+        self.resume_next_token = self.resume_next_token.wrapping_add(1).max(1);
+        self.resume_next_token
+    }
 }
 
 /// A resumable conversation, as `GET /api/projects/{id}/history` and `/history/search`
-/// return it.
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResumeEntry {
-    pub id: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub provider_conversation_id: Option<String>,
-    #[serde(default)]
-    pub process_id: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub updated_at: Option<String>,
-    #[serde(default)]
-    pub imported_at: Option<String>,
-    #[serde(default)]
-    pub session_closed_at: Option<String>,
-    #[serde(default)]
-    pub message_count: i64,
-    #[serde(default, rename = "match")]
-    pub matched: Option<ResumeMatch>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-pub struct ResumeMatch {
-    #[serde(default)]
-    pub preview: Option<String>,
-    #[serde(default)]
-    pub semantic: Option<bool>,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct ResumeList {
-    #[serde(default)]
-    conversations: Vec<ResumeEntry>,
-}
-
-impl ResumeEntry {
-    /// `conversation.title || conversation.providerConversationId || 'Untitled conversation'`.
-    pub fn label(&self) -> String {
-        self.title
-            .clone()
-            .filter(|title| !title.is_empty())
-            .or_else(|| self.provider_conversation_id.clone().filter(|id| !id.is_empty()))
-            .unwrap_or_else(|| "Untitled conversation".into())
-    }
-
-    /// `describe`: last activity or closing, whichever placed the row, then the count
-    /// and directory.
-    pub fn describe(&self) -> String {
-        let count = format!(
-            "{} {}",
-            self.message_count,
-            if self.message_count == 1 { "message" } else { "messages" }
-        );
-        let active = self
-            .updated_at
-            .as_deref()
-            .or(self.imported_at.as_deref())
-            .unwrap_or("");
-        let when = match self.session_closed_at.as_deref() {
-            Some(closed) if closed > active => {
-                format!("closed {}", super::context::short_time(closed))
-            }
-            _ => super::context::short_time(active),
-        };
-        [when, count, self.cwd.clone().unwrap_or_default()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ")
-    }
-}
+/// return it. Shared with palette and History through the canonical DTO.
+pub type ResumeEntry = super::history_source::HistoryEntry;
 
 impl ResumePicker {
     pub fn searching(&self) -> bool {
@@ -597,6 +685,10 @@ impl ResumePicker {
 
 const RESUME_PAGE: usize = 50;
 const RESUME_SEARCH_LIMIT: usize = 30;
+const RESUME_OFFLINE_ERROR: &str = "No connection to the server.";
+const RESUME_UNLINKED_ERROR: &str = "This project is not linked to the agent\u{2019}s host.";
+const RESUME_HOST_CHANGED: &str =
+    "This host changed while Resume was open. Reopen /resume to try again.";
 
 /// Kind of entity offered in the inline `@` mention popup, in the menu's group order
 /// (`IntegratedComposer.vue:24-107`): Agents, Bots, Processes, New agents.
@@ -609,16 +701,19 @@ pub enum MentionKind {
     Preset(String),
     /// A harness the agent can be asked to launch.
     Launcher(String),
+    /// A live agent of another project on this host.
+    OtherProject(String),
 }
 
 impl MentionKind {
-    /// The menu group this kind belongs to (0 Agents … 3 New agents).
+    /// The menu group this kind belongs to (0 Agents … 3 New agents, 4 Other projects).
     pub fn group(&self) -> u8 {
         match self {
             MentionKind::Agent(_) => 0,
             MentionKind::Bot(_) => 1,
             MentionKind::Process => 2,
             MentionKind::Preset(_) | MentionKind::Launcher(_) => 3,
+            MentionKind::OtherProject(_) => 4,
         }
     }
 }
@@ -653,6 +748,12 @@ pub fn outgoing_text(edit: &TextEdit) -> String {
     }
     out.push_str(&edit.text[last..]);
     out.trim().to_owned()
+}
+
+/// Whether `edit` shows any words. Voice typing and other input methods hold theirs outside
+/// `text` until they commit them; `finish_composition` commits them before the text is read.
+pub fn has_words(edit: &TextEdit) -> bool {
+    !edit.text.trim().is_empty() || edit.preedit().is_some_and(|(text, _)| !text.trim().is_empty())
 }
 
 /// The `@` query `edit`'s caret sits in, lowercased, when there is one.
@@ -708,9 +809,10 @@ fn js_word(ch: char) -> bool {
 
 /// The launch token at the start of `rest`, as its byte length, kind and value.
 fn launch_at(rest: &str) -> Option<(usize, &str, &str)> {
-    let kind = ["preset", "harness"]
-        .into_iter()
-        .find(|kind| rest.strip_prefix("[patterm_").is_some_and(|r| r.starts_with(kind) && r[kind.len()..].starts_with(':')))?;
+    let kind = ["preset", "harness"].into_iter().find(|kind| {
+        rest.strip_prefix("[patterm_")
+            .is_some_and(|r| r.starts_with(kind) && r[kind.len()..].starts_with(':'))
+    })?;
     let head = "[patterm_".len() + kind.len() + 1;
     let close = rest[head..].find([']', '\n'])?;
     (close > 0 && rest[head + close..].starts_with(']'))
@@ -803,7 +905,8 @@ pub struct MentionCandidate {
     pub label: String,
     /// The name the row shows and matches against.
     pub name: String,
-    /// The right-aligned muted note: parent agent, owner, `Bot` or `New agent`.
+    /// The right-aligned muted note: parent agent, owner, `Bot`, `New agent`, or another project's
+    /// name.
     pub detail: Option<String>,
     pub kind: MentionKind,
     /// What the pill sends (`outgoingText`): a process ID or a launch token.
@@ -851,36 +954,33 @@ fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCand
             return Some(1);
         }
         let index = name.find(query)?;
-        let boundary = name[..index]
-            .chars()
-            .last()
-            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        let boundary = name[..index].chars().last().is_some_and(|ch| !ch.is_ascii_alphanumeric());
         Some(if boundary { 2 } else { 3 })
     };
     let mut ranked: Vec<(u8, usize, usize, MentionCandidate)> = entries
         .into_iter()
         .enumerate()
-        .filter_map(|(order, entry)| {
-            rank(&entry.name).map(|r| (r, entry.name.len(), order, entry))
-        })
+        .filter_map(|(order, entry)| rank(&entry.name).map(|r| (r, entry.name.len(), order, entry)))
         .collect();
     ranked.sort_by_key(|(r, len, order, _)| (*r, *len, *order));
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
-fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static str {
-    use patterm_protocol::harnesses::HarnessId;
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
+/// What a mention calls an agent: its title, or its harness while it has none.
+fn mention_label(session: &SessionEntry) -> String {
+    if session.title.trim().is_empty() {
+        session.harness.clone()
+    } else {
+        session.title.clone()
     }
 }
 
 /// Session statuses that mean the agent's process is gone.
 pub fn session_ended(status: &str) -> bool {
-    matches!(status, "exited" | "stopped" | "failed" | "dead" | "closed" | "crashed")
+    matches!(
+        status,
+        "exited" | "stopped" | "failed" | "dead" | "closed" | "crashed"
+    )
 }
 
 /// `taskIsActive`: running, queued or paused.
@@ -937,7 +1037,8 @@ pub fn task_status_label(status: TaskStatus) -> &'static str {
 }
 
 /// `taskCountParts(countTasks(tasks))`: `2 running · 1 failed · 3 done`, empty groups left out.
-pub fn task_count_parts(tasks: &[Task]) -> Vec<String> {
+pub fn task_count_parts<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
+    let tasks: Vec<&Task> = tasks.into_iter().collect();
     let active = tasks.iter().filter(|t| task_active(t.status)).count();
     let failed = tasks.iter().filter(|t| t.status == TaskStatus::Failed).count();
     let finished = tasks.len() - active - failed;
@@ -955,16 +1056,28 @@ pub fn task_count_parts(tasks: &[Task]) -> Vec<String> {
 }
 
 /// The collapsed shelf's preview: the newest live task with progress, else the newest live one.
-pub fn task_latest(tasks: &[Task]) -> Option<String> {
-    let live: Vec<&Task> = tasks.iter().rev().filter(|t| task_active(t.status)).collect();
-    let task = live
-        .iter()
-        .find(|t| task_inline_detail(t).is_some())
-        .or_else(|| live.first())?;
+pub fn task_latest<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Option<String> {
+    let tasks: Vec<&Task> = tasks.into_iter().collect();
+    let live: Vec<&Task> = tasks.iter().rev().copied().filter(|t| task_active(t.status)).collect();
+    let task = live.iter().find(|t| task_inline_detail(t).is_some()).or_else(|| live.first())?;
     Some(match task_inline_detail(task) {
         Some(detail) => format!("{} · {detail}", task.label),
         None => task.label.clone(),
     })
+}
+
+/// What happens to a queued prompt's text once the agent has given it up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueThen {
+    /// Back to the composer, after any draft already there.
+    Edit(String),
+    /// Sent again as a new prompt.
+    Resend(String),
+}
+
+/// The client's id for a queued prompt. OpenCode lists its own `msg_<client id>`.
+fn queued_client_id(id: &str) -> &str {
+    id.strip_prefix("msg_").unwrap_or(id)
 }
 
 /// Vue `queueLabel`: what a held or unconfirmed prompt is waiting on.
@@ -1013,31 +1126,19 @@ impl ConversationUiState {
     }
 
     pub fn permissions(&self) -> &[Permission] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.permissions.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.permissions.as_slice()).unwrap_or_default()
     }
 
     pub fn questions(&self) -> &[QuestionRequest] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.questions.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.questions.as_slice()).unwrap_or_default()
     }
 
     pub fn forms(&self) -> &[FormRequest] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.forms.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.forms.as_slice()).unwrap_or_default()
     }
 
     pub fn queue(&self) -> &[QueuedMessage] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.queue.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.queue.as_slice()).unwrap_or_default()
     }
 
     /// Vue `shownQueue`: only held or unconfirmed prompts show above the composer; queued and
@@ -1047,6 +1148,29 @@ impl ConversationUiState {
             .iter()
             .filter(|q| matches!(q.delivery, QueueDelivery::Held | QueueDelivery::Unconfirmed))
             .collect()
+    }
+
+    /// The queue's entry for a transcript row the agent lists as queued or not delivered.
+    pub fn queued(&self, id: &str) -> Option<&QueuedMessage> {
+        self.queue().iter().find(|item| item.id == id)
+    }
+
+    /// Whether a queued prompt is being taken back.
+    pub fn taking_back(&self, id: &str) -> bool {
+        self.queue_then.contains_key(id)
+    }
+
+    /// Whether a row is this client's own copy, which the server has not listed.
+    fn is_local(&self, id: &str) -> bool {
+        self.optimistic.contains_key(id) || self.accepted.contains(id)
+    }
+
+    /// Forget this client's copy of a prompt that will not reach the agent.
+    fn discard_copy(&mut self, id: &str) {
+        let client = queued_client_id(id);
+        self.accepted.remove(client);
+        self.queued_copies.retain(|row| row.id != client);
+        self.queued_rows.retain(|row| row.id != id);
     }
 
     /// A prompt send is in flight (Vue `sending`).
@@ -1059,10 +1183,7 @@ impl ConversationUiState {
     }
 
     pub fn tasks(&self) -> &[Task] {
-        self.snapshot
-            .as_ref()
-            .map(|s| s.tasks.as_slice())
-            .unwrap_or_default()
+        self.snapshot.as_ref().map(|s| s.tasks.as_slice()).unwrap_or_default()
     }
 
     pub fn usage(&self) -> Option<&Usage> {
@@ -1080,28 +1201,13 @@ impl ConversationUiState {
             .unwrap_or_default()
     }
 
-    /// The one-line detail for `state`, when the snapshot's status still matches it.
-    pub fn state_detail(&self, state: &str) -> Option<String> {
-        let fallback = match state {
-            "permission" => Some("Waiting for approval".to_owned()),
-            "question" => Some("Waiting for an answer".to_owned()),
-            _ => None,
-        };
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return fallback;
-        };
-        let matches = match state {
-            "working" => snapshot.status == DeliveryStatus::Working,
-            "permission" => snapshot.status == DeliveryStatus::Permission,
-            "question" => snapshot.status == DeliveryStatus::Question,
-            "error" => snapshot.status == DeliveryStatus::Error,
-            _ => false,
-        };
-        if matches {
-            snapshot.status_detail.clone().or(fallback)
-        } else {
-            fallback
-        }
+    /// What a working agent says it's doing, in one line.
+    pub fn working_detail(&self) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        snapshot
+            .status_detail
+            .clone()
+            .filter(|_| snapshot.status == DeliveryStatus::Working)
     }
 
     /// `None` while the send is in flight; `Some(error)` once it failed.
@@ -1118,9 +1224,7 @@ impl ConversationUiState {
     }
 
     pub fn chosen(&self, key: &str, label: &str) -> bool {
-        self.answers
-            .get(key)
-            .is_some_and(|chosen| chosen.iter().any(|l| l == label))
+        self.answers.get(key).is_some_and(|chosen| chosen.iter().any(|l| l == label))
     }
 
     pub fn custom_text(&self, key: &str) -> &str {
@@ -1193,16 +1297,12 @@ impl ConversationUiState {
                         .cloned()
                         .unwrap_or_else(|| self.custom_text(&key).to_owned()),
                 ),
-                FormFieldType::Number => self
-                    .custom_text(&key)
-                    .parse::<f64>()
-                    .map(|n| Value::from(n))
-                    .unwrap_or(Value::Null),
-                FormFieldType::Integer => self
-                    .custom_text(&key)
-                    .parse::<i64>()
-                    .map(Value::from)
-                    .unwrap_or(Value::Null),
+                FormFieldType::Number | FormFieldType::Integer => {
+                    match parse_number(field, self.custom_text(&key)) {
+                        Some(number) => number,
+                        None => continue,
+                    }
+                }
                 FormFieldType::Boolean => Value::Bool(self.chosen(&key, "true")),
                 FormFieldType::Multiselect => Value::Array(
                     self.answers
@@ -1236,6 +1336,14 @@ impl ConversationUiState {
 /// The answers-map key for one question: `request:question`.
 pub fn answer_key(request: &str, question: &str) -> String {
     format!("{request}:{question}")
+}
+
+/// A number field's typed text as its value, or None when it isn't one.
+fn parse_number(field: &FormField, typed: &str) -> Option<Value> {
+    match field.kind {
+        FormFieldType::Integer => typed.parse::<i64>().ok().map(Value::from),
+        _ => typed.parse::<f64>().ok().filter(|number| number.is_finite()).map(Value::from),
+    }
 }
 
 /// The answers-map key for one form field: `form:field`.
@@ -1374,7 +1482,7 @@ impl AppState {
                     id: format!("preset:{}", preset.id),
                     label: preset.name.clone(),
                     name: preset.name.clone(),
-                    detail: Some(format!("{} preset", harness_label(preset.harness))),
+                    detail: Some(format!("{} preset", preset.harness.short_label())),
                     kind: MentionKind::Preset(harness.into()),
                     token: launch_token("preset", &value),
                 }
@@ -1382,8 +1490,8 @@ impl AppState {
             .collect();
         rows.extend(installed.into_iter().map(|harness| MentionCandidate {
             id: format!("launch:{}", harness.as_str()),
-            label: harness_label(harness).into(),
-            name: harness_label(harness).into(),
+            label: harness.short_label().into(),
+            name: harness.short_label().into(),
             detail: Some("New agent".into()),
             kind: MentionKind::Launcher(harness.as_str().into()),
             token: launch_token("harness", harness.as_str()),
@@ -1411,7 +1519,32 @@ impl AppState {
         }
     }
 
-    /// Filtered mention candidates for the current project and composer `@query`.
+    /// Live agents of this host's other projects, each with its project's name. None when the
+    /// agent being messaged is on a paired host, which can't reach them. Bots' hidden projects
+    /// aren't in `projects`, so theirs are left out.
+    fn other_project_agents(&self) -> impl Iterator<Item = (&SessionEntry, &str)> {
+        let own = self.mention_self();
+        let current = self.mention_project().filter(|_| self.mention_target_host().is_none());
+        self.sessions
+            .iter()
+            .filter(move |session| {
+                current.is_some_and(|id| session.project_id != id)
+                    && session.host.is_none()
+                    && !session.process_id.is_empty()
+                    && Some(session.process_id.as_str()) != own
+                    && !session_ended(&session.status)
+            })
+            .filter_map(|session| {
+                let project = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == session.project_id && p.host.is_none())?;
+                Some((session, project.name.as_str()))
+            })
+    }
+
+    /// Filtered mention candidates for the composer `@query`: the current project's, then
+    /// agents of other projects.
     pub fn mention_candidates(&self) -> Vec<MentionCandidate> {
         let Some(query) = self.active_mention_query() else {
             return Vec::new();
@@ -1419,10 +1552,7 @@ impl AppState {
         let project = self.mention_project();
         let own = self.mention_self();
         let title_of = |session_id: &str| {
-            self.sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .map(|s| s.title.clone())
+            self.sessions.iter().find(|s| s.id == session_id).map(|s| s.title.clone())
         };
 
         // Agents: live ones in this project, without the agent being messaged.
@@ -1435,27 +1565,23 @@ impl AppState {
                     && Some(sess.process_id.as_str()) != own
                     && !session_ended(&sess.status)
             })
-            .map(|session| {
-                MentionCandidate {
-                    id: format!("agent:{}", session.id),
-                    label: if session.title.trim().is_empty() {
-                        session.harness.clone()
-                    } else {
-                        session.title.clone()
-                    },
-                    name: session.title.clone(),
-                    detail: session.parent_id.as_deref().and_then(title_of),
-                    kind: MentionKind::Agent(session.harness.clone()),
-                    token: session.process_id.clone(),
-                }
+            .map(|session| MentionCandidate {
+                id: format!("agent:{}", session.id),
+                label: mention_label(session),
+                name: session.title.clone(),
+                detail: session.parent_id.as_deref().and_then(title_of),
+                kind: MentionKind::Agent(session.harness.clone()),
+                token: session.process_id.clone(),
             })
             .collect();
-        // Bots that are running, which the agent messages with send_message.
+        // Bots that are running, which the agent messages with send_message. A
+        // paired host's agent can't reach this host's bots.
+        let local = self.mention_target_host().is_none();
         let bots: Vec<MentionCandidate> = self
             .bots
             .bots
             .iter()
-            .filter(|bot| bot.enabled && !bot.remote)
+            .filter(|bot| local && bot.enabled && !bot.remote)
             .filter_map(|bot| {
                 let process_id = bot.process_id.as_deref().filter(|id| Some(*id) != own)?;
                 Some(MentionCandidate {
@@ -1477,13 +1603,25 @@ impl AppState {
                 label: process.name.clone(),
                 name: process.name.clone(),
                 detail: process.owner_process_id.as_deref().and_then(|owner| {
-                    self.sessions
-                        .iter()
-                        .find(|s| s.process_id == owner)
-                        .map(|s| s.title.clone())
+                    self.sessions.iter().find(|s| s.process_id == owner).map(|s| s.title.clone())
                 }),
                 kind: MentionKind::Process,
                 token: process.id.clone(),
+            })
+            .collect();
+
+        let elsewhere: Vec<MentionCandidate> = self
+            .other_project_agents()
+            .map(|(session, project)| {
+                let label = mention_label(session);
+                MentionCandidate {
+                    id: format!("agent:{}", session.id),
+                    name: label.clone(),
+                    label,
+                    detail: Some(project.to_owned()),
+                    kind: MentionKind::OtherProject(session.harness.clone()),
+                    token: session.process_id.clone(),
+                }
             })
             .collect();
 
@@ -1491,6 +1629,7 @@ impl AppState {
         entries.extend(rank_mentions(bots, &query));
         entries.extend(rank_mentions(processes, &query));
         entries.extend(rank_mentions(self.mention_launchers(), &query));
+        entries.extend(rank_mentions(elsewhere, &query));
         entries
     }
 
@@ -1501,7 +1640,7 @@ impl AppState {
         let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
         let (name, harness) = if kind == "harness" {
             let harness = parse(value);
-            (harness.map(harness_label).unwrap_or(value), harness)
+            (harness.map(HarnessId::short_label).unwrap_or(value), harness)
         } else if let Some((harness, name)) = value.split_once('/')
             && let Some(harness) = parse(harness)
         {
@@ -1509,7 +1648,9 @@ impl AppState {
         } else {
             let host = self.mention_target_host();
             let name = value.to_lowercase();
-            let mut matching = self.mention_presets_for(host.as_deref()).iter()
+            let mut matching = self
+                .mention_presets_for(host.as_deref())
+                .iter()
                 .filter(|p| p.name.to_lowercase() == name);
             let first = matching.next();
             let unique = first.filter(|_| matching.next().is_none());
@@ -1528,7 +1669,7 @@ impl AppState {
         edit.pills()
             .filter_map(|(_, token)| {
                 let chip = self.mention_chip(token)?;
-                Some((token.to_owned(), crate::components::transcript::mention_pill_style(&chip)))
+                Some((token.to_owned(), crate::views::transcript::mention_pill_style(&chip)))
             })
             .collect()
     }
@@ -1548,21 +1689,23 @@ impl AppState {
 
     fn process_chip(&self, id: &str) -> Option<MentionChip> {
         let qualified = (!id.contains(':'))
-            .then(|| self.active_session().and_then(|s| s.host.as_deref()))
+            .then(|| match self.mention_target() {
+                MentionTarget::Hero => self.launch_target_host(),
+                MentionTarget::Composer => self.active_session().and_then(|s| s.host.clone()),
+            })
             .flatten()
             .map(|host| format!("{host}:{id}"));
         let id = qualified.as_deref().unwrap_or(id);
         let mut sessions = self.sessions.iter().filter(|s| s.process_id == id);
         let first = sessions.clone().next();
         if let Some(session) = sessions.find(|s| !session_ended(&s.status)).or(first) {
-            let name = if session.title.trim().is_empty() {
-                session.harness.clone()
-            } else {
-                session.title.clone()
-            };
             return Some(MentionChip {
-                name,
-                tone: if session_ended(&session.status) { ChipTone::Ended } else { ChipTone::Live },
+                name: mention_label(session),
+                tone: if session_ended(&session.status) {
+                    ChipTone::Ended
+                } else {
+                    ChipTone::Live
+                },
                 harness: Some(session.harness.clone()),
                 agent: true,
             });
@@ -1578,7 +1721,11 @@ impl AppState {
         let process = self.processes.iter().find(|p| p.id == id)?;
         Some(MentionChip {
             name: process.name.clone(),
-            tone: if process.status == "running" { ChipTone::Live } else { ChipTone::Ended },
+            tone: if process.status == "running" {
+                ChipTone::Live
+            } else {
+                ChipTone::Ended
+            },
             harness: None,
             agent: false,
         })
@@ -1587,7 +1734,10 @@ impl AppState {
     /// Message text as a transcript shows it (`MentionPart`): each known process ID and every
     /// launch token becomes its chip's name, the text around it untouched.
     pub fn mention_display(&self, text: &str) -> MentionDisplay {
-        let mut out = MentionDisplay { text: String::with_capacity(text.len()), chips: Vec::new() };
+        let mut out = MentionDisplay {
+            text: String::with_capacity(text.len()),
+            chips: Vec::new(),
+        };
         let mut last = 0;
         for (range, token) in find_mention_tokens(text) {
             let chip = match token {
@@ -1616,11 +1766,9 @@ impl AppState {
             project.is_none_or(|id| sess.project_id == id)
                 && Some(sess.process_id.as_str()) != own
                 && !session_ended(&sess.status)
-        }) || self
-            .processes
-            .iter()
-            .any(|p| project.is_none_or(|id| p.project_id == id))
+        }) || self.processes.iter().any(|p| project.is_none_or(|id| p.project_id == id))
             || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
+            || self.other_project_agents().next().is_some()
             || !self
                 .mention_installed_harnesses(self.mention_target_host().as_deref())
                 .is_empty()
@@ -1633,10 +1781,11 @@ impl AppState {
             return false;
         }
         let entries = self.mention_candidates();
-        let no_mods = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        let no_mods =
+            !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Tab && no_mods {
-            let Some(entry) = entries
-                .get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
+            let Some(entry) =
+                entries.get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
             else {
                 return false;
             };
@@ -1681,38 +1830,91 @@ impl AppState {
                 || (self.net.is_some() && self.active_agent_process_id().is_some()))
     }
 
-    pub(super) fn prompt_pending(&self) -> bool {
+    pub fn prompt_pending(&self) -> bool {
         self.conversation.sending()
             || self.conversation.uncertain.is_some()
             || self.conversation.restarting
             || self.conversation.starting_new
     }
 
+    /// What the open agent is doing, its pending prompts included.
+    pub fn turn_status(&self) -> DeliveryStatus {
+        if matches!(
+            self.conversation_status,
+            DeliveryStatus::Working | DeliveryStatus::Error
+        ) {
+            self.conversation_status
+        } else if !self.conversation.permissions().is_empty() {
+            DeliveryStatus::Permission
+        } else if !self.conversation.questions().is_empty() || !self.conversation.forms().is_empty()
+        {
+            DeliveryStatus::Question
+        } else {
+            DeliveryStatus::Idle
+        }
+    }
+
+    /// The agent is mid-turn. A pending approval or question still is: Vue keeps `Working…`
+    /// and Stop.
+    pub fn turn_running(&self) -> bool {
+        !self.conversation_ended()
+            && !matches!(self.turn_status(), DeliveryStatus::Idle | DeliveryStatus::Error)
+    }
+
+    /// The composer holds a goal to set, not a message.
+    pub fn composing_goal(&self) -> bool {
+        self.goal_mode() && !self.conversation_ended()
+    }
+
+    fn has_draft(&self) -> bool {
+        has_words(&self.composer) || !self.conversation.attachments.is_empty()
+    }
+
+    /// Vue `stoppable`: Stop replaces Send while the draft is empty or can't go yet.
+    pub fn can_stop_turn(&self) -> bool {
+        self.turn_running()
+            && !self.composing_goal()
+            && self.conversation_controlling()
+            && (self.prompt_pending() || !self.has_draft())
+    }
+
+    /// Vue `canSend`, for the Send button and Enter alike. A goal needs only text.
+    pub fn can_send_message(&self) -> bool {
+        if !self.conversation_controlling() {
+            return false;
+        }
+        if self.composing_goal() {
+            return has_words(&self.composer);
+        }
+        // `pending`: a send in flight or of unknown delivery, a restart or `/new` holds the next
+        // send, so a repeated Enter cannot run anything twice. The uncertain card offers the
+        // explicit way on.
+        !self.prompt_pending()
+            && self.has_draft()
+            // Uploads must finish, and failed or remote files come off first.
+            && self.attachments_block_send().is_none()
+            && (!self.conversation_ended() || self.drafts_recovery_command())
+    }
+
+    /// `recoveryCommand`: a stopped agent takes only `/resume`, or `/restart` alone.
+    fn drafts_recovery_command(&self) -> bool {
+        self.slash_command(&outgoing_text(&self.composer))
+            .is_some_and(|(name, text)| name == "resume" || text.is_empty())
+    }
+
     pub fn send_chat_message(&mut self) {
-        if !self.prompt_target_ready() {
+        if !self.can_change() || !self.prompt_target_ready() || !self.can_send_message() {
             return;
         }
-        if self.goal_mode() {
+        self.composer.finish_composition();
+        if self.composing_goal() {
             self.submit_goal();
             return;
         }
         // Pills go out as their tokens, process IDs or launch tokens (`outgoingText`).
         let raw = outgoing_text(&self.composer);
-        if raw.is_empty() && self.conversation.attachments.is_empty() {
-            return;
-        }
-        // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
-        // the next send, so a repeated Enter cannot run anything twice. The uncertain card
-        // offers the explicit way on.
-        if self.prompt_pending() {
-            return;
-        }
         // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
         if let Some((name, text)) = self.slash_command(&raw) {
-            // `recoveryCommand`: a stopped agent takes `/restart` alone.
-            if self.conversation_ended() && name == "restart" && !text.is_empty() {
-                return;
-            }
             if is_patterm_command(&name) {
                 self.composer = TextEdit::new("");
                 self.ensure_mention_host_data();
@@ -1720,14 +1922,6 @@ impl AppState {
             } else {
                 self.send_native_command(name, text, raw);
             }
-            return;
-        }
-        // A stopped agent takes only `/restart` and `/resume`.
-        if self.conversation_ended() {
-            return;
-        }
-        // Like Vue's `canSend`: uploads must finish, and failed or remote files come off first.
-        if self.attachments_block_send().is_some() {
             return;
         }
         let attachments = Value::Array(
@@ -1749,17 +1943,20 @@ impl AppState {
         self.composer = TextEdit::new("");
         self.ensure_mention_host_data();
 
+        self.push_prompt(&raw, attachments);
+    }
+
+    /// Send a prompt under a new id. Its row shows at once, pending until the harness
+    /// accepts it.
+    fn push_prompt(&mut self, text: &str, attachments: Value) {
         self.next_msg_seq += 1;
         let message_id = uuid::new_v4();
-
-        // The sent row shows at once, pending until the harness accepts it.
-        self.messages.push(sent_row(&message_id, &raw, &attachments));
-
+        self.messages.push(sent_row(&message_id, text, &attachments));
         self.conversation
             .sent_attachments
             .insert(message_id.clone(), attachments.clone());
         self.conversation.optimistic.insert(message_id.clone(), None);
-        if !self.send_prompt(&message_id, &raw, attachments) {
+        if !self.send_prompt(&message_id, text, attachments) {
             // Demo mode: there is no harness to answer, so accept it locally.
             self.conversation.optimistic.remove(&message_id);
         }
@@ -1768,7 +1965,9 @@ impl AppState {
     /// Resend a prompt whose send failed, reusing its message id: the host answers a repeated
     /// id instead of delivering the prompt twice.
     pub fn retry_send(&mut self, message_id: &str) {
-        if !self.conversation_controlling() || self.conversation.send_failure(message_id).is_none()
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.send_failure(message_id).is_none()
         {
             return;
         }
@@ -1780,9 +1979,7 @@ impl AppState {
         else {
             return;
         };
-        self.conversation
-            .optimistic
-            .insert(message_id.to_owned(), None);
+        self.conversation.optimistic.insert(message_id.to_owned(), None);
         let attachments = self
             .conversation
             .sent_attachments
@@ -1830,16 +2027,7 @@ impl AppState {
         if !self.figures_can_answer() {
             return false;
         }
-        self.next_msg_seq += 1;
-        let message_id = uuid::new_v4();
-        let attachments = Value::Array(Vec::new());
-        self.messages.push(sent_row(&message_id, text, &attachments));
-        self.conversation
-            .optimistic
-            .insert(message_id.clone(), None);
-        if !self.send_prompt(&message_id, text, attachments) {
-            self.conversation.optimistic.remove(&message_id);
-        }
+        self.push_prompt(text, Value::Array(Vec::new()));
         true
     }
 
@@ -1870,17 +2058,14 @@ impl AppState {
         let sent = result.and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
         match sent.map(|sent| sent.delivery) {
             Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) => {
-                self.confirm_delivery(message_id);
+                self.accept_delivery(message_id);
             }
             Some(DeliveryOutcome::Dropped) => {
-                ui.optimistic.insert(
-                    message_id.to_owned(),
-                    Some("The agent dropped this prompt".into()),
-                );
+                ui.optimistic
+                    .insert(message_id.to_owned(), Some("The agent dropped this prompt".into()));
             }
             Some(DeliveryOutcome::Uncertain) | None => {
-                ui.optimistic
-                    .insert(message_id.to_owned(), Some("Delivery uncertain".into()));
+                ui.optimistic.insert(message_id.to_owned(), Some("Delivery uncertain".into()));
                 let text = messages
                     .iter()
                     .find(|row| row.id == message_id)
@@ -1905,12 +2090,15 @@ impl AppState {
 
     /// Stop the running turn.
     pub fn interrupt_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if !self.agent_rpc(
             "agent_interrupt".into(),
             "patterm:agent:interrupt",
             serde_json::json!({}),
         ) {
-            self.conversation_status = "idle".into();
+            self.conversation_status = DeliveryStatus::Idle;
             for row in &mut self.messages {
                 row.streaming = false;
             }
@@ -1918,7 +2106,10 @@ impl AppState {
     }
 
     fn send_interaction(&mut self, key: &str, tool: &str, args: Value) -> bool {
-        if !self.conversation_controlling() || self.conversation.is_responding(key) {
+        if !self.can_change()
+            || !self.conversation_controlling()
+            || self.conversation.is_responding(key)
+        {
             return false;
         }
         if self.conn == ConnState::Demo {
@@ -1933,14 +2124,18 @@ impl AppState {
     }
 
     pub(super) fn interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        if !ok {
+            self.action_failed(error, "Could not send reply");
+        }
         let Some(key) = self.conversation.pending_interactions.remove(token) else {
             for draft in self.drafts.values_mut() {
-                if draft.ui.pending_interactions.remove(token).is_some() { break; }
+                if draft.ui.pending_interactions.remove(token).is_some() {
+                    break;
+                }
             }
             return;
         };
         if !ok {
-            self.conversation_error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
             self.refresh_conversation();
             return;
         }
@@ -1948,76 +2143,70 @@ impl AppState {
             self.conversation.answered_interaction = true;
         }
         // A snapshot can restore an optimistically hidden card before the ack.
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.permissions.retain(|p| p.id != key);
-            snapshot.questions.retain(|q| q.id != key);
-            snapshot.forms.retain(|f| f.id != key);
+        self.conversation.forget_request(&key);
+    }
+
+    /// Hides a card whose answer is on its way. What was typed stays until
+    /// the answer is taken, so a refused one can be sent again.
+    fn request_answered(&mut self, request_id: &str) {
+        if self.conn == ConnState::Demo {
+            self.conversation.forget_request(request_id);
+            self.conversation.answered_interaction = true;
+        } else {
+            self.conversation.hide_request(request_id);
         }
     }
 
     pub fn reply_permission(&mut self, request_id: &str, choice: PermissionChoice) {
         // The card leaves the snapshot below; a queued second click must not reply twice.
-        if !self
-            .conversation
-            .permissions()
-            .iter()
-            .any(|p| p.id == request_id)
-        {
+        if !self.conversation.permissions().iter().any(|p| p.id == request_id) {
             return;
         }
-        let message = self.conversation.reject_notes.get(request_id)
-            .map(|note| note.text.trim()).unwrap_or_default().to_owned();
+        let message = self
+            .conversation
+            .reject_notes
+            .get(request_id)
+            .map(|note| note.text.trim())
+            .unwrap_or_default()
+            .to_owned();
         let mut arguments = serde_json::json!({ "request_id": request_id, "reply": choice });
         if choice == PermissionChoice::Reject && !message.is_empty() {
             arguments["message"] = Value::String(message);
         }
-        if !self.send_interaction(request_id, "patterm:agent:permission", arguments) { return; }
-        self.conversation.reject_notes.remove(request_id);
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.permissions.retain(|p| p.id != request_id);
+        if !self.send_interaction(request_id, "patterm:agent:permission", arguments) {
+            return;
         }
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        self.request_answered(request_id);
     }
 
     pub fn reply_question(&mut self, request: &QuestionRequest) {
         let answers = self.conversation.question_answers(request);
-        if !self.conversation.questions().iter().any(|item| item.id == request.id) { return; }
+        if !self.conversation.questions().iter().any(|item| item.id == request.id) {
+            return;
+        }
         if !self.send_interaction(
             &request.id,
             "patterm:agent:question",
             serde_json::json!({ "request_id": request.id, "answers": answers }),
-        ) { return; }
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.questions.retain(|q| q.id != request.id);
+        ) {
+            return;
         }
-        for question in &request.questions {
-            let key = answer_key(&request.id, &question.key);
-            self.conversation.answers.remove(&key);
-            self.conversation.drafts.remove(&key);
-            self.conversation.question_other.remove(&key);
-        }
-        self.conversation.question_step.remove(&request.id);
-        self.conversation.question_attempted.remove(&request.id);
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        self.request_answered(&request.id);
     }
 
     pub fn reply_form(&mut self, form: &FormRequest, action: FormChoice) {
         let answer = self.conversation.form_answer(form);
-        if !self.conversation.forms().iter().any(|item| item.id == form.id) { return; }
+        if !self.conversation.forms().iter().any(|item| item.id == form.id) {
+            return;
+        }
         if !self.send_interaction(
             &form.id,
             "patterm:agent:form",
             serde_json::json!({ "form_id": form.id, "answer": answer, "action": action }),
-        ) { return; }
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            snapshot.forms.retain(|f| f.id != form.id);
+        ) {
+            return;
         }
-        for field in &form.fields {
-            let key = field_key(&form.id, &field.key);
-            self.conversation.answers.remove(&key);
-            self.conversation.drafts.remove(&key);
-        }
-        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
+        self.request_answered(&form.id);
     }
 
     /// Submit a form, or say which required field is still empty.
@@ -2029,11 +2218,9 @@ impl AppState {
             let key = field_key(&form.id, &field.key);
             match field.kind {
                 FormFieldType::Boolean => false,
-                FormFieldType::Multiselect => self
-                    .conversation
-                    .answers
-                    .get(&key)
-                    .is_none_or(|chosen| chosen.is_empty()),
+                FormFieldType::Multiselect => {
+                    self.conversation.answers.get(&key).is_none_or(|chosen| chosen.is_empty())
+                }
                 _ => {
                     self.conversation.custom_text(&key).is_empty()
                         && self
@@ -2051,6 +2238,25 @@ impl AppState {
                 .insert(form.id.clone(), format!("{name} is required."));
             return;
         }
+        let invalid = form.fields.iter().find(|field| {
+            let typed = self.conversation.custom_text(&field_key(&form.id, &field.key));
+            matches!(field.kind, FormFieldType::Number | FormFieldType::Integer)
+                && self.conversation.field_visible(form, field)
+                && !typed.is_empty()
+                && parse_number(field, typed).is_none()
+        });
+        if let Some(field) = invalid {
+            let name = field.title.clone().unwrap_or_else(|| field.key.clone());
+            let wanted = if field.kind == FormFieldType::Integer {
+                "a whole number"
+            } else {
+                "a number"
+            };
+            self.conversation
+                .form_errors
+                .insert(form.id.clone(), format!("{name} must be {wanted}."));
+            return;
+        }
         self.conversation.form_errors.remove(&form.id);
         self.reply_form(form, FormChoice::Accept);
     }
@@ -2061,11 +2267,13 @@ impl AppState {
         if decision == CloseRequestDecision::KeepOpen && !feedback.is_empty() {
             arguments["feedback"] = Value::String(feedback);
         }
-        if !self.send_interaction("close", "patterm:agent:close-answer", arguments) { return; }
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.close_request = None;
-            }
+        if !self.send_interaction("close", "patterm:agent:close-answer", arguments) {
+            return;
+        }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.close_request = None;
         }
         self.conversation.close_feedback = TextEdit::new("");
     }
@@ -2087,26 +2295,31 @@ impl AppState {
 
     /// Wake a snoozed agent (`useSnooze.unsnooze`: `DELETE /api/processes/{id}/snooze`).
     pub fn wake_agent(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_unsnooze".into(), "/snooze");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                session.snooze = None;
-            }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+        {
+            session.snooze = None;
         }
     }
 
     /// Dismiss the reminder a woken agent came back with (`useSnooze.dismissReminder`:
     /// `DELETE /api/processes/{id}/snooze/reminder`). The agent stays awake.
     pub fn dismiss_snooze_reminder(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
-        if let Some(session_id) = self.selected_session_id.clone() {
-            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
-                if let Some(snooze) = &mut session.snooze {
-                    snooze.reminder = None;
-                    if snooze.snoozed_at.is_none() {
-                        session.snooze = None;
-                    }
-                }
+        if let Some(session_id) = self.selected_session_id.clone()
+            && let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && let Some(snooze) = &mut session.snooze
+        {
+            snooze.reminder = None;
+            if snooze.snoozed_at.is_none() {
+                session.snooze = None;
             }
         }
     }
@@ -2130,6 +2343,9 @@ impl AppState {
 
     /// Take control of the agent from another client.
     pub fn take_control(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         if self.conn == ConnState::Demo {
             self.conversation.observing = false;
         } else if self.conn == ConnState::Live
@@ -2146,7 +2362,7 @@ impl AppState {
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
     /// For sandboxed sessions, routes explicitly through sandbox resume (never local fallback).
     pub fn restart_agent(&mut self) {
-        if self.conversation.restarting {
+        if self.conversation.restarting || !self.can_change() {
             return;
         }
         if let Some(info) = self.active_conversation_sandbox() {
@@ -2169,7 +2385,7 @@ impl AppState {
         if sent {
             self.conversation.restarting = true;
         } else if let Some(session_id) = self.selected_session_id.clone() {
-            // Offline: there is no host to restart, so the agent comes back locally.
+            // Demo: there is no host to restart, so the agent comes back locally.
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.status = "running".into();
             }
@@ -2197,10 +2413,7 @@ impl AppState {
     pub fn can_start_goal(&self) -> bool {
         self.goals_supported()
             && (self.goal_mode()
-                || self
-                    .conversation
-                    .goal()
-                    .is_none_or(|goal| goal.status == GoalStatus::Complete))
+                || self.conversation.goal().is_none_or(|goal| goal.status == GoalStatus::Complete))
     }
 
     /// `toggleGoalMode`.
@@ -2217,6 +2430,7 @@ impl AppState {
         if self.goal_mode() {
             return;
         }
+        self.composer.finish_composition();
         self.conversation.goal_stash =
             Some(std::mem::replace(&mut self.composer, TextEdit::new("")));
         self.conversation.goal_mode = true;
@@ -2233,16 +2447,13 @@ impl AppState {
         }
         self.conversation.goal_mode = false;
         self.conversation.goal_mode_session = None;
-        self.composer = self
-            .conversation
-            .goal_stash
-            .take()
-            .unwrap_or_else(|| TextEdit::new(""));
+        self.composer = self.conversation.goal_stash.take().unwrap_or_else(|| TextEdit::new(""));
     }
 
     /// Escape leaves goal mode once no menu wants it (`IntegratedComposer.vue:556`).
     pub fn handle_composer_goal_key(&mut self, ev: &KeyEvent) -> bool {
-        let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        let plain =
+            !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Escape && plain && self.goal_mode() {
             self.leave_goal_mode();
             return true;
@@ -2280,6 +2491,9 @@ impl AppState {
 
     /// Pause, resume or clear the agent's goal (`IntegratedGoalChip` actions).
     pub fn goal_action(&mut self, action: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.conversation.goal_open = false;
         self.agent_rpc(
             "agent_goal".into(),
@@ -2334,6 +2548,52 @@ impl AppState {
         }
     }
 
+    /// Reading a thread again is harmless, so a failed read is retried and only shown once
+    /// three have failed. Waking a sleeping agent starts its CLI, so that waits for the user.
+    pub(super) fn conversation_read_failed(&mut self, error: String) {
+        let ui = &mut self.conversation;
+        if ui.restart_wake == RestartWake::Requested {
+            ui.read_failures = 0;
+        } else {
+            ui.read_failures = ui.read_failures.saturating_add(1);
+            if ui.read_failures < 3 {
+                return;
+            }
+        }
+        self.conversation_loading = false;
+        self.conversation_error = Some(error);
+    }
+
+    pub(super) fn conversation_read_poll(&mut self, now: f64, tx: &mut Tx) {
+        let ui = &mut self.conversation;
+        if ui.read_failures == 0
+            || ui.reading
+            || ui.missing_peer.is_some()
+            || self.conn != ConnState::Live
+            || self.tab != super::Tab::Conversation
+            || self.workbench_missing()
+            || self.passive_library()
+        {
+            return;
+        }
+        let ui = &mut self.conversation;
+        let delay = f64::from(1_u32 << (ui.read_failures - 1).min(5));
+        let at = *ui.read_retry_at.get_or_insert(now + delay);
+        if now < at {
+            tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            return;
+        }
+        ui.read_retry_at = None;
+        let Some(process) = self.active_agent_process_id().map(str::to_owned) else {
+            return;
+        };
+        if self.subscribed_agent_process.as_ref() == Some(&process) {
+            self.refresh_conversation();
+        } else if let Some(net) = self.net.clone() {
+            self.fetch_and_subscribe_agent(net, &process);
+        }
+    }
+
     /// Check the delivery record as well as the transcript.
     pub fn reconcile_delivery(&mut self) {
         if let Some(proc_id) = self.active_agent_process_id() {
@@ -2345,10 +2605,7 @@ impl AppState {
     fn check_unconfirmed(&self, proc_id: &str) {
         let Some(net) = &self.net else { return };
         for (mid, error) in &self.conversation.optimistic {
-            if error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Connection lost") || e == "Delivery uncertain")
-            {
+            if error.as_deref().is_some_and(send_unconfirmed) {
                 net.send(NetCommand::HttpGet {
                     id: format!("delivery:{mid}"),
                     path: format!(
@@ -2359,6 +2616,14 @@ impl AppState {
                 });
             }
         }
+    }
+
+    /// The agent has a prompt. Its row stays in the open thread until the server lists it.
+    pub(super) fn accept_delivery(&mut self, mid: &str) {
+        if self.conversation.optimistic.contains_key(mid) {
+            self.conversation.accepted.insert(mid.to_owned());
+        }
+        self.confirm_delivery(mid);
     }
 
     pub(super) fn confirm_delivery(&mut self, mid: &str) {
@@ -2387,7 +2652,7 @@ impl AppState {
 
     /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
     pub fn send_uncertain_again(&mut self) {
-        if !self.conversation_controlling() {
+        if !self.can_change() || !self.conversation_controlling() {
             return;
         }
         let Some(uncertain) = self.conversation.uncertain.take() else {
@@ -2405,25 +2670,12 @@ impl AppState {
             .unwrap_or_else(|| Value::Array(Vec::new()));
         self.conversation.optimistic.remove(&uncertain.message_id);
         self.messages.retain(|row| row.id != uncertain.message_id);
-        let message_id = uuid::new_v4();
-        self.messages
-            .push(sent_row(&message_id, &uncertain.text, &attachments));
-        self.conversation
-            .optimistic
-            .insert(message_id.clone(), None);
-        self.conversation
-            .sent_attachments
-            .insert(message_id.clone(), attachments.clone());
-        if !self.send_prompt(&message_id, &uncertain.text, attachments) {
-            self.conversation.optimistic.remove(&message_id);
-        }
+        self.push_prompt(&uncertain.text, attachments);
     }
 
     /// A held prompt whose delivery is unconfirmed: reread the snapshot to see where it is.
     pub fn check_queue_delivery(&mut self, message_id: &str) {
-        self.conversation
-            .responding
-            .insert(format!("queue:{message_id}"));
+        self.conversation.responding.insert(format!("queue:{message_id}"));
         self.refresh_conversation();
         if self.conn != ConnState::Live {
             self.conversation.responding.remove(&format!("queue:{message_id}"));
@@ -2431,15 +2683,31 @@ impl AppState {
     }
 
     pub fn open_task(&mut self, task_id: &str) {
+        let listed_native = self.active_session().is_some_and(|session| {
+            session
+                .native_agents
+                .iter()
+                .any(|task| task.id == task_id && task.native_agent.is_some())
+        });
+        if listed_native
+            && let Some(session_id) = self.active_session().map(|session| session.id.clone())
+        {
+            self.open_native_agent(&session_id, task_id);
+            return;
+        }
         self.task_drawer_open(task_id);
     }
 
     pub fn close_task(&mut self) {
         self.conversation.task_open = None;
+        self.conversation.native_agent = None;
         self.conversation.task_drawer = Default::default();
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_queue:{message_id}"),
             "patterm:agent:queue",
@@ -2447,7 +2715,10 @@ impl AppState {
         );
         if let Some(snapshot) = &mut self.conversation.snapshot {
             match action {
-                QueueAction::Cancel => snapshot.queue.retain(|q| q.id != message_id),
+                QueueAction::Cancel => {
+                    snapshot.queue.retain(|q| q.id != message_id);
+                    self.conversation.discard_copy(message_id);
+                }
                 QueueAction::Steer => {
                     if let Some(entry) = snapshot.queue.iter_mut().find(|q| q.id == message_id) {
                         entry.delivery = QueueDelivery::Steer;
@@ -2457,35 +2728,130 @@ impl AppState {
         }
     }
 
+    /// Whether a queued prompt can be taken back or dismissed (Vue `canCancel`).
+    pub fn can_change_queued(&self, message_id: &str) -> bool {
+        self.conversation_controlling()
+            && !self.conversation_ended()
+            && !self.conversation.taking_back(message_id)
+    }
+
+    /// Whether an undelivered prompt can go again (Vue `canRetry`).
+    pub fn can_resend_queued(&self, message_id: &str) -> bool {
+        self.can_change_queued(message_id) && !self.prompt_pending()
+    }
+
+    /// Take a queued prompt back to the composer. Text only: its files stay with the
+    /// cancelled prompt.
+    pub fn edit_queued(&mut self, message_id: &str) {
+        if self.can_change_queued(message_id) {
+            self.take_back(message_id, QueueThen::Edit);
+        }
+    }
+
+    /// Send a prompt that never reached the agent again, under a new id so the agent cannot
+    /// get it twice. The flagged copy is dismissed first.
+    pub fn resend_queued(&mut self, message_id: &str) {
+        if self.can_resend_queued(message_id) {
+            self.take_back(message_id, QueueThen::Resend);
+        }
+    }
+
+    /// Dismiss a prompt that never reached the agent.
+    pub fn dismiss_queued(&mut self, message_id: &str) {
+        if self.can_change_queued(message_id) {
+            self.update_queue(message_id, QueueAction::Cancel);
+            self.messages.retain(|row| row.id != message_id);
+        }
+    }
+
+    /// Cancel a queued prompt, then act on its text once the agent has given it up.
+    fn take_back(&mut self, message_id: &str, then: fn(String) -> QueueThen) {
+        if !self.can_change() {
+            return;
+        }
+        let Some(text) = self.conversation.queued(message_id).map(|item| item.text.clone()) else {
+            return;
+        };
+        self.conversation.queue_then.insert(message_id.to_owned(), then(text));
+        if !self.agent_rpc(
+            format!("agent_queue:{message_id}"),
+            "patterm:agent:queue",
+            serde_json::json!({ "message_id": message_id, "action": QueueAction::Cancel }),
+        ) {
+            // Demo mode has no agent to ask.
+            self.on_agent_queue_reply(message_id, true);
+        }
+    }
+
+    /// The agent answered a queue change. A refused one leaves the prompt in the queue.
+    pub(crate) fn on_agent_queue_reply(&mut self, message_id: &str, ok: bool) {
+        let Some(then) = self.conversation.queue_then.remove(message_id) else {
+            // The owner has since opened another thread: the text waits in this one's draft.
+            let draft = self.drafts.values_mut().find(|d| d.ui.queue_then.contains_key(message_id));
+            if let Some(draft) = draft
+                && let Some(QueueThen::Edit(text) | QueueThen::Resend(text)) =
+                    draft.ui.queue_then.remove(message_id)
+                && ok
+            {
+                let editor = draft.ui.goal_stash.as_mut().unwrap_or(&mut draft.editor);
+                append_draft(editor, &text);
+            }
+            return;
+        };
+        if !ok {
+            return;
+        }
+        if let Some(snapshot) = &mut self.conversation.snapshot {
+            snapshot.queue.retain(|item| item.id != message_id);
+        }
+        self.conversation.discard_copy(message_id);
+        self.messages.retain(|row| row.id != message_id);
+        match then {
+            QueueThen::Edit(text) => {
+                self.composer.finish_composition();
+                let editor = self.conversation.goal_stash.as_mut().unwrap_or(&mut self.composer);
+                append_draft(editor, &text);
+                self.ensure_mention_host_data();
+            }
+            QueueThen::Resend(text) => self.push_prompt(&text, Value::Array(Vec::new())),
+        }
+        self.refresh_conversation();
+    }
+
     pub fn stop_task(&mut self, task_id: &str) {
+        if !self.can_change() {
+            return;
+        }
+        if self.conversation.native_agent.is_some() {
+            self.interrupt_native_agent(task_id);
+            return;
+        }
         self.agent_rpc(
             format!("agent_task_stop:{task_id}"),
             "patterm:agent:task-stop",
             serde_json::json!({ "task_id": task_id }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id) {
-                task.status = TaskStatus::Stopped;
-                task.stoppable = false;
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(task) = snapshot.tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            task.status = TaskStatus::Stopped;
+            task.stoppable = false;
         }
     }
 
     pub fn configure_selector(&mut self, selector: &str, value: &str) {
+        if !self.can_change() {
+            return;
+        }
         self.agent_rpc(
             format!("agent_configure:{selector}"),
             "patterm:agent:configure",
             serde_json::json!({ "selector": selector, "value": value }),
         );
-        if let Some(snapshot) = &mut self.conversation.snapshot {
-            if let Some(control) = snapshot
-                .controls
-                .selectors
-                .iter_mut()
-                .find(|s| s.id == selector)
-            {
-                control.value = value.to_owned();
-            }
+        if let Some(snapshot) = &mut self.conversation.snapshot
+            && let Some(control) = snapshot.controls.selectors.iter_mut().find(|s| s.id == selector)
+        {
+            control.value = value.to_owned();
         }
         self.conversation.close_all_pickers();
     }
@@ -2504,7 +2870,7 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.workbench_retrying() || self.passive_library() {
+        if self.workbench_missing() || self.passive_library() {
             return;
         }
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {
@@ -2536,6 +2902,9 @@ impl AppState {
             ui.snapshot_owner = None;
             ui.epoch = None;
             ui.older = OlderRows::default();
+            ui.accepted.clear();
+            ui.queued_copies.clear();
+            ui.queued_rows.clear();
             self.messages.retain(|row| ui.optimistic.contains_key(&row.id));
         }
         self.conversation.control_seen = false;
@@ -2548,12 +2917,18 @@ impl AppState {
         // Keep the existing subscription, control and buffered events during a wake.
         // A fresh serial fences off late replies from the passive read.
         self.conversation_loading = true;
-        self.conversation_error = None;
+        if self.conversation.read_failures == 0 {
+            self.conversation_error = None;
+        }
         let sync = self.wire.token(proc_id);
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
-        ui.restart_wake = if wake { RestartWake::Requested } else { RestartWake::None };
+        ui.restart_wake = if wake {
+            RestartWake::Requested
+        } else {
+            RestartWake::None
+        };
         ui.reading = true;
         net.send(NetCommand::Rpc {
             id: format!("agent_sub:{}", ui.subscription),
@@ -2571,7 +2946,13 @@ impl AppState {
     /// The server restores a hibernated process after restart with an empty
     /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
     /// reads passive, including paired deltas, and wake only a visible thread.
-    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+    /// `wake_error` is why a requested wake failed, when the server says.
+    pub(super) fn receive_window(
+        &mut self,
+        conv: AgentConversation,
+        wake_error: Option<String>,
+        tx: &mut Tx,
+    ) {
         if conv.epoch.is_empty()
             && conv.snapshot.revision == 0
             && conv.snapshot.messages.is_empty()
@@ -2580,10 +2961,11 @@ impl AppState {
         {
             if self.conversation.restart_wake == RestartWake::Requested {
                 self.conversation_loading = false;
-                self.conversation_error = Some(
-                    "Could not wake this thread. Switch threads and come back to try again.".into(),
-                );
-            } else if self.tab == super::Tab::Conversation && !self.passive_library()
+                self.conversation_error = Some(wake_error.unwrap_or_else(|| {
+                    "Could not wake this thread. Switch threads and come back to try again.".into()
+                }));
+            } else if self.tab == super::Tab::Conversation
+                && !self.passive_library()
                 && let Some(net) = self.net.clone()
             {
                 self.subscribe_window(net, &conv.process_id, true);
@@ -2594,17 +2976,40 @@ impl AppState {
             }
         } else {
             self.conversation.restart_wake = RestartWake::None;
-            self.land_first_window(tx);
+            self.land_first_window(&conv.snapshot.messages, tx);
             self.apply_conversation(conv);
         }
         self.finish_conversation_read();
     }
 
-    /// A thread's first live window replaces its saved tail in one step, rather than growing in.
-    pub(super) fn land_first_window(&self, tx: &mut rune::Tx) {
-        if self.messages.is_empty() {
+    /// A thread's first live window draws at once. One that continues the saved tail on screen
+    /// keeps those rows in place and lets only the newer ones grow in below.
+    pub(super) fn land_first_window(&self, window: &[Message], tx: &mut rune::Tx) {
+        let continues = self
+            .transcript_rows()
+            .last()
+            .is_some_and(|saved| window.iter().any(|m| m.id == saved.id));
+        if self.messages.is_empty() && !continues {
             tx.instant();
         }
+    }
+
+    /// Rows on screen from before the start of `window`, which holds only the end of a long
+    /// thread. They join the earlier pages, so a thread that moved on loses nothing in view.
+    fn rows_before(&self, window: &Snapshot) -> Vec<ChatRow> {
+        let shown = self.transcript_rows();
+        let Some(first) = window.messages.first().filter(|_| window.history_cursor.is_some())
+        else {
+            return Vec::new();
+        };
+        let start = shown.iter().position(|row| row.id == first.id).unwrap_or(0);
+        shown[..start]
+            .iter()
+            .filter(|row| {
+                !self.conversation.is_local(&row.id) && self.conversation.queued(&row.id).is_none()
+            })
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn apply_conversation(&mut self, conv: AgentConversation) {
@@ -2624,6 +3029,8 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        let slid = self.rows_before(&conv.snapshot);
+        let from_saved = self.messages.is_empty() && !slid.is_empty();
         self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         if conv.placement.is_some() {
             self.conversation.placement = conv.placement;
@@ -2646,29 +3053,31 @@ impl AppState {
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();
         }
+        if self.conversation.epoch.as_ref().is_some_and(|epoch| *epoch != conv.epoch) {
+            // A restarted agent lists what it still has.
+            self.conversation.accepted.clear();
+        }
         if !older.loaded {
             if older.cursor != conv.snapshot.history_cursor {
                 older.pending = None;
             }
             older.cursor = conv.snapshot.history_cursor.clone();
         }
+        older.rows.extend(slid);
         if !older.rows.is_empty() {
-            let ids: HashSet<_> = conv
-                .snapshot
-                .messages
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect();
+            let ids: HashSet<_> =
+                conv.snapshot.messages.iter().map(|row| row.id.as_str()).collect();
             older.rows.retain(|row| !ids.contains(row.id.as_str()));
         }
         self.conversation.snapshot_owner = Some(conv.process_id);
         self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;
         self.conversation_error = None;
+        self.conversation.read_failures = 0;
+        self.conversation.read_retry_at = None;
         self.conversation.responding.clear();
         self.conversation.restarting = false;
-        self.conversation_status = status_key(conv.snapshot.status);
-        let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
+        self.conversation_status = conv.snapshot.status;
 
         // A native row that carries one of our client ids replaces its optimistic row.
         let native_client_ids: HashSet<String> = conv
@@ -2677,51 +3086,88 @@ impl AppState {
             .iter()
             .filter_map(|m| m.client_message_id.clone())
             .collect();
-        let pending_rows: Vec<ChatRow> = self
-            .messages
-            .drain(..)
-            .filter(|row| {
-                self.conversation.optimistic.contains_key(&row.id)
-                    && !native_client_ids.contains(&row.id)
-            })
-            .collect();
+        let mut local = std::mem::take(&mut self.conversation.queued_copies);
+        local.append(&mut self.messages);
+        local.retain(|row| {
+            self.conversation.is_local(&row.id) && !native_client_ids.contains(&row.id)
+        });
         for id in &native_client_ids {
-            self.conversation.optimistic.remove(id);
-            self.conversation.sent_attachments.remove(id);
-            if self
-                .conversation
-                .uncertain
-                .as_ref()
-                .is_some_and(|u| &u.message_id == id)
-            {
-                self.conversation.uncertain = None;
-            }
+            self.confirm_delivery(id);
         }
+        // A queue entry proves the agent has the prompt.
+        for item in &conv.snapshot.queue {
+            self.accept_delivery(queued_client_id(&item.id));
+        }
+        let (queued_copies, pending_rows): (Vec<_>, Vec<_>) = local.into_iter().partition(|row| {
+            conv.snapshot.queue.iter().any(|item| queued_client_id(&item.id) == row.id)
+        });
+        self.conversation
+            .accepted
+            .retain(|id| queued_copies.iter().chain(&pending_rows).any(|row| &row.id == id));
+        self.conversation.queued_copies = queued_copies;
 
-        self.conversation.notifies = conv
-            .snapshot
-            .messages
-            .iter()
-            .filter_map(notify_request)
-            .collect();
+        self.conversation.notifies =
+            conv.snapshot.messages.iter().filter_map(notify_request).collect();
 
-        let len = conv.snapshot.messages.len();
-        self.messages = conv
-            .snapshot
-            .messages
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
-            .collect();
-        // Prompts the harness hasn't echoed yet stay visible, still pending or failed.
+        self.messages = window_rows(
+            &conv.snapshot.messages,
+            conv.snapshot.status == DeliveryStatus::Working,
+        );
+        self.place_queue(&conv.snapshot.queue);
+        // Prompts the harness hasn't echoed yet stay visible, accepted, pending or failed.
         self.messages.extend(pending_rows);
         self.hide_agy_timer_tails();
 
         self.conversation.snapshot = Some(conv.snapshot);
         self.conversation.streamed.clear();
+        if from_saved {
+            // Swap the saved copy's rows for the server's.
+            self.load_older_rows();
+        }
         #[cfg(target_os = "android")]
         self.mark_checkpoint();
+    }
+
+    /// Prompts in the agent's own queue follow the transcript; one that left it without
+    /// reaching the agent keeps its place there, flagged. Patterm's held prompts keep their
+    /// own list above the composer.
+    fn place_queue(&mut self, queue: &[QueuedMessage]) {
+        self.conversation.queued_rows.clear();
+        for item in queue {
+            let native = self.messages.iter().position(|row| row.id == item.id);
+            if item.delivery == QueueDelivery::Undelivered && native.is_some() {
+                continue;
+            }
+            let row = native.map(|at| self.messages.remove(at)).unwrap_or_else(|| {
+                let client = queued_client_id(&item.id);
+                let copy =
+                    self.conversation.queued_copies.iter().find(|row| row.id == client).cloned();
+                ChatRow {
+                    id: item.id.clone(),
+                    created_at: item.created_at.clone(),
+                    ..copy.unwrap_or_else(|| ChatRow {
+                        role: Role::User,
+                        kind: MessageKind::Text,
+                        text: item.text.clone(),
+                        ..ChatRow::default()
+                    })
+                }
+            });
+            match item.delivery {
+                QueueDelivery::Queue | QueueDelivery::Steer => {
+                    self.conversation.queued_rows.push(row);
+                }
+                QueueDelivery::Undelivered => {
+                    let at = item.created_at.as_ref().and_then(|created| {
+                        self.messages
+                            .iter()
+                            .position(|row| row.created_at.as_ref().is_some_and(|at| at > created))
+                    });
+                    self.messages.insert(at.unwrap_or(self.messages.len()), row);
+                }
+                QueueDelivery::Held | QueueDelivery::Unconfirmed => {}
+            }
+        }
     }
 
     pub(crate) fn apply_conversation_events(&mut self, events: ConversationEvents) {
@@ -2737,11 +3183,7 @@ impl AppState {
             return;
         }
         if events.resync
-            || self
-                .conversation
-                .epoch
-                .as_ref()
-                .is_some_and(|epoch| *epoch != events.epoch)
+            || self.conversation.epoch.as_ref().is_some_and(|epoch| *epoch != events.epoch)
         {
             self.refresh_conversation();
             return;
@@ -2767,11 +3209,19 @@ impl AppState {
                     if let Some(client_id) = message.client_message_id.clone() {
                         self.messages.retain(|r| r.id != client_id);
                         self.confirm_delivery(&client_id);
+                        self.conversation.accepted.remove(&client_id);
+                        self.conversation.queued_copies.retain(|r| r.id != client_id);
                     }
                     self.conversation.track_notify(&message);
                     let row = chat_row_from_message(*message, false);
                     self.conversation.streamed.insert(row.id.clone());
-                    if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
+                    let ui = &mut self.conversation;
+                    if let Some(queued) = ui.queued_rows.iter_mut().find(|r| r.id == row.id) {
+                        // The next snapshot says whether it has left the queue.
+                        *queued = row;
+                        needs_snapshot = true;
+                    } else if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id)
+                    {
                         *existing = row;
                     } else {
                         self.messages.push(row);
@@ -2809,7 +3259,7 @@ impl AppState {
                     }
                 }
                 Change::Status { status, detail } => {
-                    self.conversation_status = status_key(status);
+                    self.conversation_status = status;
                     if let Some(snapshot) = &mut self.conversation.snapshot {
                         snapshot.status = status;
                         snapshot.status_detail = detail;
@@ -2839,15 +3289,11 @@ impl AppState {
     /// Hides stray Antigravity timer prompt tails (`groupTranscriptMessages` with a provider).
     fn hide_agy_timer_tails(&mut self) {
         let provider = self.active_session().map(|s| s.harness.clone());
-        let optimistic = &self.conversation.optimistic;
+        let ui = &self.conversation;
         super::chat_row::hide_agy_timer_tails(&mut self.messages, provider.as_deref(), |row| {
-            !optimistic.contains_key(&row.id)
+            !ui.optimistic.contains_key(&row.id)
         });
     }
-}
-
-fn status_key(status: DeliveryStatus) -> String {
-    format!("{status:?}").to_lowercase()
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
@@ -2887,6 +3333,7 @@ impl ConversationUiState {
                     "Run the workspace tests, then summarise any failures for the parent.".into(),
                 ),
                 feedback: Some(true),
+                auto_reason: None,
             }],
             questions: vec![QuestionRequest {
                 id: "q_demo_1".into(),
@@ -2916,15 +3363,21 @@ impl ConversationUiState {
                         options: vec![
                             QuestionOption {
                                 label: "Composer & cards".into(),
-                                description: Some("Prompt cards, queue shelf and usage meter.".into()),
+                                description: Some(
+                                    "Prompt cards, queue shelf and usage meter.".into(),
+                                ),
                             },
                             QuestionOption {
                                 label: "Transcript".into(),
-                                description: Some("Tool groups, streaming rows and copy buttons.".into()),
+                                description: Some(
+                                    "Tool groups, streaming rows and copy buttons.".into(),
+                                ),
                             },
                             QuestionOption {
                                 label: "Mobile".into(),
-                                description: Some("Phone composer and bottom-sheet pickers.".into()),
+                                description: Some(
+                                    "Phone composer and bottom-sheet pickers.".into(),
+                                ),
                             },
                         ],
                         multiple: true,
@@ -2936,7 +3389,9 @@ impl ConversationUiState {
             forms: vec![FormRequest {
                 id: "form_demo_1".into(),
                 title: "Connect the parity server".into(),
-                detail: Some("The agent found a local MCP server that offers parity fixtures.".into()),
+                detail: Some(
+                    "The agent found a local MCP server that offers parity fixtures.".into(),
+                ),
                 declinable: Some(true),
                 fields: vec![
                     FormField {
@@ -3027,6 +3482,7 @@ impl ConversationUiState {
             }),
             tasks: vec![
                 Task {
+                    native_agent: None,
                     id: "task_demo_1".into(),
                     label: "Review composer parity".into(),
                     kind: Some("subagent".into()),
@@ -3036,6 +3492,7 @@ impl ConversationUiState {
                     stops_all: false,
                 },
                 Task {
+                    native_agent: None,
                     id: "task_demo_2".into(),
                     label: "mbx check --target wasm32".into(),
                     kind: Some("local_bash".into()),
@@ -3045,6 +3502,7 @@ impl ConversationUiState {
                     stops_all: true,
                 },
                 Task {
+                    native_agent: None,
                     id: "task_demo_3".into(),
                     label: "Demo fixture sweep".into(),
                     kind: Some("workflow".into()),
@@ -3103,6 +3561,9 @@ impl ConversationUiState {
             last_turn_boundary_at: None,
             mcp_failures: Vec::new(),
             history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         };
 
         Self {
@@ -3122,9 +3583,7 @@ impl ConversationUiState {
             snapshot.goal = None;
         }
         // Show the second step: the target is answered, two surfaces are checked.
-        state
-            .answers
-            .insert(answer_key("q_demo_1", "target"), vec!["Desktop".into()]);
+        state.answers.insert(answer_key("q_demo_1", "target"), vec!["Desktop".into()]);
         state.question_step.insert("q_demo_1".into(), 1);
         state.answers.insert(
             answer_key("q_demo_1", "scope"),
@@ -3160,9 +3619,7 @@ impl ConversationUiState {
         state
             .drafts
             .insert("form_demo_1:endpoint".into(), TextEdit::new("http://127.0.0.1:8790"));
-        state
-            .answers
-            .insert("form_demo_1:stream".into(), vec!["true".into()]);
+        state.answers.insert("form_demo_1:stream".into(), vec!["true".into()]);
         state.answers.insert(
             "form_demo_1:channels".into(),
             vec!["snapshots".into(), "events".into()],
@@ -3351,7 +3808,8 @@ pub fn is_patterm_command(name: &str) -> bool {
 /// - this client's socket was lost (`Connection lost…`);
 /// - a server fault, shown only as "Server Error", such as a harness host that timed
 ///   out after the command was written, here or on a paired host;
-/// - a paired host's link closed or did not answer in time (`PeerError::message`).
+/// - a paired host did not answer in time (`PeerError::message`), or its link closed, which
+///   reads `Connection lost…` too, or "The link closed." from an older server.
 ///
 /// A refusal (a 4xx message, a busy agent, a host that is not connected) stays a
 /// refusal: nothing reached the agent, so the draft can be edited and sent.
@@ -3361,6 +3819,11 @@ pub fn command_failure_ambiguous(error: &str) -> bool {
         || error == "The link closed."
         || error.ends_with(" did not answer in time.")
         || error.starts_with("The agent may have received this")
+}
+
+/// Whether a message marked with `error` may still have reached its agent.
+pub fn send_unconfirmed(error: &str) -> bool {
+    error == "Delivery uncertain" || command_failure_ambiguous(error)
 }
 
 /// `isOpenCodeVersionMismatch` (`OpenCodeServiceErrors.ts`).
@@ -3377,7 +3840,9 @@ pub fn conversation_failure(message: &str) -> (&'static str, &'static str) {
         );
     }
     let lower = message.to_lowercase();
-    if lower.contains("cloudflare") && (lower.contains("403") || lower.contains("attention required")) {
+    if lower.contains("cloudflare")
+        && (lower.contains("403") || lower.contains("attention required"))
+    {
         return (
             "Cloudflare blocked the provider request",
             "The provider did not accept the request. This does not necessarily mean your login expired. You can try your message again, or restart the agent to reconnect. Restarting cannot bypass Cloudflare.",
@@ -3433,7 +3898,7 @@ pub fn demo_selectors() -> Vec<ControlSelector> {
                 .into_iter()
                 .map(|value| ControlOption {
                     value: value.into(),
-                    label: format!("{} effort", title_case(value)),
+                    label: format!("{} effort", capitalised(value)),
                     description: None,
                 })
                 .collect(),
@@ -3441,7 +3906,7 @@ pub fn demo_selectors() -> Vec<ControlSelector> {
     ]
 }
 
-fn title_case(value: &str) -> String {
+pub(crate) fn capitalised(value: &str) -> String {
     let mut chars = value.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
@@ -3478,10 +3943,7 @@ pub fn rank_commands(commands: &[NativeCommand], query: &str) -> Vec<NativeComma
             return Some(1);
         }
         let index = name.find(&needle)?;
-        let boundary = name[..index]
-            .chars()
-            .last()
-            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        let boundary = name[..index].chars().last().is_some_and(|ch| !ch.is_ascii_alphanumeric());
         Some(if boundary { 2 } else { 3 })
     };
     let mut ranked: Vec<(u8, usize, usize, &NativeCommand)> = commands
@@ -3528,13 +3990,15 @@ impl AppState {
     /// run at once and clear the draft. A stopped agent takes only `/restart` and `/resume`.
     pub fn complete_slash(&mut self, name: &str) {
         if self.conversation_ended()
-            && (!self.can_restart_agent()
-                || !self.conversation_controlling()
-                || !matches!(name, "restart" | "resume"))
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
         {
             return;
         }
         if is_patterm_command(name) {
+            // These send at once, so whatever holds Send holds them too.
+            if !self.can_change() || self.prompt_pending() || !self.conversation_controlling() {
+                return;
+            }
             self.composer = TextEdit::new("");
             self.conversation.slash_active = 0;
             self.conversation.slash_dismissed_query = None;
@@ -3658,22 +4122,33 @@ impl AppState {
         }
     }
 
+    /// Whether a qualified host still names the permanent peer id captured when the
+    /// request was made. A local host has no peer id.
+    fn resume_peer_matches(&self, host: Option<&str>, peer_id: Option<&str>) -> bool {
+        self.history_peer_matches(host, peer_id)
+    }
+
     /// `/resume [query]`: the picker of this harness's resumable conversations in this
     /// project, on the agent's host.
     fn open_resume(&mut self, query: &str) {
-        let Some(session) = self.active_session() else { return };
+        let Some(session) = self.active_session() else {
+            return;
+        };
         let (process_id, project_id, provider) = (
             session.process_id.clone(),
             session.project_id.clone(),
             session.harness.clone(),
         );
         let history_project = self.resume_history_project(&project_id, &process_id);
-        let host = |id: &str| id.split_once(':').map(|(host, _)| host.to_owned());
+        let host = |id: &str| history_host_of(id).map(str::to_owned);
         // Never replace a tab on another host, or a local tab for a remote project.
         let replace_process_id = history_project
             .as_deref()
             .filter(|project| host(project) == host(&process_id))
             .map(|_| process_id.clone());
+        let host = history_project.as_deref().and_then(host).or_else(|| host(&process_id));
+        let peer_id = host.as_deref().and_then(|name| self.peers.get(name).cloned());
+        let seq = self.conversation.next_resume_token();
         let mut query = TextEdit::new(query);
         query.set_selection(query.text.len(), query.text.len());
         self.conversation.resume = Some(ResumePicker {
@@ -3683,9 +4158,19 @@ impl AppState {
             replace_process_id,
             provider,
             current_ended: self.conversation_ended(),
+            seq,
+            host,
+            peer_id,
             ..ResumePicker::default()
         });
-        self.resume_reload();
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let picker = self.conversation.resume.as_ref().expect("resume picker");
+        if !live || picker.history_project.is_none() || !picker.searching() {
+            self.resume_reload();
+        } else if let Some(picker) = &mut self.conversation.resume {
+            picker.search_pending = true;
+            picker.search_due_at = None;
+        }
     }
 
     /// `historyProjectId`: a qualified project reads its own host; a remote tab reads the
@@ -3714,51 +4199,128 @@ impl AppState {
         self.conversation.resume = None;
     }
 
-    /// The query changed: read again from the top. Replies to older reads are dropped.
+    /// The query changed: drop older reads, reset the highlight, and debounce a search.
     pub fn resume_query_changed(&mut self) {
-        if let Some(picker) = &mut self.conversation.resume {
+        if self.conversation.resume.is_none() {
+            return;
+        }
+        let token = self.conversation.next_resume_token();
+        {
+            let picker = self.conversation.resume.as_mut().expect("checked above");
             picker.highlighted = 0;
+            picker.seq = token;
+            picker.search_pending = false;
+            picker.search_due_at = None;
+        }
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let reload = {
+            let picker = self.conversation.resume.as_ref().expect("checked above");
+            !live || picker.history_project.is_none() || !picker.searching()
+        };
+        if reload {
+            self.resume_reload();
+        } else if let Some(picker) = &mut self.conversation.resume {
+            picker.search_pending = true;
+            picker.search_due_at = None;
+        }
+    }
+
+    /// Debounce ticks for the picker's search field. Returns whether anything changed.
+    pub(crate) fn resume_picker_poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(picker) = self.conversation.resume.as_ref() else {
+            return false;
+        };
+        let pending = picker.search_pending;
+        let empty = picker.query.text.trim().is_empty();
+        let due = picker.search_due_at;
+        if !pending {
+            return false;
+        }
+        if empty {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.search_pending = false;
+                picker.search_due_at = None;
+            }
+            return false;
+        }
+        let at = match due {
+            Some(at) => at,
+            None => {
+                let at = now + HISTORY_SEARCH_DEBOUNCE_SECS;
+                if let Some(picker) = &mut self.conversation.resume {
+                    picker.search_due_at = Some(at);
+                }
+                tx.wake_after(std::time::Duration::from_secs_f64(HISTORY_SEARCH_DEBOUNCE_SECS));
+                return false;
+            }
+        };
+        if now < at {
+            tx.wake_after(std::time::Duration::from_secs_f64((at - now).max(0.01)));
+            return false;
         }
         self.resume_reload();
+        true
     }
 
     /// `reload`: recent conversations, or the server's search across the whole history.
     fn resume_reload(&mut self) {
-        let live = self.conn == ConnState::Live;
+        let Some(snapshot) = self.conversation.resume.as_ref() else {
+            return;
+        };
+        let host = snapshot.host.clone();
+        let peer_id = snapshot.peer_id.clone();
+        let project = snapshot.history_project.clone();
+        let provider = snapshot.provider.clone();
+        let text = snapshot.query.text.trim().to_owned();
+        let live = self.conn == ConnState::Live && self.net.is_some();
         let net = self.net.clone();
-        let Some(picker) = &mut self.conversation.resume else { return };
-        picker.seq += 1;
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let seq = self.conversation.next_resume_token();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
+        picker.seq = seq;
+        picker.search_pending = false;
+        picker.search_due_at = None;
         picker.error = None;
-        let Some(project) = picker.history_project.clone() else {
+        if project.is_none() {
             picker.loading = false;
             picker.results.clear();
             picker.has_more = false;
-            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+            picker.error = Some(RESUME_UNLINKED_ERROR.into());
             return;
-        };
+        }
+        if !peer_ok {
+            picker.loading = false;
+            picker.results.clear();
+            picker.has_more = false;
+            picker.error = Some(RESUME_HOST_CHANGED.into());
+            return;
+        }
         let (Some(net), true) = (net, live) else {
-            // Offline there is no history to read.
             picker.loading = false;
             picker.results.clear();
             picker.has_more = false;
+            picker.error = Some(RESUME_OFFLINE_ERROR.into());
             return;
         };
+        let project = project.expect("checked above");
         picker.loading = true;
-        let base = format!("/api/projects/{}/history", url_encode_component(&project));
-        let provider = url_encode_component(&picker.provider);
-        let text = picker.query.text.trim().to_owned();
         let (id, path) = if text.is_empty() {
             (
-                format!("resume_pick:{}:0", picker.seq),
-                format!("{base}?provider={provider}&resumable=true&limit={RESUME_PAGE}&offset=0"),
+                format!("resume_pick:{seq}:0"),
+                HistoryRead::list(RESUME_PAGE, 0)
+                    .provider(Some(&provider))
+                    .resumable()
+                    .list_path(&project),
             )
         } else {
             (
-                format!("resume_pick:{}:search", picker.seq),
-                format!(
-                    "{base}/search?query={}&provider={provider}&resumable=true&limit={RESUME_SEARCH_LIMIT}",
-                    url_encode_component(&text)
-                ),
+                format!("resume_pick:{seq}:search"),
+                HistoryRead::search(RESUME_SEARCH_LIMIT)
+                    .provider(Some(&provider))
+                    .resumable()
+                    .search_path(&project, &text),
             )
         };
         net.send(NetCommand::HttpGet { id, path });
@@ -3766,36 +4328,62 @@ impl AppState {
 
     /// `loadMore`: the next page of recent conversations. Search returns one page.
     pub fn resume_load_more(&mut self) {
-        let net = self.net.clone();
-        let live = self.conn == ConnState::Live;
-        let Some(picker) = &mut self.conversation.resume else { return };
-        if picker.searching() || !picker.has_more || picker.loading || !live {
-            return;
-        }
-        let (Some(net), Some(project)) = (net, picker.history_project.clone()) else {
+        let Some(snapshot) = self.conversation.resume.as_ref() else {
             return;
         };
-        picker.seq += 1;
+        if snapshot.searching() || !snapshot.has_more || snapshot.loading {
+            return;
+        }
+        let host = snapshot.host.clone();
+        let peer_id = snapshot.peer_id.clone();
+        let project = snapshot.history_project.clone();
+        let provider = snapshot.provider.clone();
+        let live = self.conn == ConnState::Live && self.net.is_some();
+        let net = self.net.clone();
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let seq = self.conversation.next_resume_token();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
+        let Some(project) = project else {
+            picker.loading = false;
+            picker.error = Some(RESUME_UNLINKED_ERROR.into());
+            return;
+        };
+        if !peer_ok {
+            picker.loading = false;
+            picker.error = Some(RESUME_HOST_CHANGED.into());
+            return;
+        }
+        let (Some(net), true) = (net, live) else {
+            picker.loading = false;
+            picker.error = Some(RESUME_OFFLINE_ERROR.into());
+            return;
+        };
+        picker.seq = seq;
         picker.loading = true;
-        let offset = picker.results.len();
+        picker.error = None;
+        let offset = picker.next_offset;
         net.send(NetCommand::HttpGet {
-            id: format!("resume_pick:{}:{offset}", picker.seq),
-            path: format!(
-                "/api/projects/{}/history?provider={}&resumable=true&limit={RESUME_PAGE}&offset={offset}",
-                url_encode_component(&project),
-                url_encode_component(&picker.provider)
-            ),
+            id: format!("resume_pick:{seq}:{offset}"),
+            path: HistoryRead::list(RESUME_PAGE, offset)
+                .provider(Some(&provider))
+                .resumable()
+                .list_path(&project),
         });
     }
 
     /// `move`: Up and Down wrap; nearing the end reads the next page.
     pub fn resume_move(&mut self, delta: isize) {
-        let Some(picker) = &mut self.conversation.resume else { return };
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
         let count = picker.visible().len();
         if count == 0 {
             return;
         }
-        picker.highlighted = (picker.highlighted as isize + delta).rem_euclid(count as isize) as usize;
+        picker.highlighted =
+            (picker.highlighted as isize + delta).rem_euclid(count as isize) as usize;
         if picker.highlighted + 3 >= count {
             self.resume_load_more();
         }
@@ -3805,29 +4393,73 @@ impl AppState {
     /// on the same host. Rust servers cannot read a stopped agent's native identity yet,
     /// so, like Vue against them, a stopped agent's own conversation resumes from history.
     pub fn resume_pick(&mut self, conversation_id: &str) {
-        let net = self.net.clone();
-        let live = self.conn == ConnState::Live;
+        let live = self.conn == ConnState::Live && self.net.is_some();
         let controlling = self.conversation_controlling();
-        let Some(picker) = &mut self.conversation.resume else { return };
-        if picker.busy || !controlling {
-            return;
-        }
-        let Some(project) = picker.history_project.clone() else {
-            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+        let Some(picker) = self.conversation.resume.as_ref() else {
             return;
         };
-        let (Some(net), true) = (net, live) else { return };
-        picker.busy = true;
-        picker.error = None;
-        let mut body = serde_json::json!({ "conversation_id": conversation_id, "project_id": project });
-        if let Some(replace) = &picker.replace_process_id {
-            body["replace_process_id"] = Value::String(replace.clone());
+        if picker.busy {
+            return;
         }
-        net.send(NetCommand::HttpPost {
-            id: format!("resume_go:{}", picker.process_id),
-            path: "/api/history/resume".into(),
-            body: Some(body),
-        });
+        let host = picker.host.clone();
+        let peer_id = picker.peer_id.clone();
+        let project = picker.history_project.clone();
+        let replace = picker.replace_process_id.clone();
+        let peer_ok = self.resume_peer_matches(host.as_deref(), peer_id.as_deref());
+        let Some(project) = project else {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_UNLINKED_ERROR.into());
+            }
+            return;
+        };
+        if !live {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_OFFLINE_ERROR.into());
+            }
+            return;
+        }
+        if !controlling {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some("Take control of this agent to resume a conversation.".into());
+            }
+            return;
+        }
+        if !peer_ok {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some(RESUME_HOST_CHANGED.into());
+            }
+            return;
+        }
+        let Some(selected) = self.selected_project_id.clone() else {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some("Select a project first.".into());
+            }
+            return;
+        };
+        let token = self.conversation.next_resume_token();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
+        picker.busy = true;
+        picker.activation = Some(token);
+        picker.error = None;
+        let source = HistorySource {
+            visible_project: selected,
+            project,
+            host,
+            host_id: peer_id,
+        };
+        let sent = self.resume_submit_picker(source, conversation_id.to_owned(), token, replace);
+        if !sent
+            && let Some(picker) = self
+                .conversation
+                .resume
+                .as_mut()
+                .filter(|picker| picker.activation == Some(token))
+        {
+            picker.busy = false;
+            picker.activation = None;
+        }
     }
 
     /// Enter resumes the highlighted conversation.
@@ -3841,63 +4473,84 @@ impl AppState {
     }
 
     fn on_resume_reply(&mut self, id: &str, ok: bool, result: Option<Value>, error: String) {
-        if let Some(origin) = id.strip_prefix("resume_go:") {
-            let Some(picker) = self
-                .conversation
-                .resume
-                .as_mut()
-                .filter(|picker| picker.process_id == origin)
-            else {
-                return;
-            };
-            picker.busy = false;
-            if !ok {
-                picker.error = Some(error);
-                return;
-            }
-            self.conversation.resume = None;
-            if let Some(session) = result
-                .as_ref()
-                .and_then(|value| value.get("session_id"))
-                .and_then(Value::as_str)
-            {
-                self.open_launched(session.to_owned());
-            }
+        let Some(rest) = id.strip_prefix("resume_pick:") else {
             return;
-        }
-        let Some(rest) = id.strip_prefix("resume_pick:") else { return };
-        let Some((seq, offset)) = rest.split_once(':') else { return };
-        let Some(picker) = &mut self.conversation.resume else { return };
+        };
+        let Some((seq, offset)) = rest.split_once(':') else {
+            return;
+        };
+        let Some(seq) = seq.parse::<u64>().ok() else {
+            return;
+        };
+        let Some(picker) = self.conversation.resume.as_ref() else {
+            return;
+        };
         // A newer read, or a closed picker, supersedes this one.
-        if seq.parse::<u64>().ok() != Some(picker.seq) {
+        if picker.seq != seq {
             return;
         }
-        picker.loading = false;
-        if !ok {
-            if offset != "search" && offset != "0" {
-                picker.error = Some(error);
-            } else {
-                picker.results.clear();
-                picker.has_more = false;
-                picker.error = Some(error);
+        let peer_ok = self.resume_peer_matches(picker.host.as_deref(), picker.peer_id.as_deref());
+        let project = picker.history_project.clone().unwrap_or_default();
+        let provider = picker.provider.clone();
+        if !peer_ok {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.loading = false;
+                picker.error = Some(RESUME_HOST_CHANGED.into());
             }
             return;
         }
-        let page = result
-            .and_then(|value| serde_json::from_value::<ResumeList>(value).ok())
-            .unwrap_or_default()
-            .conversations;
+        if let Some(picker) = &mut self.conversation.resume {
+            picker.loading = false;
+        }
+        if !ok {
+            if let Some(picker) = &mut self.conversation.resume {
+                if offset != "search" && offset != "0" {
+                    picker.error = Some(error);
+                } else {
+                    picker.results.clear();
+                    picker.has_more = false;
+                    picker.error = Some(error);
+                }
+            }
+            return;
+        }
+        let Some(value) = result else {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some("Could not read the conversation list.".into());
+            }
+            return;
+        };
+        let Some(list) = HistoryList::parse(value) else {
+            if let Some(picker) = &mut self.conversation.resume {
+                picker.error = Some("Could not read the conversation list.".into());
+            }
+            return;
+        };
+        let selected = self.selected_project_id.clone();
+        let received = list.len();
+        let page: Vec<ResumeEntry> = list
+            .into_iter()
+            .filter(|entry| {
+                self.resume_entry_ready(entry, selected.as_deref(), Some(&project), Some(&provider))
+            })
+            .collect();
+        let Some(picker) = &mut self.conversation.resume else {
+            return;
+        };
+        picker.error = None;
         match offset {
             "search" => {
                 picker.results = page;
                 picker.has_more = false;
             }
             "0" => {
-                picker.has_more = page.len() == RESUME_PAGE;
+                picker.next_offset = received;
+                picker.has_more = received == RESUME_PAGE;
                 picker.results = page;
             }
             _ => {
-                picker.has_more = page.len() == RESUME_PAGE;
+                picker.next_offset += received;
+                picker.has_more = received == RESUME_PAGE;
                 let known: HashSet<String> =
                     picker.results.iter().map(|entry| entry.id.clone()).collect();
                 picker
@@ -3924,7 +4577,12 @@ impl AppState {
             "patterm:agent:command",
             serde_json::json!({ "name": name, "text": text }),
         ) {
-            self.conversation.command = Some(CommandSend { token, name, text, raw });
+            self.conversation.command = Some(CommandSend {
+                token,
+                name,
+                text,
+                raw,
+            });
         }
     }
 
@@ -3938,8 +4596,14 @@ impl AppState {
     ) {
         // No reason at all says nothing about whether the agent took it.
         let unexplained = error.is_none();
-        let error = error.unwrap_or_else(|| "The agent did not answer".into());
-        if id.starts_with("resume_pick:") || id.starts_with("resume_go:") {
+        let error = error.unwrap_or_else(|| {
+            if id.starts_with("resume_pick:") {
+                "Could not load conversations.".into()
+            } else {
+                "The agent did not answer".into()
+            }
+        });
+        if id.starts_with("resume_pick:") {
             self.on_resume_reply(id, ok, result, error);
             return;
         }
@@ -3999,7 +4663,19 @@ impl AppState {
             }
             return;
         }
-        if id == "opencode_restart" {
+        if let Some(origin) = id.strip_prefix("opencode_restart:") {
+            // Only the agent it was asked for restarts, not whichever is open now. The
+            // server takes a restart only from the client with that agent open, so one
+            // left behind waits for its own Resume button.
+            if self.selected_session_id.as_deref() != Some(origin) {
+                if ok {
+                    let done = "OpenCode has restarted. Open the stopped agent to resume it.";
+                    self.shell.feedback = Some((super::shell::Feedback::Notice(done.into()), None));
+                } else {
+                    self.action_failed(Some(error), "Could not restart OpenCode");
+                }
+                return;
+            }
             self.conversation.restarting = false;
             if ok {
                 self.restart_agent();
@@ -4010,11 +4686,7 @@ impl AppState {
     }
 
     fn on_command_reply(&mut self, token: &str, ok: bool, error: String, uncertain: bool) {
-        let here = self
-            .conversation
-            .command
-            .as_ref()
-            .is_some_and(|command| command.token == token);
+        let here = self.conversation.command.as_ref().is_some_and(|command| command.token == token);
         let (ui, editor) = if here {
             (&mut self.conversation, &mut self.composer)
         } else {
@@ -4041,12 +4713,7 @@ impl AppState {
         }
         // A lost reply may follow acceptance: never resend it, let the owner decide.
         if uncertain {
-            ui.uncertain = Some(UncertainSend {
-                message_id: format!("command:{}", command.token),
-                text: command.raw,
-                message: error,
-                command: Some((command.name, command.text)),
-            });
+            ui.uncertain = Some(command.uncertain(error));
         } else if here {
             ui.restart_needs_server = is_opencode_version_mismatch(&error);
             ui.recovery_error = Some(error);
@@ -4069,13 +4736,15 @@ impl AppState {
             || !self.conversation.restart_needs_server
             || !self.can_restart_agent()
             || !self.agent_is_local()
-            || self.conn != ConnState::Live
+            || !self.can_change()
         {
             return;
         }
-        let Some(net) = &self.net else { return };
+        let (Some(net), Some(session)) = (&self.net, &self.selected_session_id) else {
+            return;
+        };
         net.send(NetCommand::HttpPost {
-            id: "opencode_restart".into(),
+            id: format!("opencode_restart:{session}"),
             path: "/api/harnesses/opencode/restart".into(),
             body: None,
         });
@@ -4085,8 +4754,7 @@ impl AppState {
 
     /// The agent runs on this machine, not a paired host (`host:process`).
     pub fn agent_is_local(&self) -> bool {
-        self.active_agent_process_id()
-            .is_some_and(|process| !process.contains(':'))
+        self.active_agent_process_id().is_some_and(|process| !process.contains(':'))
     }
 
     /// `TextArea::on_key_preview` for the `/` menu: Up/Down, Tab/Enter complete, Escape closes.
@@ -4095,10 +4763,7 @@ impl AppState {
             return false;
         }
         let entries = self.slash_candidates();
-        let active = self
-            .conversation
-            .slash_active
-            .min(entries.len().saturating_sub(1));
+        let active = self.conversation.slash_active.min(entries.len().saturating_sub(1));
         let no_mods =
             !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
         if ev.key == Key::Tab && no_mods {
@@ -4203,9 +4868,7 @@ impl ComposerAttachment {
     /// Stored for an agent other than the one this composer talks to, such as one on a
     /// paired host: it cannot be sent from here.
     pub fn remote(&self, active_process: Option<&str>) -> bool {
-        self.route
-            .as_deref()
-            .is_some_and(|route| Some(route) != active_process)
+        self.route.as_deref().is_some_and(|route| Some(route) != active_process)
     }
 
     /// The chip's 10px subtitle.
@@ -4217,10 +4880,7 @@ impl ComposerAttachment {
             AttachmentStatus::Uploading => "Uploading…".into(),
             AttachmentStatus::Error(error) => error.clone(),
             AttachmentStatus::Ready => {
-                let size = self
-                    .size
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "Ready".into());
+                let size = self.size.map(format_bytes).unwrap_or_else(|| "Ready".into());
                 if is_video_mime(&self.mime)
                     || self.size.is_some_and(|bytes| bytes > 10 * 1024 * 1024)
                     || self.mime == "application/zip"
@@ -4333,7 +4993,10 @@ pub fn attachment_picker_error(message: &str) -> &'static str {
         "The file picker closed unexpectedly. Try again."
     } else if error.contains("window is hidden") || error.contains("offscreen") {
         "Show the Patterm window, then try again."
-    } else if error.contains("non-local") || error.contains("non local") || error.contains("local filesystem paths") {
+    } else if error.contains("non-local")
+        || error.contains("non local")
+        || error.contains("local filesystem paths")
+    {
         "Choose a local file, then try again."
     } else if error.contains("portal response") {
         "The file picker returned an unexpected response. Try again."
@@ -4380,10 +5043,7 @@ impl AppState {
 
     pub fn composer_files(&self) -> &[ComposerAttachment] {
         match self.upload_owner() {
-            Some(owner) => self
-                .supplemental_files
-                .get(&owner)
-                .map_or(&[], Vec::as_slice),
+            Some(owner) => self.supplemental_files.get(&owner).map_or(&[], Vec::as_slice),
             None => &self.conversation.attachments,
         }
     }
@@ -4472,54 +5132,20 @@ impl AppState {
     /// paste inserts no text. Returns false for a text-only paste, which the field inserts.
     /// A browser lists a pasted image both as a file and as an image, so files win.
     pub fn paste_attachments(&mut self, content: &rune::ClipboardContent) -> bool {
-        let web = content.web_files();
-        if !web.is_empty() {
-            for file in web {
-                let mime = Some(file.mime().to_owned());
-                let upload = crate::net::UploadFile::Web(file.clone());
-                self.add_upload(
-                    file.name().to_owned(),
-                    mime,
-                    Some(file.size()),
-                    upload,
-                    None,
-                );
-            }
-            return true;
+        let files = crate::net::UploadFile::from_clipboard(content);
+        let any = !files.is_empty();
+        // A bare image's bytes are already here for its thumbnail.
+        let mut preview = (content.web_files().is_empty() && content.files().is_empty())
+            .then(|| content.image().map(|image| image.png().to_vec()))
+            .flatten();
+        for file in files {
+            let mime = match &file {
+                crate::net::UploadFile::Handle(file) => file.mime().map(str::to_owned),
+                crate::net::UploadFile::Web(file) => Some(file.mime().to_owned()),
+            };
+            self.add_upload(file.name().to_owned(), mime, file.size(), file, preview.take());
         }
-        if !content.files().is_empty() {
-            for path in content.files() {
-                self.add_attachment(FileHandle::from_path(path.clone()));
-            }
-            return true;
-        }
-        if let Some(image) = content.image() {
-            let bytes = image.png().to_vec();
-            let size = Some(bytes.len() as u64);
-            let file = FileHandle::from_bytes("image.png", bytes.clone()).with_mime("image/png");
-            self.add_upload(
-                "image.png".into(),
-                Some("image/png".into()),
-                size,
-                crate::net::UploadFile::Handle(file),
-                Some(bytes),
-            );
-            return true;
-        }
-        // WebKitGTK hands a page an empty paste for an image-only clipboard, so the desktop
-        // shell reads the image instead. Anywhere else this asks nothing.
-        if content.is_empty()
-            && let Some(seq) = crate::shell_clipboard::request()
-        {
-            self.shell_paste = Some(crate::shell_clipboard::Pending {
-                seq,
-                tab: self.tab,
-                route: self.upload_route(),
-                project: self.selected_project_id.clone(),
-            });
-            return true;
-        }
-        false
+        any
     }
 
     /// Whether the composer on screen accepts attachments now, as its paste, drop and picker
@@ -4531,55 +5157,16 @@ impl AppState {
             super::Tab::NewConversation => !self.shell.launch_pending,
             super::Tab::Bots => self.bots.selected().is_some_and(|bot| {
                 bot.enabled
-                    && (bot.remote || bot.process_id.is_some() || self.conn == super::types::ConnState::Demo)
+                    && (bot.remote
+                        || bot.process_id.is_some()
+                        || self.conn == super::types::ConnState::Demo)
                     && !self.bot_observing()
             }),
             super::Tab::Conversation => {
-                self.conversation_controlling()
-                    && !self.conversation_ended()
-                    && !self.goal_mode()
+                self.conversation_controlling() && !self.conversation_ended() && !self.goal_mode()
             }
             _ => false,
         }
-    }
-
-    /// Attaches the image the desktop shell read for the latest empty paste, if that composer is
-    /// still the one showing and still takes attachments; a newer paste, a move to another agent,
-    /// project or tab, a lost connection or control, goal mode or a sent launch drops it.
-    pub fn shell_paste_poll(&mut self) -> bool {
-        let mut changed = false;
-        for (seq, pasted) in crate::shell_clipboard::drain() {
-            let Some(pending) = self.shell_paste.take_if(|pending| pending.seq == seq) else {
-                continue;
-            };
-            if pending.tab != self.tab
-                || pending.route != self.upload_route()
-                || pending.project != self.selected_project_id
-                || !self.composer_takes_attachments()
-            {
-                continue;
-            }
-            match pasted {
-                crate::shell_clipboard::Pasted::Image { mime, bytes } => {
-                    let name = crate::shell_clipboard::file_name(&mime).to_owned();
-                    let size = Some(bytes.len() as u64);
-                    let file = FileHandle::from_bytes(name.clone(), bytes.clone())
-                        .with_mime(mime.clone());
-                    self.add_upload(
-                        name,
-                        Some(mime),
-                        size,
-                        crate::net::UploadFile::Handle(file),
-                        Some(bytes),
-                    );
-                }
-                crate::shell_clipboard::Pasted::TooLarge => {
-                    self.shell.feedback = Some((super::shell::Feedback::PasteTooLarge, None));
-                }
-            }
-            changed = true;
-        }
-        changed
     }
 
     fn add_upload(
@@ -4591,9 +5178,7 @@ impl AppState {
         preview_bytes: Option<Vec<u8>>,
     ) {
         let id = uuid::new_v4();
-        let mime = mime
-            .filter(|mime| !mime.is_empty())
-            .unwrap_or_else(|| attachment_mime(&name));
+        let mime = mime.filter(|mime| !mime.is_empty()).unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
         let thumbnail = if too_large {
             None
@@ -4645,8 +5230,7 @@ impl AppState {
             let expected = self.launch_upload_route();
             if route != expected {
                 failure = Some(
-                    "The launch target changed. Remove the attachment and attach it again."
-                        .into(),
+                    "The launch target changed. Remove the attachment and attach it again.".into(),
                 );
             } else {
                 match self.launch_upload_host() {
@@ -4758,11 +5342,7 @@ impl AppState {
     }
 
     pub fn retry_attachment(&mut self, id: &str) {
-        if self
-            .composer_files()
-            .iter()
-            .any(|a| a.id == id && a.file.is_some())
-        {
+        if self.composer_files().iter().any(|a| a.id == id && a.file.is_some()) {
             self.upload_attachment(id);
         }
     }
@@ -4779,11 +5359,7 @@ impl AppState {
             .attachments
             .iter_mut()
             .chain(self.supplemental_files.values_mut().flatten())
-            .chain(
-                self.drafts
-                    .values_mut()
-                    .flat_map(|draft| draft.ui.attachments.iter_mut()),
-            )
+            .chain(self.drafts.values_mut().flat_map(|draft| draft.ui.attachments.iter_mut()))
             .find(|attachment| attachment.id == id)
     }
 
@@ -4807,30 +5383,20 @@ impl AppState {
             .attachments
             .iter_mut()
             .chain(self.supplemental_files.values_mut().flatten())
-            .chain(
-                self.drafts
-                    .values_mut()
-                    .flat_map(|d| d.ui.attachments.iter_mut()),
-            )
-            .find(|a| {
-                a.id == attachment_id && token.is_none_or(|token| a.upload_token == token)
-            })
+            .chain(self.drafts.values_mut().flat_map(|d| d.ui.attachments.iter_mut()))
+            .find(|a| a.id == attachment_id && token.is_none_or(|token| a.upload_token == token))
         else {
             return;
         };
-        let path = result
-            .as_ref()
-            .and_then(|v| v.get("path"))
-            .and_then(Value::as_str);
+        let path = result.as_ref().and_then(|v| v.get("path")).and_then(Value::as_str);
         match (ok, path) {
             (true, Some(path)) => {
                 attachment.path = Some(path.to_owned());
                 attachment.status = AttachmentStatus::Ready;
             }
             _ => {
-                attachment.status = AttachmentStatus::Error(
-                    error.unwrap_or_else(|| "The upload failed".into()),
-                );
+                attachment.status =
+                    AttachmentStatus::Error(error.unwrap_or_else(|| "The upload failed".into()));
             }
         }
     }
@@ -4845,21 +5411,18 @@ impl AppState {
             let route = self.launch_upload_route();
             if attachments.iter().any(|a| a.route != route) {
                 return Some(
-                    "Attachments belong to another machine. Remove them and attach again."
-                        .into(),
+                    "Attachments belong to another machine. Remove them and attach again.".into(),
                 );
             }
         }
         let active = self.upload_route();
-        if attachments
-            .iter()
-            .any(|a| a.status == AttachmentStatus::Uploading)
-        {
+        if attachments.iter().any(|a| a.status == AttachmentStatus::Uploading) {
             return Some("Wait for attachments to finish uploading".into());
         }
-        if attachments.iter().any(|a| {
-            matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref())
-        }) {
+        if attachments
+            .iter()
+            .any(|a| matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref()))
+        {
             return Some("Remove failed attachments first".into());
         }
         None
@@ -4902,11 +5465,7 @@ pub fn reasoning_levels(selector: &ControlSelector) -> Vec<&ControlOption> {
     if !REASONING_SELECTOR_IDS.contains(&selector.id.as_str()) {
         return Vec::new();
     }
-    selector
-        .options
-        .iter()
-        .filter(|option| option.value != DEFAULT_LEVEL)
-        .collect()
+    selector.options.iter().filter(|option| option.value != DEFAULT_LEVEL).collect()
 }
 
 pub fn has_default_level(selector: &ControlSelector) -> bool {
@@ -4987,12 +5546,8 @@ impl AppState {
 
     /// A reasoning slider moved to `index`; `done` commits the level.
     pub fn drawer_set_level(&mut self, selector_id: &str, index: usize, done: bool) {
-        let Some(selector) = self
-            .conversation
-            .selectors()
-            .iter()
-            .find(|s| s.id == selector_id)
-            .cloned()
+        let Some(selector) =
+            self.conversation.selectors().iter().find(|s| s.id == selector_id).cloned()
         else {
             return;
         };
@@ -5004,10 +5559,7 @@ impl AppState {
                 self.drawer_choose(selector_id, &value);
             }
         } else {
-            self.conversation
-                .drawer
-                .dragging
-                .insert(selector_id.to_owned(), index);
+            self.conversation.drawer.dragging.insert(selector_id.to_owned(), index);
         }
     }
 
@@ -5095,17 +5647,13 @@ impl ConversationUiState {
 
 impl AppState {
     pub fn question_go(&mut self, request_id: &str, step: usize) {
-        self.conversation
-            .question_step
-            .insert(request_id.to_owned(), step);
+        self.conversation.question_step.insert(request_id.to_owned(), step);
     }
 
     /// Send, or show the first unanswered question instead.
     pub fn question_send(&mut self, request: &QuestionRequest) {
-        let unanswered = request
-            .questions
-            .iter()
-            .position(|q| !self.conversation.ready(request, q));
+        let unanswered =
+            request.questions.iter().position(|q| !self.conversation.ready(request, q));
         match unanswered {
             None => {
                 self.conversation.question_attempted.remove(&request.id);
@@ -5113,9 +5661,7 @@ impl AppState {
             }
             Some(index) => {
                 self.question_go(&request.id, index);
-                self.conversation
-                    .question_attempted
-                    .insert(request.id.clone());
+                self.conversation.question_attempted.insert(request.id.clone());
             }
         }
     }
@@ -5151,27 +5697,21 @@ impl NotifyRequest {
     /// `HH:MM` from an RFC 3339 timestamp.
     pub fn time_label(&self) -> Option<String> {
         let at = self.created_at.as_deref()?;
-        at.get(11..16)
-            .filter(|t| t.as_bytes().get(2) == Some(&b':'))
-            .map(str::to_owned)
+        at.get(11..16).filter(|t| t.as_bytes().get(2) == Some(&b':')).map(str::to_owned)
     }
 }
 
 /// The `notify_user` request a tool message carries, if it is one.
 pub fn notify_request(message: &Message) -> Option<NotifyRequest> {
     let tool = message.tool.as_ref()?;
-    let is_notify = tool.name.ends_with("notify_user")
-        || tool.tool.as_deref() == Some("notify_user");
+    let is_notify =
+        tool.name.ends_with("notify_user") || tool.tool.as_deref() == Some("notify_user");
     if !is_notify {
         return None;
     }
     let input = tool.input.as_ref().map(unwrap_tool_args);
-    let field = |key: &str| {
-        input
-            .and_then(|args| args.get(key))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
+    let field =
+        |key: &str| input.and_then(|args| args.get(key)).and_then(Value::as_str).map(str::to_owned);
     let routed = tool
         .result
         .as_ref()
@@ -5202,9 +5742,7 @@ fn output_status(result: &Value) -> Option<String> {
             if let Some(status) = map.get("status").and_then(Value::as_str) {
                 return Some(status.to_owned());
             }
-            map.get("content")
-                .or_else(|| map.get("output"))
-                .and_then(output_status)
+            map.get("content").or_else(|| map.get("output")).and_then(output_status)
         }
         Value::Array(items) => items.iter().find_map(|item| {
             item.get("text").and_then(output_status).or_else(|| output_status(item))
@@ -5229,11 +5767,30 @@ impl ConversationUiState {
         }
     }
 
+    fn hide_request(&mut self, key: &str) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.permissions.retain(|p| p.id != key);
+            snapshot.questions.retain(|q| q.id != key);
+            snapshot.forms.retain(|f| f.id != key);
+        }
+    }
+
+    /// Drop an answered request and the answers drafted for it.
+    pub(super) fn forget_request(&mut self, key: &str) {
+        self.hide_request(key);
+        let prefix = format!("{key}:");
+        self.answers.retain(|k, _| !k.starts_with(&prefix));
+        self.drafts.retain(|k, _| !k.starts_with(&prefix));
+        self.question_other.retain(|k| !k.starts_with(&prefix));
+        self.reject_notes.remove(key);
+        self.question_step.remove(key);
+        self.question_attempted.remove(key);
+        self.form_errors.remove(key);
+    }
+
     /// Requests the owner has not acknowledged yet.
     pub fn visible_notifies(&self) -> impl Iterator<Item = &NotifyRequest> {
-        self.notifies
-            .iter()
-            .filter(|n| !self.notify_dismissed.contains(&n.id))
+        self.notifies.iter().filter(|n| !self.notify_dismissed.contains(&n.id))
     }
 
     pub fn dismiss_notify(&mut self, id: &str) {
@@ -5249,14 +5806,44 @@ mod interaction_tests {
     fn denial_feedback_and_pending_replies_are_scoped() {
         let mut app = AppState::demo();
         app.conversation = ConversationUiState::demo_prompts();
-        app.conversation.reject_notes.insert("other".into(), TextEdit::new("other note"));
-        app.conversation.pending_interactions.insert("token".into(), "perm_demo_1".into());
+        app.conversation
+            .reject_notes
+            .insert("other".into(), TextEdit::new("other note"));
+        app.conversation
+            .pending_interactions
+            .insert("token".into(), "perm_demo_1".into());
         app.reply_permission("perm_demo_1", PermissionChoice::Reject);
         assert!(app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
         app.interaction_reply("token", true, None);
         assert!(!app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
         assert_eq!(app.conversation.reject_notes["other"].text, "other note");
         assert!(!app.conversation.is_responding("perm_demo_1"));
+    }
+
+    #[test]
+    fn a_refused_answer_keeps_what_was_typed() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_prompts();
+        app.conversation
+            .reject_notes
+            .insert("perm_demo_1".into(), TextEdit::new("keep it"));
+        let question = app.conversation.questions()[0].clone();
+        let key = answer_key(&question.id, &question.questions[0].key);
+        app.conversation.drafts.insert(key.clone(), TextEdit::new("mine"));
+        let (note, question) = ("perm_demo_1".to_owned(), question.id);
+        for (token, id) in [("t1", &note), ("t2", &question)] {
+            app.conversation.pending_interactions.insert(token.into(), id.clone());
+            app.interaction_reply(token, false, Some("Busy".into()));
+        }
+        assert_eq!(app.conversation.reject_notes[&note].text, "keep it");
+        assert_eq!(app.conversation.drafts[&key].text, "mine");
+
+        for (token, id) in [("t3", &note), ("t4", &question)] {
+            app.conversation.pending_interactions.insert(token.into(), id.clone());
+            app.interaction_reply(token, true, None);
+        }
+        assert!(!app.conversation.reject_notes.contains_key(&note));
+        assert!(!app.conversation.drafts.contains_key(&key));
     }
 
     #[test]
@@ -5314,17 +5901,10 @@ mod upload_tests {
         let b = app.sessions.iter().find(|s| s.id != a).unwrap().id.clone();
         app.conversation.attachments.push(chip("private.txt", None));
         app.demo_failed_send();
-        app.conversation
-            .optimistic
-            .insert("m_demo_failed".into(), None);
+        app.conversation.optimistic.insert("m_demo_failed".into(), None);
         app.select_session(&b);
         assert!(app.composer_files().is_empty());
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/private"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/private"})), None);
         app.mark_delivery_interrupted();
         assert!(app.conversation.optimistic.is_empty());
         app.select_session(&a);
@@ -5336,20 +5916,211 @@ mod upload_tests {
                 .contains("Delivery unknown")
         );
         app.select_session(&b);
-        app.on_agent_send_reply(
-            "m_demo_failed",
-            Some(&serde_json::json!({"delivery":"accepted"})),
-        );
+        app.on_agent_send_reply("m_demo_failed", Some(&serde_json::json!({"delivery":"accepted"})));
         assert!(app.conversation.optimistic.is_empty());
         app.select_session(&a);
         assert!(app.conversation.optimistic.is_empty());
-        assert_eq!(
-            app.messages
-                .iter()
-                .filter(|row| row.id == "m_demo_failed")
-                .count(),
-            1
+        assert_eq!(app.messages.iter().filter(|row| row.id == "m_demo_failed").count(), 1);
+    }
+
+    /// A live thread with a window of `messages` and the agent's own `queue`.
+    fn show_window(
+        app: &mut AppState,
+        revision: u64,
+        messages: Vec<Message>,
+        queue: &[(&str, QueueDelivery)],
+    ) {
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.revision = revision;
+        snapshot.messages = messages;
+        snapshot.queue = queue
+            .iter()
+            .map(|(id, delivery)| QueuedMessage {
+                id: (*id).into(),
+                text: "Check the phone".into(),
+                delivery: *delivery,
+                reason: None,
+                error: None,
+                created_at: Some("2026-12-08T17:03:00Z".into()),
+                files: 0,
+            })
+            .collect();
+        app.apply_conversation(AgentConversation {
+            process_id: app.active_agent_process_id().unwrap().to_owned(),
+            epoch: "e".into(),
+            harness: "opencode".into(),
+            snapshot,
+            capabilities: None,
+            placement: None,
+            sandbox: None,
+        });
+    }
+
+    fn message(id: &str, role: Role, at: &str) -> Message {
+        let mut message = Message::new(id, role, MessageKind::Text, id);
+        message.created_at = Some(at.into());
+        message
+    }
+
+    fn live_thread() -> AppState {
+        let mut app = AppState::demo();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        app.conversation = ConversationUiState::default();
+        app.messages.clear();
+        app.composer = TextEdit::new("");
+        app
+    }
+
+    #[test]
+    fn an_accepted_prompt_stays_until_its_native_row_or_queue_entry_replaces_it() {
+        let mut app = live_thread();
+        let first = || message("first", Role::Assistant, "2026-12-08T17:00:00Z");
+        show_window(&mut app, 1, vec![first()], &[]);
+        app.push_prompt("Check the phone", Value::Array(Vec::new()));
+        let id = app.messages.last().unwrap().id.clone();
+        app.on_agent_send_reply(&id, Some(&serde_json::json!({ "delivery": "accepted" })));
+        assert!(!app.conversation.sending());
+        show_window(&mut app, 2, vec![first()], &[]);
+        assert_eq!(app.messages.last().unwrap().id, id, "nothing lists it yet");
+
+        // The agent's own queue lists it, then admits it, with a read between the two.
+        let native = format!("msg_{id}");
+        show_window(&mut app, 3, vec![first()], &[(&native, QueueDelivery::Queue)]);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.conversation.queued_rows[0].id, native);
+        show_window(&mut app, 4, vec![first()], &[]);
+        assert_eq!(app.messages.last().unwrap().id, id, "it left the queue first");
+        assert!(app.conversation.queued_rows.is_empty());
+        let mut echo = message(&native, Role::User, "2026-12-08T17:04:00Z");
+        echo.client_message_id = Some(id.clone());
+        show_window(&mut app, 5, vec![first(), echo], &[]);
+        let ids: Vec<_> = app.messages.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["first", native.as_str()]);
+        assert!(app.conversation.accepted.is_empty() && app.conversation.queued_copies.is_empty());
+
+        // Patterm's held queue has its own list, so the transcript doesn't repeat it.
+        app.push_prompt("Check the phone", Value::Array(Vec::new()));
+        let held = app.messages.last().unwrap().id.clone();
+        app.on_agent_send_reply(&held, Some(&serde_json::json!({ "delivery": "held" })));
+        show_window(&mut app, 6, vec![first()], &[(&held, QueueDelivery::Held)]);
+        assert!(app.messages.iter().all(|row| row.id != held));
+        app.update_queue(&held, QueueAction::Cancel);
+        show_window(&mut app, 7, vec![first()], &[]);
+        assert!(app.messages.iter().all(|row| row.id != held), "cancelled for good");
+    }
+
+    #[test]
+    fn a_queued_prompt_is_taken_back_only_once_the_agent_gives_it_up() {
+        let mut app = live_thread();
+        let queue = [("msg_a", QueueDelivery::Queue)];
+        let window = || vec![message("first", Role::Assistant, "2026-12-08T17:00:00Z")];
+        show_window(&mut app, 1, window(), &queue);
+        app.conversation.observing = false;
+        app.composer = TextEdit::new("My draft");
+
+        app.edit_queued("msg_a");
+        assert!(app.conversation.taking_back("msg_a") && !app.can_change_queued("msg_a"));
+        app.on_agent_queue_reply("msg_a", false);
+        assert_eq!(app.composer.text, "My draft", "a refusal changes nothing");
+        assert_eq!(app.conversation.queued_rows.len(), 1);
+
+        app.edit_queued("msg_a");
+        app.on_agent_queue_reply("msg_a", true);
+        assert_eq!(app.composer.text, "My draft\n\nCheck the phone");
+        assert!(app.conversation.queued_rows.is_empty() && app.conversation.queue().is_empty());
+
+        // A dropped connection, here or to the agent's host, leaves the answer unknown, so the
+        // text is kept, not sent.
+        for error in [
+            "Connection lost. Delivery unknown. Check before retrying.",
+            "Server Error",
+        ] {
+            show_window(&mut app, 2, window(), &queue);
+            app.conversation.observing = false;
+            app.composer = TextEdit::new("");
+            app.resend_queued("msg_a");
+            app.on_net_event(
+                crate::net::NetEvent::RpcReply {
+                    id: "agent_queue:msg_a".into(),
+                    ok: false,
+                    result: None,
+                    error: Some(error.into()),
+                },
+                &mut rune::Tx::default(),
+            );
+            assert_eq!(app.composer.text, "Check the phone", "{error}");
+        }
+        app.mark_delivery_interrupted();
+        assert_eq!(app.composer.text, "Check the phone", "kept once");
+
+        // Answered after moving to another thread, the text waits in its own thread's draft.
+        show_window(&mut app, 3, window(), &queue);
+        app.composer = TextEdit::new("");
+        app.conversation.observing = false;
+        app.edit_queued("msg_a");
+        let own = app.selected_session_id.clone().unwrap();
+        let other = app.sessions.iter().find(|s| s.id != own).unwrap().id.clone();
+        app.switch_session(Some(other));
+        app.on_agent_queue_reply("msg_a", true);
+        assert_eq!(app.composer.text, "");
+        app.switch_session(Some(own));
+        assert_eq!(app.composer.text, "Check the phone");
+    }
+
+    #[test]
+    fn an_undelivered_prompt_keeps_its_place_and_goes_again_under_a_new_id() {
+        let mut app = live_thread();
+        let window = || {
+            vec![
+                message("before", Role::User, "2026-12-08T17:00:00Z"),
+                message("after", Role::Assistant, "2026-12-08T17:05:00Z"),
+            ]
+        };
+        let queue = [("msg_a", QueueDelivery::Undelivered)];
+        show_window(&mut app, 1, window(), &queue);
+        let ids: Vec<_> = app.messages.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["before", "msg_a", "after"]);
+
+        app.conversation.observing = false;
+        app.resend_queued("msg_a");
+        assert_eq!(app.messages.len(), 3, "the old copy is dismissed first");
+        app.on_agent_queue_reply("msg_a", true);
+        let sent = app.messages.last().unwrap();
+        assert_eq!(sent.text, "Check the phone");
+        assert!(sent.id != "msg_a" && app.conversation.is_send_pending(&sent.id));
+        assert!(app.messages.iter().all(|row| row.id != "msg_a"));
+    }
+
+    #[test]
+    fn resume_pagination_counts_filtered_rows() {
+        let mut app = AppState::demo();
+        app.run_patterm_command("resume", "");
+        let picker = app.conversation.resume.as_ref().unwrap();
+        let seq = picker.seq;
+        let mut rows: Vec<_> = (0..RESUME_PAGE)
+            .map(|i| {
+                serde_json::json!({
+                    "id":format!("row_{i}"), "provider":picker.provider,
+                    "providerConversationId":format!("native_{i}")
+                })
+            })
+            .collect();
+        app.conn = ConnState::Live;
+        rows[0]["sessionId"] = app.active_session().unwrap().id.clone().into();
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:0"),
+            true,
+            Some(serde_json::json!({"conversations":rows})),
+            None,
         );
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert_eq!(picker.results.len(), RESUME_PAGE - 1);
+        assert!(picker.has_more);
+        assert_eq!(picker.next_offset, RESUME_PAGE);
     }
 
     #[test]
@@ -5384,11 +6155,27 @@ mod upload_tests {
         });
         assert!(app.conversation.sending());
         app.send_chat_message();
-        assert_eq!(app.composer.text, "/compact now", "a pending command blocks the next send");
+        assert_eq!(
+            app.composer.text, "/compact now",
+            "a pending command blocks the next send"
+        );
         app.on_agent_workflow_reply("agent_command:t1", true, None, None);
         assert!(app.conversation.command.is_none());
         assert_eq!(app.composer.text, "");
         assert_eq!(app.messages.len(), rows);
+
+        // Losing the connection meanwhile frees Send and asks, never resending by itself.
+        app.composer = TextEdit::new("/compact");
+        app.conversation.command = Some(CommandSend {
+            token: "t0".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.bots.busy = true;
+        app.mark_delivery_interrupted();
+        assert!(app.conversation.command.is_none() && !app.bots.busy);
+        assert!(app.conversation.uncertain.take().is_some_and(|sent| sent.command.is_some()));
 
         // A rejection keeps the draft and shows why; a lost reply is uncertain, never resent.
         app.composer = TextEdit::new("/compact");
@@ -5398,10 +6185,18 @@ mod upload_tests {
             text: String::new(),
             raw: "/compact".into(),
         });
-        app.on_agent_workflow_reply("agent_command:t2", false, None, Some("OpenCode server version mismatch: 1 != 2".into()));
+        app.on_agent_workflow_reply(
+            "agent_command:t2",
+            false,
+            None,
+            Some("OpenCode server version mismatch: 1 != 2".into()),
+        );
         assert_eq!(app.composer.text, "/compact");
         assert!(app.conversation.restart_needs_server);
         assert!(app.conversation.recovery_error.is_some());
+        // The server restart finishing for an agent no longer open restarts nothing else.
+        app.on_agent_workflow_reply("opencode_restart:elsewhere", true, None, None);
+        assert!(!app.conversation.restarting && app.shell.feedback.is_some());
         app.conversation.command = Some(CommandSend {
             token: "t3".into(),
             name: "compact".into(),
@@ -5421,6 +6216,10 @@ mod upload_tests {
             ("t3a", Some("Server Error")),
             ("t3b", None),
             ("t3d", Some("The link closed.")),
+            (
+                "t3h",
+                Some("Connection lost. workstation dropped before it answered."),
+            ),
             ("t3e", Some("workstation did not answer in time.")),
         ] {
             app.conversation.uncertain = None;
@@ -5437,13 +6236,21 @@ mod upload_tests {
                 None,
                 error.map(str::to_owned),
             );
-            assert!(app.conversation.uncertain.is_some(), "{error:?} leaves delivery unknown");
+            assert!(
+                app.conversation.uncertain.is_some(),
+                "{error:?} leaves delivery unknown"
+            );
             assert!(app.conversation.recovery_error.is_none());
         }
+        assert!(send_unconfirmed("workstation did not answer in time."));
+        assert!(!send_unconfirmed("workstation is not connected."));
         // A definitive refusal leaves nothing pending: the draft stays to edit and send.
         for (token, error) in [
             ("t3f", "workstation is not connected."),
-            ("t3g", "The agent is running a compaction turn and cannot take this yet; try again when it ends."),
+            (
+                "t3g",
+                "The agent is running a compaction turn and cannot take this yet; try again when it ends.",
+            ),
         ] {
             app.conversation.uncertain = None;
             app.conversation.recovery_error = None;
@@ -5454,7 +6261,12 @@ mod upload_tests {
                 text: String::new(),
                 raw: "/compact".into(),
             });
-            app.on_agent_workflow_reply(&format!("agent_command:{token}"), false, None, Some(error.into()));
+            app.on_agent_workflow_reply(
+                &format!("agent_command:{token}"),
+                false,
+                None,
+                Some(error.into()),
+            );
             assert!(app.conversation.uncertain.is_none(), "{error} is a refusal");
             assert!(!app.conversation.sending(), "{error} frees Send");
             assert_eq!(app.conversation.recovery_error.as_deref(), Some(error));
@@ -5512,26 +6324,60 @@ mod upload_tests {
         assert_eq!(picker.query.text, "parity");
         assert_eq!(picker.provider, session.harness);
         assert_eq!(picker.history_project.as_deref(), Some(session.project_id.as_str()));
-        assert_eq!(picker.replace_process_id.as_deref(), Some(session.process_id.as_str()));
+        assert_eq!(
+            picker.replace_process_id.as_deref(),
+            Some(session.process_id.as_str())
+        );
+        assert_eq!(picker.error.as_deref(), Some(RESUME_OFFLINE_ERROR));
+        let segments = match_segments("before \u{2}match\u{3} after");
+        assert_eq!(
+            segments,
+            vec![
+                MatchSegment {
+                    text: "before ".into(),
+                    matched: false
+                },
+                MatchSegment {
+                    text: "match".into(),
+                    matched: true
+                },
+                MatchSegment {
+                    text: " after".into(),
+                    matched: false
+                },
+            ],
+            "search markers split matched spans instead of showing raw control characters"
+        );
         let own = session.process_id.clone();
+        let app_provider = session.harness.clone();
         let seq = picker.seq;
-        let page = |ids: &[(&str, Option<&str>)]| {
+        let page = |provider: &str, ids: &[(&str, Option<&str>)]| {
             serde_json::json!({ "conversations": ids.iter().map(|(id, process)| {
-                serde_json::json!({ "id": id, "provider": "claude", "processId": process, "messageCount": 1 })
+                serde_json::json!({
+                    "id": id, "provider": provider,
+                    "providerConversationId": format!("native_{id}"),
+                    "processId": process, "messageCount": 1
+                })
             }).collect::<Vec<_>>() })
         };
         app.conversation.resume.as_mut().unwrap().seq += 1;
         app.on_agent_workflow_reply(
             &format!("resume_pick:{seq}:search"),
             true,
-            Some(page(&[("stale", None)])),
+            Some(page(&app_provider, &[("stale", None)])),
             None,
         );
-        assert!(app.conversation.resume.as_ref().unwrap().results.is_empty(), "stale read dropped");
+        assert!(
+            app.conversation.resume.as_ref().unwrap().results.is_empty(),
+            "stale read dropped"
+        );
         app.on_agent_workflow_reply(
             &format!("resume_pick:{}:search", seq + 1),
             true,
-            Some(page(&[("mine", Some(own.as_str())), ("other", Some("proc_x"))])),
+            Some(page(
+                &app_provider,
+                &[("mine", Some(own.as_str())), ("other", Some("proc_x"))],
+            )),
             None,
         );
         let ids: Vec<&str> = app
@@ -5544,7 +6390,259 @@ mod upload_tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, ["other"], "a live agent's own conversation is already open");
+
+        let previous = app.conversation.resume.as_ref().unwrap().seq;
         app.close_resume();
+        app.run_patterm_command("resume", " parity ");
+        let fresh = app.conversation.resume.as_ref().expect("reopened picker");
+        assert_ne!(fresh.seq, previous, "reopening never reuses a read token");
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{previous}:search"),
+            true,
+            Some(page(&app_provider, &[("late", None)])),
+            None,
+        );
+        assert!(
+            app.conversation.resume.as_ref().unwrap().results.is_empty(),
+            "a closed picker's read cannot land after reopening"
+        );
+        app.close_resume();
+
+        // A read or activation belongs to the paired host identity captured when it began.
+        app.run_patterm_command("resume", "");
+        let picker = app.conversation.resume.as_mut().unwrap();
+        picker.host = Some("work".into());
+        picker.peer_id = Some("peer_a".into());
+        picker.seq += 1;
+        let guarded_seq = picker.seq;
+        app.peers.insert("work".into(), "peer_a".into());
+        app.peers.insert("work".into(), "peer_b".into());
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{guarded_seq}:search"),
+            true,
+            Some(page(&app_provider, &[("wrong_host", None)])),
+            None,
+        );
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert!(picker.results.is_empty(), "a replaced paired host's read is dropped");
+        assert_eq!(picker.error.as_deref(), Some(RESUME_HOST_CHANGED));
+        app.close_resume();
+        app.peers.clear();
+
+        // Offline resume reports why instead of sending an activation.
+        app.run_patterm_command("resume", "");
+        app.resume_pick("conv_offline");
+        let picker = app.conversation.resume.as_ref().unwrap();
+        assert_eq!(picker.error.as_deref(), Some(RESUME_OFFLINE_ERROR));
+        assert!(!picker.busy && app.resume.in_flight.is_empty());
+        app.close_resume();
+
+        // Typed searches wait for the debounce, and stale reads or activations never land.
+        let mut live = AppState::demo();
+        live.conn = ConnState::Live;
+        live.net = Some(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut tx = rune::Tx::default();
+        live.run_patterm_command("resume", "deploy");
+        let picker = live.conversation.resume.as_ref().expect("live picker");
+        assert!(picker.search_pending && !picker.loading);
+        let first_seq = picker.seq;
+        assert!(
+            !live.resume_picker_poll(0.0, &mut tx),
+            "debounce starts on the first poll"
+        );
+        assert_eq!(live.conversation.resume.as_ref().unwrap().seq, first_seq);
+        assert!(!live.resume_picker_poll(0.17, &mut tx));
+        assert!(live.resume_picker_poll(0.19, &mut tx), "the due search sends");
+        let picker = live.conversation.resume.as_ref().unwrap();
+        assert!(picker.loading && !picker.search_pending);
+        assert_ne!(picker.seq, first_seq);
+        let live_provider = live.conversation.resume.as_ref().unwrap().provider.clone();
+        live.on_agent_workflow_reply(
+            &format!("resume_pick:{first_seq}:search"),
+            true,
+            Some(page(&live_provider, &[("stale_debounce", None)])),
+            None,
+        );
+        assert!(live.conversation.resume.as_ref().unwrap().results.is_empty());
+        let seq = live.conversation.resume.as_ref().unwrap().seq;
+        live.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:search"),
+            true,
+            Some(page(&live_provider, &[("fresh", None)])),
+            None,
+        );
+        assert_eq!(
+            live.conversation
+                .resume
+                .as_ref()
+                .unwrap()
+                .results
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fresh"]
+        );
+
+        // Unsupported/missing native ids, another provider and live sessions are
+        // filtered by the shared resumability rule; an ended session's row stays.
+        let mut ended = live.sessions[0].clone();
+        ended.id = "sess_ended".into();
+        ended.status = "exited".into();
+        live.sessions.push(ended);
+        let seq = live.conversation.resume.as_ref().unwrap().seq;
+        live.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:search"),
+            true,
+            Some(serde_json::json!({ "conversations": [
+                {"id": "wrong_provider", "provider": "claude",
+                 "providerConversationId": "native_wrong", "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "no_native", "provider": live_provider.clone(),
+                 "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "unknown_provider", "provider": "mystery",
+                 "providerConversationId": "native_mystery", "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "live_session", "provider": live_provider.clone(),
+                 "providerConversationId": "native_live", "sessionId": "sess_rune_spike",
+                 "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "ended_session", "provider": live_provider.clone(),
+                 "providerConversationId": "native_ended", "sessionId": "sess_ended",
+                 "updatedAt": "2026-12-17T10:00:00Z"},
+                {"id": "fresh", "provider": live_provider.clone(),
+                 "providerConversationId": "native_fresh", "updatedAt": "2026-12-17T10:00:00Z"}
+            ]})),
+            None,
+        );
+        assert_eq!(
+            live.conversation
+                .resume
+                .as_ref()
+                .unwrap()
+                .results
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ended_session", "fresh"]
+        );
+
+        live.resume_pick("conv_fresh");
+        let first_token =
+            live.conversation.resume.as_ref().unwrap().activation.expect("activation");
+        let first_request =
+            live.resume.in_flight.last().expect("shared resume request").request_id.clone();
+        assert!(first_request.starts_with("resume_shared:go:"));
+        assert!(live.conversation.resume.as_ref().unwrap().busy);
+        live.close_resume();
+        assert!(
+            live.conversation.resume.is_none() && !live.resume.in_flight.is_empty(),
+            "a pending launch outlives the dialog"
+        );
+        live.run_patterm_command("resume", "");
+        live.resume_on_reply(
+            &first_request,
+            true,
+            Some(serde_json::json!({ "session_id": "previous_launch" })),
+            None,
+        );
+        assert!(
+            live.conversation.resume.is_some(),
+            "a fresh picker survives an earlier reply"
+        );
+        live.resume_pick("conv_next");
+        let next_token = live
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .activation
+            .expect("second activation");
+        let next_request = live.resume.in_flight.last().expect("second request").request_id.clone();
+        assert_ne!(next_token, first_token);
+        live.resume_on_reply(
+            &first_request,
+            true,
+            Some(serde_json::json!({ "session_id": "stale_sess" })),
+            None,
+        );
+        let picker = live.conversation.resume.as_ref().expect("newer dialog stays open");
+        assert_eq!(
+            picker.activation,
+            Some(next_token),
+            "a stale activation reply is ignored"
+        );
+        live.resume_on_reply(&next_request, false, None, Some("refused".into()));
+        let picker = live.conversation.resume.as_ref().unwrap();
+        assert!(!picker.busy && picker.activation.is_none());
+        assert_eq!(picker.error.as_deref(), Some("refused"));
+        assert!(live.resume.in_flight.is_empty());
+
+        live.close_resume();
+        live.run_patterm_command("resume", "");
+        {
+            let picker = live.conversation.resume.as_mut().unwrap();
+            picker.host = Some("work".into());
+            picker.peer_id = Some("peer_a".into());
+        }
+        live.peers.insert("work".into(), "peer_a".into());
+        live.resume_pick("work:conv_peer");
+        let peer_request =
+            live.resume.in_flight.last().expect("peer resume request").request_id.clone();
+        live.close_resume();
+        live.peers.insert("work".into(), "peer_b".into());
+        live.resume_on_reply(
+            &peer_request,
+            true,
+            Some(serde_json::json!({ "session_id": "work:sess" })),
+            None,
+        );
+        assert!(
+            live.resume.activations.is_empty(),
+            "a replaced paired host's activation is dropped before navigation"
+        );
+        assert!(live.resume.in_flight.is_empty());
+
+        // An accepted launch still navigates after the dialog closed.
+        live.close_resume();
+        live.run_patterm_command("resume", "");
+        live.resume_pick("conv_closed");
+        let closed_request =
+            live.resume.in_flight.last().expect("closed activation").request_id.clone();
+        live.close_resume();
+        live.resume_on_reply(
+            &closed_request,
+            true,
+            Some(serde_json::json!({ "session_id": "sess_resumed" })),
+            None,
+        );
+        assert!(live.resume.in_flight.is_empty());
+        assert!(live.conversation.resume.is_none());
+        assert!(
+            live.resume
+                .activations
+                .iter()
+                .any(|pending| pending.session_id == "sess_resumed"),
+            "accepted launch waits for the workbench"
+        );
+
+        live.run_patterm_command("resume", "");
+        live.resume_pick("conv_background");
+        let background_request =
+            live.resume.in_flight.last().expect("background request").request_id.clone();
+        let original = live.active_session().unwrap().clone();
+        let mut other = original.clone();
+        other.id = "other_session".into();
+        other.process_id = "other_process".into();
+        live.sessions.push(other);
+        live.select_session("other_session");
+        live.resume_on_reply(
+            &background_request,
+            true,
+            Some(serde_json::json!({ "session_id": original.id })),
+            None,
+        );
+        assert_eq!(live.selected_session_id.as_deref(), Some("other_session"));
+        assert!(live.resume.in_flight.is_empty());
 
         // A stopped agent offers only /restart and /resume, and sends nothing else.
         let session = app.selected_session_id.clone().unwrap();
@@ -5563,22 +6661,11 @@ mod upload_tests {
     fn correctness_files_and_launch_replies_stay_with_their_recipient() {
         let mut app = AppState::demo();
         let first = app.selected_project_id.clone().unwrap();
-        let second = app
-            .projects
-            .iter()
-            .find(|p| p.id != first)
-            .unwrap()
-            .id
-            .clone();
+        let second = app.projects.iter().find(|p| p.id != first).unwrap().id.clone();
         app.open_new_conversation();
         app.shell.launch_prompt = rune::TextEdit::new("one");
         app.composer_files_mut().push(chip("launch.txt", None));
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/one"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/one"})), None);
         assert_eq!(app.ready_files()[0].path, "/stored/one");
         app.shell.launch_origin = Some((first.clone(), "one".into(), vec!["a".into()]));
         app.select_project(&second);
@@ -5594,12 +6681,7 @@ mod upload_tests {
         app.composer_files_mut().push(chip("bot.txt", None));
         app.select_bot("catwalk");
         assert!(app.composer_files().is_empty());
-        app.on_upload_reply(
-            "a",
-            true,
-            Some(serde_json::json!({"path":"/stored/bot"})),
-            None,
-        );
+        app.on_upload_reply("a", true, Some(serde_json::json!({"path":"/stored/bot"})), None);
         app.select_bot("assistant");
         assert_eq!(app.ready_files()[0].path, "/stored/bot");
     }
@@ -5610,21 +6692,9 @@ mod upload_tests {
 
         let mut app = AppState::demo();
         let first = app.selected_project_id.clone().unwrap();
-        let second = app
-            .projects
-            .iter()
-            .find(|p| p.id != first)
-            .unwrap()
-            .id
-            .clone();
+        let second = app.projects.iter().find(|p| p.id != first).unwrap().id.clone();
         let first_session = app.selected_session_id.clone().unwrap();
-        let other_session = app
-            .sessions
-            .iter()
-            .find(|s| s.id != first_session)
-            .unwrap()
-            .id
-            .clone();
+        let other_session = app.sessions.iter().find(|s| s.id != first_session).unwrap().id.clone();
         let picked = || FileHandle::from_bytes("notes.txt", b"one".to_vec());
 
         // A result attaches to the thread that opened the picker.
@@ -5632,7 +6702,11 @@ mod upload_tests {
         app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
         assert_eq!(app.composer_files().len(), 1);
         app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
-        assert_eq!(app.composer_files().len(), 2, "separate picks are not silently blocked");
+        assert_eq!(
+            app.composer_files().len(),
+            2,
+            "separate picks are not silently blocked"
+        );
 
         // Cancellation is silent.
         app.shell.feedback = None;
@@ -5643,7 +6717,9 @@ mod upload_tests {
         // Picker failures show a safe, actionable notice, never raw provider details.
         app.finish_attachment_picker(
             &scope,
-            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+            Err(FileDialogError(
+                "no XDG desktop portal FileChooser is available".into(),
+            )),
         );
         assert!(matches!(
             &app.shell.feedback,
@@ -5681,7 +6757,9 @@ mod upload_tests {
         app.finish_attachment_picker(&stale, Ok(Some(vec![picked()])));
         app.finish_attachment_picker(
             &stale,
-            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+            Err(FileDialogError(
+                "no XDG desktop portal FileChooser is available".into(),
+            )),
         );
         assert!(app.composer_files().is_empty());
         assert!(app.shell.feedback.is_none(), "stale picker errors do not surface");
@@ -5691,33 +6769,45 @@ mod upload_tests {
 
         // Changing the session's agent route invalidates an open picker too.
         let route_scope = app.attachment_picker_scope();
-        app.sessions
-            .iter_mut()
-            .find(|s| s.id == first_session)
-            .unwrap()
-            .process_id = "agent_restarted".into();
-        app.finish_attachment_picker(&route_scope, Ok(Some(vec![FileHandle::from_bytes("route.txt", b"x".to_vec())])));
+        app.sessions.iter_mut().find(|s| s.id == first_session).unwrap().process_id =
+            "agent_restarted".into();
+        app.finish_attachment_picker(
+            &route_scope,
+            Ok(Some(vec![FileHandle::from_bytes("route.txt", b"x".to_vec())])),
+        );
         assert_eq!(app.composer_files().len(), 2);
 
         // New conversation: a project change while the picker is open drops the result.
         app.open_new_conversation();
         let project_scope = app.attachment_picker_scope();
         app.select_project(&second);
-        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("launch.txt", b"x".to_vec())])));
+        app.finish_attachment_picker(
+            &project_scope,
+            Ok(Some(vec![FileHandle::from_bytes("launch.txt", b"x".to_vec())])),
+        );
         assert!(app.composer_files().is_empty());
         app.select_project(&first);
         assert!(app.composer_files().is_empty());
         let project_scope = app.attachment_picker_scope();
         app.shell.launch_pending = true;
-        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("late.txt", b"x".to_vec())])));
-        assert!(app.composer_files().is_empty(), "launched composer ignores late picks");
+        app.finish_attachment_picker(
+            &project_scope,
+            Ok(Some(vec![FileHandle::from_bytes("late.txt", b"x".to_vec())])),
+        );
+        assert!(
+            app.composer_files().is_empty(),
+            "launched composer ignores late picks"
+        );
         app.shell.launch_pending = false;
 
         // Bots: switching bots while the picker is open drops the result.
         app.select_bot("assistant");
         let bot_scope = app.attachment_picker_scope();
         app.select_bot("catwalk");
-        app.finish_attachment_picker(&bot_scope, Ok(Some(vec![FileHandle::from_bytes("bot.txt", b"x".to_vec())])));
+        app.finish_attachment_picker(
+            &bot_scope,
+            Ok(Some(vec![FileHandle::from_bytes("bot.txt", b"x".to_vec())])),
+        );
         assert!(app.composer_files().is_empty());
         app.select_bot("assistant");
         assert!(app.composer_files().is_empty());
@@ -5726,12 +6816,7 @@ mod upload_tests {
         assert!(app.bot_observing(), "bot without control observes");
         assert!(!app.composer_takes_attachments(), "observing bot refuses attachments");
         app.conn = ConnState::Demo;
-        app.bots
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "assistant")
-            .unwrap()
-            .enabled = false;
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().enabled = false;
         assert!(!app.composer_takes_attachments(), "disabled bot refuses attachments");
 
         // Sign-out and disconnects invalidate an open picker even after reconnecting.
@@ -5739,7 +6824,9 @@ mod upload_tests {
         let mut tx = rune::Tx::default();
         let stale = linked.attachment_picker_scope();
         linked.on_net_event(
-            crate::net::NetEvent::Disconnected { reason: "lost".into() },
+            crate::net::NetEvent::Disconnected {
+                reason: "lost".into(),
+            },
             &mut tx,
         );
         assert_ne!(linked.attachment_picker_epoch, stale.epoch);
@@ -5749,14 +6836,22 @@ mod upload_tests {
             &stale,
             Ok(Some(vec![FileHandle::from_bytes("stale.txt", b"x".to_vec())])),
         );
-        assert!(linked.composer_files().is_empty(), "reconnected draft ignores old picker");
+        assert!(
+            linked.composer_files().is_empty(),
+            "reconnected draft ignores old picker"
+        );
         let stale = linked.attachment_picker_scope();
         linked.on_net_event(
-            crate::net::NetEvent::AuthRequired { detail: "Sign in again".into() },
+            crate::net::NetEvent::AuthRequired {
+                detail: "Sign in again".into(),
+            },
             &mut tx,
         );
         assert_ne!(linked.attachment_picker_epoch, stale.epoch);
-        assert_eq!(attachment_picker_error("timed out"), "The file picker timed out. Try again.");
+        assert_eq!(
+            attachment_picker_error("timed out"),
+            "The file picker timed out. Try again."
+        );
         assert_eq!(
             attachment_picker_error("not supported"),
             "File picker isn't available in this build. Update Patterm, then try again."

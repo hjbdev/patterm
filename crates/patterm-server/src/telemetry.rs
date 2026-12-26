@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::settings::{AppearanceSettings, WorkspaceLayout};
+use patterm_protocol::settings::AppearanceSettings;
 use patterm_protocol::telemetry::{
     TelemetryAccepted, TelemetryFeedback, TelemetryHost, TelemetryRecord, TelemetrySettings,
     TelemetrySettingsUpdate, is_uuid, project_key,
@@ -24,7 +24,6 @@ use tokio::sync::watch;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::history::semantic::SemanticSearchSettings;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
 
@@ -599,12 +598,7 @@ fn context() -> Map<String, Value> {
 async fn changed_settings(db: &Database) -> AppResult<Vec<String>> {
     let sections = [
         ("appearance", section::<AppearanceSettings>(db).await?),
-        ("workspace_layout", section::<WorkspaceLayout>(db).await?),
         ("usage_plans", section::<UsagePlanSettings>(db).await?),
-        (
-            "semantic_search",
-            section::<SemanticSearchSettings>(db).await?,
-        ),
     ];
     let mut changed = Vec::new();
     for (name, (value, fallback)) in sections {

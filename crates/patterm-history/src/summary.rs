@@ -780,6 +780,50 @@ mod tests {
         history.writer().replace_messages(id, &rows).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn message_counts_leave_out_quiet_replies() {
+        let scratch = Scratch::new("quiet-count");
+        let quiet = scratch.0.join("quiet");
+        let history = History::open(
+            &scratch.0.join("history.db"),
+            Options {
+                quiet_replies: Some(quiet.clone()),
+                ..Options::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = [
+            ("user", "hello"),
+            ("assistant", "NO_REPLY"),
+            ("assistant", "NO_REPLY"),
+            ("user", "NO_REPLY"),
+        ];
+        for id in ["one", "two"] {
+            conversation(&history, id, id, Some(id), "now", &rows).await;
+        }
+        sqlx::query(
+            "update conversation_messages
+             set metadata = json_object('source', 'claude-jsonl', 'nativeMessageId', 'native-' || seq)",
+        )
+        .execute(&history.writer().pool)
+        .await
+        .unwrap();
+        std::fs::create_dir_all(quiet.join("one")).unwrap();
+        std::fs::write(quiet.join("one").join("native-1"), "").unwrap();
+
+        let mut counts: Vec<(String, i64)> = history
+            .reader()
+            .conversations_by_ids(&["one".to_owned(), "two".to_owned()])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.message_count))
+            .collect();
+        counts.sort();
+        assert_eq!(counts, [("one".to_owned(), 3), ("two".to_owned(), 4)]);
+    }
+
     async fn publish(history: &History, id: &str, rows: &[(&str, &str)]) {
         let mut prefix = String::new();
         let mut bytes = 0;

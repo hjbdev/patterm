@@ -3,8 +3,8 @@
 
 use rune::{Color, El, Icon, LoopSpec, col, el, icon, row, text};
 
+use crate::activity::AgentActivity;
 use crate::ds::{self, icons, r, sz, ty};
-use crate::state::AppState;
 
 /// Activity indicator matching Vue's `StatusRing.vue` + `lib/statusIcons.ts` (Penpot Page 02 & 04):
 /// - Working/thinking: monochrome 16px rotating comet ring (`#FAFAFA` over `#D4D4D8 @ 22%`)
@@ -16,26 +16,24 @@ use crate::state::AppState;
 ///   as `StatusRing.vue`'s mask draws it.
 ///
 /// Never uses filled green dots.
-pub fn status_dot(activity: &str) -> El {
+pub fn status_dot(activity: AgentActivity) -> El {
     let p = ds::c();
     let glyph = match activity {
-        "working" | "thinking" => icon(&icons::STATUS_RING_WORKING, 16.0)
+        AgentActivity::Working | AgentActivity::Thinking => icon(&icons::STATUS_RING_WORKING, 16.0)
             .color(p.primary)
             .looping(LoopSpec::rotation(1.1)),
-        "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
-        "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
-        "closing" => row()
-            .w(14.0)
-            .h(14.0)
-            .center()
-            .child(
-                text("✓")
-                    .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
-                    .color(p.primary.alpha(0.75))
-                    .single_line(),
-            ),
-        "dead" => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
-        _ => el()
+        AgentActivity::Permission | AgentActivity::Question => {
+            icon(&icons::QUESTION_MARK, 16.0).color(p.warning)
+        }
+        AgentActivity::Error => icon(&icons::CLOSE, 16.0).color(p.danger),
+        AgentActivity::Closing => row().w(14.0).h(14.0).center().child(
+            text("✓")
+                .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
+                .color(p.primary.alpha(0.75))
+                .single_line(),
+        ),
+        AgentActivity::Dead => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
+        AgentActivity::Idle | AgentActivity::Unknown => el()
             .w(IDLE_RING_D)
             .h(IDLE_RING_D)
             .radius(IDLE_RING_D / 2.0)
@@ -64,8 +62,7 @@ pub fn ring_count(count: usize, color: Color) -> El {
         )
 }
 
-/// Borderless translucent context header chip matching `CHIP` in
-/// `resources/js/Components/session-context/rowAction.ts` (Penpot Page 04 & 05):
+/// Borderless translucent context header chip (Penpot Page 04 & 05):
 /// `h-[30px] rounded-md (10.8) bg-white/[0.06] (open: /14) px-2.5 text-[13px] foreground/85`,
 /// 14px muted icon, **NO border**.
 pub fn context_chip<S: 'static>(
@@ -115,7 +112,11 @@ pub fn context_chip_state<S: 'static>(
         .child(
             text(label)
                 .font(ty::tool_row())
-                .color(if open || pinned { p.primary } else { p.text_soft })
+                .color(if open || pinned {
+                    p.primary
+                } else {
+                    p.text_soft
+                })
                 .max_w(192.0)
                 .truncate(),
         )
@@ -138,7 +139,11 @@ pub fn seg_button<S: 'static>(
         .px(8.0)
         .radius(r::SEG)
         .center()
-        .fill(if active { c.row_active } else { Color::TRANSPARENT })
+        .fill(if active {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.98)
@@ -191,21 +196,17 @@ pub fn icon_button<S: 'static>(
         .press_fill(c.chip_active)
         .press_scale(0.95)
         .on_press(on_press)
-        .child(
-            icon(glyph, glyph_size)
-                .color(c.text_muted)
-                .group_color(c.primary),
-        )
+        .child(icon(glyph, glyph_size).color(c.text_muted).group_color(c.primary))
 }
 
-/// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
-pub fn mobile_back_button() -> El {
+/// A phone-sized ghost icon button (44×44 `rounded-lg`). The caller adds `on_press`.
+pub fn touch_icon_button(key: impl Into<String>, label: impl Into<String>, glyph: El) -> El {
     let c = ds::c();
     row()
-        .key("mobile-back-btn")
+        .key(key.into())
         .role("button")
+        .label(label.into())
         .focusable(true)
-        .label("Back to home")
         .w(sz::TOUCH_MIN_H)
         .h(sz::TOUCH_MIN_H)
         .radius(r::LG)
@@ -213,9 +214,5 @@ pub fn mobile_back_button() -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.animated();
-            st.open_mobile_home();
-        })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary))
+        .child(glyph)
 }

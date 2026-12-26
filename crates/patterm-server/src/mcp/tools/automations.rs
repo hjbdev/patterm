@@ -229,7 +229,12 @@ async fn list(call: Call, args: ListArgs) -> AppResult<Value> {
     let caller = &call.caller;
     let project_filter = if caller.has_workspace_scope() {
         match args.project_id.as_deref() {
-            Some(pid) => Some(caller.project_for(&call.app.db, Some(pid)).await?.unwrap_or_default()),
+            Some(pid) => Some(
+                caller
+                    .project_for(&call.app.db, Some(pid))
+                    .await?
+                    .unwrap_or_default(),
+            ),
             None => None,
         }
     } else if caller.is_bot() {
@@ -238,7 +243,9 @@ async fn list(call: Call, args: ListArgs) -> AppResult<Value> {
             None => None,
         }
     } else {
-        caller.project_for(&call.app.db, args.project_id.as_deref()).await?
+        caller
+            .project_for(&call.app.db, args.project_id.as_deref())
+            .await?
     };
 
     let all = call

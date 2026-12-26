@@ -1,17 +1,12 @@
-//! HTML figures: pages agents show in their replies with `html_render`.
+//! Figures agents show in their replies. [`native`] draws and stores today's.
 //!
-//! An agent sends its own page, or names a saved template and the data it
-//! draws. Patterm checks it, copies the local images and videos it shows
-//! into content-addressed stores, and keeps the validated page by its hash
-//! in `rendered_figures`, so a reply that keeps only `{ id, sha256 }` still
-//! draws. The page appears only where the reply places its
-//! `[patterm_figure:id]`; the client draws it in the sandboxed
-//! `/figure-frame`.
+//! The rest is the HTML pages before them, kept by hash in
+//! `rendered_figures`. Nothing makes or draws one now, but a paired host on an
+//! older version still reads them.
 
 pub mod images;
 pub mod native;
 pub mod native_templates;
-pub mod page;
 pub mod templates;
 pub mod videos;
 
@@ -20,33 +15,20 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::figures::StoredFigure;
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 
 use crate::app::App;
 use crate::database::Database;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::events::{self, DataChanged};
 use crate::mcp::Caller;
 use crate::settings;
-use crate::util::js_trim;
-use images::FigureImages;
-use videos::{FigureVideos, MAX_VIDEO_BYTES};
 
-pub const MAX_HTML_CHARS: usize = 512_000;
 pub const MAX_DATA_CHARS: usize = 128_000;
-const MAX_TITLE_CHARS: usize = 200;
-const MAX_TEMPLATE_NAME_CHARS: usize = 120;
-const MAX_INPUT_ERRORS: usize = 8;
 const SETTING: &str = "agents.figures.v1";
-const ARGUMENTS: [&str; 7] = [
-    "id", "title", "html", "template", "version", "data", "height",
-];
 
 static FIGURE_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^[A-Za-z0-9_][A-Za-z0-9_-]{0,47}$").expect("figure ID pattern"));
@@ -58,22 +40,6 @@ pub static TEMPLATE_NAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 pub const TEMPLATE_NAME_MESSAGE: &str =
     "use lowercase letters, digits and -, in parts split by /, such as status-cards/verdict";
-
-/// The stores a figure's local files are copied into.
-#[derive(Debug)]
-pub struct Figures {
-    pub images: FigureImages,
-    pub videos: FigureVideos,
-}
-
-impl Figures {
-    pub fn new(data_dir: &Path) -> Self {
-        Self {
-            images: FigureImages::new(data_dir),
-            videos: FigureVideos::new(data_dir),
-        }
-    }
-}
 
 // The figures switch. A tool's availability is checked without the
 // database, so this holds the last value read or written: at start-up,
@@ -106,248 +72,8 @@ pub fn switched_off() -> bool {
     !ENABLED.load(Ordering::Relaxed)
 }
 
-/// `html_render`: checks the page, stores the local files it shows and the
-/// page itself, and returns the reference the reply places.
-pub async fn render(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppResult<Value> {
-    let input = RenderInput::read(args).map_err(|errors| rejected(&errors))?;
-    let id = input
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("fig_{}", hex::encode(rand::random::<[u8; 3]>())));
-    let reference = format!("[patterm_figure:{id}]");
-    let shown = format!(
-        "Not shown yet. Put {reference} on its own line in your reply where it belongs and write around it; do not describe what the page already shows."
-    );
-    let mut page = Map::new();
-    if let Some(id) = &input.id {
-        page.insert("id".into(), json!(id));
-    }
-    page.insert("title".into(), json!(input.title));
-    if let Some(height) = args.get("height") {
-        page.insert("height".into(), height.clone());
-    }
-    let mut reply = Map::new();
-    reply.insert("ok".into(), json!(true));
-    reply.insert("ref".into(), json!(reference));
-    reply.insert("shown".into(), json!(shown));
-    if let Some(template) = input.template {
-        let data = args.get("data").cloned().unwrap_or(Value::Null);
-        let (name, version) = templates::check(&app.db, &template, input.version, &data)
-            .await?
-            .map_err(|errors| rejected(&errors))?;
-        page.insert("template".into(), json!(template));
-        page.insert("data".into(), data);
-        let drawn = json!({ "name": name, "version": version });
-        let sha256 = save(&app.db, json!({ "page": page, "template": drawn })).await?;
-        reply.insert("template".into(), drawn);
-        reply.insert("sha256".into(), json!(sha256));
-        return Ok(Value::Object(reply));
-    }
-    let html = input.html.unwrap_or_default();
-    let local = store_local(&app.figures, caller, &html).await?;
-    let (images, videos) = (local.images, local.videos);
-    let errors = [local.image_errors, local.video_errors].concat();
-    if !errors.is_empty() {
-        return Err(rejected(&errors));
-    }
-    page.insert("html".into(), json!(html));
-    let mut stored = Map::new();
-    stored.insert("page".into(), Value::Object(page));
-    if !images.is_empty() {
-        stored.insert("images".into(), Value::Object(images.clone()));
-        reply.insert("images".into(), Value::Object(images));
-    }
-    if !videos.is_empty() {
-        stored.insert("videos".into(), Value::Object(videos.clone()));
-        reply.insert("videos".into(), Value::Object(videos));
-    }
-    let sha256 = save(&app.db, Value::Object(stored)).await?;
-    reply.insert("sha256".into(), json!(sha256));
-    Ok(Value::Object(reply))
-}
-
-/// The local images and videos a page shows, copied into the figure
-/// stores, with what couldn't be.
-pub struct StoredLocal {
-    /// Each requested path's image hash.
-    pub images: Map<String, Value>,
-    pub videos: Map<String, Value>,
-    pub image_errors: Vec<String>,
-    pub video_errors: Vec<String>,
-}
-
-pub async fn store_local(figures: &Figures, caller: &Caller, html: &str) -> AppResult<StoredLocal> {
-    let roots = Roots::of(caller).await;
-    let mut image_errors = Vec::new();
-    let mut images = Map::new();
-    for requested in image_paths(html) {
-        let Some(file) = roots.file(&requested).await else {
-            image_errors.push(outside(&requested));
-            continue;
-        };
-        match figures.images.from_file(&file).await {
-            Some(sha256) => {
-                images.insert(requested, json!(sha256));
-            }
-            None => image_errors.push(format!(
-                "\"{requested}\" is not a PNG, JPEG, GIF or WebP image under 10 MB"
-            )),
-        }
-    }
-    let mut video_errors = Vec::new();
-    let mut videos = Map::new();
-    for requested in video_paths(html) {
-        let Some(file) = roots.file(&requested).await else {
-            video_errors.push(outside(&requested));
-            continue;
-        };
-        match figures
-            .videos
-            .from_file(&file, |real| roots.contains(real))
-            .await
-        {
-            Some(video) => {
-                videos.insert(requested, json!(video.sha256));
-            }
-            None => video_errors.push(format!(
-                "\"{requested}\" is not an MP4 or WebM video under {} MB",
-                MAX_VIDEO_BYTES / 1024 / 1024
-            )),
-        }
-    }
-    Ok(StoredLocal {
-        images,
-        videos,
-        image_errors,
-        video_errors,
-    })
-}
-
-fn outside(requested: &str) -> String {
+pub(crate) fn outside(requested: &str) -> String {
     format!("\"{requested}\" must be an existing file inside your working directory or the project")
-}
-
-fn rejected(errors: &[String]) -> AppError {
-    AppError::http(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        format!(
-            "html_render: nothing was rendered. Fix these and call again:\n{}",
-            templates::bullets(errors)
-        ),
-    )
-}
-
-/// `html_render`'s arguments, checked as the TypeScript server's zod
-/// schema checked them, with its messages. The input schema has already
-/// checked their types.
-struct RenderInput {
-    id: Option<String>,
-    title: String,
-    html: Option<String>,
-    template: Option<String>,
-    version: Option<i64>,
-}
-
-impl RenderInput {
-    fn read(args: &Map<String, Value>) -> Result<Self, Vec<String>> {
-        let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_owned);
-        let mut issues = Vec::new();
-        let id = text("id");
-        if id.as_deref().is_some_and(|id| !FIGURE_ID.is_match(id)) {
-            issues.push("id: use letters, digits, _ and -, up to 48".to_owned());
-        }
-        let title = js_trim(&text("title").unwrap_or_default()).to_owned();
-        if utf16_len(&title) < 1 {
-            issues.push("title: String must contain at least 1 character(s)".to_owned());
-        }
-        if utf16_len(&title) > MAX_TITLE_CHARS {
-            issues.push(format!(
-                "title: String must contain at most {MAX_TITLE_CHARS} character(s)"
-            ));
-        }
-        let html = text("html");
-        if let Some(html) = &html {
-            if html.is_empty() {
-                issues.push("html: send the page as html".to_owned());
-            } else if utf16_len(html) > MAX_HTML_CHARS {
-                issues.push(format!(
-                    "html: keep the page under {MAX_HTML_CHARS} characters"
-                ));
-            }
-        }
-        let template = text("template");
-        if let Some(template) = &template {
-            if utf16_len(template) > MAX_TEMPLATE_NAME_CHARS {
-                issues.push(format!(
-                    "template: String must contain at most {MAX_TEMPLATE_NAME_CHARS} character(s)"
-                ));
-            }
-            if !TEMPLATE_NAME.is_match(template) {
-                issues.push(format!("template: {TEMPLATE_NAME_MESSAGE}"));
-            }
-        }
-        let version = args
-            .get("version")
-            .and_then(Value::as_f64)
-            .map(|version| version as i64);
-        if version.is_some_and(|version| version < 1) {
-            issues.push("version: Number must be greater than or equal to 1".to_owned());
-        }
-        let unknown: Vec<String> = args
-            .keys()
-            .filter(|key| !ARGUMENTS.contains(&key.as_str()))
-            .map(|key| format!("'{key}'"))
-            .collect();
-        if !unknown.is_empty() {
-            issues.push(format!(
-                "input: Unrecognized key(s) in object: {}",
-                unknown.join(", ")
-            ));
-        }
-        let data = args.contains_key("data");
-        match (&html, &template) {
-            (Some(_), Some(_)) => {
-                issues.push("template: send html or template, not both".to_owned())
-            }
-            (None, None) => issues.push(
-                "html: send the page as html, or name a saved template with its data".to_owned(),
-            ),
-            _ => {}
-        }
-        if template.is_none() && (data || version.is_some()) {
-            let field = if data { "data" } else { "version" };
-            issues.push(format!("{field}: data and version go with template"));
-        }
-        if template.is_some() && !data {
-            issues.push("data: send the data the template draws".to_owned());
-        }
-        if !issues.is_empty() {
-            issues.truncate(MAX_INPUT_ERRORS);
-            return Err(issues);
-        }
-        Ok(Self {
-            id,
-            title,
-            html,
-            template,
-            version,
-        })
-    }
-}
-
-/// Stores a validated page by the hash of its JSON and returns the hash.
-async fn save(db: &Database, figure: Value) -> AppResult<String> {
-    let payload = js_json(&figure);
-    let sha256 = hex::encode(Sha256::digest(&payload));
-    sqlx::query(
-        "insert or ignore into rendered_figures (sha256, payload_json, created_at) values (?, ?, ?)",
-    )
-    .bind(&sha256)
-    .bind(&payload)
-    .bind(crate::time::now_iso())
-    .execute(db.write())
-    .await?;
-    Ok(sha256)
 }
 
 /// A stored page by its hash, or `None` when it isn't saved or no longer
@@ -379,14 +105,14 @@ pub async fn stored(db: &Database, sha256: &str) -> AppResult<Option<StoredFigur
 
 /// Where a caller's files may come from: its working directory and its
 /// project.
-struct Roots {
+pub(crate) struct Roots {
     cwd: Option<PathBuf>,
     /// Each root resolved once, before any file is opened.
     real: Vec<PathBuf>,
 }
 
 impl Roots {
-    async fn of(caller: &Caller) -> Self {
+    pub(crate) async fn of(caller: &Caller) -> Self {
         let named: Vec<PathBuf> = [&caller.cwd, &caller.project_path]
             .into_iter()
             .flatten()
@@ -395,7 +121,7 @@ impl Roots {
             .collect();
         let mut real = Vec::new();
         for root in &named {
-            if let Ok(resolved) = tokio::fs::canonicalize(root).await {
+            if let Ok(resolved) = patterm_platform::fs::canonicalize_async(&root).await {
                 real.push(resolved);
             }
         }
@@ -406,9 +132,9 @@ impl Roots {
     }
 
     /// The real path of a file the page names, when it is inside a root.
-    async fn file(&self, requested: &str) -> Option<PathBuf> {
+    pub(crate) async fn file(&self, requested: &str) -> Option<PathBuf> {
         let base = self.cwd.as_ref()?;
-        let real = tokio::fs::canonicalize(lexical(&base.join(requested)))
+        let real = patterm_platform::fs::canonicalize_async(&lexical(&base.join(requested)))
             .await
             .ok()?;
         self.contains(&real).then_some(real)
@@ -433,68 +159,6 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     resolved
-}
-
-/// The HTML and CSS syntax a figure names an asset by. Storage captures the
-/// files a page shows; rendering rewrites the same matches in place. Every
-/// pattern puts the text before the value in group 1, a double- or
-/// single-quoted value in groups 2 and 3, a bare `url()` value in group 4,
-/// and the `url()` suffix in group 5.
-static IMG_SRC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(<img(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
-        .expect("img pattern")
-});
-static VIDEO_POSTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(<video(?-u:\b)[^>]*?(?-u:\b)poster\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#)
-        .expect("poster pattern")
-});
-static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(url\(\s*)(?:"([^"')\s]+)"|'([^"')\s]+)'|([^"')\s]+))(\s*\))"#)
-        .expect("url pattern")
-});
-static VIDEO_SRC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(<(?:video|source)(?-u:\b)[^>]*?(?-u:\b)src\s*=\s*)(?:"([^"']+)"|'([^"']+)')"#,
-    )
-    .expect("video pattern")
-});
-static DRIVE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z]:[\\/]").expect("drive pattern"));
-static SCHEME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*:").expect("scheme pattern"));
-
-/// A path, not a URL. A Windows drive (`C:\` or `C:/`) looks like a URL
-/// scheme.
-fn is_local(value: &str) -> bool {
-    DRIVE.is_match(value)
-        || (!SCHEME.is_match(value) && !value.starts_with("//") && !value.starts_with('#'))
-}
-
-fn local_paths(page: &str, patterns: &[&Regex]) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    for pattern in patterns {
-        for captures in pattern.captures_iter(page) {
-            let Some(value) = captures.iter().skip(2).flatten().next() else {
-                continue;
-            };
-            let value = value.as_str();
-            if is_local(value) && !paths.iter().any(|path| path == value) {
-                paths.push(value.to_owned());
-            }
-        }
-    }
-    paths
-}
-
-/// Local files a page shows through `<img src>`, a video's poster or CSS
-/// `url()`.
-pub fn image_paths(page: &str) -> Vec<String> {
-    local_paths(page, &[&IMG_SRC, &VIDEO_POSTER, &CSS_URL])
-}
-
-/// Local files a page plays through `<video src>` or `<source src>`.
-pub fn video_paths(page: &str) -> Vec<String> {
-    local_paths(page, &[&VIDEO_SRC])
 }
 
 pub fn is_sha256(value: &str) -> bool {

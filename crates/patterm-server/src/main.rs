@@ -19,7 +19,7 @@ use axum::serve::ListenerExt as _;
 use patterm_server::access::ServerAccess;
 use patterm_server::agents::Agents;
 use patterm_server::app::{App, AppOverrides, AppState, init_logging};
-use patterm_server::automations::{Automations, migrate_legacy_routines};
+use patterm_server::automations::{Automations, fail_unfinished_runs, migrate_legacy_routines};
 use patterm_server::config::ServerConfig;
 use patterm_server::mcp::McpSocket;
 use patterm_server::peer::CheckedListener;
@@ -30,7 +30,7 @@ use patterm_server::secrets::{self, proxy::Proxy};
 use patterm_server::snooze::ProjectSnoozes;
 use patterm_server::terminals::{self, frames};
 use patterm_server::timers::Timers;
-use patterm_server::{backup, browser, database, processes, projects, relay, search};
+use patterm_server::{backup, database, processes, projects, relay, search};
 
 /// EX_TEMPFAIL: systemd's `Restart=on-failure` starts the service again.
 const RESTART_EXIT_CODE: u8 = 75;
@@ -52,7 +52,7 @@ fn utf8_args() -> anyhow::Result<Vec<String>> {
 
 fn main() -> ExitCode {
     // Files the server creates are this user's alone.
-    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    patterm_platform::process::private_by_default();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -250,10 +250,7 @@ fn open_regular(
     path: &std::path::Path,
     label: &str,
 ) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+    let file = patterm_platform::fs::no_follow(std::fs::OpenOptions::new().read(true))
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let metadata = file
@@ -307,7 +304,8 @@ fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
         );
     }
     let mut hash = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    // On the heap: Windows gives the main thread a 1 MB stack.
+    let mut buffer = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
         let read = file
@@ -352,8 +350,8 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     } else {
         None
     };
-    backup::before_migrations(&config.data_dir).await?;
     init_logging().map_err(|error| anyhow::anyhow!("the logger could not start: {error}"))?;
+    backup::before_migrations(&config.data_dir).await?;
     let overrides = AppOverrides {
         remote_status: plan
             .as_ref()
@@ -370,6 +368,9 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     migrate_legacy_routines(&app.db)
         .await
         .context("migrating legacy routines to automations failed")?;
+    fail_unfinished_runs(&app.db, None, "Patterm stopped before this run finished.")
+        .await
+        .context("ending interrupted automation runs failed")?;
     Ok((config, lock, app, plan))
 }
 
@@ -397,8 +398,8 @@ async fn serve() -> anyhow::Result<u8> {
     patterm_server::figures::enabled(&app.db)
         .await
         .context("the figures setting could not be read")?;
-    let figures_app = app.clone();
-    tokio::spawn(async move { figures_app.figures.videos.prune().await });
+    let figures_data = config.data_dir.clone();
+    tokio::spawn(async move { patterm_server::figures::videos::prune(&figures_data).await });
     start_terminals(&app).await?;
     let history = app
         .history
@@ -475,6 +476,7 @@ async fn serve() -> anyhow::Result<u8> {
         ready_app.bots.ready(&ready_app);
         patterm_server::bots::relay::Relay::start(&ready_app);
         patterm_server::bots::discord::Discord::start(&ready_app);
+        ready_app.external.start_event_subscriptions(&ready_app);
     });
     let secret_proxy = Proxy::start(app.clone(), &config.data_dir)
         .await
@@ -502,7 +504,12 @@ async fn serve() -> anyhow::Result<u8> {
             .into_make_service_with_connect_info::<SocketAddr>();
         servers.push(tokio::spawn(async move {
             // Through `tap_io`, axum knows the peer address of a custom listener.
-            axum::serve(listener.tap_io(|_| ()), service)
+            let listener = listener.tap_io(|stream| {
+                // Small frames go at once instead of waiting on the last one's
+                // acknowledgement.
+                let _ = stream.set_nodelay(true);
+            });
+            axum::serve(listener, service)
                 .with_graceful_shutdown(async move {
                     // An error means the sender is gone, which also means stop.
                     let _ = stopped.wait_for(|stop| *stop).await;
@@ -527,21 +534,11 @@ async fn serve() -> anyhow::Result<u8> {
     let code = tokio::select! {
         () = app.lifecycle.restart_requested() => RESTART_EXIT_CODE,
         () = app.lifecycle.quit_requested() => 0,
-        () = app.terminals.lost() => {
-            tracing::error!("a terminal host connection ended; restarting to reconnect");
-            RESTART_EXIT_CODE
-        }
-        signal = stop_signal() => {
+        signal = patterm_platform::supervision::stop_requested() => {
             signal?;
             0
         }
     };
-
-    // Close model-install admission as soon as shutdown begins, before the
-    // routine and bot launches resolve or drain. A request that already
-    // resolved history is refused by the installer slot; history.stop still
-    // cancels and settles later.
-    history.close_install();
 
     // Stop in the reverse of starting: sockets and listeners, the database,
     // then the lock. Upgraded sockets outlive axum's graceful shutdown, so
@@ -624,6 +621,7 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .await
         .context("starting the terminal hosts failed")?;
     terminals::socket::release_on_leave(app);
+    terminals::socket::refresh_missed(app);
     let ended = processes::reconcile(&app.db, &inventory)
         .await
         .context("reconciling processes failed")?;
@@ -659,7 +657,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .reap(app)
         .await
         .context("reconciling processes failed")?;
-    browser::preview::clear(&app.browsers).await;
     let browsers_app = app.clone();
     tokio::spawn(async move { browsers_app.browsers.run(&browsers_app).await });
     app.updates
@@ -668,16 +665,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
         .context("reconciling processes failed")?;
     let updates_app = app.clone();
     tokio::spawn(async move { updates_app.updates.run(&updates_app).await });
-    Ok(())
-}
-
-async fn stop_signal() -> anyhow::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        _ = terminate.recv() => {}
-    }
     Ok(())
 }
 

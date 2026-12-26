@@ -736,11 +736,9 @@ impl Run<'_, '_> {
     /// or a Claude subagent file now read with its parent, retires its row.
     /// Otherwise its old parser version would make every later scan full.
     async fn retire_undiscovered(&self, source: &Source, discovered: &[String]) -> Result<()> {
-        let prefix = if source.path.ends_with('/') {
-            source.path.clone()
-        } else {
-            format!("{}/", source.path)
-        };
+        let root = source.path.trim_end_matches(std::path::MAIN_SEPARATOR);
+        let inside =
+            |path: &str| path != source.path && patterm_platform::path::text_contains(root, path);
         let rows: Vec<(String, String)> =
             sqlx::query_as("select id, path from conversation_import_files where provider = ? and status != 'retired'")
                 .bind(source.provider.as_str())
@@ -748,7 +746,7 @@ impl Run<'_, '_> {
                 .await?;
         let retired: Vec<&String> = rows
             .iter()
-            .filter(|(_, path)| path.starts_with(&prefix) && !discovered.contains(path))
+            .filter(|(_, path)| inside(path) && !discovered.contains(path))
             .map(|(id, _)| id)
             .collect();
         if retired.is_empty() {
@@ -1151,6 +1149,7 @@ impl Run<'_, '_> {
             imported_at: now,
         };
         self.history.writer.save_conversation(&row, write).await?;
+        self.history.writer.train_first_dictionary().await?;
         let last_row = match rows.last() {
             Some(last) => Some(last.id.clone()),
             None if appended_from.is_some() => self.last_stored_id(&id).await?,

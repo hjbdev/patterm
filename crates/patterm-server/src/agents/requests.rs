@@ -9,8 +9,6 @@
 //! skill file, reject, or answer a question; everything else escalates.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -20,7 +18,6 @@ use patterm_protocol::conversation::{
 };
 use patterm_protocol::harness_host::{FormAction, PermissionReply};
 use patterm_protocol::notifications::{NotificationKind, NotificationSource};
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -94,6 +91,7 @@ impl RequestKind {
 
 /// A pending native request: what the agent's harness waits on.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Native {
     Permission(Permission),
     Question(QuestionRequest),
@@ -1371,137 +1369,16 @@ fn question_row(id: &str, title: Option<&str>, questions: Option<&QuestionReques
     Value::Object(row)
 }
 
-const PROJECT_SKILL_PREFIXES: [&str; 4] = [
-    ".claude/skills/",
-    ".codex/skills/",
-    ".agents/skills/",
-    ".gemini/skills/",
-];
-
-static SENSITIVE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:\.env(?:$|[.-])|\.ssh$|\.aws$|\.git$|\.gnupg$|\.npmrc$|\.netrc$|\.pypirc$|\.docker$|\.kube$|\.codex$|\.claude$|\.gemini$|auth\.json$|id_(?:rsa|ed25519|ecdsa|dsa)(?:$|\.)|\.?(?:secrets?|credentials?)(?:$|[._-]))").ok()
-});
-static SENSITIVE_EXTENSION: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)\.(?:pem|key|p12|pfx|kdbx)$").ok());
-
 /// Whether a parent may approve this permission once: a one-time read of
 /// one ordinary file in the workspace or a skills directory.
 fn can_approve(source: &Agent, permission: &Permission, capabilities: Interactions) -> bool {
+    if !capabilities.parent_read {
+        return false;
+    }
     let Some(cwd) = source.cwd.as_deref() else {
         return false;
     };
-    let [resource] = permission.resources.as_slice() else {
-        return false;
-    };
-    if !capabilities.parent_read
-        || permission.once != Some(true)
-        || permission.tool_kind.as_deref() != Some("read")
-        || permission.command.is_some()
-        || permission.patch.is_some()
-        || permission.plan.is_some()
-        || utf16_len(resource) > 1_000
-        || utf16_len(cwd) > 1_000
-    {
-        return false;
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let logical_cwd = resolve(Path::new("/"), Path::new(cwd));
-    let Ok(canonical_cwd) = std::fs::canonicalize(&logical_cwd) else {
-        return false;
-    };
-    let requested = resolve(&logical_cwd, &expand_home(resource, home.as_deref()));
-    let Ok(file) = std::fs::canonicalize(&requested) else {
-        return false;
-    };
-    if !std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    let mut roots = vec![(canonical_cwd, logical_cwd.clone(), true)];
-    if let Some(home) = &home {
-        for candidate in [
-            home.join(".config/opencode/skills"),
-            home.join(".claude/skills"),
-            home.join(".codex/skills"),
-            home.join(".agents/skills"),
-            home.join(".gemini/config/skills"),
-            home.join(".gemini/antigravity-cli/builtin/skills"),
-        ] {
-            if let Ok(canonical) = std::fs::canonicalize(&candidate) {
-                roots.push((canonical, resolve(Path::new("/"), &candidate), false));
-            }
-        }
-    }
-    let resolved = roots
-        .iter()
-        .any(|(canonical, _, workspace)| inside_ordinary(canonical, &file, *workspace));
-    let named = roots.iter().any(|(canonical, logical, workspace)| {
-        inside_ordinary(logical, &requested, *workspace)
-            || inside_ordinary(canonical, &requested, *workspace)
-    });
-    resolved && named
-}
-
-fn inside_ordinary(root: &Path, target: &Path, workspace: bool) -> bool {
-    let Ok(relative) = target.strip_prefix(root) else {
-        return false;
-    };
-    let relative = relative.to_string_lossy();
-    if relative.is_empty() {
-        return false;
-    }
-    let relative = if workspace {
-        PROJECT_SKILL_PREFIXES
-            .iter()
-            .find_map(|prefix| relative.strip_prefix(prefix))
-            .unwrap_or(&relative)
-    } else {
-        &relative
-    };
-    !sensitive(relative)
-}
-
-fn sensitive(relative: &str) -> bool {
-    relative.split('/').any(|component| {
-        SENSITIVE
-            .as_ref()
-            .is_none_or(|pattern| pattern.is_match(component))
-            || SENSITIVE_EXTENSION
-                .as_ref()
-                .is_none_or(|pattern| pattern.is_match(component))
-    })
-}
-
-fn expand_home(resource: &str, home: Option<&Path>) -> PathBuf {
-    if let Some(home) = home {
-        if resource == "~" {
-            return home.to_owned();
-        }
-        if let Some(rest) = resource.strip_prefix("~/") {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(resource)
-}
-
-/// `path.resolve(base, target)`: absolute and without `.` or `..`, with
-/// symlinks left alone.
-fn resolve(base: &Path, target: &Path) -> PathBuf {
-    let joined = if target.is_absolute() {
-        target.to_owned()
-    } else {
-        base.join(target)
-    };
-    let mut out = PathBuf::from("/");
-    for component in joined.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    out
+    crate::auto_permissions::path_policy::can_approve_read(cwd, permission)
 }
 
 fn conflict(message: impl Into<String>) -> AppError {

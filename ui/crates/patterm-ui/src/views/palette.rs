@@ -5,7 +5,9 @@
 //! Built on `rune_kit::headless::Dialog` (modal focus trap, Escape and outside-click dismissal)
 //! with a top-anchored layer box, `rune_kit::TextInput::plain()` for the query, and `ds` tokens.
 
-use rune::{Color, El, Icon, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Color, El, Icon, Key, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, spacer, text,
+};
 use rune_kit::{Kit, TextInput, headless};
 
 use crate::ds::{self, icons, r, sz, ty};
@@ -22,49 +24,14 @@ const SEARCH_ROW_H: f32 = 62.0;
 /// `max-w-[55%]` back chip of the 640px search row.
 const BACK_CHIP_MAX_W: f32 = 352.0;
 
-/// Lucide `sparkles` (`SELECTOR_ICONS.model`).
-static SPARKLES: Icon = Icon {
-    name: "sparkles",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></g>"#,
-};
-
-/// Lucide `brain` (`SELECTOR_ICONS.effort`).
-static BRAIN: Icon = Icon {
-    name: "brain",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></g>"#,
-};
-
-/// Lucide `shield-check` (`SELECTOR_ICONS.mode`).
-static SHIELD_CHECK: Icon = Icon {
-    name: "shield-check",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></g>"#,
-};
-
-/// Lucide `zap` (`SELECTOR_ICONS.speed`).
-static ZAP: Icon = Icon {
-    name: "zap",
-    view: 24.0,
-    body: r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-/// Lucide `sliders-horizontal`, for selectors without their own icon.
-static SLIDERS_HORIZONTAL: Icon = Icon {
-    name: "sliders-horizontal",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></g>"#,
-};
-
 /// `SELECTOR_ICONS`, with the harnesses' reasoning selector names.
 fn selector_icon(id: &str) -> &'static Icon {
     match id {
-        "model" => &SPARKLES,
-        "effort" | "reasoning" | "variant" | "thought_level" => &BRAIN,
-        "mode" => &SHIELD_CHECK,
-        "speed" => &ZAP,
-        _ => &SLIDERS_HORIZONTAL,
+        "model" => &icons::SPARKLES,
+        "effort" | "reasoning" | "variant" | "thought_level" => &icons::BRAIN,
+        "mode" => &icons::SHIELD_CHECK,
+        "speed" => &icons::ZAP,
+        _ => &icons::SLIDERS_HORIZONTAL,
     }
 }
 
@@ -75,6 +42,8 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::Selector(id) => selector_icon(id),
         PaletteGlyph::Rename => &icons::PENCIL,
         PaletteGlyph::Copy => &icons::COPY,
+        PaletteGlyph::Pause => &icons::PAUSE,
+        PaletteGlyph::Resume => &icons::PLAY,
         PaletteGlyph::Close => &icons::CLOSE,
         PaletteGlyph::Stop => &icons::CIRCLE_STOP,
         PaletteGlyph::NewConversation => &icons::MESSAGE_SQUARE_PLUS,
@@ -91,16 +60,22 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::GoTo => &icons::ARROW_UP_RIGHT,
         PaletteGlyph::Arrow => &icons::ARROW_RIGHT,
         PaletteGlyph::Settings => &icons::SETTINGS,
+        PaletteGlyph::Feed => &icons::ACTIVITY,
         PaletteGlyph::Usage => &icons::GAUGE,
         PaletteGlyph::Routines => &icons::CALENDAR_CLOCK,
         PaletteGlyph::Timer => &icons::TIMER,
         PaletteGlyph::Restart => &icons::ROTATE_CW,
+        PaletteGlyph::Quit => &icons::LOG_OUT,
     })
 }
 
 /// Palette keyboard with scroll-follow for the highlighted row.
 pub fn handle_key(st: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let was_open = st.nav.palette.open;
+    // Holding Enter must not also answer the confirmation its first press opened.
+    if was_open && ev.key == Key::Enter && tx.key_repeat() {
+        return true;
+    }
     let consumed = st.palette_key(ev);
     if consumed {
         tx.instant();
@@ -163,16 +138,16 @@ fn palette_row(
             .color(c.text_muted)
             .wrap(),
         );
-    } else if row_data.hint_below {
-        if let Some(hint) = &row_data.hint {
-            body = body.child(
-                text(hint.clone())
-                    .font(ty::meta_11())
-                    .color(c.text_muted_80)
-                    .w_full()
-                    .truncate(),
-            );
-        }
+    } else if row_data.hint_below
+        && let Some(hint) = &row_data.hint
+    {
+        body = body.child(
+            text(hint.clone())
+                .font(ty::meta_11())
+                .color(c.text_muted_80)
+                .w_full()
+                .truncate(),
+        );
     }
 
     let glyph = glyph_icon(&row_data.glyph).map(|g| {
@@ -213,11 +188,7 @@ fn palette_row(
             st.palette_run_index(index);
             flush_copy(st, tx);
         })
-        .children(
-            layout
-                .show_icons
-                .then(|| col().w(16.0).h(16.0).center().children(glyph)),
-        )
+        .children(layout.show_icons.then(|| col().w(16.0).h(16.0).center().children(glyph)))
         .child(body);
 
     if !armed {
@@ -235,10 +206,7 @@ fn palette_row(
             // `row.command.primary` on the highlighted row, such as Switch or Restart.
             if let Some(primary) = &row_data.primary {
                 r = r.child(
-                    text(primary.clone())
-                        .font(ty::meta_11())
-                        .color(c.text_muted)
-                        .single_line(),
+                    text(primary.clone()).font(ty::meta_11()).color(c.text_muted).single_line(),
                 );
             }
         }
@@ -290,10 +258,7 @@ fn group_el(
     let mut g = col().key(format!("palette-group-{gi}")).w_full().gap(0.0);
     if group.divider {
         // `mt-1 border-t border-border/60 pt-1`.
-        g = g
-            .mt(4.0)
-            .pt(4.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], c.border.alpha(0.60));
+        g = g.mt(4.0).pt(4.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border.alpha(0.60));
     }
     if let Some(title) = group.title {
         g = g.child(
@@ -368,27 +333,13 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
             .child(icon(&icons::CHEVRON_LEFT, 14.0).color(c.primary));
         if let Some(parent) = parent {
             chip = chip
-                .child(
-                    text(parent)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+                .child(text(parent).font(ty::caption()).color(c.text_muted).min_w(0.0).truncate())
                 .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(c.text_muted.alpha(0.60)));
         }
-        chip.child(
-            text(title)
-                .font(ty::caption())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-        )
+        chip.child(text(title).font(ty::caption()).color(c.primary).min_w(0.0).truncate())
     } else {
         // The row is `text-muted-foreground`, so the search glyph is full muted, not dimmed.
-        icon(&icons::SEARCH, 16.0)
-            .key("palette-search-icon")
-            .color(c.text_muted)
+        icon(&icons::SEARCH, 16.0).key("palette-search-icon").color(c.text_muted)
     };
     let placeholder = match page {
         PalettePage::Root => "Search or jump to…".to_owned(),
@@ -445,13 +396,8 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .label("Commands")
         .scroll(ScrollSpec::default());
     if total == 0 {
-        let msg = if p.loading {
-            "Loading commands…"
-        } else {
-            "No matching commands."
-        };
         list = list.child(
-            text(msg)
+            text(s.palette_empty_message())
                 .font(ty::ui_row())
                 .color(c.text_muted)
                 .padding(16.0)
@@ -475,15 +421,8 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
     } else {
         "Select"
     };
-    let row_actions = visible
-        .get(highlighted)
-        .is_some_and(|row| row.actions && armed.is_none());
-    let hint = |label: String| {
-        text(label)
-            .font(ty::meta_11())
-            .color(c.text_muted_80)
-            .single_line()
-    };
+    let row_actions = visible.get(highlighted).is_some_and(|row| row.actions && armed.is_none());
+    let hint = |label: String| text(label).font(ty::meta_11()).color(c.text_muted_80).single_line();
     let mut footer = row()
         .key("palette-footer")
         .w_full()
@@ -545,10 +484,7 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
     headless::Dialog::new("palette")
         .open(true)
         .label("Search or jump to")
-        .scrim(
-            el().fill(Color::BLACK.alpha(0.65))
-                .token_motion(k.motion.overlay),
-        )
+        .scrim(el().fill(Color::BLACK.alpha(0.65)).token_motion(k.motion.overlay))
         .layer_box(col().items_center().px(12.0).pt(top).pb(12.0))
         .content(panel)
         .on_close(|st: &mut AppState| st.close_palette())
@@ -558,7 +494,7 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
 #[cfg(test)]
 mod tests {
     use patterm_protocol::conversation::{ControlOption, ControlSelector};
-    use rune::{Env, Key, Mods, Runtime};
+    use rune::{Env, Mods, Runtime};
 
     use super::*;
     use crate::state::conversation::ConversationUiState;
@@ -588,12 +524,7 @@ mod tests {
             });
         }
         state.open_palette();
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
     }
@@ -615,9 +546,7 @@ mod tests {
     }
 
     fn shown(rt: &Runtime<AppState>, text: &str) -> bool {
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+        rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some(text))
     }
 
     #[test]
@@ -645,23 +574,11 @@ mod tests {
         assert_eq!(model.hint.as_deref(), Some("gpt-5.4"));
         let mode = rows.iter().find(|r| r.label == "Mode").expect("mode row");
         assert_eq!(mode.hint.as_deref(), Some("Ask first"));
-        let close = rows
-            .iter()
-            .find(|r| r.label == "Close agent")
-            .expect("close row");
-        assert_eq!(
-            close.action,
-            PaletteAction::CloseAgent("sess_rune_spike".into())
-        );
+        let close = rows.iter().find(|r| r.label == "Close agent").expect("close row");
+        assert_eq!(close.action, PaletteAction::CloseAgent("sess_rune_spike".into()));
         let pos = |l: &str| current.iter().position(|x| *x == l).unwrap();
-        assert!(
-            pos("Model") < pos("Rename agent…"),
-            "selectors sit before Rename"
-        );
-        assert!(
-            pos("Copy process ID") < pos("Close agent"),
-            "Close comes last"
-        );
+        assert!(pos("Model") < pos("Rename agent…"), "selectors sit before Rename");
+        assert!(pos("Copy process ID") < pos("Close agent"), "Close comes last");
 
         // The selectors and Close sit behind `border-border/60` dividers.
         let groups = rt.state.palette_groups();
@@ -797,10 +714,7 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.nav.palette.page(), &PalettePage::Root);
         assert!(rt.state.nav.palette.open);
-        assert_eq!(
-            rt.state.nav.palette.highlighted, model,
-            "the row keeps focus"
-        );
+        assert_eq!(rt.state.nav.palette.highlighted, model, "the row keeps focus");
 
         // Tab on an ordinary row leaves the page alone.
         let ordinary = row_index(&rt, "Open session context");
@@ -855,9 +769,7 @@ mod tests {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     #[test]
@@ -865,12 +777,7 @@ mod tests {
         let mut state = AppState::demo();
         state.mobile_screen = MobileScreen::Detail;
         state.open_palette();
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
         let c = ds::c();
         let panel = find(&rt, "palette-dialog").expect("palette panel");
@@ -924,6 +831,16 @@ mod tests {
             restart.confirmation.is_some(),
             "a responding agent confirms before restarting"
         );
+        let mut rt = rt;
+        rt.state.nav.palette.highlighted = row_index(&rt, "Restart agent");
+        press(&mut rt, Key::Enter);
+        rt.repeat_key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        let palette = &rt.state.nav.palette;
+        assert!(palette.open && palette.armed.is_some(), "holding Enter only asks");
     }
 
     #[test]
@@ -971,12 +888,7 @@ mod tests {
         rt.state.nav.palette.highlighted = row_index(&rt, "Launch Codex");
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.shell.launch_prompt.text, "separate composer draft");
-        assert!(
-            rt.state
-                .sessions
-                .iter()
-                .any(|s| s.title == "port the palette")
-        );
+        assert!(rt.state.sessions.iter().any(|s| s.title == "port the palette"));
     }
 
     #[test]
@@ -1015,10 +927,7 @@ mod tests {
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.nav.palette.page(), &PalettePage::Conversations);
         let rows = rt.state.palette_visible();
-        assert!(
-            !rows.is_empty(),
-            "the demo project's history has conversations"
-        );
+        assert!(!rows.is_empty(), "the demo project's history has conversations");
         assert!(
             rows.iter()
                 .all(|row| matches!(&row.action, PaletteAction::ResumeConversation(_))),
@@ -1104,10 +1013,7 @@ mod tests {
         settle(&mut rt);
         rt.state.nav.palette.highlighted = row_index(&rt, "Close process");
         press(&mut rt, Key::Enter);
-        assert_eq!(
-            rt.state.nav.palette.armed.as_deref(),
-            Some("process:close:proc_dev")
-        );
+        assert_eq!(rt.state.nav.palette.armed.as_deref(), Some("process:close:proc_dev"));
         assert!(rt.state.nav.palette.open);
         assert!(shown(
             &rt,

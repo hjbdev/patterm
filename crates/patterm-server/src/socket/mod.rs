@@ -4,7 +4,9 @@
 //! - **Outboxes.** Each client's messages wait in a bounded queue. A client
 //!   that falls 4 MiB behind, or takes longer than a heartbeat to accept one
 //!   message, is disconnected; it reconnects and reads what it needs again,
-//!   so nothing buffers without a bound.
+//!   so nothing buffers without a bound. Terminal frames stop well before
+//!   that: a client that falls [`BEHIND_BYTES`] behind misses them, then gets
+//!   one fresh screen once it has caught up.
 //! - **Control.** One client at a time controls each process it subscribes
 //!   to. Every operation registered as [`Access::Controller`] is checked here,
 //!   in one place, before it runs.
@@ -18,6 +20,7 @@ mod operations;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
@@ -28,7 +31,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::util::lock;
-pub use connection::serve;
+pub use connection::{CONFIRM_BYTES, read_payload, sent_payload, serve};
 pub use operations::{Access, Caller, Lane, Operations};
 
 /// What a controller-gated request writes to, for the refusal's wording.
@@ -80,6 +83,13 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// the link, which has its own egress bound, so it holds what one frame
 /// carries: a screen that fits a browser here fits this.
 const MAX_PEER_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes one client may have left to read, besides one full screen, before it
+/// misses terminal frames. Replies and typing wait behind them.
+const BEHIND_BYTES: usize = 64 * 1024;
+/// Bytes left to read when such a client has caught up.
+const CAUGHT_UP_BYTES: usize = 32 * 1024;
+/// A fresh screen that hasn't arrived by now may be asked for again.
+const REFRESH_PATIENCE: Duration = Duration::from_secs(5);
 /// Messages waiting for one client, whatever their size.
 const MAX_QUEUED_MESSAGES: usize = 1024;
 /// Processes one client may subscribe to at once.
@@ -107,6 +117,8 @@ struct Shared {
     control_rev: watch::Sender<u64>,
     /// Told which processes a leaving client was the last to subscribe to.
     released: OnceLock<Box<dyn Fn(Vec<String>) + Send + Sync>>,
+    /// Asks a terminal for a fresh screen.
+    refresh: OnceLock<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 /// Who controls each process, and what each client subscribes to.
@@ -137,21 +149,88 @@ enum Shutdown {
     Close(u16, &'static str),
 }
 
+/// How far behind one client is, shared by both halves of its queue.
+#[derive(Default)]
+struct Backlog {
+    /// Bytes waiting here.
+    queued: AtomicUsize,
+    /// Those, and the bytes on their way: a slow network holds megabytes,
+    /// which everything sent after them waits behind.
+    unread: AtomicUsize,
+    /// The size of the last full screen sent. One over the limit by itself
+    /// would otherwise put the client behind again, so it would only ever get
+    /// full screens.
+    screen: AtomicUsize,
+    /// Terminals whose frames the client has missed, and when a fresh screen
+    /// was asked for.
+    missed: Mutex<HashMap<String, Option<Instant>>>,
+}
+
+impl Backlog {
+    /// Whether the client gets this terminal frame. Damage applies only on
+    /// top of the frames before it, so after a miss it waits for a snapshot.
+    fn takes_frame(&self, process_id: &str, size: usize, snapshot: bool) -> bool {
+        // Read under the lock, which `due` also takes after a message is read,
+        // so the last message read can't overlook a miss.
+        let mut missed = lock(&self.missed);
+        let screen = if snapshot {
+            size
+        } else {
+            self.screen.load(Ordering::Relaxed)
+        };
+        let unread = self.unread.load(Ordering::Relaxed);
+        // One that has caught up takes a frame of any size.
+        if unread > CAUGHT_UP_BYTES && unread + size > BEHIND_BYTES + screen {
+            let asked = missed.entry(process_id.to_owned()).or_default();
+            if snapshot {
+                *asked = None;
+            }
+            return false;
+        }
+        if snapshot {
+            self.screen.store(size, Ordering::Relaxed);
+            missed.remove(process_id);
+            return true;
+        }
+        !missed.contains_key(process_id)
+    }
+
+    /// The terminals to ask for a fresh screen, once the client has caught up.
+    fn due(&self) -> Vec<String> {
+        let mut missed = lock(&self.missed);
+        if self.unread.load(Ordering::Relaxed) > CAUGHT_UP_BYTES {
+            return Vec::new();
+        }
+        missed
+            .iter_mut()
+            .filter(|(_, asked)| asked.is_none_or(|asked| asked.elapsed() >= REFRESH_PATIENCE))
+            .map(|(process_id, asked)| {
+                *asked = Some(Instant::now());
+                process_id.clone()
+            })
+            .collect()
+    }
+}
+
 /// The sending half of one client's queue.
 #[derive(Clone)]
 struct Outbox {
     messages: mpsc::Sender<Message>,
-    queued_bytes: Arc<AtomicUsize>,
+    backlog: Arc<Backlog>,
     shutdown: Arc<watch::Sender<Option<Shutdown>>>,
     /// A paired host's client: it hears its terminals, not broadcasts.
     peer: bool,
+    /// What the client calls itself, the same on each of its connections.
+    name: Option<String>,
 }
 
 /// The receiving half, owned by the client's connection.
 pub struct Inbox {
     messages: mpsc::Receiver<Message>,
-    queued_bytes: Arc<AtomicUsize>,
+    backlog: Arc<Backlog>,
     shutdown: watch::Receiver<Option<Shutdown>>,
+    client: ClientId,
+    sockets: Sockets,
 }
 
 impl Inbox {
@@ -166,10 +245,24 @@ impl Inbox {
             }
             message = self.messages.recv() => {
                 let message = message?;
-                self.queued_bytes.fetch_sub(message_size(&message), Ordering::Relaxed);
+                let size = message_size(&message);
+                self.left(size);
+                self.read(size);
                 Some(message)
             }
         }
+    }
+
+    /// Counts a message as sent.
+    fn left(&self, size: usize) {
+        self.backlog.queued.fetch_sub(size, Ordering::Relaxed);
+    }
+
+    /// Counts bytes as read by the client, and asks for the screens it missed
+    /// if it has caught up.
+    fn read(&self, size: usize) {
+        self.backlog.unread.fetch_sub(size, Ordering::Relaxed);
+        self.sockets.refresh_missed(self.client, &self.backlog);
     }
 }
 
@@ -214,6 +307,7 @@ impl Sockets {
             control: Mutex::default(),
             control_rev: watch::channel(0).0,
             released: OnceLock::new(),
+            refresh: OnceLock::new(),
         }))
     }
 
@@ -236,6 +330,25 @@ impl Sockets {
     pub fn on_released(&self, hook: impl Fn(Vec<String>) + Send + Sync + 'static) {
         if self.0.released.set(Box::new(hook)).is_err() {
             tracing::error!("the socket release hook was set twice");
+        }
+    }
+
+    /// Sets how to ask a terminal for a fresh screen, which reaches each of
+    /// its subscribers through [`Sockets::send_frame`]. Set once, at start-up.
+    pub fn on_refresh(&self, hook: impl Fn(String) + Send + Sync + 'static) {
+        if self.0.refresh.set(Box::new(hook)).is_err() {
+            tracing::error!("the terminal refresh hook was set twice");
+        }
+    }
+
+    /// Asks for the screens a client missed, if it has caught up.
+    fn refresh_missed(&self, client: ClientId, backlog: &Backlog) {
+        for process_id in backlog.due() {
+            if !self.client_subscribed(client, &process_id) {
+                lock(&backlog.missed).remove(&process_id);
+            } else if let Some(refresh) = self.0.refresh.get() {
+                refresh(process_id);
+            }
         }
     }
 
@@ -268,10 +381,27 @@ impl Sockets {
             .is_some_and(|subscriptions| subscriptions.contains(process_id))
     }
 
-    /// Sends a terminal's binary frame to each client subscribed to it.
-    pub fn send_frame(&self, process_id: &str, frame: Bytes) {
+    /// Sends a terminal's binary frame to each client subscribed to it, except
+    /// those too far behind to keep up.
+    pub fn send_frame(&self, process_id: &str, frame: Bytes, snapshot: bool) {
+        let mut missed = Vec::new();
         for client in lock(&self.0.control).subscribers(process_id) {
-            self.push(client, Message::Binary(frame.clone()));
+            let Some(outbox) = lock(&self.0.clients).get(&client).cloned() else {
+                continue;
+            };
+            if outbox
+                .backlog
+                .takes_frame(process_id, frame.len(), snapshot)
+            {
+                outbox.push(Message::Binary(frame.clone()));
+            } else {
+                missed.push((client, outbox.backlog));
+            }
+        }
+        // Normally the last message read asks; this asks again when that
+        // request brought nothing.
+        for (client, backlog) in missed {
+            self.refresh_missed(client, &backlog);
         }
     }
 
@@ -608,8 +738,8 @@ impl Sockets {
         self.disconnect(client);
     }
 
-    /// Runs a socket operation as `client`, through the same control gate
-    /// as a browser's request.
+    /// Runs a paired host's socket operation as `client`, through the same
+    /// control gate as a browser's request.
     pub async fn run(
         &self,
         app: &App,
@@ -638,6 +768,7 @@ impl Sockets {
             app: app.clone(),
             client,
             sockets: self.clone(),
+            relayed: true,
             membership: None,
         };
         (operation.handler)(caller, args).await
@@ -781,46 +912,87 @@ impl Sockets {
     /// Opens a browser socket only while the password generation the upgrade
     /// checked is still current. The client is inserted before the check, so
     /// `close_all` either sees it or the check refuses it; both happen under
-    /// the same registry lock.
-    fn connect_browser(&self, still_valid: impl FnOnce() -> bool) -> Admission {
+    /// the same registry lock. It replaces the client's earlier connections,
+    /// which can look alive for a while after its network changes.
+    fn connect_browser(
+        &self,
+        name: Option<String>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Admission {
         let mut clients = lock(&self.0.clients);
         if self.0.stopping.load(Ordering::Relaxed) || browsers(&clients) >= MAX_CLIENTS {
             return Admission::Busy;
         }
-        let (id, inbox) = self.insert(&mut clients, false);
+        let (id, inbox) = self.insert(&mut clients, false, name.clone());
         if !still_valid() {
             // Dropping the outbox closes its receiver.
             clients.remove(&id);
             return Admission::Refused;
         }
+        let earlier: Vec<_> = clients
+            .iter()
+            .filter(|(other, outbox)| **other != id && name.is_some() && outbox.name == name)
+            .map(|(other, outbox)| (*other, outbox.clone()))
+            .collect();
+        drop(clients);
+        for (client, outbox) in earlier {
+            outbox.end(Shutdown::Terminate);
+            self.release_control(client);
+        }
         Admission::Accepted(id, inbox)
+    }
+
+    /// Frees what a replaced connection controls without waiting for its last
+    /// requests to finish.
+    fn release_control(&self, client: ClientId) {
+        let changes = {
+            let mut control = lock(&self.0.control);
+            let held: Vec<String> = control
+                .owners
+                .extract_if(|_, owner| *owner == client)
+                .map(|(process_id, _)| process_id)
+                .collect();
+            held.iter()
+                .flat_map(|process_id| control.changes(process_id))
+                .collect::<Vec<_>>()
+        };
+        self.bump_control_rev();
+        self.deliver(changes);
     }
 
     fn open(&self, peer: bool) -> (ClientId, Inbox) {
         let mut clients = lock(&self.0.clients);
-        self.insert(&mut clients, peer)
+        self.insert(&mut clients, peer, None)
     }
 
-    fn insert(&self, clients: &mut HashMap<ClientId, Outbox>, peer: bool) -> (ClientId, Inbox) {
+    fn insert(
+        &self,
+        clients: &mut HashMap<ClientId, Outbox>,
+        peer: bool,
+        name: Option<String>,
+    ) -> (ClientId, Inbox) {
         let id = ClientId(self.0.next_id.fetch_add(1, Ordering::Relaxed));
         let (messages, receiver) = mpsc::channel(MAX_QUEUED_MESSAGES);
         let (shutdown, watching) = watch::channel(None);
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let backlog = Arc::new(Backlog::default());
         clients.insert(
             id,
             Outbox {
                 messages,
-                queued_bytes: Arc::clone(&queued_bytes),
+                backlog: Arc::clone(&backlog),
                 shutdown: Arc::new(shutdown),
                 peer,
+                name,
             },
         );
         (
             id,
             Inbox {
                 messages: receiver,
-                queued_bytes,
+                backlog,
                 shutdown: watching,
+                client: id,
+                sockets: self.clone(),
             },
         )
     }
@@ -964,7 +1136,8 @@ impl Outbox {
     /// Queues a message, or drops the client when its queue is full.
     fn push(&self, message: Message) {
         let size = message_size(&message);
-        let queued = self.queued_bytes.fetch_add(size, Ordering::Relaxed) + size;
+        self.backlog.unread.fetch_add(size, Ordering::Relaxed);
+        let queued = self.backlog.queued.fetch_add(size, Ordering::Relaxed) + size;
         let bound = if self.peer {
             MAX_PEER_QUEUED_BYTES
         } else {
@@ -1022,8 +1195,67 @@ fn encode(value: &impl serde::Serialize) -> Option<Utf8Bytes> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_falls_behind_misses_damage_until_a_fresh_screen() {
+        let sockets = Sockets::new(Operations::default());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        sockets.on_refresh(move |process_id| {
+            assert_eq!(process_id, "pty");
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let (slow, mut slow_inbox) = sockets.open(true);
+        let (fast, mut fast_inbox) = sockets.open(true);
+        sockets.subscribe_remote(slow, "pty", || true).unwrap();
+        sockets.subscribe_remote(fast, "pty", || true).unwrap();
+        let drain = async |inbox: &mut Inbox| {
+            let mut frames = 0;
+            while !inbox.messages.is_empty() {
+                frames += usize::from(matches!(inbox.next().await, Some(Message::Binary(_))));
+            }
+            frames
+        };
+        let damage = || Bytes::from(vec![0; BEHIND_BYTES / 4]);
+        let mut seen = 0;
+        for _ in 0..40 {
+            sockets.send_frame("pty", damage(), false);
+            seen += drain(&mut fast_inbox).await;
+        }
+        assert_eq!(seen, 40, "a client that keeps up misses nothing");
+        assert!(sockets.connected(slow), "nor is the slow one dropped");
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+
+        // Catching up asks once, and damage waits for the answer.
+        assert_eq!(drain(&mut slow_inbox).await, 4);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        sockets.send_frame("pty", damage(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 0);
+        sockets.send_frame("pty", damage(), true);
+        sockets.send_frame("pty", damage(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        // A screen over the limit doesn't by itself put the client behind.
+        let screen = Bytes::from(vec![0; BEHIND_BYTES * 2]);
+        sockets.send_frame("pty", screen.clone(), true);
+        sockets.send_frame("pty", damage(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        // Two of them do.
+        sockets.send_frame("pty", screen.clone(), false);
+        sockets.send_frame("pty", screen.clone(), false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+
+        // A smaller terminal's screen doesn't hold back a larger one's.
+        sockets.send_frame("pty", damage(), true);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+        sockets.send_frame("pty", screen, false);
+        assert_eq!(drain(&mut slow_inbox).await, 1);
+    }
 
     #[test]
     fn a_paired_hosts_refusal_ends_control_here_and_corrects_every_viewer() {
@@ -1102,6 +1334,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnected_client_takes_over_from_its_dead_connection() {
+        let sockets = Sockets::new(Operations::default());
+        let connect = |name: &str| {
+            let Admission::Accepted(id, inbox) =
+                sockets.connect_browser(Some(name.to_owned()), || true)
+            else {
+                panic!("accepted");
+            };
+            (id, inbox)
+        };
+        let (dead, dead_inbox) = connect("laptop");
+        assert!(sockets.subscribe(dead, "process_1").unwrap());
+
+        let (phone, _phone_inbox) = connect("phone");
+        assert!(!sockets.subscribe(phone, "process_1").unwrap());
+        assert!(dead_inbox.shutdown.borrow().is_none());
+
+        let (back, _back_inbox) = connect("laptop");
+        assert_eq!(*dead_inbox.shutdown.borrow(), Some(Shutdown::Terminate));
+        assert!(sockets.subscribe(back, "process_1").unwrap());
+
+        // One that lost control while it was away doesn't get it back.
+        sockets.take_control(phone, "process_1").unwrap();
+        let (again, _again_inbox) = connect("laptop");
+        assert!(!sockets.subscribe(again, "process_1").unwrap());
+        assert!(sockets.controls(phone, "process_1"));
+    }
+
+    #[test]
     fn delayed_window_cannot_reverse_a_paired_control_transfer() {
         let owner = Sockets::new(Operations::default());
         let viewer = Sockets::new(Operations::default());
@@ -1149,12 +1410,12 @@ mod tests {
     fn a_refused_socket_is_removed_and_a_live_one_is_closed() {
         let sockets = Sockets::new(Operations::default());
         assert!(matches!(
-            sockets.connect_browser(|| false),
+            sockets.connect_browser(None, || false),
             Admission::Refused
         ));
         assert_eq!(browsers(&lock(&sockets.0.clients)), 0);
 
-        let Admission::Accepted(id, _inbox) = sockets.connect_browser(|| true) else {
+        let Admission::Accepted(id, _inbox) = sockets.connect_browser(None, || true) else {
             panic!("a valid socket is accepted");
         };
         assert_eq!(browsers(&lock(&sockets.0.clients)), 1);

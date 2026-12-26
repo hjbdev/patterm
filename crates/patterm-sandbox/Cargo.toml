@@ -19,6 +19,7 @@ name = "patterm-sandbox-mcp"
 path = "src/bin/sandbox_mcp.rs"
 
 [dependencies]
+patterm-platform = { path = "../patterm-platform" }
 anyhow = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }

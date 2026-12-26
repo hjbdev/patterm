@@ -3,8 +3,8 @@
 //! running agent go over the `/api/events` socket, where only the
 //! controlling client may send them.
 
-use axum::Json;
 use axum::extract::{Path, State};
+use axum::{Extension, Json};
 use patterm_protocol::agents::{
     AgentConversation, AgentDelivery, DeliveryQuery, LaunchAgent, LaunchedAgent, OlderQuery,
     TaskOutputQuery,
@@ -17,6 +17,7 @@ use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::agents::start::{self, Request};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
+use crate::relay::serve::Relayed;
 
 /// At most this many uploads go with a launch's first message.
 const MAX_INITIAL_ATTACHMENTS: usize = 20;
@@ -90,16 +91,11 @@ async fn task_output(
     ))
 }
 
-#[derive(serde::Deserialize)]
-struct LaunchQuery {
-    figures: Option<String>,
-}
-
 /// Launches an installed harness for the user, as an orchestrator in the
 /// project, and registers its session.
 async fn launch(
     State(app): State<App>,
-    ApiQuery(query): ApiQuery<LaunchQuery>,
+    relayed: Option<Extension<Relayed>>,
     ApiJson(input): ApiJson<LaunchAgent>,
 ) -> AppResult<Json<LaunchedAgent>> {
     if input.placement == Some(patterm_protocol::sandboxes::SessionPlacement::Sandbox) {
@@ -117,7 +113,6 @@ async fn launch(
                 initial_prompt: input.initial_prompt,
                 initial_attachments: input.initial_attachments,
             },
-            query.figures.as_deref() == Some("rune"),
         )
         .await?;
         return Ok(Json(LaunchedAgent {
@@ -168,7 +163,7 @@ async fn launch(
             )));
         }
     }
-    let launched = start::start_with_display(
+    let launched = start::start(
         &app,
         Request {
             harness: input.harness,
@@ -181,10 +176,10 @@ async fn launch(
             session_role: "orchestrator".to_owned(),
             name: input.name.filter(|name| !name.trim().is_empty()),
             initial_prompt: input.initial_prompt,
+            prompt_from_owner: relayed.is_none(),
             initial_attachments: input.initial_attachments,
             ..Request::default()
         },
-        query.figures.as_deref() == Some("rune"),
     )
     .await?;
     Ok(Json(LaunchedAgent {

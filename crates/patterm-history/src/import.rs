@@ -19,7 +19,7 @@
 //! transaction, with room for the largest one, so the reserve is never
 //! spent.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -28,7 +28,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Connection, Row, Sqlite, SqliteConnection};
 
-use crate::codec::{RAW_BELOW, train};
+use crate::codec::train;
 use crate::staging::{Cell, TableDigest, cells, check_free, free_bytes, sidecar};
 use crate::write::{NewConversation, NewMessage, write_conversation, write_message};
 use crate::{Error, HEADER_DOCS, History, Options, Result};
@@ -48,11 +48,9 @@ const WRITE_HEADROOM: u64 = 2 * WAL_CHECKPOINT + 4 * BATCH_BYTES as u64;
 /// Index documents per transaction, and the most payload they may expand to.
 const FTS_WINDOW: i64 = 500;
 const FTS_WINDOW_BYTES: f64 = BATCH_BYTES as f64;
-/// Dictionary training: evenly spaced windows of consecutive messages, each
-/// sample cut to a size zstd trains on quickly.
+/// Dictionary training: evenly spaced windows of consecutive messages.
 const TRAINING_WINDOWS: i64 = 600;
 const TRAINING_WINDOW_ROWS: i64 = 30;
-const TRAINING_SAMPLE_BYTES: usize = 64 << 10;
 
 /// Which source conversations to import.
 #[derive(Debug, Clone, Copy)]
@@ -405,8 +403,8 @@ impl Import<'_> {
 
     /// Reads every carried table back, column for column as the source had
     /// them and with payloads decompressed, and compares it with what was
-    /// read from the source: IDs, text bytes, null versus empty, timestamps
-    /// and vectors.
+    /// read from the source: IDs, text bytes, null versus empty, and
+    /// timestamps.
     async fn verify_digests(&mut self) -> Result<()> {
         let digests = std::mem::take(&mut self.digests);
         for (table, expected) in &digests {
@@ -423,39 +421,19 @@ impl Import<'_> {
                 .collect();
             let columns: Vec<&str> = expected.columns.iter().map(String::as_str).collect();
             let mut actual = TableDigest::default();
-            if *table == "history_embedding_vectors" {
-                let mut after = (String::new(), String::new());
-                loop {
-                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "select {} from {table} where (model_key, content_hash) > (?, ?)
-                        order by model_key, content_hash limit {PAGE}",
-                        select.join(", ")
-                    )))
-                    .bind(&after.0)
-                    .bind(&after.1)
-                    .fetch_all(&mut *self.target)
-                    .await?;
-                    let Some(last) = rows.last() else { break };
-                    after = (last.try_get("model_key")?, last.try_get("content_hash")?);
-                    for row in &rows {
-                        actual.add(&columns, &cells(row)?);
-                    }
-                }
-            } else {
-                let mut after = i64::MIN;
-                loop {
-                    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "select rowid, {} from {table} where rowid > {after} order by rowid limit {PAGE}",
-                        select.join(", ")
-                    )))
-                    .fetch_all(&mut *self.target)
-                    .await?;
-                    let Some(last) = rows.last() else { break };
-                    after = last.try_get(0)?;
-                    for row in &rows {
-                        let values: Vec<Cell> = cells(row)?.into_iter().skip(1).collect();
-                        actual.add(&columns, &values);
-                    }
+            let mut after = i64::MIN;
+            loop {
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "select rowid, {} from {table} where rowid > {after} order by rowid limit {PAGE}",
+                    select.join(", ")
+                )))
+                .fetch_all(&mut *self.target)
+                .await?;
+                let Some(last) = rows.last() else { break };
+                after = last.try_get(0)?;
+                for row in &rows {
+                    let values: Vec<Cell> = cells(row)?.into_iter().skip(1).collect();
+                    actual.add(&columns, &values);
                 }
             }
             actual.columns.clone_from(&expected.columns);
@@ -487,7 +465,6 @@ impl Import<'_> {
         ] {
             self.copy_table(table).await?;
         }
-        let mut vectors = HashSet::new();
         let mut after = i64::MIN;
         loop {
             let rows = self
@@ -498,39 +475,7 @@ impl Import<'_> {
             for row in rows {
                 let id: String = row.try_get("id")?;
                 if self.selection.includes(&id) {
-                    self.copy_conversation(&row, &mut vectors).await?;
-                }
-            }
-        }
-        // Message inserts queued every conversation for embedding; the
-        // source's queue is the one to keep.
-        sqlx::query("delete from history_embedding_queue")
-            .execute(&mut *self.target)
-            .await?;
-        let selection = self.selection;
-        let queue = self
-            .read("select * from history_embedding_queue order by rowid", &[])
-            .await?;
-        let queue: Vec<_> = queue
-            .into_iter()
-            .filter(|row| {
-                row.try_get::<String, _>("conversation_id")
-                    .is_ok_and(|id| selection.includes(&id))
-            })
-            .collect();
-        self.insert_rows("history_embedding_queue", &queue).await?;
-        match self.selection {
-            Selection::All => self.copy_vectors().await?,
-            Selection::Bucket(_) => {
-                for (model_key, content_hash) in vectors {
-                    let rows = self
-                        .read(
-                            "select * from history_embedding_vectors where model_key = ? and content_hash = ?",
-                            &[&model_key, &content_hash],
-                        )
-                        .await?;
-                    self.insert_rows("history_embedding_vectors", &rows).await?;
-                    self.maybe_commit().await?;
+                    self.copy_conversation(&row).await?;
                 }
             }
         }
@@ -548,27 +493,6 @@ impl Import<'_> {
             };
             after = last.try_get(0)?;
             self.insert_rows(table, &rows).await?;
-            self.maybe_commit().await?;
-        }
-    }
-
-    async fn copy_vectors(&mut self) -> Result<()> {
-        let mut after = (String::new(), String::new());
-        loop {
-            let rows = self
-                .read(
-                    &format!(
-                        "select * from history_embedding_vectors where (model_key, content_hash) > (?, ?)
-                        order by model_key, content_hash limit {PAGE}"
-                    ),
-                    &[&after.0, &after.1],
-                )
-                .await?;
-            let Some(last) = rows.last() else {
-                return Ok(());
-            };
-            after = (last.try_get("model_key")?, last.try_get("content_hash")?);
-            self.insert_rows("history_embedding_vectors", &rows).await?;
             self.maybe_commit().await?;
         }
     }
@@ -628,11 +552,7 @@ impl Import<'_> {
         Ok(())
     }
 
-    async fn copy_conversation(
-        &mut self,
-        row: &SqliteRow,
-        vectors: &mut HashSet<(String, String)>,
-    ) -> Result<()> {
+    async fn copy_conversation(&mut self, row: &SqliteRow) -> Result<()> {
         let id: String = row.try_get("id")?;
         let provider: String = row.try_get("provider")?;
         let raw_title: Option<String> = row.try_get("title")?;
@@ -732,8 +652,6 @@ impl Import<'_> {
             "conversation_usage",
             "summary_prose_sources",
             "summary_prose",
-            "history_embedding_passages",
-            "history_embedding_state",
         ] {
             let rows = self
                 .read(
@@ -741,11 +659,6 @@ impl Import<'_> {
                     &[&id],
                 )
                 .await?;
-            if table == "history_embedding_passages" {
-                for row in &rows {
-                    vectors.insert((row.try_get("model_key")?, row.try_get("content_hash")?));
-                }
-            }
             self.insert_rows(table, &rows).await?;
             self.maybe_commit().await?;
         }
@@ -936,10 +849,6 @@ const CARRIED: &[&str] = &[
     "conversation_usage",
     "summary_prose_sources",
     "summary_prose",
-    "history_embedding_passages",
-    "history_embedding_state",
-    "history_embedding_queue",
-    "history_embedding_vectors",
 ];
 
 /// One short read of the source, timed.
@@ -988,18 +897,13 @@ async fn train_on(
         );
         for row in read(source, report, &sql, &[]).await? {
             for index in 0..4 {
-                if let Some(mut value) = row
-                    .try_get::<Option<String>, _>(index)?
-                    .map(String::into_bytes)
-                {
-                    value.truncate(TRAINING_SAMPLE_BYTES);
-                    samples.push(value);
+                if let Some(value) = row.try_get::<Option<String>, _>(index)? {
+                    samples.push(value.into_bytes());
                 }
             }
         }
     }
-    samples.retain(|sample| sample.len() >= RAW_BELOW);
-    Ok(train(&samples))
+    Ok(train(samples))
 }
 
 impl std::fmt::Display for ImportReport {
@@ -1025,17 +929,13 @@ fn lock(target: &Path) -> Result<std::fs::File> {
 }
 
 fn refuse_aliases(source: &Path, written: &[&Path]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let source_meta = std::fs::metadata(source).map_err(|error| {
+    let source_id = patterm_platform::fs::path_identity(source).map_err(|error| {
         Error::Verification(format!("could not read {}: {error}", source.display()))
     })?;
     for base in written {
         for suffix in DATABASE_SUFFIXES {
             let path = sidecar(base, suffix);
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.dev() == source_meta.dev()
-                && meta.ino() == source_meta.ino()
-            {
+            if patterm_platform::fs::path_identity(&path).is_ok_and(|id| id == source_id) {
                 return Err(Error::Verification(format!(
                     "the source is {}, which the import writes",
                     path.display()
@@ -1081,11 +981,9 @@ fn sync_dir(directory: &Path) -> Result<()> {
     } else {
         directory
     };
-    std::fs::File::open(directory)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| {
-            Error::Verification(format!("could not sync {}: {error}", directory.display()))
-        })
+    patterm_platform::fs::sync(directory).map_err(|error| {
+        Error::Verification(format!("could not sync {}: {error}", directory.display()))
+    })
 }
 
 fn publish_database(staging: &Path, target: &Path) -> Result<()> {
@@ -1103,9 +1001,7 @@ fn publish_database(staging: &Path, target: &Path) -> Result<()> {
             std::fs::remove_file(&path).map_err(|error| failed("tidy", error))?;
         }
     }
-    std::fs::File::open(staging)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| failed("sync", error))?;
+    patterm_platform::fs::sync(staging).map_err(|error| failed("sync", error))?;
     refuse_existing(target)?;
     std::fs::hard_link(staging, target).map_err(|error| failed("publish", error))?;
     std::fs::remove_file(staging).map_err(|error| failed("unlink", error))?;

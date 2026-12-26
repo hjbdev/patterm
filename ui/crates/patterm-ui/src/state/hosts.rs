@@ -128,7 +128,10 @@ impl HostScope {
 
     /// Pin the current host for a dialog or edit.
     pub fn pin(&self) -> HostPin {
-        HostPin { host: self.selected.clone(), generation: self.generation }
+        HostPin {
+            host: self.selected.clone(),
+            generation: self.generation,
+        }
     }
 
     /// The pin still names the page's host: no host change since it was taken.
@@ -298,10 +301,7 @@ impl AppState {
             .hosts
             .as_ref()
             .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
-            && entry
-                .bound_id
-                .as_ref()
-                .is_some_and(|bound| bound != &peer.host_id)
+            && entry.bound_id.as_ref().is_some_and(|bound| bound != &peer.host_id)
         {
             return None;
         }
@@ -326,9 +326,8 @@ impl AppState {
         match host {
             None => self.launch_harnesses(),
             Some(host) => {
-                let Some(harnesses) = self
-                    .mention_host_entry(host)
-                    .and_then(|entry| entry.harnesses.as_deref())
+                let Some(harnesses) =
+                    self.mention_host_entry(host).and_then(|entry| entry.harnesses.as_deref())
                 else {
                     return Vec::new();
                 };
@@ -379,17 +378,13 @@ impl AppState {
         }
         // A renamed or re-paired host is not the one this target pinned: read nothing.
         if let Some(expected) = self.launch_target_host_id()
-            && self
-                .settings
-                .hosts
-                .as_ref()
-                .is_some_and(|overview| {
-                    overview
-                        .peers
-                        .iter()
-                        .find(|peer| peer.name == host)
-                        .is_some_and(|peer| peer.host_id != expected)
-                })
+            && self.settings.hosts.as_ref().is_some_and(|overview| {
+                overview
+                    .peers
+                    .iter()
+                    .find(|peer| peer.name == host)
+                    .is_some_and(|peer| peer.host_id != expected)
+            })
         {
             self.remove_mention_host(&host);
             return;
@@ -456,13 +451,13 @@ impl AppState {
         {
             self.ensure_launch_host_data();
         }
-        let target = self
-            .mention_target_host()
-            .filter(|_| self.active_mention_query().is_some());
+        let target = self.mention_target_host().filter(|_| self.active_mention_query().is_some());
         if self.mention_hosts.open_for != target {
             self.invalidate_mention_requests();
             self.mention_hosts.open_for = target.clone();
-            if let Some(entry) = target.as_ref().and_then(|host| self.mention_hosts.hosts.get_mut(host)) {
+            if let Some(entry) =
+                target.as_ref().and_then(|host| self.mention_hosts.hosts.get_mut(host))
+            {
                 entry.presets_stale = true;
                 entry.harnesses_stale = true;
             }
@@ -497,7 +492,10 @@ impl AppState {
             if entry.bound_id.is_none() {
                 entry.bound_id = bound;
             }
-            if (entry.presets.is_none() || entry.presets_stale) && !entry.presets_pending && !entry.presets_failed {
+            if (entry.presets.is_none() || entry.presets_stale)
+                && !entry.presets_pending
+                && !entry.presets_failed
+            {
                 entry.presets_stale = false;
                 entry.presets_pending = true;
                 want_presets = true;
@@ -574,18 +572,14 @@ impl AppState {
     pub(crate) fn launch_host_presets(&self, host: Option<&str>) -> Option<&HarnessPresetSettings> {
         match host {
             None => Some(self.settings.local_presets()),
-            Some(host) => self
-                .launch_host_entry(host)
-                .and_then(|entry| entry.presets.as_ref()),
+            Some(host) => self.launch_host_entry(host).and_then(|entry| entry.presets.as_ref()),
         }
     }
 
     pub(crate) fn launch_host_catalog(&self, host: Option<&str>) -> Option<&HarnessModelCatalog> {
         match host {
             None => Some(self.settings.local_catalog()),
-            Some(host) => self
-                .launch_host_entry(host)
-                .and_then(|entry| entry.catalog.as_ref()),
+            Some(host) => self.launch_host_entry(host).and_then(|entry| entry.catalog.as_ref()),
         }
     }
 
@@ -663,9 +657,8 @@ impl AppState {
         match kind {
             "presets" => {
                 entry.presets_pending = false;
-                let parsed = payload.and_then(|value| {
-                    serde_json::from_value::<HarnessPresetSettings>(value).ok()
-                });
+                let parsed = payload
+                    .and_then(|value| serde_json::from_value::<HarnessPresetSettings>(value).ok());
                 if let Some(settings) = parsed {
                     entry.presets = Some(settings);
                     entry.presets_failed = false;
@@ -680,9 +673,7 @@ impl AppState {
                     serde_json::from_value::<HarnessList>(value.clone())
                         .ok()
                         .map(|list| list.harnesses)
-                        .or_else(|| {
-                            serde_json::from_value::<Vec<HarnessInstallation>>(value).ok()
-                        })
+                        .or_else(|| serde_json::from_value::<Vec<HarnessInstallation>>(value).ok())
                 });
                 if let Some(harnesses) = parsed {
                     entry.harnesses = Some(harnesses);
@@ -715,8 +706,8 @@ impl AppState {
         }
     }
 
-    /// Read the paired hosts again, for a page that offers a host picker: on entering it, on
-    /// a reconnect and on the `settings` topic, as Vue's `loadHosts`. Link states change, so a
+    /// Read this host's name and the paired hosts again: on connecting, on the `settings`
+    /// topic and on entering a page that offers a host picker. Link states change, so a
     /// page never relies on a list read earlier. One read at a time.
     pub fn ensure_hosts_loaded(&mut self) {
         if self.conn != ConnState::Live || self.hosts_requested {
@@ -738,7 +729,7 @@ impl AppState {
         // A change during the read may be newer than its answer, so one more read follows.
         let again = std::mem::take(&mut self.hosts_changed);
         self.mention_hosts.hosts_checked = !again;
-        if again && matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+        if again && self.tab != super::Tab::Settings {
             self.ensure_hosts_loaded();
         }
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
@@ -747,14 +738,15 @@ impl AppState {
         for scope in [&mut self.usage.host, &mut self.routines.host] {
             scope.observe(&peers);
         }
+        self.feed_on_hosts();
         self.mention_presets_observe_hosts();
         self.sandboxes_observe_hosts();
         self.ensure_mention_host_data();
         self.refresh_launch_target_fence();
     }
 
-    /// A `settings` change (pairing, renames, link changes or saved presets): pages showing a
-    /// host picker read the hosts again. Settings reads them itself. The composer's cached
+    /// A `settings` change (pairing, renames, link changes or saved presets) reads the hosts
+    /// again, as any page may name them. Settings reads them itself. The composer's cached
     /// paired presets are dropped so the next remote read gets fresh data and a failed read can
     /// recover; this host's conversations stay local and issue no host reads.
     pub(crate) fn hosts_on_data_changed(&mut self, payload: &serde_json::Value) {
@@ -767,9 +759,10 @@ impl AppState {
         }
         self.hosts_changed |= self.hosts_requested;
         self.reset_mention_presets();
-        if matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+        if self.tab != super::Tab::Settings {
             self.ensure_hosts_loaded();
-        } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
+        }
+        if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
             self.ensure_mention_host_data();
         }
         if self.tab == super::Tab::NewConversation
@@ -778,6 +771,12 @@ impl AppState {
         {
             self.ensure_launch_host_data();
         }
+    }
+
+    /// This host's name, as paired hosts see it. The server keeps it different from every
+    /// paired host's name.
+    pub fn this_host_label(&self) -> &str {
+        self.settings.hosts.as_ref().map_or("This host", |hosts| &hosts.identity.name)
     }
 
     /// Names of the paired hosts a page offers now, in the server's order.
@@ -796,16 +795,20 @@ impl AppState {
         self.connected_hosts(list).contains(&name)
     }
 
-    /// The picker's options: This host, each connected host, and the chosen host marked
+    /// The picker's options: this host, each connected host, and the chosen host marked
     /// offline when it is no longer connected. Empty when there is nothing to choose.
     pub fn host_options(&self, list: HostList, selected: Option<&str>) -> Vec<SelectOption> {
         let connected = self.connected_hosts(list);
-        let mut options = vec![SelectOption::new(THIS_HOST, "This host")];
+        let mut options = vec![SelectOption::new(THIS_HOST, self.this_host_label())];
         options.extend(connected.iter().map(|&n| SelectOption::new(n, n)));
         if let Some(s) = selected.filter(|s| !connected.contains(s)) {
             options.push(SelectOption::new(s, format!("{s} (offline)")));
         }
-        if options.len() > 1 { options } else { Vec::new() }
+        if options.len() > 1 {
+            options
+        } else {
+            Vec::new()
+        }
     }
 
     /// Where a write for `pin` goes: the pinned host's `path`, or `None` when the page has
@@ -832,8 +835,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::conversation::{ChipTone, MentionKind, outgoing_text};
     use crate::state::Tab;
+    use crate::state::conversation::{ChipTone, MentionKind, outgoing_text};
     use rune::TextEdit;
     use serde_json::json;
 
@@ -859,15 +862,9 @@ mod tests {
             candidates.iter().all(|c| c.name != "Opus deep" && c.name != "Fast"),
             "this host's same-harness presets are not borrowed for the paired host"
         );
+        assert!(candidates.iter().any(|c| c.token == "[patterm_harness:claude]"));
         assert!(
-            candidates
-                .iter()
-                .any(|c| c.token == "[patterm_harness:claude]")
-        );
-        assert!(
-            !candidates
-                .iter()
-                .any(|c| c.token == "[patterm_harness:opencode]"),
+            !candidates.iter().any(|c| c.token == "[patterm_harness:opencode]"),
             "a harness missing on the paired host is hidden"
         );
 
@@ -893,7 +890,10 @@ mod tests {
         assert_eq!(local_opus.id, "preset:preset_opus_high");
         assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
 
-        assert_eq!(s.mention_chip(&local_opus.token).unwrap().harness.as_deref(), Some("claude"));
+        assert_eq!(
+            s.mention_chip(&local_opus.token).unwrap().harness.as_deref(),
+            Some("claude")
+        );
 
         // The new-agent composer uses the chosen remote project's host.
         s.selected_project_id = Some("proj_rune".into());
@@ -1059,7 +1059,7 @@ mod tests {
             peer.host_id = "host_mac_new".into();
         }
         s.hosts_on_reply();
-        assert!(s.mention_hosts.hosts.get("mac-studio").is_none());
+        assert!(!s.mention_hosts.hosts.contains_key("mac-studio"));
         s.mention_hosts.hosts.insert(
             "mac-studio".into(),
             MentionHostPresets {
@@ -1082,7 +1082,10 @@ mod tests {
     #[test]
     fn paired_presets_are_read_once_each_time_the_menu_opens() {
         let mut s = AppState::demo();
-        s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
         s.conn = ConnState::Live;
         let pending = |s: &AppState| {
             let entry = s.mention_hosts.hosts.get("mac-studio");
@@ -1105,10 +1108,18 @@ mod tests {
         assert!(s.mention_candidates().iter().any(|c| c.id == "preset:preset_remote_opus"));
         let epoch = s.mention_hosts.epoch;
         for (kind, reply) in [
-            ("presets", json!({ "presets": [{ "id": "renamed", "harness": "claude", "name": "Renamed" }], "defaultPresetIdByHarness": {} })),
+            (
+                "presets",
+                json!({ "presets": [{ "id": "renamed", "harness": "claude", "name": "Renamed" }], "defaultPresetIdByHarness": {} }),
+            ),
             ("harnesses", json!({ "harnesses": [] })),
         ] {
-            s.on_mention_presets_reply(&mention_presets_request_id(kind, epoch, "mac-studio"), true, Some(reply), None);
+            s.on_mention_presets_reply(
+                &mention_presets_request_id(kind, epoch, "mac-studio"),
+                true,
+                Some(reply),
+                None,
+            );
         }
         assert_eq!(s.mention_presets_for(Some("mac-studio"))[0].name, "Renamed");
         write(&mut s, "@r");
@@ -1119,13 +1130,12 @@ mod tests {
         assert_eq!(pending(&s), Some((true, true)), "the next opening reads again");
         write(&mut s, "");
 
-        // A settings change with the menu shut reads nothing. During a hosts read, however many
-        // changes arrive, one more read follows it.
+        // A settings change with the menu shut reads only the hosts, for their names. During
+        // that read, however many changes arrive, one more read follows it.
         s.hosts_requested = false;
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
-        assert!(!s.hosts_requested && s.mention_hosts.hosts.is_empty());
+        assert!(s.hosts_requested && s.mention_hosts.hosts.is_empty());
         write(&mut s, "@");
-        assert!(s.hosts_requested);
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
         s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
         s.hosts_on_reply();
@@ -1333,11 +1343,7 @@ mod tests {
             last_checked_at: "2026-12-01T00:00:00Z".into(),
             capabilities: None,
         }];
-        let entry = s
-            .mention_hosts
-            .hosts
-            .entry("mac-studio".into())
-            .or_default();
+        let entry = s.mention_hosts.hosts.entry("mac-studio".into()).or_default();
         entry.presets = Some(presets);
         entry.harnesses = Some(harnesses);
         entry.catalog = Some(catalog);
@@ -1347,10 +1353,7 @@ mod tests {
             Some("remote_agy_default")
         );
         assert!(s.launch_harnesses().contains(&HarnessId::Agy));
-        assert_eq!(
-            s.launch_selection().preset_id.as_deref(),
-            Some("remote_agy_default")
-        );
+        assert_eq!(s.launch_selection().preset_id.as_deref(), Some("remote_agy_default"));
         s.open_palette();
         s.palette_push(crate::state::palette::PalettePage::Launch);
         assert!(
@@ -1382,11 +1385,7 @@ mod tests {
         assert_eq!(payload.reasoning.as_deref(), Some("high"));
 
         // Losing the remote presets must not replace the chosen model or fall back to local.
-        s.mention_hosts
-            .hosts
-            .get_mut("mac-studio")
-            .unwrap()
-            .presets = None;
+        s.mention_hosts.hosts.get_mut("mac-studio").unwrap().presets = None;
         let profiles = s.launch_profiles(HarnessId::Agy);
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, None);
@@ -1437,10 +1436,7 @@ mod tests {
             })),
             None,
         );
-        assert_eq!(
-            s.launch_models_for(HarnessId::Agy)[0].id,
-            "gemini-4-neon"
-        );
+        assert_eq!(s.launch_models_for(HarnessId::Agy)[0].id, "gemini-4-neon");
         assert_eq!(
             s.launch_model_display(HarnessId::Agy, Some("gemini-4-neon")),
             "Gemini 4 Neon"
@@ -1451,12 +1447,7 @@ mod tests {
         );
         let stale = mention_presets_request_id("harnesses", epoch, "mac-studio");
         s.mention_hosts.epoch = epoch.wrapping_add(1);
-        s.on_mention_presets_reply(
-            &stale,
-            true,
-            Some(json!({ "harnesses": [] })),
-            None,
-        );
+        s.on_mention_presets_reply(&stale, true, Some(json!({ "harnesses": [] })), None);
         assert!(
             s.mention_hosts.hosts["mac-studio"].harnesses.is_none(),
             "a reply from the previous epoch is dropped"

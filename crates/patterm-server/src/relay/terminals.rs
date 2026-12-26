@@ -9,28 +9,29 @@
 //! damage until it arrives. `resize_seq` can jump, so it is a watermark:
 //! frames older than the latest snapshot's are dropped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use patterm_protocol::socket::{MouseReporting, ServerEvent, TerminalClipboard, TerminalMouseMode};
+use patterm_protocol::socket::{
+    ServerEvent, TerminalClipboard, TerminalMouseMode, TerminalStreamFailed,
+};
 use serde_json::{Value, json};
 
 use super::RELAY_TIMEOUT;
 use super::serve::{FRAME_MAGIC, MAX_FRAME_ID};
 use crate::pairing::Peers;
 use crate::socket::RemoteGrant;
+use crate::terminals::frames::{DAMAGE_KIND_OFFSET, SNAPSHOT};
 
 /// Where a damage frame keeps its fields (`patterm-terminal`'s encoder):
 /// version u16, kind u8, frame_seq u32, epoch u32, resize_seq u32, then
 /// the ID's length (u16) and the ID, all little-endian.
-const KIND: usize = 2;
 const FRAME_SEQ: usize = 3;
 const EPOCH: usize = 7;
 const RESIZE_SEQ: usize = 11;
 const ID_LENGTH: usize = 15;
-const SNAPSHOT: u8 = 0;
 /// A refresh that hasn't brought a snapshot by now may be asked again.
 const REFRESH_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -129,7 +130,7 @@ pub fn receive(peers: &Peers, host_id: &str, generation: u64, name: &str, frame:
             .judge(kind, frame_seq, epoch, resize_seq)
     };
     match verdict {
-        Verdict::Pass => sockets.send_frame(&qualified, rewritten),
+        Verdict::Pass => sockets.send_frame(&qualified, rewritten, kind == SNAPSHOT),
         Verdict::Drop => {}
         Verdict::Resync => resync(peers, host_id, generation, name, id, &qualified),
     }
@@ -176,24 +177,53 @@ fn rename(damage: &[u8], qualified: &str) -> Option<(Bytes, u8, u32, u32, u32)> 
     out.extend_from_slice(&damage[rest..]);
     Some((
         Bytes::from(out),
-        *damage.get(KIND)?,
+        *damage.get(DAMAGE_KIND_OFFSET)?,
         u32_at(FRAME_SEQ)?,
         u32_at(EPOCH)?,
         u32_at(RESIZE_SEQ)?,
     ))
 }
 
-/// Asks for a full snapshot, unless one is already on its way, and drops
-/// damage until it arrives.
+/// Asks for a full snapshot, and drops damage until it arrives.
 fn resync(peers: &Peers, host_id: &str, generation: u64, name: &str, id: &str, qualified: &str) {
     {
-        let state = peers.relay();
-        let mut inner = state.lock();
+        let mut inner = peers.relay().lock();
         if inner.name_on(host_id, generation) != Some(name) {
             return;
         }
         let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
         stream.synced = false;
+    }
+    ask(peers, host_id, generation, name, id, qualified);
+}
+
+/// Asks a paired host's terminal for a full snapshot, for a client here that
+/// missed frames. The others keep taking damage meanwhile.
+pub fn refresh(peers: &Peers, qualified: &str) {
+    let Some((name, id)) = qualified.split_once(':') else {
+        return;
+    };
+    let connected = peers
+        .relay()
+        .lock()
+        .connected
+        .iter()
+        .find(|(_, (current, _))| current == name)
+        .map(|(host_id, (_, generation))| (host_id.clone(), *generation));
+    // A host that returns sends a snapshot anyway (`reconnected`).
+    if let Some((host_id, generation)) = connected {
+        ask(peers, &host_id, generation, name, id, qualified);
+    }
+}
+
+/// Asks for a full snapshot, unless one is already on its way.
+fn ask(peers: &Peers, host_id: &str, generation: u64, name: &str, id: &str, qualified: &str) {
+    {
+        let mut inner = peers.relay().lock();
+        if inner.name_on(host_id, generation) != Some(name) {
+            return;
+        }
+        let stream = inner.terminals.0.entry(qualified.to_owned()).or_default();
         if stream
             .refreshing
             .is_some_and(|asked| asked.elapsed() < REFRESH_PATIENCE)
@@ -276,7 +306,8 @@ pub fn control_lost(peers: &Peers, host_id: &str, generation: u64, payload: Opti
     sockets.revoke(&format!("{name}:{process_id}"));
 }
 
-/// A paired host's terminal changed its mouse reporting.
+/// A paired host's terminal changed its mouse reporting, or its host stopped
+/// sending it.
 pub fn lifecycle(peers: &Peers, host_id: &str, generation: u64, payload: Option<Value>) {
     let (Some(sockets), Some(payload)) = (peers.relay().sockets().cloned(), payload) else {
         return;
@@ -292,20 +323,25 @@ pub fn lifecycle(peers: &Peers, host_id: &str, generation: u64, payload: Option<
     let Some(process_id) = payload["processId"].as_str() else {
         return;
     };
-    if payload["event"] != "mouse_mode" {
-        return;
-    }
-    let mouse: MouseReporting =
-        serde_json::from_value(payload["mouse"].clone()).unwrap_or_default();
     let qualified = format!("{name}:{process_id}");
-    sockets.send_to_subscribers(
-        &qualified,
-        &ServerEvent::TerminalLifecycle(TerminalMouseMode {
+    let event = match payload["event"].as_str() {
+        Some("mouse_mode") => ServerEvent::TerminalLifecycle(TerminalMouseMode {
             process_id: qualified.clone(),
             event: "mouse_mode".to_owned(),
-            mouse,
+            mouse: serde_json::from_value(payload["mouse"].clone()).unwrap_or_default(),
         }),
-    );
+        Some("stream_failed") => {
+            let Ok(failed) = serde_json::from_value::<TerminalStreamFailed>(payload) else {
+                return;
+            };
+            ServerEvent::TerminalStreamFailed(TerminalStreamFailed {
+                process_id: qualified.clone(),
+                ..failed
+            })
+        }
+        _ => return,
+    };
+    sockets.send_to_subscribers(&qualified, &event);
 }
 
 /// A program in a paired host's terminal copied text: it goes to the
@@ -378,13 +414,14 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
         return;
     };
     let prefix = format!("{name}:");
-    for (qualified, client) in sockets.subscribed_with_prefix(&prefix) {
+    let mut waiting = VecDeque::from(sockets.subscribed_with_prefix(&prefix));
+    while let Some((qualified, client)) = waiting.pop_front() {
         if super::conversations::is(peers, &qualified) {
             continue;
         }
         let id = &qualified[prefix.len()..];
         let gate = subscription_gate(peers, host_id, id);
-        let _turn = gate.lock().await;
+        let turn = gate.lock().await;
         if !sockets.subscribed(&qualified) {
             continue;
         }
@@ -431,6 +468,11 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64) {
                     ?error,
                     "a paired host's terminal could not be watched again"
                 );
+                if super::worth_repeating(&error) {
+                    drop(turn);
+                    waiting.push_back((qualified, client));
+                    tokio::time::sleep(super::REPEAT_AFTER).await;
+                }
             }
         }
     }

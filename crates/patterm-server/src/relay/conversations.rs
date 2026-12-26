@@ -7,6 +7,8 @@
 //! generation: a reconnect subscribes again and asks each pane to re-read
 //! its snapshot; nothing is replayed.
 
+use std::collections::VecDeque;
+
 use serde_json::{Value, json};
 
 use patterm_protocol::agents::ConversationEvents;
@@ -178,18 +180,18 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64, name: &s
         return;
     };
     let prefix = format!("{name}:");
-    let ids: Vec<String> = sockets
+    let mut waiting: VecDeque<String> = sockets
         .subscribed_with_prefix(&prefix)
         .into_iter()
         .map(|(process_id, _)| process_id)
         .filter(|process_id| is(peers, process_id))
         .collect();
-    for process_id in ids {
+    while let Some(process_id) = waiting.pop_front() {
         let raw = process_id
             .strip_prefix(&prefix)
             .unwrap_or(&process_id)
             .to_owned();
-        let Some(_turn) = deferred_turn(peers, host_id, generation, name, &raw, true).await else {
+        let Some(turn) = deferred_turn(peers, host_id, generation, name, &raw, true).await else {
             continue;
         };
         let reply = peers
@@ -230,6 +232,11 @@ pub async fn reconnected(peers: &Peers, host_id: &str, generation: u64, name: &s
                     ?error,
                     "a paired host's conversation could not be subscribed again"
                 );
+                if super::worth_repeating(&error) {
+                    drop(turn);
+                    waiting.push_back(process_id);
+                    tokio::time::sleep(super::REPEAT_AFTER).await;
+                }
             }
         }
     }
@@ -357,7 +364,9 @@ pub async fn event(
     }
     let names = super::names(app).await?;
     let view = super::view(&app.db, &name, host_id, &names.me).await?;
-    let Ok(events) = serde_json::from_value::<ConversationEvents>(view.qualify(payload)) else {
+    let Ok(events) =
+        serde_json::from_value::<ConversationEvents>(view.qualify_integrated_events(payload))
+    else {
         return Ok(());
     };
     if events.process_id != process_id {
@@ -380,6 +389,7 @@ fn resync(sockets: &crate::socket::Sockets, process_id: &str) {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
     use crate::socket::{Operations, Sockets};
@@ -821,8 +831,8 @@ mod tests {
             /// Rebuilds the full window from the reply and the cached base,
             /// and checks it hashes to the receipt. Returns the reply kind.
             fn apply(&mut self, reply: &serde_json::Value) -> &'static str {
-                let subscribed: AgentSubscribed =
-                    serde_json::from_value(reply["result"].clone()).expect("subscribed");
+                let subscribed: AgentSubscribed = serde_json::from_value(reply["result"].clone())
+                    .unwrap_or_else(|error| panic!("{error}: {reply}"));
                 assert!(subscribed.snapshot_error.is_none(), "{reply}");
                 let sync = subscribed.sync.expect("a bundled reply");
                 let compact = match (&subscribed.conversation, &sync.gzip) {
@@ -1014,6 +1024,9 @@ mod tests {
                 last_turn_boundary_at: None,
                 mcp_failures: Vec::new(),
                 history_unavailable: None,
+                auto_managed: None,
+                auto_reviewing: None,
+                auto_approved: Vec::new(),
             }),
             writer: tokio::sync::Mutex::new(None),
             reads: AtomicU64::new(0),
@@ -1084,7 +1097,8 @@ mod tests {
             let owner_id = owner_id.clone();
             async move {
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while !viewer.peers.connected(&owner_id) {
+                    // The relay is ready a little after the link itself.
+                    while super::super::name_of(&viewer.peers, &owner_id).is_none() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })

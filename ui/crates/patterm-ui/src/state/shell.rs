@@ -12,7 +12,10 @@ use patterm_protocol::notifications::{
     NotificationState, NotificationUnread, NotificationUrgency,
 };
 use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
-use patterm_protocol::snooze::{AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject};
+use patterm_protocol::snooze::{
+    AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject,
+};
+use patterm_protocol::status_labels::{PinnedStatusLabel, StatusLabel, StatusLabelSettings};
 use patterm_protocol::timers::Timer;
 use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
@@ -22,12 +25,20 @@ use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::automations::AutomationRunRecord;
 
+use super::hosts::{self, HostScope};
+use super::project_folders::ProjectFolders;
+use super::record_actions::RecordKind;
 use super::settings::SettingsSection;
-use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
+use super::tiling::PinKind;
+use super::types::{
+    BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry,
+};
 use super::{AppState, ConnState, Tab};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
+use crate::state::context::ProjectPageKind;
 
-/// Request IDs for sidebar row actions (snooze, timer, wake) handled by
+/// Request IDs for sidebar row actions (snooze, timer, wake, status) handled by
 /// [`AppState::sidebar_action_on_reply`].
 pub const SIDEBAR_ACTION_ID: &str = "sidebar_action:";
 
@@ -122,10 +133,7 @@ impl NotificationItem {
 
     /// `meta` in `NotificationHistory.vue`: origin, project, host, audience and handled.
     pub fn meta(&self) -> String {
-        let origin = self
-            .process_name
-            .as_deref()
-            .filter(|name| *name != self.title);
+        let origin = self.process_name.as_deref().filter(|name| *name != self.title);
         [
             origin,
             self.project_name.as_deref(),
@@ -162,10 +170,27 @@ pub enum NotificationTarget {
     },
     Settings(Option<String>),
     Bot(String),
-    Agent { project: String, session: String },
-    Process { project: String, process: String },
+    Agent {
+        project: String,
+        session: String,
+    },
+    Process {
+        project: String,
+        process: String,
+    },
     Project(String),
     Projects,
+    NewConversation(String),
+    /// A project page, and the todo, scratchpad or imported conversation open on it.
+    Page {
+        project: String,
+        page: ProjectPageKind,
+        record: Option<String>,
+        /// The message a history link points at.
+        message: Option<String>,
+    },
+    Usage,
+    Feed,
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -192,7 +217,7 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Parse a notification's app-relative `url` into a page Rune can open.
+/// Parse a notification's or a link's app-relative `url` into a page Rune can open.
 pub fn notification_target(url: &str) -> Option<NotificationTarget> {
     if !url.starts_with('/') || url.starts_with("//") || url.contains('\\') {
         return None;
@@ -216,6 +241,12 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         .collect();
     let segments = segments?;
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let page = |project: &str, page, record: Option<&str>| NotificationTarget::Page {
+        project: project.to_owned(),
+        page,
+        record: record.map(str::to_owned),
+        message: None,
+    };
     Some(match segments.as_slice() {
         ["routines"] => NotificationTarget::Routines {
             host: param("host"),
@@ -226,8 +257,37 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
         ["settings"] => NotificationTarget::Settings(param("tab")),
         ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
         ["projects"] => NotificationTarget::Projects,
-        ["projects", project] => NotificationTarget::Project((*project).to_owned()),
-        ["projects", project, "agents", session] => NotificationTarget::Agent {
+        ["usage"] => NotificationTarget::Usage,
+        ["feed"] => NotificationTarget::Feed,
+        // Automations show the log that used to have its own page.
+        ["routines", "log"] => NotificationTarget::Routines {
+            host: param("host"),
+            report: None,
+            run: None,
+            automation: None,
+        },
+        ["projects", project] | ["projects", project, "library"] => {
+            NotificationTarget::Project((*project).to_owned())
+        }
+        ["projects", project, "new"] => NotificationTarget::NewConversation((*project).to_owned()),
+        ["projects", project, "worktrees"] => page(project, ProjectPageKind::Worktrees, None),
+        ["projects", project, "media"] => page(project, ProjectPageKind::Media, None),
+        ["projects", project, "todos", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Todos, record.first().copied())
+        }
+        ["projects", project, "scratchpads", record @ ..] if record.len() < 2 => {
+            page(project, ProjectPageKind::Scratchpads, record.first().copied())
+        }
+        ["projects", project, "history"] => NotificationTarget::Page {
+            project: (*project).to_owned(),
+            page: ProjectPageKind::History,
+            record: param("conversation"),
+            message: param("message"),
+        },
+        // A bot opens the same way beside any project.
+        ["projects", _, "bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
+        ["projects", project, "agents", session]
+        | ["projects", project, "agents", session, "diffs"] => NotificationTarget::Agent {
             project: (*project).to_owned(),
             session: (*session).to_owned(),
         },
@@ -280,6 +340,12 @@ pub enum ConfirmAction {
         host_id: Option<String>,
         label: String,
     },
+    DeleteRecord {
+        kind: RecordKind,
+        project_id: String,
+        id: String,
+        revision: i64,
+    },
 }
 
 /// One confirmed session close whose write is still in flight. The authoritative
@@ -293,9 +359,6 @@ pub(super) struct PendingClose {
     pub(super) process_id: String,
     /// The close HTTP reply reported success; keep hiding until workbench catches up.
     pub(super) acked: bool,
-    /// Hide the row optimistically. An unknown outcome clears this while the attempt
-    /// remains as a duplicate-dispatch guard until the workbench confirms it left.
-    pub(super) hiding: bool,
     restore_selection: Option<CloseSelection>,
 }
 
@@ -308,8 +371,8 @@ struct CloseSelection {
     epoch: u64,
 }
 
-/// Whether a failed close reply leaves delivery unknown rather than a definite refusal.
-fn close_delivery_unknown(error: &str) -> bool {
+/// Whether a failed reply leaves delivery unknown rather than a definite refusal.
+pub(super) fn delivery_unknown(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("delivery unknown")
         || error.contains("connection lost")
@@ -321,6 +384,7 @@ fn close_delivery_unknown(error: &str) -> bool {
         || error.contains("network")
         || error.contains("error sending request")
         || error.contains("timed out")
+        || error.contains("did not answer in time")
         || error.contains("timeout")
         || error.contains("aborted")
 }
@@ -333,7 +397,7 @@ pub enum ProjectAction {
     Snooze(ProjectSnoozeUi),
     Remove(ProjectRemoveUi),
     AgentSnooze(AgentSnoozeUi),
-    AgentTimer(AgentTimerUi),
+    AgentTimer(Box<AgentTimerUi>),
 }
 
 impl ProjectAction {
@@ -386,15 +450,17 @@ pub enum SidebarMenuTarget {
 impl SidebarMenuTarget {
     pub fn label(&self) -> &str {
         match self {
-            Self::Session { label, .. } | Self::Process { label, .. } | Self::Project { label, .. } => label,
+            Self::Session { label, .. }
+            | Self::Process { label, .. }
+            | Self::Project { label, .. } => label,
         }
     }
 
     pub fn host(&self) -> Option<&str> {
         match self {
-            Self::Session { host, .. } | Self::Process { host, .. } | Self::Project { host, .. } => {
-                host.as_deref()
-            }
+            Self::Session { host, .. }
+            | Self::Process { host, .. }
+            | Self::Project { host, .. } => host.as_deref(),
         }
     }
 }
@@ -406,6 +472,18 @@ pub struct SidebarContextMenu {
     pub target: SidebarMenuTarget,
     pub point: PointerPress,
     pub drawer: bool,
+    /// An agent menu's Status choices are showing.
+    pub status_open: bool,
+    /// The labels of the host the agent runs on.
+    pub labels: StatusLabels,
+}
+
+/// The status labels a menu offers (`StatusLabelMenu.vue`).
+#[derive(Clone, Debug)]
+pub enum StatusLabels {
+    Loading,
+    Ready(Vec<StatusLabel>),
+    Failed(String),
 }
 
 /// `Snooze <agent>` from a row's context menu. The optional reminder shows when it wakes.
@@ -437,6 +515,7 @@ enum SidebarRequestKind {
     Snooze,
     Timer,
     Wake,
+    Status,
 }
 
 impl SidebarRequestKind {
@@ -445,6 +524,7 @@ impl SidebarRequestKind {
             Self::Snooze => "snooze",
             Self::Timer => "timer",
             Self::Wake => "wake",
+            Self::Status => "status",
         }
     }
 
@@ -453,6 +533,7 @@ impl SidebarRequestKind {
             "snooze" => Some(Self::Snooze),
             "timer" => Some(Self::Timer),
             "wake" => Some(Self::Wake),
+            "status" => Some(Self::Status),
             _ => None,
         }
     }
@@ -483,6 +564,13 @@ struct PendingProjectRename {
     dialog_id: String,
     previous_name: String,
     requested_name: String,
+}
+
+/// The host and permanent peer id a project creation was sent for, kept until its reply so
+/// the response's peer identity does not depend on the picker or a workbench refresh.
+struct PendingProjectCreate {
+    host: Option<String>,
+    host_id: Option<String>,
 }
 
 /// `Project logo`: pick a file already in the project, or go back to the monogram.
@@ -524,12 +612,12 @@ pub enum Feedback {
     Saved,
     /// A short confirmation such as a completed MCP callback paste.
     Notice(String),
-    /// A pasted image over the desktop shell's limit (`shell_clipboard`).
-    PasteTooLarge,
     /// A conversation history import that failed (`import_notices`).
     ImportFailed(String),
     /// A sidebar row action was refused or its delivery is unknown.
     ActionFailed(String),
+    /// Get started was hidden, which can be undone.
+    GetStartedHidden(&'static str),
 }
 
 impl Feedback {
@@ -537,6 +625,7 @@ impl Feedback {
     pub fn seconds(&self) -> f64 {
         match self {
             Self::ImportFailed(_) | Self::ActionFailed(_) => 8.0,
+            Self::GetStartedHidden(_) => 6.0,
             Self::Notice(_) => 4.0,
             _ => 1.3,
         }
@@ -584,10 +673,17 @@ pub struct ShellUiState {
     pub launch_error: Option<String>,
     pub launch_pending: bool,
     pub(super) launch_drafts: std::collections::HashMap<String, TextEdit>,
-    pub(super) launch_origin: Option<(String, String, Vec<String>)>,
+    pub(crate) launch_origin: Option<(String, String, Vec<String>)>,
 
     pub new_project_open: bool,
+    /// The explicit host chosen for a new project; this host when none is selected.
+    pub project_host: HostScope,
+    /// The permanent id of the paired host captured when choosing it.
+    project_host_id: Option<String>,
+    /// The pinned target of the create request in flight.
+    pending_project_create: Option<PendingProjectCreate>,
     pub project_path: TextEdit,
+    pub project_folders: Box<ProjectFolders>,
     pub project_name: TextEdit,
     pub project_create_dir: bool,
     pub project_error: Option<String>,
@@ -606,6 +702,8 @@ pub struct ShellUiState {
     pub project_action: Option<ProjectAction>,
     /// The open sidebar row context menu or phone bottom drawer.
     pub sidebar_menu: Option<SidebarContextMenu>,
+    /// The read of an agent menu's labels that counts.
+    sidebar_labels_read: u64,
     /// Projects switched off in Threads from a project menu or row context menu.
     /// Local to this UI, like Vue's `allAgents.hidden` preference.
     pub projects_hidden_in_threads: HashSet<String>,
@@ -635,10 +733,18 @@ pub struct ShellUiState {
     pub sidebar_resizing: bool,
     /// The bottom terminal drawer inside the workspace card (`useTerminalDrawer`).
     pub terminal_drawer_open: bool,
+    /// The drawer's preferred height (see `state::drawer_height`).
+    pub drawer_height: f32,
+    /// While the drawer's edge is dragged, when its terminal may next change size.
+    pub drawer_refit_at: Option<f64>,
     /// The workbench tab a standalone page (Settings, Usage, Routines) returns to.
     pub last_workbench_tab: Tab,
     /// A shell the drawer just asked for, opened once the workbench lists it.
     pub pending_drawer_process: Option<String>,
+    /// A link waiting for the workspace, or the bots, to load.
+    pub pending_link: Option<String>,
+    /// A clicked desktop notification to read once the list has loaded.
+    pending_read: Option<String>,
 }
 
 impl ShellUiState {
@@ -670,7 +776,11 @@ impl ShellUiState {
             launch_drafts: Default::default(),
             launch_origin: None,
             new_project_open: false,
+            project_host: HostScope::default(),
+            project_host_id: None,
+            pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -681,6 +791,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -694,8 +805,12 @@ impl ShellUiState {
             sidebar_width: super::sidebar_width::stored(),
             sidebar_resizing: false,
             terminal_drawer_open: false,
+            drawer_height: super::drawer_height::stored(),
+            drawer_refit_at: None,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
+            pending_read: None,
         }
     }
 
@@ -810,7 +925,11 @@ impl ShellUiState {
             launch_drafts: Default::default(),
             launch_origin: None,
             new_project_open: false,
+            project_host: HostScope::default(),
+            project_host_id: None,
+            pending_project_create: None,
             project_path: TextEdit::new(""),
+            project_folders: Box::default(),
             project_name: TextEdit::new(""),
             project_create_dir: true,
             project_error: None,
@@ -821,6 +940,7 @@ impl ShellUiState {
             selection_epoch: 0,
             project_action: None,
             sidebar_menu: None,
+            sidebar_labels_read: 0,
             projects_hidden_in_threads: HashSet::new(),
             sidebar_pending: HashMap::new(),
             sidebar_action_seq: 0,
@@ -834,8 +954,12 @@ impl ShellUiState {
             sidebar_width: crate::ds::sz::SIDEBAR_W,
             sidebar_resizing: false,
             terminal_drawer_open: false,
+            drawer_height: super::drawer_height::DEFAULT,
+            drawer_refit_at: None,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
+            pending_link: None,
+            pending_read: None,
         }
     }
 
@@ -856,7 +980,11 @@ impl ShellUiState {
         self.launch_error = None;
         self.launch_pending = false;
         self.new_project_open = false;
+        self.project_host = HostScope::default();
+        self.project_host_id = None;
+        self.pending_project_create = None;
         self.project_path = TextEdit::new("");
+        self.project_folders.reset();
         self.project_name = TextEdit::new("");
         self.project_error = None;
         self.project_pending = false;
@@ -873,8 +1001,11 @@ impl ShellUiState {
         self.wake_error = None;
         self.sidebar_resizing = false;
         self.terminal_drawer_open = false;
+        self.drawer_refit_at = None;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
+        self.pending_link = None;
+        self.pending_read = None;
     }
 
     /// Unread rows for a process (`unreadUrgency` keys): the server's counts once read,
@@ -916,11 +1047,9 @@ impl ShellUiState {
     /// counts arrive.
     pub fn unread_total(&self) -> u32 {
         match &self.notif.unread {
-            Some(rows) => rows
-                .iter()
-                .filter(|row| !row.snoozed)
-                .map(|row| row.count.max(0) as u32)
-                .sum(),
+            Some(rows) => {
+                rows.iter().filter(|row| !row.snoozed).map(|row| row.count.max(0) as u32).sum()
+            }
             None => self.notifications.iter().filter(|n| n.unread()).count() as u32,
         }
     }
@@ -940,12 +1069,7 @@ impl ShellUiState {
                 .filter(|row| !row.snoozed && row.count > 0)
                 .map(|row| row.urgency)
                 .max(),
-            None => self
-                .notifications
-                .iter()
-                .filter(|n| n.unread())
-                .map(|n| n.urgency)
-                .max(),
+            None => self.notifications.iter().filter(|n| n.unread()).map(|n| n.urgency).max(),
         }
     }
 
@@ -964,7 +1088,9 @@ impl ShellUiState {
 
     /// Take one read off the server's counts until they are read again.
     fn count_read(&mut self, item: &NotificationItem) {
-        let Some(rows) = &mut self.notif.unread else { return };
+        let Some(rows) = &mut self.notif.unread else {
+            return;
+        };
         let row = rows.iter_mut().find(|row| match &item.process_id {
             Some(pid) => row.process_id.as_deref() == Some(pid.as_str()),
             None => row.process_id.is_none() && row.project_id == item.project_id,
@@ -1046,10 +1172,8 @@ impl ShellUiState {
         let (items, cursor) = self.page_items(value);
         let old = std::mem::take(&mut self.notifications);
         let fresh: HashSet<&str> = items.iter().map(|n| n.id.as_str()).collect();
-        let rest: Vec<NotificationItem> = old
-            .into_iter()
-            .filter(|n| !fresh.contains(n.id.as_str()))
-            .collect();
+        let rest: Vec<NotificationItem> =
+            old.into_iter().filter(|n| !fresh.contains(n.id.as_str())).collect();
         self.notifications = items;
         self.notifications.extend(rest);
         if self.notif.cursor.is_none() && self.notif.more {
@@ -1152,7 +1276,8 @@ struct NotificationFeed {
 }
 
 /// Before `App::on_focus` first reports: whether the page has the keyboard focus
-/// (`document.hasFocus()`); natively, a visible window counts as focused until then.
+/// (`document.hasFocus()`). A desktop window hears only that it has the focus, so until then it
+/// opened behind another one, as after an update restarts it.
 #[cfg(target_arch = "wasm32")]
 fn window_focused() -> bool {
     use wasm_bindgen::JsCast;
@@ -1174,12 +1299,12 @@ fn window_focused() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn window_focused() -> bool {
-    true
+    cfg!(target_os = "android")
 }
 
 /// Whether an agent asks for real input: a permission or a question.
 pub fn session_awaiting_input(sess: &SessionEntry) -> bool {
-    sess.asking.is_some() || matches!(sess.activity.as_str(), "permission" | "question")
+    sess.asking.is_some() || sess.activity.awaits_input()
 }
 
 /// Whether an agent needs the user in the sidebar: real input or a close request.
@@ -1192,8 +1317,27 @@ pub fn session_waiting(sess: &SessionEntry) -> bool {
 /// and project summaries.
 pub fn session_attention(sess: &SessionEntry) -> bool {
     session_awaiting_input(sess)
-        || sess.activity == "error"
+        || sess.activity == AgentActivity::Error
         || crate::state::conversation::session_ended(&sess.status)
+}
+
+/// A row's own activity as the sidebar shows it (`sidebar.activity` / `sessionPulse`): an
+/// agent asking to close is `closing` even at a prompt; real input stays permission/question.
+pub fn row_activity(sess: &SessionEntry) -> AgentActivity {
+    if super::conversation::session_ended(&sess.status) {
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        AgentActivity::Dead
+    } else if sess.close_request.is_some() {
+        AgentActivity::Closing
+    } else if session_waiting(sess) {
+        if sess.activity == AgentActivity::Permission {
+            AgentActivity::Permission
+        } else {
+            AgentActivity::Question
+        }
+    } else {
+        sess.activity
+    }
 }
 
 /// The `/api/agents` body a launch sends: the target host's selected harness, real preset
@@ -1245,11 +1389,7 @@ impl AppState {
         self.shell.launch_worktree = self
             .selected_worktree_id
             .clone()
-            .filter(|id| {
-                self.launch_worktrees()
-                    .iter()
-                    .any(|worktree| &worktree.id == id)
-            });
+            .filter(|id| self.launch_worktrees().iter().any(|worktree| &worktree.id == id));
         self.shell.launch_prompt = TextEdit::new("");
         self.reroute_launch_attachments(false);
     }
@@ -1273,6 +1413,9 @@ impl AppState {
         let hero = palette_prompt.is_none()
             && self.tab == Tab::NewConversation
             && !self.shell.new_agent_open;
+        if palette_prompt.is_none() {
+            self.shell.launch_prompt.finish_composition();
+        }
         if hero {
             if self.shell.launch_prompt.text.trim().is_empty() {
                 return;
@@ -1300,10 +1443,7 @@ impl AppState {
         };
         let worktree_id = self.shell.launch_worktree.clone();
         if let Some(id) = worktree_id.as_deref()
-            && !self
-                .launch_worktrees()
-                .iter()
-                .any(|worktree| worktree.id == id)
+            && !self.launch_worktrees().iter().any(|worktree| worktree.id == id)
         {
             self.shell.launch_error = Some(
                 "The chosen worktree is no longer available on this machine. Choose another or launch in the project directory."
@@ -1340,10 +1480,7 @@ impl AppState {
                 (
                     target.project_id.clone(),
                     self.shell.launch_prompt.text.clone(),
-                    self.composer_files()
-                        .iter()
-                        .map(|file| file.id.clone())
-                        .collect(),
+                    self.composer_files().iter().map(|file| file.id.clone()).collect(),
                 )
             });
             let files = if hero { self.ready_files() } else { Vec::new() };
@@ -1401,7 +1538,7 @@ impl AppState {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(|line| truncate_label(line, 52))
-            .unwrap_or_else(|| format!("New {} agent", harness_label(harness)));
+            .unwrap_or_else(|| format!("New {} agent", harness.short_label()));
         let project_id = target.project_id.clone();
         let (demo_sandbox, demo_summary) =
             if placement == patterm_protocol::sandboxes::SessionPlacement::Sandbox {
@@ -1463,6 +1600,7 @@ impl AppState {
         self.sessions.insert(
             0,
             SessionEntry {
+                native_agents: Vec::new(),
                 id: id.clone(),
                 project_id: project_id.clone(),
                 title,
@@ -1496,11 +1634,17 @@ impl AppState {
     }
 
     pub fn open_new_project(&mut self) {
+        if self.conn == ConnState::Live {
+            self.ensure_hosts_loaded();
+        }
         self.shell.new_project_open = true;
         self.shell.project_error = None;
         self.shell.project_pending = false;
+        self.shell.project_host = HostScope::default();
+        self.shell.project_host_id = None;
         self.shell.project_path = TextEdit::new("");
         self.shell.project_name = TextEdit::new("");
+        self.restart_project_folders();
     }
 
     pub fn close_new_project(&mut self) {
@@ -1509,8 +1653,65 @@ impl AppState {
         self.shell.project_error = None;
     }
 
+    /// The paired host's permanent id from the host list or the held workbench's peer mapping.
+    fn project_peer_host_id(&self, host: &str) -> Option<String> {
+        self.settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone())
+            .or_else(|| self.peers.get(host).cloned())
+    }
+
+    /// Choose which host a new project belongs to (`null` is this host). The permanent id
+    /// is captured with the choice so a same-name replacement host is refused on submit.
+    pub fn choose_project_host(&mut self, host: Option<String>) {
+        if self.shell.project_pending {
+            return;
+        }
+        let host = host.filter(|host| !host.is_empty());
+        self.shell.project_host.select(host.clone());
+        self.shell.project_host_id =
+            host.as_deref().and_then(|name| self.project_peer_host_id(name));
+        self.shell.project_path = TextEdit::new("");
+        self.shell.project_error = None;
+        self.restart_project_folders();
+    }
+
+    fn project_create_target(&self) -> Result<PendingProjectCreate, String> {
+        let Some(name) = self.shell.project_host.selected() else {
+            return Ok(PendingProjectCreate {
+                host: None,
+                host_id: None,
+            });
+        };
+        let Some(overview) = self.settings.hosts.as_ref() else {
+            return Err("Still checking paired hosts. Try again in a moment.".into());
+        };
+        let Some(peer) = overview.peers.iter().find(|peer| peer.name == name) else {
+            return Err(format!(
+                "The paired host {name} is no longer paired. Choose another host."
+            ));
+        };
+        if let Some(expected) = self.shell.project_host_id.as_deref()
+            && peer.host_id != expected
+        {
+            return Err(format!("The paired host {name} was replaced. Choose the host again."));
+        }
+        if peer.link.state != patterm_protocol::hosts::PeerLinkState::Connected {
+            return Err(format!(
+                "The paired host {name} is offline. Reconnect it or choose {}.",
+                self.this_host_label()
+            ));
+        }
+        Ok(PendingProjectCreate {
+            host: Some(name.to_owned()),
+            host_id: Some(peer.host_id.clone()),
+        })
+    }
+
     pub fn create_project(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         if self.shell.project_pending {
@@ -1525,6 +1726,13 @@ impl AppState {
         let create_directory = self.shell.project_create_dir;
 
         if self.conn == ConnState::Live {
+            let target = match self.project_create_target() {
+                Ok(target) => target,
+                Err(error) => {
+                    self.shell.project_error = Some(error);
+                    return;
+                }
+            };
             let Some(net) = self.net.clone() else {
                 self.shell.project_error = Some("No connection to the server.".into());
                 return;
@@ -1534,9 +1742,11 @@ impl AppState {
                 "name": name,
                 "createDirectory": create_directory,
             });
+            let path = hosts::on_host("/api/projects", target.host.as_deref());
+            self.shell.pending_project_create = Some(target);
             net.send(NetCommand::HttpPost {
                 id: "create_project".into(),
-                path: "/api/projects".into(),
+                path,
                 body: Some(payload),
             });
             self.shell.project_error = None;
@@ -1606,16 +1816,16 @@ impl AppState {
         self.project_menu_open = false;
         self.shell.project_dialog_id = super::uuid::new_v4();
         self.shell.project_action = Some(ProjectAction::Logo(form));
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpGet {
-                    id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
-                    path: format!(
-                        "/api/projects/{}/logo-candidates",
-                        super::url_encode_component(project_id)
-                    ),
-                });
-            }
+        if self.conn == ConnState::Live
+            && let Some(net) = &self.net
+        {
+            net.send(NetCommand::HttpGet {
+                id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/logo-candidates",
+                    super::url_encode_component(project_id)
+                ),
+            });
         }
     }
 
@@ -1677,7 +1887,11 @@ impl AppState {
         let Some(pending) = self.shell.pending_project_rename.take() else {
             return;
         };
-        self.restore_project_name(pending.project_id, &pending.requested_name, pending.previous_name);
+        self.restore_project_name(
+            pending.project_id,
+            &pending.requested_name,
+            pending.previous_name,
+        );
     }
 
     /// The held workbench's name for a project, or none before the first snapshot.
@@ -1697,10 +1911,7 @@ impl AppState {
         if self.authoritative_project_name(&project_id) == Some(requested) {
             return;
         }
-        if let Some(project) = self
-            .projects
-            .iter_mut()
-            .find(|project| project.id == project_id)
+        if let Some(project) = self.projects.iter_mut().find(|project| project.id == project_id)
             && project.name == requested
         {
             project.name = previous;
@@ -1720,7 +1931,7 @@ impl AppState {
     /// `submitRename`: trims the name, and leaves the folder's name alone. The new name shows
     /// at once and rolls back if the server refuses it.
     pub fn submit_project_rename(&mut self) {
-        if !self.can_mutate() || self.shell.pending_project_rename.is_some() {
+        if !self.can_change() || self.shell.pending_project_rename.is_some() {
             return;
         }
         let live = self.conn == ConnState::Live;
@@ -1743,10 +1954,7 @@ impl AppState {
                 return;
             }
             form.error = None;
-            let Some(project) = self
-                .projects
-                .iter()
-                .find(|project| project.id == project_id)
+            let Some(project) = self.projects.iter().find(|project| project.id == project_id)
             else {
                 form.error = Some("This project is no longer available.".into());
                 return;
@@ -1832,7 +2040,7 @@ impl AppState {
             ..Default::default()
         };
         tx.pick_files(options, move |st: &mut AppState, files, _| {
-            if st.shell.project_dialog_id != dialog || !st.can_mutate() {
+            if st.shell.project_dialog_id != dialog || !st.can_change() {
                 return;
             }
             let file = match files {
@@ -1850,7 +2058,8 @@ impl AppState {
             st.prepare_logo(crate::net::LogoSource::Upload(file));
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut()
-                && !form.busy && !form.loading
+                && !form.busy
+                && !form.loading
                 && let Some(net) = &st.net
             {
                 form.error = None;
@@ -1862,7 +2071,7 @@ impl AppState {
 
     #[cfg(target_arch = "wasm32")]
     fn prepare_logo(&mut self, source: crate::net::LogoSource) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
@@ -1874,23 +2083,23 @@ impl AppState {
         if let Some(net) = &self.net {
             form.busy = true;
             form.error = None;
-            net.prepare_logo(
-                format!("project_raster:{}", self.shell.project_dialog_id),
-                source,
-            );
+            net.prepare_logo(format!("project_raster:{}", self.shell.project_dialog_id), source);
         }
     }
 
     pub fn submit_project_logo(&mut self, logo: Option<String>) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
-        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else { return };
+        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else {
+            return;
+        };
         if !self.host_identity_matches(target.host.as_deref(), target.host_id.as_deref())
             || !self.projects.iter().any(|p| p.id == target.project_id && p.host == target.host)
         {
             if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
-                form.error = Some("The project or its host changed. Reopen the logo picker.".into());
+                form.error =
+                    Some("The project or its host changed. Reopen the logo picker.".into());
             }
             return;
         }
@@ -1910,10 +2119,7 @@ impl AppState {
             form.busy = true;
             net.send(NetCommand::HttpPut {
                 id: format!("project_logo:{}", self.shell.project_dialog_id),
-                path: format!(
-                    "/api/projects/{}/logo",
-                    super::url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/logo", super::url_encode_component(&project_id)),
                 body: Some(json!({ "logo": logo })),
             });
             return;
@@ -1926,7 +2132,7 @@ impl AppState {
 
     /// `snoozeProjectUntil`.
     pub fn snooze_project_until(&mut self, until: jiff::Timestamp) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Snooze(form)) = self.shell.project_action.as_mut() else {
@@ -1950,10 +2156,7 @@ impl AppState {
             form.busy = true;
             net.send(NetCommand::HttpPut {
                 id: format!("project_snooze:{}", self.shell.project_dialog_id),
-                path: format!(
-                    "/api/projects/{}/snooze",
-                    super::url_encode_component(&project_id)
-                ),
+                path: format!("/api/projects/{}/snooze", super::url_encode_component(&project_id)),
                 body: Some(body),
             });
             return;
@@ -2017,7 +2220,7 @@ impl AppState {
 
     /// `wakeProject`: the project's held notifications return to the tray.
     pub fn wake_project(&mut self, project_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         if self.conn == ConnState::Live {
@@ -2026,9 +2229,7 @@ impl AppState {
                     return;
                 }
                 let attempt = super::uuid::new_v4();
-                self.shell
-                    .waking
-                    .insert(project_id.to_owned(), attempt.clone());
+                self.shell.waking.insert(project_id.to_owned(), attempt.clone());
                 self.shell.wake_error = None;
                 net.send(NetCommand::HttpDelete {
                     id: format!("project_wake:{attempt}:{project_id}"),
@@ -2045,7 +2246,7 @@ impl AppState {
 
     /// `submitRemove`: removes Patterm's records, stopping live agents first on the server.
     pub fn submit_project_remove(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() {
             return;
         }
         let Some(ProjectAction::Remove(form)) = self.shell.project_action.as_mut() else {
@@ -2091,14 +2292,23 @@ impl AppState {
         }
     }
 
-    /// Mirror a typed `Project` from a rename or logo response.
+    /// Mirror a typed `Project` from a rename or logo response. A paired host's reply omits
+    /// `host`, so keep the project's peer identity unless the response names one.
     fn apply_project_update(&mut self, project: &Project) {
+        let next_host_id = project.host.as_deref().and_then(|host| self.project_peer_host_id(host));
         if let Some(entry) = self.projects.iter_mut().find(|p| p.id == project.id) {
             entry.name = project.name.clone();
             entry.path = project.path.clone();
             entry.logo = project.logo.clone();
             entry.kind = project.kind;
-            entry.host = project.host.clone();
+            if let Some(host) = &project.host {
+                if entry.host.as_deref() != Some(host.as_str()) {
+                    entry.host = Some(host.clone());
+                    entry.host_id = next_host_id;
+                }
+            } else if entry.host.is_none() {
+                entry.host_id = None;
+            }
         }
     }
 
@@ -2159,7 +2369,14 @@ impl AppState {
             members,
             members_shown: self.nav.sidebar.folded_families.contains(&sess.id),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
+        });
+        self.load_sidebar_labels();
         true
     }
 
@@ -2181,7 +2398,13 @@ impl AppState {
             host_id,
             label: process.name.clone(),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
+        });
         true
     }
 
@@ -2206,7 +2429,13 @@ impl AppState {
             personal: project.kind == ProjectKind::Personal,
             snoozed: self.project_snoozed(&project.id),
         };
-        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        self.shell.sidebar_menu = Some(SidebarContextMenu {
+            target,
+            point,
+            drawer,
+            status_open: false,
+            labels: StatusLabels::Loading,
+        });
         true
     }
 
@@ -2219,10 +2448,8 @@ impl AppState {
         let mut stack = vec![parent.to_owned()];
         let mut seen = HashSet::new();
         while let Some(id) = stack.pop() {
-            for child in self
-                .sessions
-                .iter()
-                .filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
+            for child in
+                self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
             {
                 if seen.insert(child.id.clone()) {
                     count += 1;
@@ -2300,7 +2527,10 @@ impl AppState {
         }
     }
 
-    pub(crate) fn sidebar_target_session(&self, target: &SidebarMenuTarget) -> Option<&SessionEntry> {
+    pub(crate) fn sidebar_target_session(
+        &self,
+        target: &SidebarMenuTarget,
+    ) -> Option<&SessionEntry> {
         let SidebarMenuTarget::Session {
             session_id,
             process_id,
@@ -2319,7 +2549,10 @@ impl AppState {
             .find(|s| &s.id == session_id && &s.process_id == process_id && &s.host == host)
     }
 
-    pub(crate) fn sidebar_target_process(&self, target: &SidebarMenuTarget) -> Option<&ProcessEntry> {
+    pub(crate) fn sidebar_target_process(
+        &self,
+        target: &SidebarMenuTarget,
+    ) -> Option<&ProcessEntry> {
         let SidebarMenuTarget::Process {
             process_id,
             host,
@@ -2332,9 +2565,7 @@ impl AppState {
         if !self.host_identity_matches(host.as_deref(), host_id.as_deref()) {
             return None;
         }
-        self.processes
-            .iter()
-            .find(|p| &p.id == process_id && &p.host == host)
+        self.processes.iter().find(|p| &p.id == process_id && &p.host == host)
     }
 
     fn sidebar_target_invalid_message(&self, target: &SidebarMenuTarget) -> String {
@@ -2377,7 +2608,11 @@ impl AppState {
         format!("{SIDEBAR_ACTION_ID}{}:{token}", kind.tag())
     }
 
-    fn sidebar_action_in_flight(&self, kind: SidebarRequestKind, target: &SidebarMenuTarget) -> bool {
+    fn sidebar_action_in_flight(
+        &self,
+        kind: SidebarRequestKind,
+        target: &SidebarMenuTarget,
+    ) -> bool {
         self.shell
             .sidebar_pending
             .values()
@@ -2441,6 +2676,9 @@ impl AppState {
                 SidebarRequestKind::Wake => {
                     "Delivery unknown. Check whether the agent woke after reconnecting."
                 }
+                SidebarRequestKind::Status => {
+                    "Delivery unknown. Check the agent's status after reconnecting."
+                }
             };
             if !messages.contains(&message) {
                 messages.push(message);
@@ -2470,6 +2708,10 @@ impl AppState {
         let Some((tag, token)) = rest.split_once(':') else {
             return;
         };
+        if tag == "labels" {
+            self.on_sidebar_labels(token, result.filter(|_| ok), error);
+            return;
+        }
         let Some(kind) = SidebarRequestKind::parse(tag) else {
             return;
         };
@@ -2482,7 +2724,8 @@ impl AppState {
         if pending.kind != kind {
             return;
         }
-        let unknown = self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
         let target_valid = self.sidebar_target_valid(&pending.target);
         let refusal = error
             .as_deref()
@@ -2490,6 +2733,37 @@ impl AppState {
             .filter(|message| !message.is_empty())
             .map(str::to_owned);
         match pending.kind {
+            SidebarRequestKind::Status => {
+                let pinned = result
+                    .filter(|_| ok)
+                    .and_then(|value| serde_json::from_value::<PinnedStatusLabel>(value).ok());
+                match pinned {
+                    Some(pinned) if target_valid => {
+                        if let SidebarMenuTarget::Session { session_id, .. } = &pending.target
+                            && let Some(sess) =
+                                self.sessions.iter_mut().find(|s| &s.id == session_id)
+                        {
+                            sess.status_label = pinned.label.map(|label| StatusLabelEntry {
+                                name: label.name,
+                                color: label.color,
+                            });
+                        }
+                    }
+                    _ => {
+                        let message = if !target_valid {
+                            self.sidebar_stale_reply_message(&pending.target)
+                        } else if ok || unknown {
+                            "Delivery unknown. Check the agent's status before trying again.".into()
+                        } else {
+                            refusal.unwrap_or_else(|| "Could not set the status.".into())
+                        };
+                        self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                    }
+                }
+                if self.conn == ConnState::Live {
+                    self.request_workbench_sync(false);
+                }
+            }
             SidebarRequestKind::Wake => {
                 if ok {
                     let confirmed = result
@@ -2503,7 +2777,9 @@ impl AppState {
                             ..
                         } = &pending.target
                             && let Some(sess) = self.sessions.iter_mut().find(|s| {
-                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                                &s.id == session_id
+                                    && &s.process_id == process_id
+                                    && &s.host == host
                             })
                         {
                             sess.snooze = None;
@@ -2546,7 +2822,9 @@ impl AppState {
                             .is_some_and(|answer| answer.snoozed),
                         SidebarRequestKind::Timer => {
                             let expected = match &pending.target {
-                                SidebarMenuTarget::Session { process_id, .. } => process_id.as_str(),
+                                SidebarMenuTarget::Session { process_id, .. } => {
+                                    process_id.as_str()
+                                }
                                 _ => "",
                             };
                             result
@@ -2555,7 +2833,7 @@ impl AppState {
                                     timer.owner_process_id.as_deref() == Some(expected)
                                 })
                         }
-                        SidebarRequestKind::Wake => false,
+                        SidebarRequestKind::Wake | SidebarRequestKind::Status => false,
                     };
                     if confirmed && target_valid {
                         if pending.kind == SidebarRequestKind::Snooze
@@ -2566,7 +2844,9 @@ impl AppState {
                                 ..
                             } = &pending.target
                             && let Some(sess) = self.sessions.iter_mut().find(|s| {
-                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                                &s.id == session_id
+                                    && &s.process_id == process_id
+                                    && &s.host == host
                             })
                         {
                             sess.snooze = Some(AgentSnooze {
@@ -2591,7 +2871,7 @@ impl AppState {
                                 SidebarRequestKind::Timer => {
                                     "Timer set, but the server's answer was unexpected. Refresh before trying again."
                                 }
-                                SidebarRequestKind::Wake => "",
+                                SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                             }
                             .into()
                         };
@@ -2613,14 +2893,16 @@ impl AppState {
                             SidebarRequestKind::Timer => {
                                 "Delivery unknown. Check whether the timer was set before trying again."
                             }
-                            SidebarRequestKind::Wake => "",
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => "",
                         }
                         .into()
                     } else {
                         refusal.unwrap_or_else(|| match pending.kind {
                             SidebarRequestKind::Snooze => "Could not snooze the agent.".into(),
                             SidebarRequestKind::Timer => "Could not set the timer.".into(),
-                            SidebarRequestKind::Wake => "Could not wake the agent.".into(),
+                            SidebarRequestKind::Wake | SidebarRequestKind::Status => {
+                                "Could not change the agent.".into()
+                            }
                         })
                     };
                     if unknown {
@@ -2673,7 +2955,7 @@ impl AppState {
         if !sess.is_snoozed() {
             return false;
         }
-        if self.sidebar_action_in_flight(SidebarRequestKind::Wake, target) {
+        if self.sidebar_action_in_flight(SidebarRequestKind::Wake, target) || !self.can_change() {
             return false;
         }
         match self.conn {
@@ -2710,6 +2992,94 @@ impl AppState {
         true
     }
 
+    /// Reads the labels of the open agent menu's host.
+    fn load_sidebar_labels(&mut self) {
+        if self.conn == ConnState::Demo {
+            let labels = StatusLabels::Ready(self.settings.labels.clone());
+            if let Some(menu) = &mut self.shell.sidebar_menu {
+                menu.labels = labels;
+            }
+            return;
+        }
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_labels_read = token;
+        let Some(net) = self.net.as_ref().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        let host = self.shell.sidebar_menu.as_ref().and_then(|menu| menu.target.host());
+        let query = host
+            .map(|host| format!("?host={}", super::url_encode_component(host)))
+            .unwrap_or_default();
+        net.send(NetCommand::HttpGet {
+            id: format!("{SIDEBAR_ACTION_ID}labels:{token}"),
+            path: format!("/api/settings/status-labels{query}"),
+        });
+    }
+
+    fn on_sidebar_labels(&mut self, token: &str, result: Option<Value>, error: Option<String>) {
+        if self.shell.sidebar_labels_read.to_string() != token {
+            return;
+        }
+        if let Some(menu) = &mut self.shell.sidebar_menu {
+            menu.labels = match result
+                .and_then(|value| serde_json::from_value::<StatusLabelSettings>(value).ok())
+            {
+                Some(settings) => StatusLabels::Ready(settings.labels),
+                None => {
+                    StatusLabels::Failed(error.unwrap_or_else(|| "Could not load labels.".into()))
+                }
+            };
+        }
+    }
+
+    /// Pins a status label on a running agent, or clears the one it has.
+    pub fn set_sidebar_status(&mut self, target: &SidebarMenuTarget, label: Option<&StatusLabel>) {
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            ended,
+            ..
+        } = target
+        else {
+            return;
+        };
+        if process_id.is_empty()
+            || *ended
+            || !self.sidebar_target_valid(target)
+            || self.sidebar_action_in_flight(SidebarRequestKind::Status, target)
+            || !self.can_change()
+        {
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.status_label = label.map(|label| StatusLabelEntry {
+                    name: label.name.clone(),
+                    color: label.color,
+                });
+            }
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let token = self.next_sidebar_action_token();
+        self.shell.sidebar_pending.insert(
+            token,
+            PendingSidebarAction {
+                kind: SidebarRequestKind::Status,
+                target: target.clone(),
+                reminder: None,
+            },
+        );
+        net.send(NetCommand::HttpPut {
+            id: Self::sidebar_action_id(SidebarRequestKind::Status, token),
+            path: format!(
+                "/api/processes/{}/status-label",
+                super::url_encode_component(process_id)
+            ),
+            body: Some(serde_json::json!({ "label": label.map(|label| &label.id) })),
+        });
+    }
+
     /// Open `Snooze <agent>` for a captured session row.
     pub fn open_sidebar_agent_snooze(&mut self, target: SidebarMenuTarget) -> bool {
         let SidebarMenuTarget::Session {
@@ -2723,7 +3093,8 @@ impl AppState {
             return false;
         };
         let session_label = label.clone();
-        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target)
+        {
             return false;
         }
         if self
@@ -2813,10 +3184,7 @@ impl AppState {
             .unwrap_or_else(|_| json!({}));
             net.send(NetCommand::HttpPost {
                 id: Self::sidebar_action_id(SidebarRequestKind::Snooze, token),
-                path: format!(
-                    "/api/processes/{}/snooze",
-                    super::url_encode_component(process_id)
-                ),
+                path: format!("/api/processes/{}/snooze", super::url_encode_component(process_id)),
                 body: Some(body),
             });
             return;
@@ -2852,15 +3220,14 @@ impl AppState {
         if process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
             return false;
         }
-        if self
-            .sidebar_target_session(&target)
-            .is_some_and(|s| s.process_id.is_empty() || super::conversation::session_ended(&s.status))
-        {
+        if self.sidebar_target_session(&target).is_some_and(|s| {
+            s.process_id.is_empty() || super::conversation::session_ended(&s.status)
+        }) {
             return false;
         }
         self.close_project_action();
         self.shell.project_dialog_id = super::uuid::new_v4();
-        self.shell.project_action = Some(ProjectAction::AgentTimer(AgentTimerUi {
+        self.shell.project_action = Some(ProjectAction::AgentTimer(Box::new(AgentTimerUi {
             target,
             session_label,
             duration: TextEdit::new(""),
@@ -2868,7 +3235,7 @@ impl AppState {
             busy: false,
             attempt: None,
             error: None,
-        }));
+        })));
         true
     }
 
@@ -2999,6 +3366,9 @@ impl AppState {
     }
 
     pub fn accept_confirm(&mut self) {
+        if !self.can_change() {
+            return;
+        }
         let Some(dialog) = self.shell.confirm.take() else {
             return;
         };
@@ -3008,6 +3378,15 @@ impl AppState {
         }
         let mut optimistic: Option<(String, String)> = None;
         let process_id = match dialog.action {
+            ConfirmAction::DeleteRecord {
+                kind,
+                project_id,
+                id,
+                revision,
+            } => {
+                self.delete_record(kind, &project_id, &id, revision);
+                return;
+            }
             ConfirmAction::CloseSession {
                 session_id,
                 process_id,
@@ -3021,15 +3400,13 @@ impl AppState {
                     && self.net.is_some()
                     && !process_id.is_empty()
                     && self.host_identity_matches(host.as_deref(), host_id.as_deref())
-                    && self
-                        .sessions
-                        .iter()
-                        .any(|s| s.id == session_id && s.process_id == process_id && s.host == host);
+                    && self.sessions.iter().any(|s| {
+                        s.id == session_id && s.process_id == process_id && s.host == host
+                    });
                 if !valid {
                     return;
                 }
-                // One dispatch per close: a target already closing or awaiting
-                // reconciliation after an unknown delivery is not sent again.
+                // A target already closing is not sent again.
                 if self
                     .shell
                     .pending_closes
@@ -3061,44 +3438,37 @@ impl AppState {
                     && self.net.is_some()
                     && !process_id.is_empty()
                     && self.host_identity_matches(host.as_deref(), host_id.as_deref())
-                    && self
-                        .processes
-                        .iter()
-                        .any(|p| p.id == process_id && p.host == host);
+                    && self.processes.iter().any(|p| p.id == process_id && p.host == host);
                 if !valid {
                     return;
                 }
                 process_id
             }
         };
-        if let Some(net) = self.net.clone() {
-            if !process_id.is_empty() {
-                let token = self.next_close_token();
-                net.send(NetCommand::HttpPost {
-                    id: format!("close_process:{token}"),
-                    path: format!(
-                        "/api/processes/{}/close",
-                        super::url_encode_component(&process_id)
-                    ),
-                    body: None,
-                });
-                if let Some((session_id, process_id)) = optimistic {
-                    // The close's unsubscribe above already covers this process; don't let
-                    // the selection fallback send it a second time.
-                    if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
-                        self.subscribed_agent_process = None;
-                    }
-                    self.shell.pending_closes.push(PendingClose {
-                        token: token.to_string(),
-                        session_id,
-                        process_id,
-                        acked: false,
-                        hiding: true,
-                        restore_selection: None,
-                    });
-                    let index = self.shell.pending_closes.len() - 1;
-                    self.optimistic_selection_after_close(index);
+        if let Some(net) = self.net.clone()
+            && !process_id.is_empty()
+        {
+            let token = self.next_close_token();
+            net.send(NetCommand::HttpPost {
+                id: format!("close_process:{token}"),
+                path: format!("/api/processes/{}/close", super::url_encode_component(&process_id)),
+                body: None,
+            });
+            if let Some((session_id, process_id)) = optimistic {
+                // The close's unsubscribe above already covers this process; don't let
+                // the selection fallback send it a second time.
+                if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
+                    self.subscribed_agent_process = None;
                 }
+                self.shell.pending_closes.push(PendingClose {
+                    token: token.to_string(),
+                    session_id,
+                    process_id,
+                    acked: false,
+                    restore_selection: None,
+                });
+                let index = self.shell.pending_closes.len() - 1;
+                self.optimistic_selection_after_close(index);
             }
         }
     }
@@ -3126,7 +3496,7 @@ impl AppState {
             return HashSet::new();
         }
         let mut hidden = HashSet::new();
-        for pending in self.shell.pending_closes.iter().filter(|p| p.hiding) {
+        for pending in &self.shell.pending_closes {
             for s in &self.sessions {
                 if s.id == pending.session_id
                     && (pending.process_id.is_empty() || s.process_id == pending.process_id)
@@ -3141,10 +3511,7 @@ impl AppState {
         loop {
             let before = hidden.len();
             for s in &self.sessions {
-                if s.parent_id
-                    .as_deref()
-                    .is_some_and(|parent| hidden.contains(parent))
-                {
+                if s.parent_id.as_deref().is_some_and(|parent| hidden.contains(parent)) {
                     hidden.insert(s.id.clone());
                 }
             }
@@ -3200,17 +3567,18 @@ impl AppState {
     }
 
     /// A success reply keeps the optimistic row hidden until the workbench lists its
-    /// removal (the patch may arrive before or after the HTTP reply). A refusal puts
-    /// the row, and the selection only if no newer one exists, back cleanly. An
-    /// unknown outcome clears the guesses and asks for the authoritative read rather
-    /// than retrying the write.
+    /// removal (the patch may arrive before or after the HTTP reply). Every failure is
+    /// shown. A refusal puts the row, and the selection only if no newer one exists,
+    /// back cleanly. An unknown outcome puts the row back and asks for the authoritative
+    /// read. The write is never retried here, but the user can close it again.
     pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
-        let Some(index) = self
-            .shell
-            .pending_closes
-            .iter()
-            .position(|p| p.token == token)
-        else {
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(delivery_unknown);
+        if !ok {
+            self.action_failed(error, "Could not close it");
+        }
+        // Closing a terminal hides nothing, so it has no entry here.
+        let Some(index) = self.shell.pending_closes.iter().position(|p| p.token == token) else {
             return;
         };
         if ok {
@@ -3226,20 +3594,12 @@ impl AppState {
             }
             return;
         }
-        let unknown =
-            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let removed = self.shell.pending_closes.remove(index);
         if unknown {
-            // Clear only this attempt's optimistic hide, keep unrelated closes, and keep
-            // this target guarded against duplicate dispatch until reconciliation.
-            let pending = &mut self.shell.pending_closes[index];
-            pending.hiding = false;
-            pending.acked = false;
-            pending.restore_selection = None;
             if self.conn == ConnState::Live {
                 self.request_workbench_sync(false);
             }
         } else {
-            let removed = self.shell.pending_closes.remove(index);
             self.restore_close_selection(removed.restore_selection);
         }
     }
@@ -3252,11 +3612,8 @@ impl AppState {
         if !hidden.contains(&original) {
             return;
         }
-        let Some(project_id) = self
-            .sessions
-            .iter()
-            .find(|s| s.id == original)
-            .map(|s| s.project_id.clone())
+        let Some(project_id) =
+            self.sessions.iter().find(|s| s.id == original).map(|s| s.project_id.clone())
         else {
             return;
         };
@@ -3353,7 +3710,8 @@ impl AppState {
     }
 
     fn notification_page_path(&self, cursor: Option<&str>) -> String {
-        let mut path = format!("/api/notifications?include_resolved=true&limit={NOTIFICATION_PAGE}");
+        let mut path =
+            format!("/api/notifications?include_resolved=true&limit={NOTIFICATION_PAGE}");
         if self.shell.notif.unread_only {
             path.push_str("&unread_only=true");
         }
@@ -3552,21 +3910,32 @@ impl AppState {
         }
     }
 
+    /// A clicked desktop notification: read it and open its page. The click can come before
+    /// the list has loaded, as when it started the app.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(crate) fn open_desktop_notification(&mut self, id: &str, url: &str) {
+        let listed = self.shell.notifications.iter().any(|n| n.id == id);
+        self.shell.pending_read = (!listed || !self.notifications_live()).then(|| id.to_owned());
+        self.read_notification(id);
+        self.open_link(url);
+    }
+
     /// Open the agent a process belongs to, when this client lists it.
     pub fn open_notification_target(&mut self, process_id: Option<&str>) {
         let Some(process_id) = process_id else {
             return;
         };
-        if let Some(session_id) = self
-            .sessions
-            .iter()
-            .find(|s| s.process_id == process_id)
-            .map(|s| s.id.clone())
-        {
+        if let Some(session_id) = self.session_for_process(process_id) {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
             self.select_session(&session_id);
         }
+    }
+
+    /// Open the conversation behind a feed post.
+    pub fn open_feed_session(&mut self, session_id: &str) {
+        self.shell.mobile_section = MobileSection::Threads;
+        self.select_session(session_id);
     }
 
     fn open_notification_project(&mut self, project_id: &str) {
@@ -3592,13 +3961,8 @@ impl AppState {
             .runs
             .values()
             .flatten()
-            .chain(
-                self.routines
-                    .routines
-                    .iter()
-                    .filter_map(|r| r.record.last_run.as_ref()),
-            )
-            .find(|r| matches(*r))
+            .chain(self.routines.routines.iter().filter_map(|r| r.record.last_run.as_ref()))
+            .find(|r| matches(r))
             .cloned()
     }
 
@@ -3621,11 +3985,39 @@ impl AppState {
         });
     }
 
+    /// Opens a link from the address bar, a push notification or an installed app's shortcut.
+    /// It waits for the workspace, and for the bots when it may name one.
+    pub fn open_link(&mut self, url: &str) {
+        self.shell.pending_link = None;
+        let Some(target) = notification_target(url) else {
+            return;
+        };
+        let bots = match &target {
+            NotificationTarget::Bot(_) => true,
+            NotificationTarget::Agent { session, .. } => !self.can_open_session(session),
+            _ => false,
+        };
+        if !self.location_ready || (bots && !self.bots.loaded) {
+            self.shell.pending_link = Some(url.to_owned());
+            self.ensure_bots_loaded();
+            return;
+        }
+        self.open_notification_page(target);
+    }
+
+    /// Opens a link that was waiting for what has now loaded.
+    pub(super) fn open_pending_link(&mut self) {
+        if let Some(url) = self.shell.pending_link.take() {
+            self.open_link(&url);
+        }
+    }
+
     /// The routes `notification_url` makes, opened the way Rune shows them.
     pub fn open_notification_page(&mut self, target: NotificationTarget) {
+        self.leave_phone_bots();
         match target {
             NotificationTarget::Agent { project, session } => {
-                if self.sessions.iter().any(|s| s.id == session) {
+                if self.can_open_session(&session) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some(bot) = self
@@ -3641,12 +4033,7 @@ impl AppState {
                 }
             }
             NotificationTarget::Process { project, process } => {
-                if let Some(session) = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.process_id == process)
-                    .map(|s| s.id.clone())
-                {
+                if let Some(session) = self.session_for_process(&process) {
                     self.shell.mobile_section = MobileSection::Threads;
                     self.select_session(&session);
                 } else if let Some((owner, pty)) = self
@@ -3665,6 +4052,29 @@ impl AppState {
                 }
             }
             NotificationTarget::Project(project) => self.open_notification_project(&project),
+            NotificationTarget::NewConversation(project) => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.open_new_conversation();
+                }
+            }
+            NotificationTarget::Page {
+                project,
+                page,
+                record,
+                message,
+            } => {
+                if self.projects.iter().any(|p| p.id == project) {
+                    self.select_project(&project);
+                    self.context.page = page;
+                    self.open_mobile_tab(Tab::ProjectPages);
+                    if let Some(id) = record {
+                        self.open_project_record(&id, message.as_deref());
+                    }
+                }
+            }
+            NotificationTarget::Usage => self.open_mobile_tab(Tab::Usage),
+            NotificationTarget::Feed => self.open_mobile_tab(Tab::Feed),
             // The desktop has no projects page: the tray just closes.
             NotificationTarget::Projects => {
                 if self.startup.phone.get() == Some(true) {
@@ -3696,25 +4106,19 @@ impl AppState {
                 self.open_tab(Tab::Routines);
                 self.shell.notif.report = None;
                 // A paired host's link opens that host's automations (`?host=`).
-                let switched = self.select_routines_host(host.clone());
+                self.select_routines_host(host.clone());
                 if let Some(report) = report {
-                    match self
-                        .notification_run(|r| r.id == report)
-                        .filter(|_| host.is_none())
-                    {
+                    match self.notification_run(|r| r.id == report).filter(|_| host.is_none()) {
                         Some(run) => self.open_routine_report(run),
                         None => self.fetch_notification_report(report, host.as_deref()),
                     }
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
                         Some(run) => self.open_routine_report(run),
-                        None => self.open_routines_list(),
+                        None => self.await_routine_process(&run),
                     }
-                } else if let Some(automation) = automation.filter(|id| {
-                    // The new host's list is still loading; its reports load by id.
-                    switched || self.routines.routines.iter().any(|r| r.record.id == *id)
-                }) {
-                    self.open_routine(&automation);
+                } else if let Some(automation) = automation {
+                    self.open_linked_routine(&automation);
                 } else {
                     self.open_routines_list();
                 }
@@ -3756,8 +4160,12 @@ impl AppState {
         let project = self.selected_project_id.as_deref().unwrap_or_default();
         let enc = super::url_encode_component;
         match self.viewed_target() {
-            Some(ViewedTarget::Session(id)) => format!("/projects/{}/agents/{}", enc(project), enc(&id)),
-            Some(ViewedTarget::Process(id)) => format!("/projects/{}/processes/{}", enc(project), enc(&id)),
+            Some(ViewedTarget::Session(id)) => {
+                format!("/projects/{}/agents/{}", enc(project), enc(&id))
+            }
+            Some(ViewedTarget::Process(id)) => {
+                format!("/projects/{}/processes/{}", enc(project), enc(&id))
+            }
             None => "/".to_owned(),
         }
     }
@@ -3777,6 +4185,10 @@ impl AppState {
     /// Each frame's notification upkeep, called from `poll`.
     pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let changed = self.settings_notifications_poll_push();
+        #[cfg(target_arch = "wasm32")]
+        crate::history::show_unread(self.shell.unread_total());
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        super::settings::notifications::desktop::show_unread(self.shell.unread_total());
         let visible = tx.window_visible();
         if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
@@ -3882,11 +4294,9 @@ impl AppState {
         match &self.shell.notif.in_view {
             Some(ViewedTarget::Session(id)) => {
                 record.session_id.as_deref() == Some(id.as_str())
-                    || self
-                        .sessions
-                        .iter()
-                        .find(|s| &s.id == id)
-                        .is_some_and(|s| record.process_id.as_deref() == Some(s.process_id.as_str()))
+                    || self.sessions.iter().find(|s| &s.id == id).is_some_and(|s| {
+                        record.process_id.as_deref() == Some(s.process_id.as_str())
+                    })
             }
             Some(ViewedTarget::Process(id)) => record.process_id.as_deref() == Some(id.as_str()),
             None => false,
@@ -3894,16 +4304,11 @@ impl AppState {
     }
 
     pub fn next_waiting_session(&self) -> Option<&SessionEntry> {
-        let current = self
-            .selected_session_id
-            .as_deref()
-            .map(|id| self.family_root_id(id));
+        let current = self.selected_session_id.as_deref().map(|id| self.family_root_id(id));
         self.sidebar_scope().into_iter().find(|sess| {
-            matches!(sess.activity.as_str(), "permission" | "question")
+            sess.activity.awaits_input()
                 && !super::conversation::session_ended(&sess.status)
-                && current
-                    .as_ref()
-                    .is_none_or(|id| self.family_root_id(&sess.id) != *id)
+                && current.as_ref().is_none_or(|id| self.family_root_id(&sess.id) != *id)
         })
     }
 
@@ -3914,6 +4319,17 @@ impl AppState {
         self.shell.mobile_section = MobileSection::Threads;
         self.select_session(&session_id);
         true
+    }
+
+    /// Before another page opens: a phone shows only the chat in its Bots section, and leaving
+    /// that ends a voice call.
+    pub(super) fn leave_phone_bots(&mut self) {
+        if self.startup.phone.get() == Some(true)
+            && self.shell.mobile_section == MobileSection::Bots
+        {
+            self.end_bot_voice();
+            self.shell.mobile_section = MobileSection::Threads;
+        }
     }
 
     /// The mobile bottom navigation. Re-tapping Bots opens the picker;
@@ -3941,7 +4357,8 @@ impl AppState {
                     self.release_visible_agent();
                 }
                 self.ensure_bots_loaded();
-                if already || (self.bots.selected().is_none() && self.shell.active_bot().is_none()) {
+                if already || (self.bots.selected().is_none() && self.shell.active_bot().is_none())
+                {
                     self.shell.bot_picker_open = true;
                 } else {
                     self.bots.picker_open = false;
@@ -4003,16 +4420,7 @@ impl AppState {
 
     /// Families waiting on the user across shown projects (the Threads rail badge).
     pub fn threads_waiting_count(&self) -> usize {
-        let hidden = self.closing_sessions();
-        let scope: Vec<&SessionEntry> = self
-            .sessions
-            .iter()
-            .filter(|sess| {
-                !hidden.contains(&sess.id)
-                    && !self.project_snoozed(&sess.project_id)
-                    && self.project_shown_in_threads(&sess.project_id)
-            })
-            .collect();
+        let scope = self.threads_scope();
         Self::family_roots(&scope)
             .into_iter()
             .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))
@@ -4037,9 +4445,7 @@ impl AppState {
                 let mut stack = vec![root.id.as_str()];
                 let mut family_waiting = session_attention(root);
                 while let Some(id) = stack.pop() {
-                    for member in scope
-                        .iter()
-                        .filter(|sess| sess.parent_id.as_deref() == Some(id))
+                    for member in scope.iter().filter(|sess| sess.parent_id.as_deref() == Some(id))
                     {
                         family_waiting |= session_attention(member);
                         stack.push(&member.id);
@@ -4057,15 +4463,11 @@ impl AppState {
     /// unread reply, `None` when quiet.
     pub fn bots_attention(&self) -> Option<bool> {
         let enabled = || self.bots.bots.iter().filter(|b| b.enabled);
-        if enabled().any(|b| matches!(b.activity.as_str(), "question" | "permission")) {
+        if enabled().any(|b| b.activity.awaits_input()) {
             return Some(true);
         }
         enabled()
-            .any(|b| {
-                b.process_id
-                    .as_deref()
-                    .is_some_and(|pid| self.shell.unread_for(pid) > 0)
-            })
+            .any(|b| b.process_id.as_deref().is_some_and(|pid| self.shell.unread_for(pid) > 0))
             .then_some(false)
     }
 
@@ -4086,40 +4488,55 @@ impl AppState {
                 .selected_pty_id
                 .as_deref()
                 .is_none_or(|id| !self.project_processes().iter().any(|p| p.pty_process_id == id))
+                && let Some(first) =
+                    self.project_processes().first().map(|p| p.pty_process_id.clone())
             {
-                if let Some(first) = self.project_processes().first().map(|p| p.pty_process_id.clone()) {
-                    self.bind_drawer_pty(&first);
-                    return;
-                }
+                self.bind_drawer_pty(&first);
+                return;
             }
             self.ensure_terminal_subscribed();
         }
     }
 
-    /// Switch the drawer's terminal without leaving the current page.
+    /// Switch the drawer's terminal without leaving the current page, or point at the tile
+    /// that shows it.
     pub fn select_drawer_pty(&mut self, pty_id: &str) {
+        let pin = PinKind::Terminal(pty_id.to_owned());
+        if self.pin_shown(&pin) {
+            self.locate_pin(&pin);
+            return;
+        }
         self.shell.terminal_drawer_open = true;
         self.bind_drawer_pty(pty_id);
     }
 
     /// The drawer's `+`: open a shell in the active project (`spawnDrawerShell`).
     pub fn spawn_drawer_terminal(&mut self) {
-        if !self.can_mutate() {
+        if !self.can_change() || self.active_project().is_none() {
             return;
         }
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
-            return;
-        };
         self.shell.terminal_drawer_open = true;
+        if let Some(pty) = self.spawn_terminal("spawn_terminal") {
+            self.bind_drawer_pty(&pty);
+        }
+    }
+
+    /// Opens a shell in the active project. A live server answers the request later; a demo
+    /// has its PTY at once.
+    pub(super) fn spawn_terminal(&mut self, request: &str) -> Option<String> {
+        if !self.can_change() {
+            return None;
+        }
+        let project_id = self.active_project().map(|p| p.id.clone())?;
         if self.conn == ConnState::Live {
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpPost {
-                    id: "spawn_terminal".into(),
+                    id: request.into(),
                     path: "/api/processes".into(),
                     body: Some(json!({ "project_id": project_id })),
                 });
             }
-            return;
+            return None;
         }
         // Demo mode never touches the network: append a local shell.
         let short = super::uuid::new_v4();
@@ -4137,7 +4554,7 @@ impl AppState {
             worktree_id: None,
             host: None,
         });
-        self.bind_drawer_pty(&pty);
+        Some(pty)
     }
 
     /// Pop the drawer's terminal out to the full Terminal page.
@@ -4156,7 +4573,14 @@ impl AppState {
             return false;
         }
         let back = self.shell.last_workbench_tab;
-        self.open_tab(if back.is_standalone() { Tab::Conversation } else { back });
+        if back == Tab::Bots {
+            self.shell.mobile_section = MobileSection::Bots;
+        }
+        self.open_tab(if back.is_standalone() {
+            Tab::Conversation
+        } else {
+            back
+        });
         true
     }
 
@@ -4198,14 +4622,17 @@ impl AppState {
             "notification_read" => {
                 // The optimistic mark did not commit (or delivery is unknown): show it
                 // unread again. Either way the server's counts settle the truth.
-                let Some((epoch, tag)) = tag.split_once(':') else { return true };
+                let Some((epoch, tag)) = tag.split_once(':') else {
+                    return true;
+                };
                 if epoch.parse().ok() != Some(self.shell.notif.epoch) {
                     return true;
                 }
-                if !ok && self.shell.notif.read_locally.remove(tag) {
-                    if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag) {
-                        item.read = false;
-                    }
+                if !ok
+                    && self.shell.notif.read_locally.remove(tag)
+                    && let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag)
+                {
+                    item.read = false;
                 }
                 self.refresh_notification_state();
                 true
@@ -4222,7 +4649,8 @@ impl AppState {
                         if !self.shell.notif.read_locally.remove(&id) {
                             continue;
                         }
-                        if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id) {
+                        if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id)
+                        {
                             item.read = false;
                         }
                     }
@@ -4242,27 +4670,38 @@ impl AppState {
             }
             "create_project" => {
                 self.shell.project_pending = false;
+                let target = self.shell.pending_project_create.take();
                 if ok {
-                    if let Some(val) = result {
-                        if let Some(project) = val
+                    if let Some(val) = result
+                        && let Some(project) = val
                             .get("project")
                             .cloned()
                             .and_then(|v| serde_json::from_value::<Project>(v).ok())
-                        {
-                            if !self.projects.iter().any(|p| p.id == project.id) {
-                                self.projects.push(ProjectEntry {
-                                    id: project.id.clone(),
-                                    name: project.name.clone(),
-                                    path: project.path.clone(),
-                                    kind: project.kind,
-                                    host: project.host.clone(),
-                                    host_id: None,
-                                    remotes: Vec::new(),
-                                    logo: project.logo.clone(),
-                                });
-                            }
-                            self.select_project(&project.id);
+                    {
+                        let host = project
+                            .host
+                            .clone()
+                            .or_else(|| target.as_ref().and_then(|t| t.host.clone()));
+                        let host_id = target
+                            .as_ref()
+                            .filter(|t| t.host.is_some() && t.host == host)
+                            .and_then(|t| t.host_id.clone())
+                            .or_else(|| {
+                                host.as_deref().and_then(|name| self.project_peer_host_id(name))
+                            });
+                        if !self.projects.iter().any(|p| p.id == project.id) {
+                            self.projects.push(ProjectEntry {
+                                id: project.id.clone(),
+                                name: project.name.clone(),
+                                path: project.path.clone(),
+                                kind: project.kind,
+                                host,
+                                host_id,
+                                remotes: Vec::new(),
+                                logo: project.logo.clone(),
+                            });
                         }
+                        self.select_project(&project.id);
                     }
                     self.shell.mobile_section = MobileSection::Threads;
                     self.close_new_project();
@@ -4345,7 +4784,11 @@ impl AppState {
                         .cloned()
                         .and_then(|v| serde_json::from_value::<Project>(v).ok())
                     {
-                        self.apply_project_update(&project);
+                        // A held workbench snapshot is authoritative; wait for its refresh
+                        // rather than overwriting it with the acknowledgement.
+                        if self.held_workbench.is_none() {
+                            self.apply_project_update(&project);
+                        }
                         self.shell.project_action = None;
                         self.request_workbench_sync(false);
                     } else {
@@ -4395,12 +4838,7 @@ impl AppState {
                 let Some((attempt, tag)) = tag.split_once(':') else {
                     return true;
                 };
-                if !self
-                    .shell
-                    .waking
-                    .get(tag)
-                    .is_some_and(|active| active == attempt)
-                {
+                if !self.shell.waking.get(tag).is_some_and(|active| active == attempt) {
                     return true;
                 }
                 let woke = result
@@ -4426,11 +4864,8 @@ impl AppState {
             }
             "project_remove" => {
                 if ok {
-                    if let Some(id) = self
-                        .shell
-                        .project_action
-                        .as_ref()
-                        .map(|a| a.project_id().to_owned())
+                    if let Some(id) =
+                        self.shell.project_action.as_ref().map(|a| a.project_id().to_owned())
                     {
                         self.remove_project_local(&id);
                     } else {
@@ -4448,15 +4883,21 @@ impl AppState {
                 self.on_close_reply(tag, ok, error);
                 true
             }
-            "spawn_terminal" => {
+            "spawn_terminal" | "spawn_pinned_terminal" => {
                 if ok {
                     let pty = result
                         .as_ref()
                         .and_then(|v| v.get("process_id").or_else(|| v.get("processId")))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    self.shell.pending_drawer_process = pty;
+                    if id == "spawn_pinned_terminal" {
+                        self.pins.pending_terminals.extend(pty.map(|pty| (tag.to_owned(), pty)));
+                    } else {
+                        self.shell.pending_drawer_process = pty;
+                    }
                     self.request_workbench_sync(false);
+                } else {
+                    self.action_failed(error, "Could not open a terminal.");
                 }
                 true
             }
@@ -4481,6 +4922,9 @@ impl AppState {
                             self.shell.notifications.clear();
                         }
                         self.shell.apply_notification_more(page);
+                        if let Some(id) = self.shell.pending_read.take() {
+                            self.read_notification(&id);
+                        }
                     }
                     None => {
                         self.shell.notif.error = Some("Notifications could not be loaded.".into());
@@ -4524,11 +4968,8 @@ impl AppState {
                 }
             }
             "report" => {
-                let Some((_, report)) = self
-                    .shell
-                    .notif
-                    .report
-                    .take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
+                let Some((_, report)) =
+                    self.shell.notif.report.take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
                 else {
                     return;
                 };
@@ -4654,9 +5095,7 @@ pub fn next_workday_start(start: &str) -> jiff::Timestamp {
     let now = project_now();
     let today = zone.to_datetime(now).date();
     let at = |date: jiff::civil::Date| {
-        zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0))
-            .compatible()
-            .ok()
+        zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0)).compatible().ok()
     };
     at(today)
         .filter(|time| *time > now)
@@ -4682,15 +5121,6 @@ pub fn describe_project_wake(until: &str) -> String {
     }
 }
 
-pub fn harness_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Claude => "Claude",
-        HarnessId::Codex => "Codex",
-        HarnessId::OpenCode => "OpenCode",
-        HarnessId::Agy => "Antigravity",
-    }
-}
-
 fn truncate_label(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max).collect();
     if text.chars().count() > max {
@@ -4710,16 +5140,8 @@ mod project_tests {
         state.close_project_action();
         state.open_project_rename("proj_rune");
         state.apply_shell_rpc(&reply, true, None, None);
-        assert!(
-            state
-                .projects
-                .iter()
-                .any(|project| project.id == "proj_rune")
-        );
-        assert!(matches!(
-            state.shell.project_action,
-            Some(ProjectAction::Rename(_))
-        ));
+        assert!(state.projects.iter().any(|project| project.id == "proj_rune"));
+        assert!(matches!(state.shell.project_action, Some(ProjectAction::Rename(_))));
     }
 
     #[test]
@@ -4879,10 +5301,7 @@ mod project_tests {
         );
         assert_eq!(state.projects[0].name, "Newer");
         assert_eq!(state.projects[0].path, "/new");
-        state
-            .shell
-            .waking
-            .insert("proj_rune".into(), "older".into());
+        state.shell.waking.insert("proj_rune".into(), "older".into());
         state
             .shell
             .project_snoozes
@@ -4911,7 +5330,11 @@ mod project_tests {
                       audience: &str,
                       read: bool,
                       host: Option<&str>| {
-            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            let read_at = if read {
+                json!("2026-12-14T10:01:00Z")
+            } else {
+                Value::Null
+            };
             json!({
                 "id": id, "project_id": "proj_p", "process_id": "proc_p", "session_id": null,
                 "source": source, "kind": "attention", "urgency": urgency,
@@ -4931,7 +5354,17 @@ mod project_tests {
 
         raised(
             &mut state,
-            record("id1", "all", false, "normal", "integrated", "Hello", "user", false, Some("work")),
+            record(
+                "id1",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Hello",
+                "user",
+                false,
+                Some("work"),
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(4.9, false).is_empty());
         let due = state.settings_notifications_take_desktop_due(5.0, false);
@@ -4941,10 +5374,39 @@ mod project_tests {
         assert_eq!(due[0].body, "Body");
         assert_eq!(due[0].urgency, NotificationUrgency::Normal);
 
+        // Clicking it reads it and opens its page, once the workspace has loaded.
+        assert_eq!(state.shell.unread_total(), 1);
+        state.open_desktop_notification(&due[0].id, &due[0].url);
+        assert_eq!(state.shell.unread_total(), 0);
+        assert_eq!(state.shell.pending_link.as_deref(), Some("/projects/proj_p/agents/s"));
+
+        // A click that started the app is read once the list has loaded. An ID the list doesn't
+        // have, as in a made-up link, reads nothing.
+        let page = json!({ "items": [record(
+            "id0", "all", false, "normal", "integrated", "Hello", "user", false, None,
+        )], "next_cursor": null });
+        for (clicked, unread) in [("made-up", 1), ("id0", 0)] {
+            state.shell.notifications.clear();
+            state.open_desktop_notification(clicked, "/usage");
+            let tag = format!("more:{}", state.shell.notif.generation);
+            state.on_notifications_reply(&tag, true, Some(&page));
+            assert_eq!(state.shell.unread_total(), unread, "{clicked}");
+        }
+
         // A focused window swallows a due notice instead of showing it later.
         raised(
             &mut state,
-            record("id2", "all", false, "normal", "integrated", "Focused", "user", false, None),
+            record(
+                "id2",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Focused",
+                "user",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(10.0, true).is_empty());
         assert!(state.settings_notifications_take_desktop_due(20.0, false).is_empty());
@@ -4959,7 +5421,17 @@ mod project_tests {
         assert_eq!(due[0].urgency, NotificationUrgency::High);
         raised(
             &mut state,
-            record("id4", "all", false, "high", "system", "Test notification", "user", false, None),
+            record(
+                "id4",
+                "all",
+                false,
+                "high",
+                "system",
+                "Test notification",
+                "user",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(24.9, false).is_empty());
         let due = state.settings_notifications_take_desktop_due(25.0, false);
@@ -4969,19 +5441,59 @@ mod project_tests {
         // In-app, held, read, parent-only and low urgency rules.
         raised(
             &mut state,
-            record("in_app", "in_app", false, "normal", "integrated", "In app", "user", false, None),
+            record(
+                "in_app",
+                "in_app",
+                false,
+                "normal",
+                "integrated",
+                "In app",
+                "user",
+                false,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("held", "all", true, "normal", "integrated", "Held", "user", false, None),
+            record(
+                "held",
+                "all",
+                true,
+                "normal",
+                "integrated",
+                "Held",
+                "user",
+                false,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("read", "all", false, "normal", "integrated", "Read", "user", true, None),
+            record(
+                "read",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Read",
+                "user",
+                true,
+                None,
+            ),
         );
         raised(
             &mut state,
-            record("parent", "all", false, "normal", "integrated", "Parent", "parent", false, None),
+            record(
+                "parent",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Parent",
+                "parent",
+                false,
+                None,
+            ),
         );
         assert!(state.settings_notifications_take_desktop_due(100.0, false).is_empty());
         raised(
@@ -4995,16 +5507,33 @@ mod project_tests {
         // Read, resolved and held updates cancel pending notices.
         raised(
             &mut state,
-            record("id7", "all", false, "normal", "integrated", "Cancel", "user", false, None),
+            record(
+                "id7",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Cancel",
+                "user",
+                false,
+                None,
+            ),
         );
-        state.apply_shell_push(
-            "notifications-changed",
-            json!({ "type": "read", "ids": ["id7"] }),
-        );
+        state.apply_shell_push("notifications-changed", json!({ "type": "read", "ids": ["id7"] }));
         assert!(state.settings_notifications_take_desktop_due(120.0, false).is_empty());
         raised(
             &mut state,
-            record("id8", "all", false, "normal", "integrated", "Holding", "user", false, None),
+            record(
+                "id8",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Holding",
+                "user",
+                false,
+                None,
+            ),
         );
         state.apply_shell_push(
             "notifications-changed",
@@ -5018,14 +5547,34 @@ mod project_tests {
         // Disconnect/auth and reset clear pending notices; nothing is replayed.
         raised(
             &mut state,
-            record("id9", "all", false, "normal", "integrated", "Disconnect", "user", false, None),
+            record(
+                "id9",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Disconnect",
+                "user",
+                false,
+                None,
+            ),
         );
         state.notifications_on_disconnect();
         assert!(state.settings_notifications_take_desktop_due(140.0, false).is_empty());
         state.conn = ConnState::Live;
         raised(
             &mut state,
-            record("id10", "all", false, "normal", "integrated", "Reset", "user", false, None),
+            record(
+                "id10",
+                "all",
+                false,
+                "normal",
+                "integrated",
+                "Reset",
+                "user",
+                false,
+                None,
+            ),
         );
         state.apply_shell_push("notifications-changed", json!({ "type": "reset" }));
         assert!(state.settings_notifications_take_desktop_due(150.0, false).is_empty());
@@ -5042,7 +5591,11 @@ mod project_tests {
         ));
         state.conn = ConnState::Live;
         let record = |id: &str, process: &str, read: bool| {
-            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            let read_at = if read {
+                json!("2026-12-14T10:01:00Z")
+            } else {
+                Value::Null
+            };
             let url = format!("/projects/proj_p/processes/{process}");
             json!({
                 "id": id, "project_id": "proj_p", "process_id": process, "session_id": null,
@@ -5068,10 +5621,20 @@ mod project_tests {
             { "process_id": "proc_a", "project_id": "proj_p", "count": 45, "urgency": "normal", "snoozed": false, "preview": null },
             { "process_id": "proc_b", "project_id": "proj_q", "count": 4, "urgency": "high", "snoozed": true, "preview": null },
         ] });
-        state.apply_shell_rpc(&format!("notifications:state:{fetch}"), true, Some(counts.clone()), None);
+        state.apply_shell_rpc(
+            &format!("notifications:state:{fetch}"),
+            true,
+            Some(counts.clone()),
+            None,
+        );
         assert!(state.shell.notif.unread.is_none());
         assert_eq!(state.shell.notif.state_fetch, fetch + 1);
-        state.apply_shell_rpc(&format!("notifications:state:{}", fetch + 1), true, Some(counts), None);
+        state.apply_shell_rpc(
+            &format!("notifications:state:{}", fetch + 1),
+            true,
+            Some(counts),
+            None,
+        );
         // Server counts beyond the first page; a snoozed project stays out of the badge
         // but keeps Mark all read and its tab dot.
         assert_eq!(state.shell.unread_total(), 45);
@@ -5082,7 +5645,8 @@ mod project_tests {
         // Cursor paging: an older list's reply is dropped, pages append without repeats.
         let generation = state.shell.notif.generation;
         assert!(state.shell.notif.loading);
-        let first: Vec<Value> = (0..30).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
+        let first: Vec<Value> =
+            (0..30).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
         state.apply_shell_rpc(
             &format!("notifications:more:{}", generation.wrapping_sub(1)),
             true,
@@ -5101,7 +5665,8 @@ mod project_tests {
         state.shell.notification_tray_open = true;
         state.notifications_near_end(true);
         assert!(state.shell.notifications_loading());
-        let second: Vec<Value> = (29..45).map(|i| record(&format!("n{i}"), "proc_a", i == 44)).collect();
+        let second: Vec<Value> =
+            (29..45).map(|i| record(&format!("n{i}"), "proc_a", i == 44)).collect();
         state.apply_shell_rpc(
             &format!("notifications:more:{generation}"),
             true,
@@ -5118,8 +5683,13 @@ mod project_tests {
         state.read_notification("n0");
         assert_eq!(state.shell.unread_total(), 44, "a read record is not written again");
         state.apply_shell_push("notifications-changed", json!({ "type": "read", "ids": ["n1"] }));
-        state.apply_shell_push("notifications-changed", json!({ "type": "resolved", "ids": ["n2"] }));
-        let item = |s: &AppState, id: &str| s.shell.notifications.iter().find(|n| n.id == id).cloned().unwrap();
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({ "type": "resolved", "ids": ["n2"] }),
+        );
+        let item = |s: &AppState, id: &str| {
+            s.shell.notifications.iter().find(|n| n.id == id).cloned().unwrap()
+        };
         assert!(!item(&state, "n1").unread());
         assert!(item(&state, "n2").resolved);
         assert!(item(&state, "n2").meta().ends_with("Handled"));
@@ -5188,7 +5758,11 @@ mod project_tests {
         let mut tx = rune::Tx::default();
         state.notifications_on_focus(false, &mut tx);
         state.notifications_attention(100.0, true);
-        assert_eq!(state.shell.notif.presence, Some((true, false)), "visible, not focused");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, false)),
+            "visible, not focused"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 0, "unfocused reads nothing");
         assert!(state.shell.notif.in_view.is_none());
         state.notifications_on_focus(true, &mut tx);
@@ -5203,23 +5777,41 @@ mod project_tests {
         state.notifications_attention(101.6, true);
         state.notifications_on_focus(true, &mut tx);
         state.notifications_attention(101.8, true);
-        assert_eq!(state.shell.notif.presence_at, sent, "a transient blur sends no presence");
+        assert_eq!(
+            state.shell.notif.presence_at, sent,
+            "a transient blur sends no presence"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 1, "nor reads the page again");
         state.notifications_on_focus(false, &mut tx);
         state.notifications_attention(110.0, true);
         state.notifications_attention(111.5, true);
-        assert_eq!(state.shell.notif.presence, Some((true, false)), "a lasting blur is reported");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, false)),
+            "a lasting blur is reported"
+        );
         let away = state.shell.notif.presence_at;
         state.notifications_attention(200.0, true);
         assert_eq!(state.shell.notif.presence_at, away, "no heartbeat while unfocused");
         state.notifications_on_focus(true, &mut tx);
         state.notifications_attention(201.0, false);
-        assert_eq!(state.shell.notif.presence, Some((false, false)), "hidden is never focused");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((false, false)),
+            "hidden is never focused"
+        );
         assert_eq!(state.shell.notif.viewed_reads, 1, "hidden reads nothing");
         state.notifications_on_disconnect();
         state.notifications_attention(202.0, true);
-        assert_eq!(state.shell.notif.presence, Some((true, true)), "reported again after reconnect");
-        assert_eq!(state.shell.notif.viewed_reads, 2, "the page is read on the new socket");
+        assert_eq!(
+            state.shell.notif.presence,
+            Some((true, true)),
+            "reported again after reconnect"
+        );
+        assert_eq!(
+            state.shell.notif.viewed_reads, 2,
+            "the page is read on the new socket"
+        );
 
         use NotificationTarget as T;
         // A report older than the cached page is fetched by id on its host, and nothing
@@ -5240,7 +5832,12 @@ mod project_tests {
             let runs = state.routines.runs_of(automation);
             runs.iter().find(|r| picked == Some(r.id.as_str())).map(|r| r.id.clone())
         };
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         state.open_notification_page(T::Routines {
             host: Some("work".into()),
             report: Some("run_old".into()),
@@ -5253,15 +5850,41 @@ mod project_tests {
         );
         assert_eq!(state.routines.awaiting_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_run, None, "no other report while it loads");
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
-        assert_eq!(state.routines.selected_run, None, "a refreshed list does not stand in");
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
+        assert_eq!(
+            state.routines.selected_run, None,
+            "a refreshed list does not stand in"
+        );
         let report = state.shell.notif.report_fetch;
-        state.apply_shell_rpc(&format!("notifications:report:{}", report - 1), true, Some(run("run_x")), None);
-        assert_eq!(state.routines.selected_run, None, "a stale request's reply is dropped");
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_old")), None);
+        state.apply_shell_rpc(
+            &format!("notifications:report:{}", report - 1),
+            true,
+            Some(run("run_x")),
+            None,
+        );
+        assert_eq!(
+            state.routines.selected_run, None,
+            "a stale request's reply is dropped"
+        );
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            true,
+            Some(run("run_old")),
+            None,
+        );
         assert_eq!(state.routines.selected_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
-        state.on_routines_reply(&state.routines.host.fence("routines:runs:auto_a"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:runs:auto_a"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         assert_eq!(
             held(&state, "auto_a").as_deref(),
             Some("run_old"),
@@ -5275,9 +5898,17 @@ mod project_tests {
             automation: None,
         });
         let report = state.shell.notif.report_fetch;
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), false, None, Some("404".into()));
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            false,
+            None,
+            Some("404".into()),
+        );
         assert_eq!(state.routines.selected_run, None);
-        assert!(state.routines.error.is_some() && state.routines.report_missing, "the failure is shown");
+        assert!(
+            state.routines.error.is_some() && state.routines.report_missing,
+            "the failure is shown"
+        );
         state.open_notification_page(T::Routines {
             host: None,
             report: Some("run_late".into()),
@@ -5286,7 +5917,12 @@ mod project_tests {
         });
         let report = state.shell.notif.report_fetch;
         state.open_routines_list();
-        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_late")), None);
+        state.apply_shell_rpc(
+            &format!("notifications:report:{report}"),
+            true,
+            Some(run("run_late")),
+            None,
+        );
         assert_eq!(state.routines.selected_run, None, "the list stays open");
         assert_eq!(state.routines.selected_routine, None);
         // A run known only as an automation's `last_run`, with 30 newer runs filling the
@@ -5298,7 +5934,12 @@ mod project_tests {
         let automation = routine.record.id.clone();
         state.routines.routines = vec![routine];
         state.routines.runs.clear();
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         let fetch = state.shell.notif.report_fetch;
         state.open_notification_page(T::Routines {
             host: None,
@@ -5309,8 +5950,18 @@ mod project_tests {
         assert_eq!(state.shell.notif.report_fetch, fetch, "a run in hand needs no fetch");
         assert_eq!(held(&state, &automation).as_deref(), Some("run_last"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some(automation.as_str()));
-        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
-        state.on_routines_reply(&state.routines.host.fence(&format!("routines:runs:{automation}")), true, Some(latest.clone()), None);
+        state.on_routines_reply(
+            &state.routines.host.fence("routines:log"),
+            true,
+            Some(latest.clone()),
+            None,
+        );
+        state.on_routines_reply(
+            &state.routines.host.fence(&format!("routines:runs:{automation}")),
+            true,
+            Some(latest.clone()),
+            None,
+        );
         assert_eq!(
             held(&state, &automation).as_deref(),
             Some("run_last"),
@@ -5327,21 +5978,144 @@ mod project_tests {
                 automation: None,
             })
         );
-        assert_eq!(notification_target("/settings?tab=about"), Some(T::Settings(Some("about".into()))));
-        assert_eq!(notification_target("/bots/work%3Aassistant"), Some(T::Bot("work:assistant".into())));
+        assert_eq!(
+            notification_target("/routines/log?host=work"),
+            Some(T::Routines {
+                host: Some("work".into()),
+                report: None,
+                run: None,
+                automation: None,
+            })
+        );
+        assert_eq!(
+            notification_target("/settings?tab=about"),
+            Some(T::Settings(Some("about".into())))
+        );
+        assert_eq!(
+            notification_target("/bots/work%3Aassistant"),
+            Some(T::Bot("work:assistant".into()))
+        );
         assert_eq!(
             notification_target("/projects/p/agents/s"),
-            Some(T::Agent { project: "p".into(), session: "s".into() })
+            Some(T::Agent {
+                project: "p".into(),
+                session: "s".into()
+            })
         );
         assert_eq!(
             notification_target("/projects/p/processes/x"),
-            Some(T::Process { project: "p".into(), process: "x".into() })
+            Some(T::Process {
+                project: "p".into(),
+                process: "x".into()
+            })
         );
         assert_eq!(notification_target("/projects/p"), Some(T::Project("p".into())));
         assert_eq!(notification_target("/projects"), Some(T::Projects));
-        for refused in ["https://example.test/", "//example.test/x", "javascript:alert(1)", "/logout", "/projects/%zz"] {
+        assert_eq!(notification_target("/usage"), Some(T::Usage));
+        assert_eq!(
+            notification_target("/projects/p/new"),
+            Some(T::NewConversation("p".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/bots/work%3Ab"),
+            Some(T::Bot("work:b".into()))
+        );
+        assert_eq!(
+            notification_target("/projects/p/todos/t"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::Todos,
+                record: Some("t".into()),
+                message: None
+            })
+        );
+        assert_eq!(
+            notification_target("/projects/p/history?conversation=c&message=m"),
+            Some(T::Page {
+                project: "p".into(),
+                page: ProjectPageKind::History,
+                record: Some("c".into()),
+                message: Some("m".into())
+            })
+        );
+        for refused in [
+            "https://example.test/",
+            "//example.test/x",
+            "javascript:alert(1)",
+            "/logout",
+            "/projects/%zz",
+        ] {
             assert_eq!(notification_target(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_link_waits_for_the_workspace_and_its_bots() {
+        let mut state = AppState::demo();
+        state.location_ready = false;
+        state.open_link("/usage");
+        assert_ne!(state.tab, Tab::Usage);
+        state.location_ready = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Usage);
+        assert_eq!(state.shell.pending_link, None);
+
+        let bot = state.bots.bots[0].id.clone();
+        state.bots.loaded = false;
+        state.open_link(&format!("/bots/{bot}"));
+        assert_eq!(state.tab, Tab::Usage);
+        state.bots.loaded = true;
+        state.open_pending_link();
+        assert_eq!(state.tab, Tab::Bots);
+        assert_eq!(state.bots.selected_bot_id, Some(bot));
+
+        state.open_link("https://example.test/");
+        assert_eq!(state.tab, Tab::Bots, "only the app's own pages open");
+
+        // A phone's bot chat makes way for the page.
+        state.startup.phone.set(Some(true));
+        assert_eq!(state.shell.mobile_section, MobileSection::Bots);
+        state.open_link("/usage");
+        assert_eq!(state.shell.mobile_section, MobileSection::Threads);
+    }
+
+    #[test]
+    fn an_automation_link_outlasts_the_page_s_first_read() {
+        let mut state = AppState::demo();
+        state.conn = ConnState::Live;
+        state.location_ready = true;
+        let list = json!({ "automations": state.routines.routines.iter()
+            .map(|r| serde_json::to_value(&r.record).unwrap()).collect::<Vec<_>>() });
+        // Not the one the page would open on by itself.
+        let id = state.routines.routines.last().unwrap().record.id.clone();
+        state.routines.routines.clear();
+        state.routines.runs.clear();
+        state.routines.loaded = false;
+        state.open_link(&format!("/routines?automation={id}"));
+        let list_id = state.routines.host.fence("routines:list");
+        state.on_routines_reply(&list_id, true, Some(list), None);
+        assert_eq!(state.routines.selected_routine.as_deref(), Some(id.as_str()));
+
+        state.open_link("/routines?run=process_9");
+        assert_eq!(state.routines.selected_run, None);
+        let run = json!({
+            "id": "run_9", "automation_id": id, "scheduled_for": "2026-12-01T10:00:00Z",
+            "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+            "status": "reported", "outcome": null, "output": null, "state_changed": false,
+            "report_status": null, "needs_you": false, "excerpt": null, "report": "done",
+            "live": false, "session_id": null, "process_id": "process_9", "project_id": null,
+        });
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [run] })), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_9"));
+
+        // A run older than the log opens the agent it is still using.
+        let agent = state.sessions[0].clone();
+        state.open_link(&format!("/routines?run={}", agent.process_id));
+        let log_id = state.routines.host.fence("routines:log");
+        state.on_routines_reply(&log_id, true, Some(json!({ "runs": [] })), None);
+        assert_eq!(state.selected_session_id.as_deref(), Some(agent.id.as_str()));
+        assert_ne!(state.tab, Tab::Routines);
     }
 
     #[test]
@@ -5350,10 +6124,7 @@ mod project_tests {
         state.open_project_snooze("proj_patterm");
         state.snooze_project_for(1);
         state.nav.sidebar.all_agents = true;
-        state
-            .shell
-            .waking
-            .insert("proj_patterm".into(), "first".into());
+        state.shell.waking.insert("proj_patterm".into(), "first".into());
         state.apply_shell_rpc(
             "project_wake:first:proj_patterm",
             false,
@@ -5361,16 +6132,8 @@ mod project_tests {
             Some("offline".into()),
         );
         assert!(state.project_snoozed("proj_patterm"));
-        assert!(
-            state
-                .sidebar_scope()
-                .iter()
-                .all(|s| s.project_id != "proj_patterm")
-        );
-        state
-            .shell
-            .waking
-            .insert("proj_patterm".into(), "second".into());
+        assert!(state.sidebar_scope().iter().all(|s| s.project_id != "proj_patterm"));
+        state.shell.waking.insert("proj_patterm".into(), "second".into());
         state.apply_shell_rpc(
             "project_wake:first:proj_patterm",
             true,
@@ -5385,12 +6148,271 @@ mod project_tests {
             Some(json!({"woke":true,"held":0})),
             None,
         );
-        assert!(
-            state
-                .sidebar_scope()
-                .iter()
-                .any(|s| s.project_id == "proj_patterm")
+        assert!(state.sidebar_scope().iter().any(|s| s.project_id == "proj_patterm"));
+    }
+
+    #[test]
+    fn remote_project_creation_pins_the_peer_identity_and_survives_a_delayed_workbench() {
+        let demo = AppState::demo();
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.settings.hosts = demo.settings.hosts.clone();
+        state.open_new_project();
+        assert_eq!(state.shell.project_host.selected(), None);
+        state.shell.project_path = TextEdit::new("/srv/old");
+        state.shell.project_error = Some("old".into());
+        state.choose_project_host(Some("mac-studio".into()));
+        assert_eq!(state.shell.project_host.selected(), Some("mac-studio"));
+        assert!(state.shell.project_path.text.is_empty());
+        assert!(state.shell.project_error.is_none());
+
+        // A same-name replacement is refused rather than creating on the new host.
+        state
+            .settings
+            .hosts
+            .as_mut()
+            .unwrap()
+            .peers
+            .iter_mut()
+            .find(|peer| peer.name == "mac-studio")
+            .unwrap()
+            .host_id = "host_other".into();
+        state.shell.project_path = TextEdit::new("/srv/new");
+        state.shell.project_name = TextEdit::new("New");
+        state.create_project();
+        assert!(!state.shell.project_pending);
+        assert!(state.shell.project_error.as_deref().unwrap().contains("replaced"));
+        assert!(state.shell.pending_project_create.is_none());
+
+        // Choosing it again pins the current permanent id and sends the create.
+        state.choose_project_host(Some("mac-studio".into()));
+        state.shell.project_path = TextEdit::new("/srv/new");
+        state.shell.project_name = TextEdit::new("New");
+        state.create_project();
+        assert!(state.shell.project_pending);
+        let target = state.shell.pending_project_create.as_ref().unwrap();
+        assert_eq!(target.host.as_deref(), Some("mac-studio"));
+        assert_eq!(target.host_id.as_deref(), Some("host_other"));
+
+        // The create reply omits host; the pinned target supplies it. A replaced mapping
+        // while in flight does not become the project's permanent id.
+        state
+            .settings
+            .hosts
+            .as_mut()
+            .unwrap()
+            .peers
+            .iter_mut()
+            .find(|peer| peer.name == "mac-studio")
+            .unwrap()
+            .host_id = "host_never".into();
+        state.apply_shell_rpc(
+            "create_project",
+            true,
+            Some(json!({
+                "project": {
+                    "id": "mac-studio:project_new",
+                    "name": "New",
+                    "path": "/srv/new",
+                    "kind": "workspace",
+                    "logo": null
+                }
+            })),
+            None,
         );
+        assert!(!state.shell.project_pending && !state.shell.new_project_open);
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == "mac-studio:project_new")
+            .expect("created project");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_other"));
+        assert_eq!(state.selected_project_id.as_deref(), Some("mac-studio:project_new"));
+
+        // The delayed authoritative workbench record replaces the provisional row and keeps
+        // its peer identity and selection.
+        state.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "now".into(),
+            version: 4,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![
+                    serde_json::from_value(json!({
+                        "project": {
+                            "id": "mac-studio:project_new",
+                            "name": "New authoritative",
+                            "path": "/srv/new",
+                            "logo": null,
+                            "kind": "workspace",
+                            "contextRevision": 0,
+                            "host": "mac-studio",
+                            "hostId": "host_other"
+                        },
+                        "processes": [],
+                        "worktrees": [],
+                        "timers": []
+                    }))
+                    .unwrap(),
+                ],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        state.sync_from_held_workbench();
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == "mac-studio:project_new")
+            .unwrap();
+        assert_eq!(project.name, "New authoritative");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_other"));
+        assert_eq!(state.selected_project_id.as_deref(), Some("mac-studio:project_new"));
+    }
+
+    #[test]
+    fn remote_rename_and_logo_updates_keep_the_peer_identity_and_wait_for_the_workbench() {
+        use patterm_protocol::projects::ProjectKind;
+        let demo = AppState::demo();
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.settings.hosts = demo.settings.hosts.clone();
+        state.peers.insert("mac-studio".into(), "host_mac".into());
+        state.projects.push(ProjectEntry {
+            id: "mac-studio:project_x".into(),
+            name: "Old".into(),
+            path: "/srv/old".into(),
+            kind: ProjectKind::Workspace,
+            host: Some("mac-studio".into()),
+            host_id: Some("host_mac".into()),
+            remotes: Vec::new(),
+            logo: None,
+        });
+        state.selected_project_id = Some("mac-studio:project_x".into());
+
+        state.open_project_rename("mac-studio:project_x");
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Renamed");
+        }
+        state.submit_project_rename();
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_rename:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": null
+            })),
+            None,
+        );
+        let project = &state.projects[0];
+        assert_eq!(project.name, "Renamed");
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_mac"));
+
+        let logo = "data:image/png;base64,iVBORw0KGgo=";
+        state.open_project_logo("mac-studio:project_x");
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_logo_candidates:{dialog}"),
+            true,
+            Some(json!({ "candidates": [] })),
+            None,
+        );
+        state.submit_project_logo(Some(logo.into()));
+        state.apply_shell_rpc(
+            &format!("project_logo:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": logo
+            })),
+            None,
+        );
+        let project = &state.projects[0];
+        assert_eq!(project.logo.as_deref(), Some(logo));
+        assert_eq!(project.host.as_deref(), Some("mac-studio"));
+        assert_eq!(project.host_id.as_deref(), Some("host_mac"));
+        assert!(state.held_workbench.is_none());
+
+        // With a held snapshot, an acknowledgement waits for the authoritative refresh.
+        state.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "now".into(),
+            version: 5,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![
+                    serde_json::from_value(json!({
+                        "project": {
+                            "id": "mac-studio:project_x",
+                            "name": "Renamed",
+                            "path": "/srv/old",
+                            "logo": null,
+                            "kind": "workspace",
+                            "contextRevision": 0,
+                            "host": "mac-studio",
+                            "hostId": "host_mac"
+                        },
+                        "processes": [],
+                        "worktrees": [],
+                        "timers": []
+                    }))
+                    .unwrap(),
+                ],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        state.sync_from_held_workbench();
+        assert_eq!(state.projects[0].logo, None);
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
+        state.open_project_logo("mac-studio:project_x");
+        let dialog = state.shell.project_dialog_id.clone();
+        state.apply_shell_rpc(
+            &format!("project_logo_candidates:{dialog}"),
+            true,
+            Some(json!({ "candidates": [] })),
+            None,
+        );
+        state.submit_project_logo(Some(logo.into()));
+        state.apply_shell_rpc(
+            &format!("project_logo:{dialog}"),
+            true,
+            Some(json!({
+                "id": "mac-studio:project_x",
+                "name": "Renamed",
+                "path": "/srv/old",
+                "kind": "workspace",
+                "logo": logo
+            })),
+            None,
+        );
+        assert_eq!(state.projects[0].logo, None);
+        assert!(state.shell.project_action.is_none());
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
+        state.held_workbench.as_mut().unwrap().snapshot.projects[0].project.project.logo =
+            Some(logo.into());
+        state.sync_from_held_workbench();
+        assert_eq!(state.projects[0].logo.as_deref(), Some(logo));
+        assert_eq!(state.projects[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(state.projects[0].host_id.as_deref(), Some("host_mac"));
     }
 }
 
@@ -5428,7 +6450,12 @@ mod close_tests {
 
         let mut state = live_demo();
         state.ask_close_session("sess_rune_spike");
-        state.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap().process_id = "agent_replaced".into();
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_rune_spike")
+            .unwrap()
+            .process_id = "agent_replaced".into();
         state.accept_confirm();
         assert_eq!(state.shell.next_close_token, 0, "replaced process sends no command");
         assert!(state.shell.pending_closes.is_empty());
@@ -5439,7 +6466,10 @@ mod close_tests {
         state.ask_close_session("sess_rune_spike");
         state.conn = ConnState::Disconnected;
         state.accept_confirm();
-        assert_eq!(state.shell.next_close_token, 0, "disconnected confirmation sends no command");
+        assert_eq!(
+            state.shell.next_close_token, 0,
+            "disconnected confirmation sends no command"
+        );
         assert!(state.shell.pending_closes.is_empty());
         assert!(state.closing_sessions().is_empty());
         assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
@@ -5455,7 +6485,10 @@ mod close_tests {
         state.ask_close_process("proc_watch");
         state.accept_confirm();
         assert_eq!(state.shell.next_close_token, 1, "valid process close dispatches once");
-        assert!(state.shell.pending_closes.is_empty(), "closing a process does not hide an agent row");
+        assert!(
+            state.shell.pending_closes.is_empty(),
+            "closing a process does not hide an agent row"
+        );
         assert!(state.closing_sessions().is_empty());
         assert_eq!(state.sessions.len(), 6);
 
@@ -5486,7 +6519,11 @@ mod close_tests {
         state.accept_confirm();
         assert_eq!(state.sessions.len(), 6, "authoritative sessions are untouched");
         let hidden = state.closing_sessions();
-        assert!(hidden.contains("sess_rune_spike") && hidden.contains("sess_review") && hidden.contains("sess_snap"));
+        assert!(
+            hidden.contains("sess_rune_spike")
+                && hidden.contains("sess_review")
+                && hidden.contains("sess_snap")
+        );
         assert!(!hidden.contains("sess_protocol") && !hidden.contains("sess_tokens"));
         assert_eq!(
             state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
@@ -5512,7 +6549,11 @@ mod close_tests {
         let second = format!("close_process:{}", state.shell.pending_closes[0].token);
         state.select_session("sess_tokens");
         state.apply_shell_rpc(&second, false, None, Some("refused".into()));
-        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"), "newer selection is kept");
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some("sess_tokens"),
+            "newer selection is kept"
+        );
         assert!(state.closing_sessions().is_empty());
 
         state.ask_close_session("sess_review");
@@ -5528,25 +6569,28 @@ mod close_tests {
 
     #[test]
     fn stopped_ancestor_and_failed_agent_optimistic_close_follow_hierarchy() {
-        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| SessionEntry {
-            id: id.into(),
-            project_id: "proj_a".into(),
-            title: id.into(),
-            process_id: process.into(),
-            status: status.into(),
-            activity: activity.into(),
-            harness: "claude".into(),
-            model: None,
-            host: None,
-            status_label: None,
-            asking: None,
-            close_request: None,
-            snooze: None,
-            parent_id: parent.map(str::to_owned),
-            activity_at: Some("2026-12-14T09:00:00Z".into()),
-            goal: None,
-            placement: patterm_protocol::sandboxes::SessionPlacement::Local,
-            sandbox: None,
+        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| {
+            SessionEntry {
+                native_agents: Vec::new(),
+                id: id.into(),
+                project_id: "proj_a".into(),
+                title: id.into(),
+                process_id: process.into(),
+                status: status.into(),
+                activity: activity.into(),
+                harness: "claude".into(),
+                model: None,
+                host: None,
+                status_label: None,
+                asking: None,
+                close_request: None,
+                snooze: None,
+                parent_id: parent.map(str::to_owned),
+                activity_at: Some("2026-12-14T09:00:00Z".into()),
+                goal: None,
+                placement: patterm_protocol::sandboxes::SessionPlacement::Local,
+                sandbox: None,
+            }
         };
         let mut state = AppState::live();
         state.attach_net(crate::net::NetClient::connect(
@@ -5568,24 +6612,39 @@ mod close_tests {
         state.ask_close_session("c1");
         state.accept_confirm();
         let c1 = format!("close_process:{}", state.shell.pending_closes[0].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c2", "f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c2", "f", "q", "q1"]
+        );
         state.ask_close_session("c2");
         state.accept_confirm();
         let c2 = format!("close_process:{}", state.shell.pending_closes[1].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["f", "q", "q1"]
+        );
         state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "f", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "f", "q", "q1"]
+        );
         state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
         assert!(state.closing_sessions().is_empty());
 
         state.ask_close_session("q");
         state.accept_confirm();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "f"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "c2", "f"]
+        );
         state.clear_pending_closes();
         assert_eq!(state.sidebar_scope().len(), 6);
         state.ask_close_session("f");
         state.accept_confirm();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "q", "q1"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["p", "c1", "c2", "q", "q1"]
+        );
         let failed = format!("close_process:{}", state.shell.pending_closes[0].token);
         state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
         assert_eq!(state.sidebar_scope().len(), 6);
@@ -5593,31 +6652,36 @@ mod close_tests {
 
     #[test]
     fn close_reconciles_reply_and_workbench_events_in_either_order_ignoring_stale_snapshots() {
-        let session = |id: &str| serde_json::json!({
-            "id": id,
-            "parentId": null,
-            "processId": format!("proc_{id}"),
-            "processStatus": "running",
-            "sessionRole": "agent",
-            "resumeStatus": "resumable",
-            "activity": "idle",
-            "backgroundTasks": 0,
-            "startedAt": "2026-12-14T09:00:00Z",
-            "exitedAt": null,
-            "title": id
-        });
+        let session = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "parentId": null,
+                "processId": format!("proc_{id}"),
+                "processStatus": "running",
+                "sessionRole": "agent",
+                "resumeStatus": "resumable",
+                "activity": "idle",
+                "backgroundTasks": 0,
+                "startedAt": "2026-12-14T09:00:00Z",
+                "exitedAt": null,
+                "title": id
+            })
+        };
         let held = |version: u64, ids: &[&str]| HeldWorkbench {
             epoch: "e".into(),
             version,
             snapshot: WorkbenchSnapshot {
-                projects: vec![serde_json::from_value(serde_json::json!({
-                    "project": {
-                        "id": "proj_a", "name": "A", "path": "/a",
-                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
-                    },
-                    "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
-                    "processes": [], "worktrees": [], "timers": []
-                })).unwrap()],
+                projects: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "project": {
+                            "id": "proj_a", "name": "A", "path": "/a",
+                            "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                        },
+                        "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
+                        "processes": [], "worktrees": [], "timers": []
+                    }))
+                    .unwrap(),
+                ],
                 harnesses: Vec::new(),
                 sidebar_state: Default::default(),
                 terminal_available: false,
@@ -5641,20 +6705,30 @@ mod close_tests {
         state.ask_close_session("a");
         state.accept_confirm();
         let first = format!("close_process:{}", state.shell.pending_closes[0].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
         state.apply_shell_rpc(&first, true, Some(json!({"closed": ["proc_a"]})), None);
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert!(state.shell.pending_closes[0].acked);
         state.held_workbench = Some(held(2, &["a", "b", "c"]));
         state.sync_from_held_workbench();
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"], "stale snapshot keeps the hide");
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"],
+            "stale snapshot keeps the hide"
+        );
         assert_eq!(state.shell.pending_closes.len(), 1);
         state.held_workbench = Some(held(3, &["b", "c"]));
         state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
         assert_eq!(state.selected_session_id.as_deref(), Some("b"));
         state.apply_shell_rpc(&first, false, None, Some("delivery unknown".into()));
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
 
         let mut state = live(held(1, &["a", "b", "c"]));
         state.select_session("b");
@@ -5665,23 +6739,49 @@ mod close_tests {
         state.accept_confirm();
         let c = format!("close_process:{}", state.shell.pending_closes[1].token);
         assert_ne!(b, c, "simultaneous closes have distinct reply ids");
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         state.held_workbench = Some(held(2, &["a", "c"]));
         state.sync_from_held_workbench();
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert_eq!(state.shell.pending_closes[0].session_id, "c");
         state.apply_shell_rpc(&b, false, None, Some("delivery unknown".into()));
-        assert_eq!(state.shell.pending_closes.len(), 1, "settled attempt's late error is ignored");
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.shell.pending_closes.len(),
+            1,
+            "settled attempt's late error is ignored"
+        );
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
         state.apply_shell_rpc(&c, true, None, None);
         state.held_workbench = Some(held(3, &["a"]));
         state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
     }
 
     #[test]
-    fn unknown_delivery_clears_only_its_hide_keeps_other_closes_and_blocks_duplicate_dispatch() {
+    fn a_terminal_that_may_have_opened_says_so() {
+        let mut state = AppState::demo();
+        let lost = "Connection lost. workstation dropped before it answered.";
+        assert!(state.apply_shell_rpc("spawn_terminal", false, None, Some(lost.into())));
+        assert!(
+            matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
+        );
+        assert!(delivery_unknown(lost));
+        assert!(delivery_unknown("workstation did not answer in time."));
+        assert!(!delivery_unknown("workstation is not connected."));
+    }
+
+    #[test]
+    fn a_close_with_no_answer_says_so_and_can_be_tried_again() {
         let live_demo = || {
             let mut state = AppState::demo();
             state.attach_net(crate::net::NetClient::connect(
@@ -5701,13 +6801,20 @@ mod close_tests {
         state.ask_close_session("sess_protocol");
         state.accept_confirm();
         let b = format!("close_process:{}", state.shell.pending_closes[1].token);
-        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sess_tokens"]);
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["sess_tokens"]
+        );
         state.workbench_fetch_in_flight = false;
-        state.apply_shell_rpc(&a, false, None, Some("Connection lost. Delivery unknown. Check before retrying.".into()));
-        assert!(state.workbench_fetch_in_flight, "unknown outcome reconciles via a read");
-        assert_eq!(state.shell.pending_closes.len(), 2, "unrelated close is still tracked");
-        assert!(!state.shell.pending_closes[0].hiding);
-        assert!(state.shell.pending_closes[1].hiding);
+        let lost = "Connection lost. workstation dropped before it answered.";
+        state.apply_shell_rpc(&a, false, None, Some(lost.into()));
+        assert!(
+            state.workbench_fetch_in_flight,
+            "unknown outcome reconciles via a read"
+        );
+        assert!(
+            matches!(&state.shell.feedback, Some((Feedback::ActionFailed(said), _)) if said == lost)
+        );
         let hidden = state.closing_sessions();
         assert!(!hidden.contains("sess_rune_spike") && hidden.contains("sess_protocol"));
         assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
@@ -5715,16 +6822,12 @@ mod close_tests {
         let token = state.shell.next_close_token;
         state.ask_close_session("sess_rune_spike");
         state.accept_confirm();
-        assert_eq!(state.shell.next_close_token, token, "unknown target cannot dispatch a duplicate");
-        assert_eq!(state.shell.pending_closes.len(), 2);
+        assert_eq!(state.shell.next_close_token, token + 1, "sent again");
+        assert!(state.closing_sessions().contains("sess_rune_spike"));
 
         state.apply_shell_rpc(&b, false, None, Some("refused".into()));
-        assert_eq!(state.shell.pending_closes.len(), 1);
-        assert!(!state.shell.pending_closes[0].hiding);
-        assert_eq!(state.sidebar_scope().len(), 5, "refused b and unknown a are both visible");
-        state.sessions.retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
-        state.reconcile_pending_closes();
-        assert!(state.shell.pending_closes.is_empty(), "authoritative removal clears the guard");
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_rune_spike") && !hidden.contains("sess_protocol"));
     }
 
     #[test]
@@ -5737,7 +6840,8 @@ mod close_tests {
         state.conn = ConnState::Live;
         state.nav.sidebar.all_agents = true;
         state.peers.insert("mac-studio".into(), "host_a".into());
-        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id = "mac-studio:sess_mobile".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id =
+            "mac-studio:sess_mobile".into();
         state.ask_close_session("mac-studio:sess_mobile");
         state.accept_confirm();
         assert_eq!(state.shell.pending_closes[0].process_id, "mac-studio:agent_9");
@@ -5750,7 +6854,6 @@ mod close_tests {
         assert_eq!(state.sessions.len(), 6);
     }
 }
-
 
 #[cfg(test)]
 mod sidebar_action_tests {
@@ -5796,6 +6899,64 @@ mod sidebar_action_tests {
         target
     }
 
+    #[test]
+    fn a_status_label_follows_the_servers_answer_and_a_refusal_keeps_the_old_one() {
+        let mut state = live_demo();
+        let point = PointerPress { x: 10.0, y: 10.0 };
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let first = state.shell.sidebar_labels_read;
+        assert!(state.open_sidebar_session_menu("sess_rune_spike", point, false));
+        let read = |state: &mut AppState, token: u64, name: &str| {
+            let labels = json!({ "labels": [{ "id": "label_1", "name": name, "color": "teal" }] });
+            let id = format!("{SIDEBAR_ACTION_ID}labels:{token}");
+            state.sidebar_action_on_reply(&id, true, Some(labels), None);
+        };
+        read(&mut state, first, "Stale");
+        assert!(matches!(
+            state.shell.sidebar_menu.as_ref().unwrap().labels,
+            StatusLabels::Loading
+        ));
+        let current = state.shell.sidebar_labels_read;
+        read(&mut state, current, "In review");
+        let menu = state.shell.sidebar_menu.clone().unwrap();
+        let StatusLabels::Ready(labels) = &menu.labels else {
+            panic!("labels loaded")
+        };
+
+        let answer = |state: &mut AppState, ok: bool, label: Value| {
+            let token = *state.shell.sidebar_pending.keys().next().expect("one request");
+            state.sidebar_action_on_reply(
+                &format!("{SIDEBAR_ACTION_ID}status:{token}"),
+                ok,
+                ok.then(|| json!({ "label": label })),
+                (!ok).then(|| "The agent has stopped".into()),
+            );
+        };
+        let shown = |state: &AppState| {
+            let session = state.sessions.iter().find(|s| s.id == "sess_rune_spike").unwrap();
+            session.status_label.as_ref().map(|label| label.name.clone())
+        };
+        state.set_sidebar_status(&menu.target, Some(&labels[0]));
+        state.set_sidebar_status(&menu.target, None);
+        assert_eq!(state.shell.sidebar_pending.len(), 1, "one change at a time");
+        answer(
+            &mut state,
+            true,
+            json!({ "id": "label_1", "name": "In review", "color": "teal" }),
+        );
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, false, Value::Null);
+        assert_eq!(shown(&state).as_deref(), Some("In review"));
+        assert!(matches!(
+            &state.shell.feedback,
+            Some((Feedback::ActionFailed(message), _)) if message == "The agent has stopped"
+        ));
+        state.set_sidebar_status(&menu.target, None);
+        answer(&mut state, true, Value::Null);
+        assert_eq!(shown(&state), None);
+    }
+
     fn form_attempt(state: &AppState) -> u64 {
         match state.shell.project_action.as_ref() {
             Some(ProjectAction::AgentTimer(form)) => form.attempt.expect("timer attempt"),
@@ -5816,8 +6977,8 @@ mod sidebar_action_tests {
         state.submit_sidebar_agent_timer();
         let first = form_attempt(&state);
         assert!(matches!(
-            state.shell.project_action,
-            Some(ProjectAction::AgentTimer(AgentTimerUi { busy: true, error: None, .. }))
+            &state.shell.project_action,
+            Some(ProjectAction::AgentTimer(form)) if form.busy && form.error.is_none()
         ));
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         // A duplicate submit while in flight is refused, not dispatched.
@@ -5933,7 +7094,10 @@ mod sidebar_action_tests {
         assert!(state.shell.project_action.is_none());
         let review = state.sessions.iter().find(|s| s.id == "sess_review").unwrap();
         assert!(review.is_snoozed());
-        assert_eq!(review.snooze.as_ref().and_then(|s| s.reminder.as_deref()), Some("After lunch"));
+        assert_eq!(
+            review.snooze.as_ref().and_then(|s| s.reminder.as_deref()),
+            Some("After lunch")
+        );
     }
 
     #[test]
@@ -6004,12 +7168,8 @@ mod sidebar_action_tests {
     fn sidebar_targets_revalidate_permanent_host_id_and_wake_replies_report_failures() {
         let mut state = live_demo();
         // An absent remote peer mapping refuses remote actions and confirmations.
-        state
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_mobile")
-            .unwrap()
-            .status = "running".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().status =
+            "running".into();
         let unmapped = open_session_menu(&mut state, "sess_mobile");
         assert!(matches!(
             &unmapped,
@@ -6028,11 +7188,17 @@ mod sidebar_action_tests {
         };
         assert!(!state.sidebar_target_valid(&unmapped_project));
         let local = open_session_menu(&mut state, "sess_review");
-        assert!(state.sidebar_target_valid(&local), "local actions need no peer mapping");
+        assert!(
+            state.sidebar_target_valid(&local),
+            "local actions need no peer mapping"
+        );
         state.ask_close_session("sess_mobile");
         assert!(matches!(
             state.shell.confirm.as_ref(),
-            Some(ConfirmDialog { action: ConfirmAction::CloseSession { host_id: None, .. }, .. })
+            Some(ConfirmDialog {
+                action: ConfirmAction::CloseSession { host_id: None, .. },
+                ..
+            })
         ));
         state.accept_confirm();
         assert!(state.shell.confirm.is_none());
@@ -6040,12 +7206,8 @@ mod sidebar_action_tests {
         assert!(state.shell.pending_closes.is_empty());
 
         state.peers.insert("mac-studio".into(), "host_a".into());
-        state
-            .sessions
-            .iter_mut()
-            .find(|s| s.id == "sess_mobile")
-            .unwrap()
-            .status = "running".into();
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().status =
+            "running".into();
         let target = open_session_menu(&mut state, "sess_mobile");
         assert!(matches!(
             &target,
@@ -6117,13 +7279,12 @@ mod sidebar_action_tests {
         // Wake uses the server's reply and surfaces refusal without clearing the snooze.
         let mut state = live_demo();
         let target = open_session_menu(&mut state, "sess_protocol");
-        assert!(matches!(
-            &target,
-            SidebarMenuTarget::Session { snoozed: true, .. }
-        ));
+        assert!(matches!(&target, SidebarMenuTarget::Session { snoozed: true, .. }));
         assert!(state.wake_sidebar_session(&target));
-        assert!(state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed(),
-            "wake waits for its reply");
+        assert!(
+            state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed(),
+            "wake waits for its reply"
+        );
         assert_eq!(state.shell.sidebar_pending.len(), 1);
         assert!(!state.wake_sidebar_session(&target), "a duplicate wake is not sent");
         let token = *state.shell.sidebar_pending.keys().next().unwrap();

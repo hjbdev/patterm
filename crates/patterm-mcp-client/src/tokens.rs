@@ -37,6 +37,10 @@ pub(crate) struct Core {
     on_changed: Option<ChangeHook>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Incremented only when a server's credential identity changes (new
+    /// sign-in, sign-out, or rejected grant/client), never on transient refresh
+    /// failures or ordinary token rotations.
+    identity_generations: Mutex<HashMap<String, u64>>,
 }
 
 fn lock_for(
@@ -50,6 +54,7 @@ fn lock_for(
 }
 
 /// A remote server that signs in with OAuth.
+#[derive(PartialEq)]
 pub(crate) struct OAuthServer {
     pub id: String,
     pub name: String,
@@ -69,6 +74,24 @@ impl Core {
         if let Some(hook) = &self.on_changed {
             hook(server_id);
         }
+    }
+
+    pub fn bump_identity(&self, server_id: &str) {
+        let mut gens = self
+            .identity_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = gens.entry(server_id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    pub fn identity_generation(&self, server_id: &str) -> u64 {
+        self.identity_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub async fn server(&self, server_id: &str) -> Result<ServerConfig, Error> {
@@ -342,8 +365,16 @@ impl Tokens {
                 on_changed: options.on_changed,
                 refresh_locks: Mutex::default(),
                 write_locks: Mutex::default(),
+                identity_generations: Mutex::default(),
             }),
         }
+    }
+
+    /// Monotonic counter bumped whenever a server's authenticated identity
+    /// changes (new sign-in, sign-out, or revoked grant/client). Unchanged by
+    /// transient refresh errors or normal token rotation.
+    pub fn identity_generation(&self, server_id: &str) -> u64 {
+        self.core.identity_generation(server_id)
     }
 
     /// The tokens Patterm holds for a server, to cut out of error text.
@@ -488,8 +519,12 @@ impl Tokens {
             }
             RefreshFailure::SignInRequired | RefreshFailure::Transient => Ok(false),
         };
-        if let Err(error) = cleared {
-            tracing::warn!(server_id = %server.id, %error, "could not clear rejected MCP credentials");
+        match cleared {
+            Ok(true) => self.core.bump_identity(&server.id),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(server_id = %server.id, %error, "could not clear rejected MCP credentials");
+            }
         }
         self.core.changed(&server.id);
     }

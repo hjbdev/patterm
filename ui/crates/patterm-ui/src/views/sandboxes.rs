@@ -18,7 +18,6 @@ use crate::state::sandboxes::{
 };
 use crate::state::usage::ago_label;
 use crate::state::{AppState, SessionEntry};
-use crate::theme;
 
 /// Compact immutable placement badge shown on sandboxed session rows in the
 /// desktop sidebar and mobile thread list.
@@ -122,7 +121,7 @@ pub fn header_pill(info: &ActiveSandboxInfo, k: &Kit, mobile: bool) -> El {
 /// disabled in Settings).
 pub fn conversation_card(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
     let info = s.active_conversation_sandbox()?;
-    let c = theme::c();
+    let c = ds::c();
     let sandbox_id = info.sandbox_id.clone();
     let is_git = info.source_kind == SandboxSourceKind::GitBundle;
     let git_status = s.sandbox_git_status(&sandbox_id);
@@ -663,7 +662,6 @@ fn mount_destroy_modal(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         "sandbox-destroy-dialog",
         format!("Destroy {}?", modal.sprite_name),
         Some("Permanent remote deletion on Sprites.".into()),
-        true,
         if mobile { 356.0 } else { 460.0 },
         body,
         Some(footer),
@@ -898,7 +896,6 @@ fn mount_retrieval_modal(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
             "Retrieved {}",
             ago_label(&ret.retrieved_at, now_secs())
         )),
-        true,
         if mobile { 366.0 } else { 620.0 },
         body,
         Some(row().gap(8.0).center_y().children(footer_items)),

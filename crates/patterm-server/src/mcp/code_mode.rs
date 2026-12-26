@@ -6,7 +6,7 @@
 //! server delivered through code mode is another namespace beside it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,9 @@ pub const DEFAULT_TIMEOUT_SECONDS: u32 = 60;
 pub const MAX_TIMEOUT_SECONDS: u32 = 300;
 /// What a run may return and log before psychoscript truncates it.
 const MAX_OUTPUT_BYTES: usize = 128_000;
+/// The most memory a script's values may take. Its console output isn't counted:
+/// the engine caps that only once the script ends.
+pub const MAX_HEAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Whether `help` answers this caller in code mode's shape. A session that
 /// hasn't recorded its harness gets code mode, as in the TypeScript server.
@@ -222,6 +225,15 @@ pub(crate) async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>
         .collect())
 }
 
+/// The namespaces of [`external_servers`], in the same order.
+pub async fn external_namespaces(app: &App) -> AppResult<Vec<String>> {
+    Ok(external_servers(app)
+        .await?
+        .into_iter()
+        .map(|server| server.namespace)
+        .collect())
+}
+
 const EXECUTE_BASE: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.";
 const EXECUTE_DEFAULT: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.";
 
@@ -241,12 +253,7 @@ pub fn execute_description(_caller: Option<&Caller>) -> Cow<'static, str> {
 /// Refreshes `execute`'s namespace list after the servers change.
 pub async fn refresh_execute_description(app: &App) -> AppResult<()> {
     let mut namespaces = vec![PATTERM_SERVER.to_owned()];
-    namespaces.extend(
-        external_servers(app)
-            .await?
-            .into_iter()
-            .map(|server| server.namespace),
-    );
+    namespaces.extend(external_namespaces(app).await?);
     let text = format!(
         "{EXECUTE_BASE} Available namespaces: {}.",
         namespaces.join(", ")
@@ -314,15 +321,15 @@ pub fn help_direct(
     Ok(json!({ "tools": tools }))
 }
 
-/// `help` in code mode: one tool with its signature and policy, one
-/// namespace's tools, or every reachable tool.
+/// `help` in code mode: one tool in full, one namespace's tools, or every
+/// reachable tool. Lists stay short: names and one-line descriptions, with
+/// signatures only for a search's matches.
 pub async fn help_code_mode(
     call: &Call,
     tool: Option<&str>,
     server: Option<&str>,
     query: Option<&str>,
 ) -> AppResult<Value> {
-    let policies = Policies::load(&call.app.db).await?;
     let externals = external_servers(&call.app).await?;
     let find = |name: &str| {
         externals.iter().find(|entry| {
@@ -365,7 +372,7 @@ pub async fn help_code_mode(
             );
             described.insert(
                 "policy".to_owned(),
-                serde_json::to_value(policies.effective(tool))?,
+                serde_json::to_value(Policies::load(&call.app.db).await?.effective(tool))?,
             );
             return Ok(Value::Object(described));
         }
@@ -389,6 +396,7 @@ pub async fn help_code_mode(
     }
 
     let words = words(query);
+    let searching = !words.is_empty();
     let matches = |server: &str, namespace: &str, name: &str, description: &str| {
         let haystack = format!("{server} {namespace} {name} {description}").to_lowercase();
         words.iter().all(|word| haystack.contains(word.as_str()))
@@ -402,8 +410,16 @@ pub async fn help_code_mode(
                 &tool.descriptor(Some(&call.caller)).description,
             )
         })
-        .map(|tool| summary(tool, &call.caller, &policies))
-        .collect::<AppResult<_>>()?;
+        .map(|tool| {
+            listing(
+                PATTERM_SERVER,
+                tool.name,
+                &tool.descriptor(Some(&call.caller)).description,
+                &tool.input_schema,
+                searching,
+            )
+        })
+        .collect();
     if let Some(server) = server {
         if server.eq_ignore_ascii_case(PATTERM_SERVER) {
             return Ok(
@@ -417,13 +433,11 @@ pub async fn help_code_mode(
             .list_tools(&entry.id, false)
             .await
             .map_err(client_refused)?;
-        let policies = permissions::server_policies(&call.app.db, &entry.id).await?;
-        let mut listed = Vec::new();
-        for tool in tools.iter() {
-            if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
-                listed.push(external_summary(entry, tool, &policies)?);
-            }
-        }
+        let listed: Vec<Value> = tools
+            .iter()
+            .filter(|tool| matches(&entry.name, &entry.namespace, &tool.name, &tool.description))
+            .map(|tool| external_listing(entry, tool, searching))
+            .collect();
         return Ok(json!({ "server": entry.name, "namespace": entry.namespace, "tools": listed }));
     }
     let mut namespace = json!({
@@ -471,12 +485,14 @@ pub async fn help_code_mode(
                     "tools_cached": found.len(),
                     "ok": true,
                 }));
-                let policies = permissions::server_policies(&call.app.db, &entry.id).await?;
-                for tool in found.iter() {
-                    if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
-                        tools.push(external_summary(entry, tool, &policies)?);
-                    }
-                }
+                tools.extend(
+                    found
+                        .iter()
+                        .filter(|tool| {
+                            matches(&entry.name, &entry.namespace, &tool.name, &tool.description)
+                        })
+                        .map(|tool| external_listing(entry, tool, searching)),
+                );
             }
             Err(error) => namespaces.push(json!({
                 "server": entry.name,
@@ -514,35 +530,24 @@ pub(crate) async fn external_policy(
         .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref())))
 }
 
-/// An external tool's policy from a server's saved overrides: the owner's
-/// rule, else its default.
-fn external_policy_from(
-    tool: &ExternalTool,
-    policies: &BTreeMap<String, McpToolPolicy>,
-) -> McpToolPolicy {
-    policies
-        .get(&tool.name)
-        .copied()
-        .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref()))
+/// A tool as `help` lists it. The signature starts with the namespace to
+/// call it under.
+fn listing(namespace: &str, name: &str, description: &str, schema: &Value, signed: bool) -> Value {
+    let mut listed = json!({ "name": name, "description": first_sentence(description) });
+    if signed {
+        listed["signature"] = signature(namespace, name, schema).into();
+    }
+    listed
 }
 
-fn external_summary(
-    entry: &ExternalServer,
-    tool: &ExternalTool,
-    policies: &BTreeMap<String, McpToolPolicy>,
-) -> AppResult<Value> {
-    let mut summary = json!({
-        "server": entry.name,
-        "namespace": entry.namespace,
-        "name": tool.name,
-        "signature": signature(&entry.namespace, &tool.name, &tool.input_schema),
-        "description": first_sentence(&tool.description),
-        "policy": external_policy_from(tool, policies),
-    });
-    if let Some(annotations) = &tool.annotations {
-        summary["annotations"] = serde_json::to_value(annotations)?;
-    }
-    Ok(summary)
+fn external_listing(entry: &ExternalServer, tool: &ExternalTool, signed: bool) -> Value {
+    listing(
+        &entry.namespace,
+        &tool.name,
+        &tool.description,
+        &tool.input_schema,
+        signed,
+    )
 }
 
 async fn describe_external(
@@ -581,28 +586,27 @@ fn descriptor_object(descriptor: Descriptor) -> AppResult<Map<String, Value>> {
     }
 }
 
-fn summary(tool: &Tool, caller: &Caller, policies: &Policies) -> AppResult<Value> {
-    let descriptor = tool.descriptor(Some(caller));
-    Ok(json!({
-        "server": PATTERM_SERVER,
-        "namespace": PATTERM_SERVER,
-        "name": tool.name,
-        "signature": signature(PATTERM_SERVER, tool.name, &tool.input_schema),
-        "description": first_sentence(&descriptor.description),
-        "policy": policies.effective(tool),
-        "annotations": descriptor.annotations,
-    }))
-}
-
 /// One call a program made, as `execute` reports it.
 #[derive(Serialize)]
 struct Traced {
     server: String,
     tool: String,
     ok: bool,
-    ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// The calls worth reporting from a program that succeeded: each failure,
+/// and each tool that worked once, which is what clients title the run with.
+fn distinct(calls: Vec<Traced>) -> Vec<Traced> {
+    let mut seen = HashSet::new();
+    calls
+        .into_iter()
+        .filter(|call| !call.ok || seen.insert((call.server.clone(), call.tool.clone())))
+        .map(|call| Traced { ms: None, ..call })
+        .collect()
 }
 
 /// A figure rendered during a run (`html_render` or native `figure_render`).
@@ -631,8 +635,9 @@ type Trace = Arc<Mutex<Run>>;
 type Images = Arc<Mutex<Vec<ExternalImage>>>;
 
 /// `execute`'s result: the program's value or error, its logs, and the
-/// calls it made. Values are psychoscript's JSON text, so strings a
-/// `serde_json::Value` can't hold, such as lone surrogates, pass through.
+/// calls it made: all of them after an error, else [`distinct`] ones. Values
+/// are psychoscript's JSON text, so strings a `serde_json::Value` can't hold,
+/// such as lone surrogates, pass through.
 #[derive(Serialize)]
 struct Executed {
     ok: bool,
@@ -646,6 +651,7 @@ struct Executed {
     logs: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warnings: Option<Box<RawValue>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     calls: Vec<Traced>,
     /// The run's images; the helper turns them into image content.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -708,6 +714,7 @@ pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_OUTPUT_BYTES),
+            max_heap_bytes: Some(MAX_HEAP_BYTES),
             ..Limits::default()
         })
         .translate(Translate {
@@ -765,7 +772,7 @@ pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<
                     logs,
                     warnings: (!run.warnings.is_empty())
                         .then(|| strings(run.warnings.into_iter().map(|warning| warning.message))),
-                    calls,
+                    calls: distinct(calls),
                     mcp_images,
                 },
                 Err(error) => Executed {
@@ -836,6 +843,9 @@ fn patterm_namespace(
                 );
             }
             let Some(&name) = names.iter().find(|name| **name == first) else {
+                if let Some(replacement) = call.tools.replacement(first, &call.caller) {
+                    return Resolved::from(Failure::missing(replacement.to_owned()));
+                }
                 return Resolved::from(
                     Failure::missing(format!("Unknown Patterm tool {PATTERM_SERVER}.{first}"))
                         .suggestions(suggestions(first, &names)),
@@ -1089,7 +1099,7 @@ async fn run_external(
         server: entry.name.clone(),
         tool: tool.to_owned(),
         ok: outcome.is_ok(),
-        ms,
+        ms: Some(ms),
         error: outcome.as_ref().err().map(ToString::to_string),
     });
     let result = outcome.map_err(HostValue::from)?;
@@ -1144,7 +1154,7 @@ async fn run_tool(
         server: PATTERM_SERVER.to_owned(),
         tool: name.to_owned(),
         ok,
-        ms,
+        ms: Some(ms),
         error,
     });
     match outcome {

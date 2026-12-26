@@ -138,7 +138,7 @@ pub fn mode_from_index(index: usize) -> Option<RemoteAccessMode> {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
@@ -192,10 +192,7 @@ pub fn page_hostname(s: &AppState) -> String {
             .trim_start_matches('[')
             .to_owned();
     }
-    authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host)
-        .to_owned()
+    authority.rsplit_once(':').map_or(authority, |(host, _)| host).to_owned()
 }
 
 pub fn leaves_this_browser(s: &AppState, draft: &RemoteDraft) -> bool {
@@ -377,9 +374,7 @@ impl AccessState {
     }
 
     pub fn password_set(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.password_set)
+        self.session.as_ref().is_some_and(|session| session.password_set)
     }
 
     pub fn password_ready(&self) -> bool {
@@ -401,10 +396,7 @@ impl AccessState {
                 )
             }),
             RemoteAccessMode::Network => {
-                self.draft
-                    .bind
-                    .as_deref()
-                    .is_some_and(|bind| !bind.is_empty())
+                self.draft.bind.as_deref().is_some_and(|bind| !bind.is_empty())
                     && self.password_set()
             }
         }
@@ -412,10 +404,7 @@ impl AccessState {
 
     pub fn nav_hint(&self, remote: Option<&RemoteAccessView>) -> Option<&'static str> {
         let mode = remote.and_then(|view| {
-            view.saved
-                .as_ref()
-                .map(|saved| saved.mode)
-                .or(Some(view.running.mode))
+            view.saved.as_ref().map(|saved| saved.mode).or(Some(view.running.mode))
         })?;
         match mode {
             RemoteAccessMode::Tailscale => Some("Tailscale"),
@@ -475,8 +464,7 @@ impl AccessState {
     }
 
     fn reset_hosts_editors(&mut self) {
-        self.pending
-            .retain(|_, pending| !matches!(pending.op, AccessOp::LoadHosts));
+        self.pending.retain(|_, pending| !matches!(pending.op, AccessOp::LoadHosts));
         self.hosts_error = None;
         self.host_name = TextEdit::new("");
         self.host_name_for = None;
@@ -641,10 +629,7 @@ impl AppState {
             return None;
         }
         let seq = self.settings.access.next_seq();
-        self.settings
-            .access
-            .pending
-            .insert(seq, PendingAccess { pin, op });
+        self.settings.access.pending.insert(seq, PendingAccess { pin, op });
         Some(seq)
     }
 
@@ -678,11 +663,7 @@ impl AppState {
     }
 
     fn access_pending_op(&self, pred: impl Fn(&AccessOp) -> bool) -> bool {
-        self.settings
-            .access
-            .pending
-            .values()
-            .any(|pending| pred(&pending.op))
+        self.settings.access.pending.values().any(|pending| pred(&pending.op))
     }
 
     pub(crate) fn access_on_disconnect(&mut self) {
@@ -769,10 +750,7 @@ impl AppState {
 
     fn access_load_hosts(&mut self) {
         if self.access_pending_op(|op| {
-            matches!(
-                op,
-                AccessOp::LoadHosts | AccessOp::RenameHost | AccessOp::Pair
-            )
+            matches!(op, AccessOp::LoadHosts | AccessOp::RenameHost | AccessOp::Pair)
         }) {
             return;
         }
@@ -825,9 +803,7 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
-        let Some(seq) = kind
-            .strip_prefix("access:")
-            .and_then(|rest| rest.parse::<u64>().ok())
+        let Some(seq) = kind.strip_prefix("access:").and_then(|rest| rest.parse::<u64>().ok())
         else {
             return;
         };
@@ -837,11 +813,7 @@ impl AppState {
         if !self.settings.host.holds(&pending.pin) || pending.pin.host.is_some() {
             return;
         }
-        let failure = || {
-            error
-                .clone()
-                .unwrap_or_else(|| "The request failed.".to_owned())
-        };
+        let failure = || error.clone().unwrap_or_else(|| "The request failed.".to_owned());
         match pending.op {
             AccessOp::LoadHosts => {
                 if !ok {
@@ -1031,11 +1003,7 @@ impl AppState {
                     return;
                 }
                 let was_password = self.settings.access.password_set()
-                    || self
-                        .settings
-                        .remote
-                        .as_ref()
-                        .is_some_and(|view| view.password_set);
+                    || self.settings.remote.as_ref().is_some_and(|view| view.password_set);
                 self.settings.access.reset_page();
                 self.settings.remote = None;
                 self.settings.loaded = false;
@@ -1083,12 +1051,8 @@ impl AppState {
             self.settings.access.reset_page();
         }
         let current = next.identity.name.clone();
-        let renamed = self
-            .settings
-            .access
-            .host_name_for
-            .as_deref()
-            .is_some_and(|old| old != current);
+        let renamed =
+            self.settings.access.host_name_for.as_deref().is_some_and(|old| old != current);
         let first = self.settings.access.host_name_for.is_none();
         if renamed || first || self.settings.access.host_name.text.is_empty() {
             self.settings.access.host_name = TextEdit::new(current.as_str());
@@ -1113,12 +1077,7 @@ impl AppState {
     }
 
     pub(crate) fn access_poll(&mut self, tx: &mut rune::Tx) -> bool {
-        let Some(expires_ms) = self
-            .settings
-            .access
-            .code
-            .as_ref()
-            .map(|code| code.expires_ms)
+        let Some(expires_ms) = self.settings.access.code.as_ref().map(|code| code.expires_ms)
         else {
             return false;
         };
@@ -1275,22 +1234,13 @@ impl AppState {
         if self.settings.access.assistant_pending {
             return;
         }
-        let Some(bot) = self
-            .settings
-            .bots
-            .iter()
-            .find(|bot| bot.id == ASSISTANT_BOT_ID)
-        else {
+        let Some(bot) = self.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID) else {
             return;
         };
         let previous = bot.enabled;
         let next = !previous;
         if self.conn == ConnState::Demo {
-            if let Some(bot) = self
-                .settings
-                .bots
-                .iter_mut()
-                .find(|bot| bot.id == ASSISTANT_BOT_ID)
+            if let Some(bot) = self.settings.bots.iter_mut().find(|bot| bot.id == ASSISTANT_BOT_ID)
             {
                 bot.enabled = next;
             }
@@ -1318,12 +1268,7 @@ impl AppState {
         let id = self.access_fenced_id(seq);
         self.settings.access.assistant_pending = true;
         self.settings.access.assistant_error = None;
-        if let Some(bot) = self
-            .settings
-            .bots
-            .iter_mut()
-            .find(|bot| bot.id == ASSISTANT_BOT_ID)
-        {
+        if let Some(bot) = self.settings.bots.iter_mut().find(|bot| bot.id == ASSISTANT_BOT_ID) {
             bot.enabled = next;
         }
         self.access_send(save_assistant_command(id, &bots, &user_name, &revision));
@@ -1397,9 +1342,7 @@ impl AppState {
         let draft = self.settings.access.draft.clone();
         let input = RemoteAccess {
             mode: draft.mode,
-            bind: (draft.mode == RemoteAccessMode::Network)
-                .then(|| draft.bind.clone())
-                .flatten(),
+            bind: (draft.mode == RemoteAccessMode::Network).then(|| draft.bind.clone()).flatten(),
             owner_login: (draft.mode == RemoteAccessMode::Tailscale)
                 .then(|| draft.owner_login.clone())
                 .flatten(),

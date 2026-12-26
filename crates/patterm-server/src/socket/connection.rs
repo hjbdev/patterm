@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use patterm_protocol::socket::{SocketReply, SocketRequest};
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::operations::{Access, Caller, Lane, Operation};
@@ -25,17 +26,31 @@ const MAX_PENDING: usize = 128;
 const MAX_CONCURRENT: usize = 4;
 /// A client that doesn't answer a ping by the next one is dropped.
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// Bytes sent between the pings that measure how far a client has read. Less
+/// than `CAUGHT_UP_BYTES`, as what follows the last ping isn't confirmed.
+pub const CONFIRM_BYTES: usize = 16 * 1024;
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The ping payload for `sent` bytes; its pong returns it.
+pub fn sent_payload(sent: usize) -> Bytes {
+    Bytes::copy_from_slice(&sent.to_le_bytes())
+}
+
+/// The bytes a pong says were read, if it answers a [`sent_payload`].
+pub fn read_payload(payload: &[u8]) -> Option<usize> {
+    payload.try_into().map(usize::from_le_bytes).ok()
+}
 
 /// Serves one client until it leaves or the server drops it.
 pub async fn serve(
     mut socket: WebSocket,
     app: App,
+    name: Option<String>,
     still_valid: impl FnOnce() -> bool + Send + 'static,
 ) {
     let sockets = app.sockets.clone();
-    let (client, mut inbox) = match sockets.connect_browser(still_valid) {
+    let (client, mut inbox) = match sockets.connect_browser(name, still_valid) {
         Admission::Accepted(client, inbox) => (client, inbox),
         Admission::Busy => return,
         Admission::Refused => {
@@ -50,16 +65,14 @@ pub async fn serve(
             return;
         }
     };
-    let (lane, queue) = mpsc::unbounded_channel();
-    let ordered = tokio::spawn(run_lane(queue));
     let mut connection = Connection {
         app,
         client,
         sockets: sockets.clone(),
         load: Arc::default(),
-        lane,
+        lanes: HashMap::new(),
         tasks: JoinSet::new(),
-        memberships: Default::default(),
+        memberships: HashMap::new(),
     };
     let ended = connection.pump(&mut socket, &mut inbox).await;
     drop(inbox);
@@ -72,12 +85,7 @@ pub async fn serve(
     // Requests still queued are dropped; the client has already said they
     // weren't sent. Those running finish before the client is forgotten.
     connection.load.closed.store(true, Ordering::Relaxed);
-    let Connection {
-        lane, mut tasks, ..
-    } = connection;
-    drop(lane);
-    let _ = ordered.await;
-    while tasks.join_next().await.is_some() {}
+    while connection.tasks.join_next().await.is_some() {}
     sockets.disconnect(client);
 }
 
@@ -86,24 +94,38 @@ struct Connection {
     client: ClientId,
     sockets: Sockets,
     load: Arc<Load>,
-    lane: mpsc::UnboundedSender<Job>,
+    /// The ordered lane of each process with requests waiting or running.
+    /// One each, so a slow agent or paired host holds up only itself.
+    /// Requests that name no process share the lane `None`.
+    lanes: HashMap<Option<String>, ProcessLane>,
     tasks: JoinSet<()>,
     // One tail per outstanding membership change, bounded by MAX_PENDING.
-    memberships: std::collections::HashMap<String, watch::Receiver<()>>,
+    memberships: HashMap<String, watch::Receiver<()>>,
 }
 
 #[derive(Default)]
 struct Load {
     pending: AtomicUsize,
     pending_bytes: AtomicUsize,
-    /// Requests counted in the ordered lane, waiting or running.
-    ordered: AtomicUsize,
     concurrent: AtomicUsize,
-    /// The process of the [`Lane::Interruptible`] request running, if any.
-    interruptible: Mutex<Option<String>>,
+    closed: AtomicBool,
+}
+
+/// One process's ordered requests.
+struct ProcessLane {
+    /// Drops once the last request in the lane has ended.
+    tail: watch::Receiver<()>,
+    load: Arc<LaneLoad>,
+}
+
+#[derive(Default)]
+struct LaneLoad {
+    /// Requests waiting or running.
+    ordered: AtomicUsize,
+    /// Whether the one running is [`Lane::Interruptible`].
+    interruptible: Mutex<bool>,
     /// Held by an interrupt while it runs.
     interrupt: Arc<tokio::sync::Mutex<()>>,
-    closed: AtomicBool,
 }
 
 impl Connection {
@@ -113,6 +135,9 @@ impl Connection {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.reset();
         let mut answered = true;
+        // A ping carries the bytes sent before it, and its pong returns them
+        // once the client has read that far, through any proxy between.
+        let (mut sent, mut pinged, mut read) = (0_usize, 0_usize, 0_usize);
         loop {
             tokio::select! {
                 biased;
@@ -131,35 +156,54 @@ impl Connection {
                     }
                     return how;
                 }
-                Some(message) = inbox.messages.recv() => {
-                    let size = message_size(&message);
-                    let sent = send(socket, &mut inbox.shutdown, message).await;
-                    inbox.queued_bytes.fetch_sub(size, Ordering::Relaxed);
-                    if let Err(ended) = sent {
-                        return ended;
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    if !answered {
-                        return Some(Shutdown::Terminate);
-                    }
-                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(Bytes::new())).await {
-                        return ended;
-                    }
-                    answered = false;
-                }
+                // Before the heartbeat and what's queued, so a pong or keystroke
+                // that has arrived counts however much is waiting to go out.
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !self.receive(text).await {
                             return Some(Shutdown::Terminate);
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => answered = true,
+                    Some(Ok(Message::Pong(payload))) => {
+                        answered = true;
+                        // A pong never confirms more than was sent.
+                        if let Some(total) = read_payload(&payload)
+                            && (read..=sent).contains(&total)
+                        {
+                            inbox.read(total - read);
+                            read = total;
+                        }
+                    }
                     // axum answers pings itself.
                     Some(Ok(Message::Ping(_))) => {}
                     // Binary messages, a close, an error or the end.
                     _ => return None,
                 },
+                _ = heartbeat.tick() => {
+                    if !answered {
+                        return Some(Shutdown::Terminate);
+                    }
+                    if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
+                        return ended;
+                    }
+                    pinged = sent;
+                    answered = false;
+                }
+                Some(message) = inbox.messages.recv() => {
+                    let size = message_size(&message);
+                    let result = send(socket, &mut inbox.shutdown, message).await;
+                    inbox.left(size);
+                    if let Err(ended) = result {
+                        return ended;
+                    }
+                    sent += size;
+                    if sent - pinged >= CONFIRM_BYTES {
+                        if let Err(ended) = send(socket, &mut inbox.shutdown, Message::Ping(sent_payload(sent))).await {
+                            return ended;
+                        }
+                        pinged = sent;
+                    }
+                }
             }
         }
     }
@@ -209,7 +253,15 @@ impl Connection {
             previous = self.memberships.insert(key.clone(), tail);
             membership = Some(done);
         }
-        let mut job = self.job(operation, request, process_id.clone(), pending, membership);
+        let turns = self.lane(process_id.as_ref());
+        let mut job = self.job(
+            operation,
+            request,
+            process_id.clone(),
+            Arc::clone(&turns),
+            pending,
+            membership,
+        );
         if let Some(mut previous) = previous {
             job = Box::pin(async move {
                 let _ = previous.changed().await;
@@ -219,9 +271,18 @@ impl Connection {
         if lane == Lane::Unordered && !self.sockets.stopping() {
             job.await;
         } else {
-            self.schedule(lane, id, process_id, job);
+            self.schedule(lane, id, process_id, &turns, job);
         }
         true
+    }
+
+    /// The ordered lane for `process_id`, forgetting those that have emptied.
+    fn lane(&mut self, process_id: Option<&String>) -> Arc<LaneLoad> {
+        self.lanes.retain(|_, lane| lane.tail.has_changed().is_ok());
+        self.lanes
+            .get(&process_id.cloned())
+            .map(|lane| Arc::clone(&lane.load))
+            .unwrap_or_default()
     }
 
     fn job(
@@ -229,6 +290,7 @@ impl Connection {
         operation: Operation,
         request: SocketRequest,
         process_id: Option<String>,
+        turns: Arc<LaneLoad>,
         pending: Pending,
         membership: Option<watch::Sender<()>>,
     ) -> Job {
@@ -245,20 +307,24 @@ impl Connection {
             }
             let interruptible = operation.lane == Lane::Interruptible;
             if interruptible {
-                lock(&load.interruptible).clone_from(&process_id);
+                *lock(&turns.interruptible) = true;
             }
             let result = async {
                 if operation.access == Access::Controller {
                     let process_id = process_id.as_deref().unwrap_or_default();
                     let subject = super::Controlled::of(&app, &request.channel, process_id);
-                    sockets
-                        .check_control(client, process_id, subject)
-                        .map_err(Failed::Here)?;
+                    if let Err(refused) = sockets.check_control(client, process_id, subject) {
+                        return Err(match crate::relay::away(&app, process_id).await {
+                            Some(away) => Failed::There(away),
+                            None => Failed::Here(refused),
+                        });
+                    }
                 }
                 let caller = Caller {
                     app: app.clone(),
                     client,
                     sockets: sockets.clone(),
+                    relayed: false,
                     membership,
                 };
                 // A paired host's process runs there (`relay`), in this lane.
@@ -271,10 +337,10 @@ impl Connection {
             }
             .await;
             if interruptible {
-                *lock(&load.interruptible) = None;
+                *lock(&turns.interruptible) = false;
                 // An interrupt that overtook this request ends before the next
                 // request starts, so it can't stop a later turn.
-                drop(load.interrupt.lock().await);
+                drop(turns.interrupt.lock().await);
             }
             let reply = match result {
                 Ok(result) => SocketReply::Result {
@@ -296,19 +362,22 @@ impl Connection {
         })
     }
 
-    fn schedule(&mut self, lane: Lane, id: u64, process_id: Option<String>, job: Job) {
+    fn schedule(
+        &mut self,
+        lane: Lane,
+        id: u64,
+        process_id: Option<String>,
+        turns: &Arc<LaneLoad>,
+        job: Job,
+    ) {
         let load = &self.load;
-        // Once stopping, everything waits in the ordered lane, which stopping
-        // drains.
+        // Once stopping, everything waits its turn, which stopping drains.
         if !self.sockets.stopping() {
             match lane {
                 Lane::Interrupt => {
-                    let running = lock(&load.interruptible);
-                    if load.ordered.load(Ordering::Relaxed) == 1
-                        && running.is_some()
-                        && *running == process_id
-                    {
-                        match Arc::clone(&load.interrupt).try_lock_owned() {
+                    let running = lock(&turns.interruptible);
+                    if *running && turns.ordered.load(Ordering::Relaxed) == 1 {
+                        match Arc::clone(&turns.interrupt).try_lock_owned() {
                             Ok(held) => {
                                 self.tasks.spawn(async move {
                                     job.await;
@@ -334,24 +403,24 @@ impl Connection {
                 _ => {}
             }
         }
-        let held = (lane != Lane::Unordered).then(|| Held::new(load, |load| &load.ordered));
-        // The lane outlives the sender, so this can't fail.
-        let _ = self.lane.send(Box::pin(async move {
+        let held = (lane != Lane::Unordered).then(|| Held::new(turns, |turns| &turns.ordered));
+        // Dropped when the job ends, or panics, which starts the next.
+        let (done, tail) = watch::channel(());
+        let load = Arc::clone(turns);
+        let previous = self.lanes.insert(process_id, ProcessLane { tail, load });
+        self.tasks.spawn(async move {
+            if let Some(mut previous) = previous {
+                let _ = previous.tail.changed().await;
+            }
             job.await;
             drop(held);
-        }));
+            drop(done);
+        });
     }
 
     fn refuse(&self, id: Option<u64>, error: String) {
         self.sockets
             .reply(self.client, &SocketReply::Error { id, error });
-    }
-}
-
-async fn run_lane(mut queue: mpsc::UnboundedReceiver<Job>) {
-    while let Some(job) = queue.recv().await {
-        // Each in its own task, so a request that panics doesn't end the lane.
-        let _ = tokio::spawn(job).await;
     }
 }
 
@@ -398,13 +467,13 @@ impl Drop for Pending {
 }
 
 /// One count in a lane, given back when dropped.
-struct Held {
-    load: Arc<Load>,
-    counter: fn(&Load) -> &AtomicUsize,
+struct Held<T> {
+    load: Arc<T>,
+    counter: fn(&T) -> &AtomicUsize,
 }
 
-impl Held {
-    fn new(load: &Arc<Load>, counter: fn(&Load) -> &AtomicUsize) -> Self {
+impl<T> Held<T> {
+    fn new(load: &Arc<T>, counter: fn(&T) -> &AtomicUsize) -> Self {
         counter(load).fetch_add(1, Ordering::Relaxed);
         Self {
             load: Arc::clone(load),
@@ -413,7 +482,7 @@ impl Held {
     }
 }
 
-impl Drop for Held {
+impl<T> Drop for Held<T> {
     fn drop(&mut self) {
         (self.counter)(&self.load).fetch_sub(1, Ordering::Relaxed);
     }

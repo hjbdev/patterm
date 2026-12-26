@@ -46,8 +46,8 @@ pub use launch::OpenCodeLaunch;
 pub use mcp::{McpInstall, McpSource, bridge_name};
 pub use projection::OpenCodeProjection;
 pub use prompt::{
-    Admission, AdmitGuard, MemoryUpdate, Prompt, PromptFile, PromptOutcome, QueueAction,
-    TrackedPrompt, TrackedState,
+    Admission, AdmitGuard, Prompt, PromptFile, PromptOutcome, QueueAction, TrackedPrompt,
+    TrackedState,
 };
 pub use requests::PendingRequest;
 pub use snapshot::{
@@ -90,7 +90,14 @@ pub struct DaemonConfig {
     pub stream_idle: Duration,
     /// How long an execution's end is held back in case work resumes.
     pub settle: Duration,
+    /// What Patterm has installed in the daemon, which outlives each client.
+    pub installed_mcp: InstalledMcp,
 }
+
+/// Digests of the server configs installed per directory and name, never the
+/// configs: they can hold the servers' credentials. One that could not be
+/// applied is blank.
+pub type InstalledMcp = Arc<Mutex<HashMap<(PathBuf, String), String>>>;
 
 impl DaemonConfig {
     pub fn new(
@@ -108,6 +115,7 @@ impl DaemonConfig {
             mcp,
             stream_idle: STREAM_IDLE,
             settle: SETTLE,
+            installed_mcp: InstalledMcp::default(),
         }
     }
 }
@@ -326,9 +334,7 @@ struct State {
     // Shells that ended before their owner was known, such as one started
     // before Patterm was watching that ends during the first snapshot's reads.
     unowned_shell_ends: Bounded<()>,
-    // Digests of the server configs installed per directory, never the
-    // configs: they can hold the servers' credentials.
-    installed_mcp: HashMap<(PathBuf, String), String>,
+    warming_mcp: HashMap<PathBuf, mcp::Warmup>,
     // One installation at a time per directory, for launches and restores.
     directories: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     cli_versions: HashMap<PathBuf, (launch::Stamp, Option<String>)>,
@@ -347,8 +353,6 @@ struct Session {
     agent: Option<String>,
     model: Option<String>,
     variant: Option<String>,
-    // Memory changes since the baseline instruction entry.
-    memory_changes: String,
     // Inbox prompts Patterm is cancelling.
     cancelling: HashSet<String>,
     // Tool call id -> name: later tool events carry only the id.
@@ -402,7 +406,7 @@ impl OpenCodeDaemon {
                 subagents: Bounded::default(),
                 shell_owners: Bounded::default(),
                 unowned_shell_ends: Bounded::default(),
-                installed_mcp: HashMap::new(),
+                warming_mcp: HashMap::new(),
                 directories: HashMap::new(),
                 cli_versions: HashMap::new(),
                 stream: Stream::default(),
@@ -450,7 +454,6 @@ impl OpenCodeDaemon {
                 agent: None,
                 model: None,
                 variant: None,
-                memory_changes: String::new(),
                 cancelling: HashSet::new(),
                 tools: Bounded::default(),
                 unhandled: BTreeMap::new(),

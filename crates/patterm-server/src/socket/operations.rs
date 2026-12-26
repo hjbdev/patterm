@@ -12,10 +12,11 @@ use super::{ClientId, Sockets};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 
-/// How a request runs beside the others from the same client.
+/// How a request runs beside the others from the same client. Each process has
+/// its own ordered lane, so one that's slow to answer doesn't hold up the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
-    /// One at a time, in the order they arrived.
+    /// One at a time for each process, in the order they arrived.
     Ordered,
     /// Ordered, but an [`Lane::Interrupt`] for the same process may run while
     /// it does: Stop must be able to end the turn that Send started.
@@ -49,6 +50,9 @@ pub struct Caller {
     pub app: App,
     pub client: ClientId,
     pub sockets: Sockets,
+    /// It came over a paired host's link, not from a browser here. The IDs
+    /// in its text may have been written for the other host.
+    pub relayed: bool,
     /// Dropped as soon as the membership change commits. Paired calls keep
     /// the guard until acknowledgement, including older-host fallback.
     pub(crate) membership: Option<tokio::sync::watch::Sender<()>>,

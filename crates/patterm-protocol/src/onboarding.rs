@@ -3,7 +3,6 @@
 //! TypeScript server's camelCase.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::harnesses::{HarnessId, HarnessSignIn};
 
@@ -17,9 +16,8 @@ pub struct OnboardingSettings {
 }
 
 /// One harness as the checklist shows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "onboarding.ts")]
 pub struct OnboardingHarness {
     pub harness: HarnessId,
     pub name: String,
@@ -33,9 +31,8 @@ pub struct OnboardingHarness {
     pub install_url: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "onboarding.ts")]
 pub struct OnboardingSteps {
     pub install: bool,
     pub sign_in: bool,
@@ -43,8 +40,7 @@ pub struct OnboardingSteps {
     pub start: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "onboarding.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingStatus {
     pub show: bool,
     /// Hidden by the owner, who can bring it back.
@@ -56,24 +52,21 @@ pub struct OnboardingStatus {
 }
 
 /// `GET /api/settings/onboarding`'s query.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[ts(export_to = "onboarding.ts")]
 pub struct OnboardingQuery {
     /// Read the shell's environment again and scan for agent CLIs first.
     pub refresh: bool,
 }
 
 /// Hides or restores the checklist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "onboarding.ts")]
 pub struct UpdateOnboarding {
     pub dismissed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "onboarding.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingUpdated {
     pub dismissed: bool,
 }

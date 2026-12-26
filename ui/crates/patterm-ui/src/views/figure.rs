@@ -3,11 +3,11 @@
 use rune::{Cx, El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
+use crate::ds::{self, icons};
 use crate::state::AppState;
-use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let figure_el = s.figure.view(cx);
     let metrics = s.figure.metrics();
     let answers = s.figure.answers();
@@ -35,11 +35,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 .color(c.primary)
                 .truncate(),
         )
-        .children((!mobile).then(|| {
-            Badge::new("rune-psychoscript")
-                .variant(BadgeVariant::Accent)
-                .build(k)
-        }))
+        .children(
+            (!mobile)
+                .then(|| Badge::new("rune-psychoscript").variant(BadgeVariant::Accent).build(k)),
+        )
         .child(spacer())
         .children((!mobile).then(|| {
             text(format!(
@@ -72,17 +71,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
             .radius(10.0)
             .fill(c.danger.alpha(0.10))
             .border(1.0, c.danger.alpha(0.40))
-            .child(
-                text("This figure stopped")
-                    .font(k.ty.small_medium)
-                    .color(c.danger),
-            )
-            .child(
-                text(message)
-                    .font(k.ty.mono)
-                    .color(c.text_soft)
-                    .wrap_anywhere(),
-            )
+            .child(text("This figure stopped").font(k.ty.small_medium).color(c.danger))
+            .child(text(message).font(k.ty.mono).color(c.text_soft).wrap_anywhere())
     });
 
     let answers_card = col()

@@ -1,7 +1,7 @@
 //! Notification settings and delivery state.
 //!
 //! Owns the Settings › Notifications page's draft, load/save/test fencing,
-//! the workday time field, browser push device state, and the native Linux
+//! the workday time field, browser push device state, and the native
 //! desktop notifier. Server writes are pinned to the host the page showed when
 //! the control changed; replies are fenced to the host generation and a
 //! monotonic operation sequence so a host switch, reconnect or sign-in never
@@ -43,11 +43,7 @@ pub const NOTIFICATION_SOURCES: [(&str, &str, &str); 7] = [
         "Turn finished",
         "An agent finished its turn.",
     ),
-    (
-        "agent_failures",
-        "Agent failures",
-        "An agent exits with an error.",
-    ),
+    ("agent_failures", "Agent failures", "An agent exits with an error."),
     (
         "process_terminal",
         "Process notifications",
@@ -152,11 +148,9 @@ impl PushUiState {
     }
 
     pub fn subscribed(&self) -> bool {
-        self.current_endpoint.as_deref().is_some_and(|endpoint| {
-            self.devices
-                .iter()
-                .any(|device| device.endpoint == endpoint)
-        })
+        self.current_endpoint
+            .as_deref()
+            .is_some_and(|endpoint| self.devices.iter().any(|device| device.endpoint == endpoint))
     }
 
     /// `deviceHint` in `NotificationSettings.vue`.
@@ -263,8 +257,7 @@ impl super::SettingsUiState {
         }
         self.notifications_loaded = false;
         self.notifications_ui.reset();
-        self.notifications_ui
-            .sync_workday(&self.notifications.workday_start);
+        self.notifications_ui.sync_workday(&self.notifications.workday_start);
     }
 }
 
@@ -364,6 +357,9 @@ impl AppState {
     }
 
     fn notifications_update(&mut self, change: impl FnOnce(&mut NotificationSettings)) {
+        if !self.can_change() {
+            return;
+        }
         if self.settings_live() && !self.settings.notifications_loaded {
             self.settings.notifications_ui.error =
                 Some("Still loading notification settings — retrying from server".into());
@@ -375,9 +371,6 @@ impl AppState {
             return;
         };
         change(&mut self.settings.notifications);
-        self.settings
-            .notifications_ui
-            .sync_workday(&self.settings.notifications.workday_start);
         if self.settings_live() {
             let seq = {
                 let ui = &mut self.settings.notifications_ui;
@@ -404,16 +397,12 @@ impl AppState {
     pub fn settings_notifications_toggle(&mut self, key: &str) {
         match key {
             "toasts" => self.notifications_update(|settings| settings.toasts = !settings.toasts),
-            "subagents" => {
-                self.notifications_update(|settings| {
-                    settings.subagent_notifications = !settings.subagent_notifications
-                })
-            }
-            "quiet" => {
-                self.notifications_update(|settings| {
-                    settings.quiet_routine_turns = !settings.quiet_routine_turns
-                })
-            }
+            "subagents" => self.notifications_update(|settings| {
+                settings.subagent_notifications = !settings.subagent_notifications
+            }),
+            "quiet" => self.notifications_update(|settings| {
+                settings.quiet_routine_turns = !settings.quiet_routine_turns
+            }),
             _ => {}
         }
     }
@@ -425,6 +414,10 @@ impl AppState {
             return;
         }
         self.notifications_update(move |settings| settings.workday_start = text);
+        // Puts the field back if the change was refused.
+        self.settings
+            .notifications_ui
+            .sync_workday(&self.settings.notifications.workday_start);
     }
 
     pub fn settings_notifications_test(&mut self) {
@@ -460,11 +453,7 @@ impl AppState {
             ui.test_pending = true;
             ui.test_seq
         };
-        self.settings_send(notifications_test_command(
-            &self.settings.host,
-            seq,
-            path,
-        ));
+        self.settings_send(notifications_test_command(&self.settings.host, seq, path));
     }
 
     pub fn settings_notifications_enable_push(&mut self) {
@@ -487,12 +476,7 @@ impl AppState {
         else {
             return;
         };
-        if self
-            .settings
-            .notifications_ui
-            .push
-            .current_endpoint
-            .as_deref()
+        if self.settings.notifications_ui.push.current_endpoint.as_deref()
             == Some(device.endpoint.as_str())
         {
             self.notifications_push_action(PushAction::Disable);
@@ -509,10 +493,7 @@ impl AppState {
             return;
         }
         let ui = &mut self.settings.notifications_ui;
-        if ui.push.platform != DevicePlatform::Browser
-            || !ui.push.supported
-            || ui.push.busy
-        {
+        if ui.push.platform != DevicePlatform::Browser || !ui.push.supported || ui.push.busy {
             return;
         }
         ui.error = None;
@@ -627,9 +608,8 @@ impl AppState {
                 match parsed {
                     Some(settings) => {
                         self.notifications_apply_settings(settings);
-                        let keep_error = std::mem::take(
-                            &mut self.settings.notifications_ui.keep_error_on_load,
-                        );
+                        let keep_error =
+                            std::mem::take(&mut self.settings.notifications_ui.keep_error_on_load);
                         if !keep_error {
                             self.settings.notifications_ui.error = None;
                         }
@@ -675,9 +655,7 @@ impl AppState {
                 self.settings.notifications_ui.test_pending = false;
                 if ok {
                     let raised = result
-                        .and_then(|value| {
-                            serde_json::from_value::<NotificationTested>(value).ok()
-                        })
+                        .and_then(|value| serde_json::from_value::<NotificationTested>(value).ok())
                         .map(|tested| tested.raised)
                         .unwrap_or(true);
                     if raised {
@@ -733,10 +711,7 @@ impl AppState {
         if !desktop::supported() {
             return Vec::new();
         }
-        self.settings
-            .notifications_ui
-            .desktop
-            .take_due(now, focused)
+        self.settings.notifications_ui.desktop.take_due(now, focused)
     }
 
     pub(crate) fn settings_notifications_desktop_poll(
@@ -750,9 +725,7 @@ impl AppState {
             desktop::deliver(note);
         }
         if let Some(deadline) = self.settings.notifications_ui.desktop.next_deadline() {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                (deadline - now).max(0.05),
-            ));
+            tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.05)));
         }
     }
 }

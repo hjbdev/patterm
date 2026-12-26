@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
-use ts_rs::TS;
 
 use crate::link::RESUME_REASON;
 use crate::redact::Redactor;
@@ -15,9 +14,8 @@ use crate::{Result, prose};
 /// Admission checks must not wait behind a long search on the shared pool.
 const PROJECT_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "history.ts")]
 pub enum Provider {
     Claude,
     Codex,
@@ -106,9 +104,8 @@ impl From<String> for Json {
     }
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Conversation {
     pub id: String,
     pub provider: String,
@@ -130,7 +127,6 @@ pub struct Conversation {
     pub link_confidence: Option<f64>,
     pub link_reason: Option<String>,
     #[sqlx(try_from = "String")]
-    #[ts(type = "Record<string, unknown>")]
     pub metadata: Json,
     pub created_at: String,
     pub imported_at: String,
@@ -138,13 +134,11 @@ pub struct Conversation {
     /// Only in resumable listings.
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "string | null")]
     pub session_closed_at: Option<Option<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Message {
     pub id: String,
     pub conversation_id: String,
@@ -163,18 +157,15 @@ pub struct Message {
     pub token_count: Option<i64>,
     pub provider_created_at: Option<String>,
     #[sqlx(try_from = "String")]
-    #[ts(type = "Record<string, unknown>")]
     pub metadata: Json,
     pub created_at: String,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[ts(optional, as = "Option<Vec<Media>>")]
     pub media: Vec<Media>,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct Media {
     #[serde(skip)]
     message_seq: i64,
@@ -185,34 +176,23 @@ pub struct Media {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConversationList {
     pub conversations: Vec<Conversation>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConversationPage {
     pub conversation: Option<Conversation>,
     pub messages: Vec<Message>,
     /// The offset actually read, after any anchor; absent when the
     /// conversation does not exist.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub offset: Option<i64>,
 }
 
 /// A running batch not heard from in this long is reported stale.
 pub(crate) const IMPORT_STALE_MS: f64 = 5.0 * 60_000.0;
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageText {
-    pub conversation_id: String,
-    pub seq: i64,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Tail {
@@ -269,9 +249,8 @@ pub struct ProseConversation {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct ImportBatch {
     pub id: String,
     pub trigger: String,
@@ -289,9 +268,8 @@ pub struct ImportBatch {
     pub error_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow, TS)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "history.ts")]
 pub struct ImportFile {
     pub id: String,
     pub source_id: Option<String>,
@@ -305,22 +283,26 @@ pub struct ImportFile {
     pub last_imported_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export_to = "history.ts")]
+#[derive(Debug, Clone, Serialize)]
 pub struct ImportStatus {
     pub batches: Vec<ImportBatch>,
     pub files: Vec<ImportFile>,
 }
 
-/// A conversation's columns as `c`, with its visible message count.
+/// A conversation's columns as `c`, with its visible message count. Hidden
+/// messages are counted apart and taken off, so the count of the rest comes
+/// from an index without reading each message.
 pub(crate) fn conversation_columns(quiet: bool) -> String {
+    let hidden = hidden_messages(quiet).map_or_else(String::new, |hidden| {
+        // The `+` keeps SQLite on the small `NO_REPLY` index.
+        format!(" - (select count(*) from ({hidden} and +m.conversation_id = c.id))")
+    });
     format!(
         "c.id, c.provider, c.provider_conversation_id, c.project_id, c.session_id, c.process_id, c.worktree_id,
         c.source_file_id, case when c.session_title <> '' then c.session_title else c.title end as title,
         c.title as native_title, c.cwd, c.provider_version, c.started_at, c.updated_at, c.ended_at, c.status,
         c.link_confidence, c.link_reason, c.metadata, c.created_at, c.imported_at,
-        (select count(*) from conversation_messages m where m.conversation_id = c.id and {}) as message_count",
-        visible(quiet, "m")
+        (select count(*) from conversation_messages m where m.conversation_id = c.id){hidden} as message_count"
     )
 }
 
@@ -561,8 +543,7 @@ impl Reader {
         })
     }
 
-    /// Conversations by ID, for results semantic search found that keyword
-    /// search did not.
+    /// Conversations by ID.
     pub async fn conversations_by_ids(&self, ids: &[String]) -> Result<Vec<Conversation>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -575,35 +556,6 @@ impl Reader {
             .bind(serde_json::to_string(ids).unwrap_or_default())
             .fetch_all(&self.pool)
             .await?)
-    }
-
-    /// Visible messages' text by message ID.
-    pub async fn message_texts(&self, ids: &[String]) -> Result<HashMap<String, MessageText>> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let sql = format!(
-            "select m.id, m.conversation_id, m.seq, history_text(m.text, m.dict_id) as text from conversation_messages m
-            where m.id in (select value from json_each(?)) and {}",
-            visible(self.quiet, "m")
-        );
-        let rows: Vec<(String, String, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(serde_json::to_string(ids).unwrap_or_default())
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, conversation_id, seq, text)| {
-                (
-                    id,
-                    MessageText {
-                        conversation_id,
-                        seq,
-                        text,
-                    },
-                )
-            })
-            .collect())
     }
 
     /// The imported conversation for a Patterm session, by the session or by

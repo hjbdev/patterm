@@ -10,11 +10,13 @@
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
+use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harness_host::{
     AgyLaunch, ClaudeLaunch, ClaudeRemote, CodexInstructions, CodexLaunch, CodexRemote, Launch,
     OpenCodeDaemon, OpenCodeLaunch, REFUSED_UNMATERIALISED_CODEX_THREAD, SessionInfo, Start,
 };
+use patterm_protocol::harnesses::HarnessId;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -27,7 +29,6 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::child_environment;
 use crate::mcp::external::delivery::LaunchEntries;
-use crate::memory::{ASSISTANT_BOT_ID, MemoryCaller, Role};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -59,7 +60,6 @@ pub struct Plan {
     pub actor_id: Option<String>,
     pub parent_process_id: Option<String>,
     pub session_role: String,
-    pub rune_figures: bool,
     pub bot_id: Option<String>,
     /// The name the user or agent gave it.
     pub name: Option<String>,
@@ -74,6 +74,9 @@ pub struct Plan {
 #[derive(Clone, Debug, Default)]
 pub struct Resume {
     pub resume_id: String,
+    /// The imported history conversation this resume came from, named in
+    /// the session's startup event without storing the provider's native ID.
+    pub resumed_conversation_id: Option<String>,
     /// The session it came from, whose todos and links it inherits.
     pub source_session_id: Option<String>,
     /// A restart picks up changed MCP servers.
@@ -98,13 +101,7 @@ pub struct Launched {
 }
 
 pub fn display_name(harness: &str) -> &'static str {
-    match harness {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" => "Antigravity",
-        _ => "Agent",
-    }
+    HarnessId::parse(harness).map_or("Agent", HarnessId::label)
 }
 
 /// The context to send and, for a bot, the digest of its base instructions.
@@ -125,54 +122,27 @@ async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String,
             None,
         ));
     }
-    match plan.session_role.as_str() {
-        "assistant" | "bot" => {
-            let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
-            app.bots.context(&app.db, bot_id, &plan.harness).await
-        }
-        "routine" => Ok((context::routine(), None)),
-        _ => {
-            let text = context::project(
-                &plan.project_id,
-                figures,
-                uses_code_mode(&plan.harness),
-                plan.rune_figures,
-            );
-            Ok((with_memory(&app.db, plan, text).await?, None))
-        }
+    let role = plan.session_role.as_str();
+    if matches!(role, "assistant" | "bot") {
+        let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
+        return app.bots.context(&app.db, bot_id, &plan.harness).await;
     }
-}
-
-/// The most a launch context holds with its memory, as JSON.
-const CONTEXT_BYTES: usize = 7900;
-
-/// A project agent's context with as much of the shared-memory snapshot as
-/// fits (TypeScript `withMemory`). JSON escaping grows notes, so the limit
-/// shrinks until the whole text fits. Routines get theirs another way.
-async fn with_memory(db: &Database, plan: &Plan, text: String) -> AppResult<String> {
-    let caller = MemoryCaller {
-        role: Role::Agent,
-        bot: None,
-        project_id: Some(plan.project_id.clone()),
-        session_id: None,
-        name: None,
-        harness: Some(plan.harness.clone()),
+    let namespaces = if uses_code_mode(&plan.harness) {
+        Some(crate::mcp::code_mode::external_namespaces(app).await?)
+    } else {
+        None
     };
-    let json_len = |value: &str| serde_json::to_string(value).map_or(usize::MAX, |json| json.len());
-    let room = CONTEXT_BYTES.saturating_sub(json_len(&text).saturating_add(2));
-    let mut limit = room.min(4000);
-    while limit >= 1000 {
-        let snapshot = crate::memory::snapshot(db, &caller, Some(limit)).await?;
-        if snapshot.is_empty() {
-            break;
-        }
-        let joined = format!("{text}\n\n{snapshot}");
-        if json_len(&joined) <= CONTEXT_BYTES {
-            return Ok(joined);
-        }
-        limit -= 500;
-    }
-    Ok(text)
+    let text = if role == "routine" {
+        context::routine(namespaces.as_deref())
+    } else {
+        context::project(
+            &plan.project_id,
+            figures,
+            namespaces.as_deref(),
+            role == "child",
+        )
+    };
+    Ok((text, None))
 }
 
 /// Registers a sandboxed session (`placement = 'sandbox'`, `sandbox_id`) and
@@ -263,7 +233,26 @@ pub async fn start_reserved(
         )
         .await?
     };
-    let mut launch = assemble(config, plan, &files, identity, &saved, context, external)?;
+    // Sandboxed sessions keep manual/on-request permissions (never host auto-approval).
+    let auto_managed = if plan.sandbox.is_some() {
+        false
+    } else {
+        app.auto_permissions
+            .settings(&app.db)
+            .await
+            .unwrap_or_default()
+            .manages_harness(&plan.harness, &plan.session_role)
+    };
+    let mut launch = assemble(
+        config,
+        plan,
+        &files,
+        identity,
+        &saved,
+        context,
+        external,
+        auto_managed,
+    )?;
     if let Launch::Codex(codex) = &mut launch {
         codex.instructions =
             codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take()).await?;
@@ -307,7 +296,7 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
         name,
     };
 
-    let started = async {
+    let started: Result<SessionInfo, AttemptFailure> = async {
         let files = SessionFiles::create(config, &launched.session_id)
             .map_err(|error| failed(format!("the agent's files could not be written: {error}")))?;
         let saved = saved_settings(&app.db, &plan, &launched.session_id).await?;
@@ -326,7 +315,22 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             Path::new(&plan.cwd),
         )
         .await?;
-        let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
+        let auto_cfg = app
+            .auto_permissions
+            .settings(&app.db)
+            .await
+            .unwrap_or_default();
+        let auto_managed = auto_cfg.manages_harness(&plan.harness, &plan.session_role);
+        let mut launch = assemble(
+            config,
+            &plan,
+            &files,
+            &identity,
+            &saved,
+            context,
+            external,
+            auto_managed,
+        )?;
         if let Launch::Codex(codex) = &mut launch {
             codex.instructions =
                 codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take())
@@ -350,34 +354,256 @@ pub async fn launch(app: &App, plan: Plan) -> AppResult<(Launched, SessionInfo)>
             .bind(instructions)
             .bind(&launched.session_id)
             .execute(app.db.write())
-            .await?;
-        }
-        harnesses
-            .start(supervisor, start)
             .await
-            .map_err(launch_failure)
+            .map_err(AppError::from)?;
+        }
+        match harnesses.start_checked(supervisor, start).await {
+            Ok(info) => Ok(info),
+            Err(crate::harness::StartFailure::Failed(error)) => {
+                Err(AttemptFailure::failed(launch_failure(error)))
+            }
+            Err(crate::harness::StartFailure::Uncertain { error, generation }) => {
+                Err(AttemptFailure::uncertain(launch_failure(error), generation))
+            }
+        }
     }
     .await;
     match started {
         Ok(info) => {
-            if let Some(predecessor) = &registered.predecessor {
-                inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+            let booked = book_launch(
+                app,
+                &plan,
+                &launched,
+                &info,
+                registered.predecessor.as_deref(),
+            )
+            .await;
+            match booked {
+                Ok(()) => Ok((launched, info)),
+                Err(error) => {
+                    abandon_started(app, &launched, &error).await;
+                    Err(error)
+                }
             }
-            record_started(app, &plan, &launched, &info).await?;
-            Ok((launched, info))
         }
-        Err(error) => {
-            ended(app, &launched, "failed", Some(&error.to_string())).await?;
-            // It never held the conversation, so a later resume takes
-            // context from the session that did.
-            sqlx::query("update sessions set resume_id = null where id = ?")
-                .bind(&launched.session_id)
-                .execute(app.db.write())
-                .await?;
-            SessionFiles::existing(config, &launched.session_id).remove();
+        Err(AttemptFailure {
+            error,
+            uncertain: Some(generation),
+            ..
+        }) => {
+            // Keep the resume reservation until the host confirms the outcome.
+            tracing::warn!(%error, session = %launched.session_id, "a launch acknowledgement was lost; watching for its host session");
+            let app = app.clone();
+            let predecessor = registered.predecessor;
+            let message = error.to_string();
+            tokio::spawn(async move {
+                settle_uncertain_launch(app, plan, launched, predecessor, generation, message)
+                    .await;
+            });
+            Err(error)
+        }
+        Err(AttemptFailure { error, .. }) => {
+            retire_unstarted(app, &launched, &error.to_string()).await?;
             Err(error)
         }
     }
+}
+
+/// A launch error and, when the host might still hold the started CLI, the
+/// generation to watch.
+struct AttemptFailure {
+    error: AppError,
+    uncertain: Option<String>,
+}
+
+impl AttemptFailure {
+    fn failed(error: AppError) -> Self {
+        Self {
+            error,
+            uncertain: None,
+        }
+    }
+
+    fn uncertain(error: AppError, generation: String) -> Self {
+        Self {
+            error,
+            uncertain: Some(generation),
+        }
+    }
+}
+
+impl From<AppError> for AttemptFailure {
+    fn from(error: AppError) -> Self {
+        Self::failed(error)
+    }
+}
+
+/// A launch the host never took: end its rows, release the conversation's
+/// reservation and remove its private files.
+async fn retire_unstarted(app: &App, launched: &Launched, message: &str) -> AppResult<()> {
+    ended(app, launched, "failed", Some(message)).await?;
+    // It never held the conversation, so a later resume takes context from
+    // the session that did.
+    sqlx::query("update sessions set resume_id = null where id = ?")
+        .bind(&launched.session_id)
+        .execute(app.db.write())
+        .await?;
+    SessionFiles::existing(&app.config, &launched.session_id).remove();
+    Ok(())
+}
+
+async fn book_launch(
+    app: &App,
+    plan: &Plan,
+    launched: &Launched,
+    info: &SessionInfo,
+    predecessor: Option<&str>,
+) -> AppResult<()> {
+    if let Some(predecessor) = predecessor {
+        inherit(&app.db, &launched.session_id, &plan.project_id, predecessor).await?;
+    }
+    record_started(app, plan, launched, info).await
+}
+
+/// Follows a launch whose acknowledgement was lost until either the host
+/// lists its session or the generation that held the start is gone.
+async fn settle_uncertain_launch(
+    app: App,
+    plan: Plan,
+    launched: Launched,
+    predecessor: Option<String>,
+    generation: String,
+    message: String,
+) {
+    let Some(harness) = HarnessId::parse(&plan.harness) else {
+        retire_logged(
+            &app,
+            &launched,
+            &message,
+            "unknown harness while settling a lost start",
+        )
+        .await;
+        return;
+    };
+    match app
+        .harnesses
+        .watch_start(&app.supervisor, &generation, &launched.session_id, harness)
+        .await
+    {
+        crate::harness::StartResolution::Stopped => {
+            tracing::debug!(
+                session = %launched.session_id,
+                "Patterm is stopping; leaving a lost launch for boot reconciliation"
+            );
+        }
+        crate::harness::StartResolution::Missing => {
+            tracing::warn!(
+                session = %launched.session_id,
+                "the host no longer holds a pending lost launch; retiring the launch"
+            );
+            retire_logged(
+                &app,
+                &launched,
+                &message,
+                "a lost launch could not be retired",
+            )
+            .await;
+        }
+        crate::harness::StartResolution::Found(info) if info.ended || info.failure.is_some() => {
+            if let Err(error) = app.harnesses.stop(&launched.session_id).await {
+                tracing::warn!(
+                    %error,
+                    session = %launched.session_id,
+                    "a failed late launch's session would not stop"
+                );
+            }
+            let reason = info.failure.as_deref().unwrap_or(&message);
+            retire_logged(
+                &app,
+                &launched,
+                reason,
+                "a failed late launch could not be retired",
+            )
+            .await;
+        }
+        crate::harness::StartResolution::Found(info) => {
+            match ended_meanwhile(&app.db, &launched.session_id).await {
+                Ok(true) => {
+                    // The agent was closed while its launch was uncertain.
+                    // Stop any CLI the host started after all.
+                    if let Err(error) = app.harnesses.stop(&launched.session_id).await {
+                        tracing::warn!(
+                            %error,
+                            session = %launched.session_id,
+                            "a late launch for a closed agent would not stop"
+                        );
+                    }
+                    return;
+                }
+                Err(error) => {
+                    abandon_started(&app, &launched, &error).await;
+                    return;
+                }
+                Ok(false) => {}
+            }
+            let adopted: AppResult<()> = async {
+                book_launch(&app, &plan, &launched, &info, predecessor.as_deref()).await?;
+                app.agents.track(&app, &launched.session_id).await
+            }
+            .await;
+            if let Err(error) = adopted {
+                tracing::warn!(%error, session = %launched.session_id, "could not adopt late start");
+                abandon_started(&app, &launched, &error).await;
+                return;
+            }
+            crate::events::data_changed(&app, &[ChangeTopic::Workbench, ChangeTopic::Context])
+                .await;
+        }
+    }
+}
+
+async fn retire_logged(app: &App, launched: &Launched, message: &str, warning: &str) {
+    if let Err(error) = retire_unstarted(app, launched, message).await {
+        tracing::warn!(%error, session = %launched.session_id, "{warning}");
+    }
+}
+
+/// The CLI is live but its session could not be recorded. Stop it before
+/// ending the rows or clearing the resume reservation; if the stop itself
+/// cannot be confirmed, keep the reservation conservative.
+async fn abandon_started(app: &App, launched: &Launched, error: &AppError) {
+    if let Err(stop) = app.harnesses.stop(&launched.session_id).await {
+        tracing::warn!(
+            %stop,
+            session = %launched.session_id,
+            "an agent whose session could not be recorded would not stop; keeping its reservation"
+        );
+        return;
+    }
+    let ended_ok = match ended(app, launched, "failed", Some(&error.to_string())).await {
+        Ok(()) => true,
+        Err(end) => {
+            tracing::warn!(
+                %end,
+                session = %launched.session_id,
+                "a stopped launch's rows could not be ended"
+            );
+            false
+        }
+    };
+    if ended_ok
+        && let Err(clear) = sqlx::query("update sessions set resume_id = null where id = ?")
+            .bind(&launched.session_id)
+            .execute(app.db.write())
+            .await
+    {
+        tracing::warn!(
+            %clear,
+            session = %launched.session_id,
+            "a failed launch's resume reservation stayed"
+        );
+    }
+    SessionFiles::existing(&app.config, &launched.session_id).remove();
 }
 
 /// Starts a hibernated agent's CLI again under its own session, MCP
@@ -404,7 +630,6 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         display_name: Option<String>,
         parent_process_id: Option<String>,
         saved: Option<String>,
-        rune_figures: bool,
         placement: String,
     }
     let row = sqlx::query_as::<_, Row>(
@@ -413,7 +638,6 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
            sessions.worktree_id, sessions.resume_id, sessions.session_role, sessions.bot_id,
            sessions.mcp_identity, sessions.display_name, processes.parent_process_id,
            json_extract(sessions.runtime_state, '$.saved') as saved,
-           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures,
            sessions.placement
          from sessions join processes on processes.id = sessions.process_id
          where sessions.id = ? and sessions.exited_at is null and processes.status = 'running'",
@@ -431,7 +655,20 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     else {
         return Err(unwakeable("it has no conversation to resume".to_owned()));
     };
-    let harness = patterm_protocol::harnesses::HarnessId::parse(&row.harness)
+    let cwd = row
+        .cwd
+        .or(row.process_cwd)
+        .unwrap_or_else(|| "/".to_owned());
+    if matches!(Path::new(&cwd).try_exists(), Ok(false)) {
+        // The CLI would only report "No such file or directory", as if it were the one missing.
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "The agent can't wake because its folder is missing: {cwd}. Its conversation is saved. Put the folder back, then try again."
+            ),
+        ));
+    }
+    let harness = HarnessId::parse(&row.harness)
         .ok_or_else(|| unwakeable(format!("unknown harness: {}", row.harness)))?;
     let executable = crate::harnesses::executable(&app.db, harness)
         .await?
@@ -447,18 +684,15 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         service_tier: row.service_tier,
         project_id: row.project_id,
         worktree_id: row.worktree_id,
-        cwd: row
-            .cwd
-            .or(row.process_cwd)
-            .unwrap_or_else(|| "/".to_owned()),
+        cwd,
         actor_id: None,
         parent_process_id: row.parent_process_id,
         session_role: row.session_role,
-        rune_figures: row.rune_figures,
         bot_id: row.bot_id,
         name: row.display_name,
         resume: Some(Resume {
             resume_id,
+            resumed_conversation_id: None,
             source_session_id: None,
             reconnect_mcp: false,
             restore_saved_settings: true,
@@ -487,7 +721,22 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         Path::new(&plan.cwd),
     )
     .await?;
-    let mut launch = assemble(config, &plan, &files, &identity, &saved, context, external)?;
+    let auto_cfg = app
+        .auto_permissions
+        .settings(&app.db)
+        .await
+        .unwrap_or_default();
+    let auto_managed = auto_cfg.manages_harness(&plan.harness, &plan.session_role);
+    let mut launch = assemble(
+        config,
+        &plan,
+        &files,
+        &identity,
+        &saved,
+        context,
+        external,
+        auto_managed,
+    )?;
     if let Launch::Codex(codex) = &mut launch {
         codex.instructions =
             codex_instructions(&app.db, codex.resume_id.as_deref(), instructions.take()).await?;
@@ -526,7 +775,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     };
     // Decided by the write: a session that ended while its CLI started
     // keeps its end, and the CLI stops again.
-    let woken = sqlx::query(
+    let woken = match sqlx::query(
         "update sessions set resume_id = ?, runtime_state = json_patch(json_set(
            coalesce(runtime_state, '{}'), '$.hostKind', 'harness', '$.epoch', ?), ?)
          where id = ? and exited_at is null",
@@ -542,17 +791,35 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
     )
     .bind(session_id)
     .execute(app.db.write())
-    .await?;
+    .await
+    {
+        Ok(woken) => woken,
+        Err(error) => {
+            stop_woken(app, session_id).await;
+            return Err(error.into());
+        }
+    };
     if woken.rows_affected() == 0 {
         if let Err(error) = harnesses.stop(session_id).await {
             tracing::warn!(%error, session_id, "a woken agent whose session ended would not stop");
         }
         return Err(unwakeable("it has ended".to_owned()));
     }
-    if let Some(saved) = &info.saved {
-        save_settings(&app.db, session_id, saved).await?;
+    if let Some(saved) = &info.saved
+        && let Err(error) = save_settings(&app.db, session_id, saved).await
+    {
+        stop_woken(app, session_id).await;
+        return Err(error);
     }
     Ok(())
+}
+
+/// Stops a CLI whose wake could not record its session; it stays
+/// hibernated so a later wake can try again.
+async fn stop_woken(app: &App, session_id: &str) {
+    if let Err(error) = app.harnesses.stop(session_id).await {
+        tracing::warn!(%error, session_id, "a woken agent whose bookkeeping failed would not stop");
+    }
 }
 
 /// Compare with a digest the harness actually applied to this native thread.
@@ -610,6 +877,7 @@ pub(super) async fn record_reattached_instructions(
 }
 
 /// Each harness's launch, with Patterm's MCP server in its own form.
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     config: &ServerConfig,
     plan: &Plan,
@@ -618,6 +886,7 @@ fn assemble(
     saved: &serde_json::Value,
     context: String,
     external: LaunchEntries,
+    auto_approval_managed: bool,
 ) -> AppResult<Launch> {
     let saved_text = |key: &str| {
         saved
@@ -654,9 +923,9 @@ fn assemble(
                     mcp_config: PathBuf::new(),
                     context,
                     settings: None,
-                    memory_hook: false,
                     model: plan.model.clone(),
                     effort: plan.reasoning.clone(),
+                    auto_approval_managed: false,
                     remote: Some(remote),
                 })
             } else {
@@ -680,11 +949,9 @@ fn assemble(
                         .map_err(io)?,
                     context,
                     settings: None,
-                    // The assistant and bots get their memory before each prompt.
-                    memory_hook: matches!(plan.session_role.as_str(), "assistant" | "bot")
-                        && crate::memory::push::supported(Some("claude")),
                     model: plan.model.clone(),
                     effort: plan.reasoning.clone(),
+                    auto_approval_managed,
                     remote: None,
                 })
             }
@@ -711,6 +978,7 @@ fn assemble(
                         || saved_flag("service_tier_explicit"),
                     plan_mode: saved_flag("plan_mode"),
                     answered_plan: saved_text("answered_plan"),
+                    auto_approval_managed: false,
                     remote: Some(remote),
                 })
             } else {
@@ -749,6 +1017,7 @@ fn assemble(
                         || saved_flag("service_tier_explicit"),
                     plan_mode: saved_flag("plan_mode"),
                     answered_plan: saved_text("answered_plan"),
+                    auto_approval_managed,
                     remote: None,
                 })
             }
@@ -774,8 +1043,9 @@ fn assemble(
                     }
                     servers
                 },
-                settings_directory: files.dir.join("settings"),
+                settings_directory: config.acp_settings_dir(),
                 brain: antigravity_brain(),
+                auto_approval_managed,
             })
         }
         "opencode" => Launch::OpenCode(OpenCodeLaunch {
@@ -796,6 +1066,7 @@ fn assemble(
                 _ => Vec::new(),
             },
             tracked: Vec::new(),
+            auto_approval_managed,
         }),
         other => {
             return Err(AppError::http(
@@ -918,14 +1189,15 @@ async fn register_with_placement(
     let process_id = match &plan.replacing {
         Some(replacing) => {
             sqlx::query(
-                "update processes set status = 'running', name = ?, cwd = ?, exited_at = null,
-                   exit_code = null, activity = 'idle', asking = null, turn_started_at = null,
-                   background_tasks = 0, close_requested_at = null,
+                "update processes set status = 'running', name = ?, cwd = ?, worktree_id = ?,
+                   exited_at = null, exit_code = null, activity = 'idle', asking = null,
+                   turn_started_at = null, background_tasks = 0, close_requested_at = null,
                    close_request_summary = null, goal_status = null, updated_at = ?
                  where id = ?",
             )
             .bind(name)
             .bind(&plan.cwd)
+            .bind(plan.worktree_id.as_deref())
             .bind(&now)
             .bind(&replacing.process_id)
             .execute(&mut *tx)
@@ -939,14 +1211,15 @@ async fn register_with_placement(
             let process_id = crate::processes::next_id(&mut tx).await?;
             sqlx::query(
                 "insert into processes (id, project_id, parent_process_id, kind, name, status,
-                   cwd, argv, created_at, updated_at)
-                 values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?)",
+                   cwd, argv, worktree_id, created_at, updated_at)
+                 values (?, ?, ?, 'agent', ?, 'running', ?, '[]', ?, ?, ?)",
             )
             .bind(&process_id)
             .bind(&plan.project_id)
             .bind(plan.parent_process_id.as_deref())
             .bind(name)
             .bind(&plan.cwd)
+            .bind(plan.worktree_id.as_deref())
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
@@ -954,12 +1227,7 @@ async fn register_with_placement(
             process_id
         }
     };
-    // Keep the display preference outside the harness-owned saved settings.
-    // Whether figures are enabled is still checked afresh on every wake.
     let mut runtime = serde_json::Map::new();
-    if plan.rune_figures {
-        runtime.insert("runeFigures".into(), json!(true));
-    }
     if let Some(at) = plan
         .resume
         .as_ref()
@@ -1022,7 +1290,12 @@ async fn register_with_placement(
             session_id: None,
             process_id: Some(&process_id),
             actor: &system(),
-            metadata: json!({ "name": name, "kind": "agent", "auto_restart": false }),
+            metadata: json!({
+                "name": name,
+                "kind": "agent",
+                "auto_restart": false,
+                "worktree_id": plan.worktree_id,
+            }),
         }
         .append_in(&mut tx)
         .await?;
@@ -1032,6 +1305,7 @@ async fn register_with_placement(
         "session_role": plan.session_role,
         "process_id": process_id,
         "worktree_id": plan.worktree_id,
+        "resume_status": resume_status,
     });
     for (key, value) in [
         ("model", &plan.model),
@@ -1041,6 +1315,17 @@ async fn register_with_placement(
         if let Some(value) = value {
             metadata[key] = json!(value);
         }
+    }
+    if let Some(resume) = &plan.resume {
+        if let Some(conversation) = &resume.resumed_conversation_id {
+            metadata["resumed_conversation_id"] = json!(conversation);
+        }
+        if let Some(source) = &resume.source_session_id {
+            metadata["source_session_id"] = json!(source);
+        }
+    }
+    if let Some(predecessor) = &predecessor {
+        metadata["resumed_from_session_id"] = json!(predecessor);
     }
     TimelineEvent {
         event_type: "session.started",

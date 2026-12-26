@@ -55,6 +55,7 @@ pub(super) async fn start(
         mcp_servers: launch.mcp_servers,
         settings_directory: launch.settings_directory,
         brain: launch.brain,
+        auto_approval_managed: launch.auto_approval_managed,
         capture: None,
     })
     .map_err(|error| error.to_string())?;
@@ -401,8 +402,6 @@ impl Live for Agy {
                 }
                 Command::Compact => self.slash("compact", "").await,
                 Command::Command { name, text } => self.slash(&name, text.trim()).await,
-                // agy has no memory hook; its agents read memory with tools.
-                Command::Memory { .. } => Ok(json!({})),
                 Command::Goal { .. } => Err("Antigravity has no native goals".into()),
                 Command::RealtimeStart(_)
                 | Command::RealtimeStop
@@ -411,6 +410,12 @@ impl Live for Agy {
                     Err("Voice is only supported on Codex".into())
                 }
                 Command::UpdateQueued { .. } => Err("Antigravity has no prompt queue".into()),
+                Command::SetAutoApprovalManaged { enabled } => {
+                    match self.driver.get()?.set_auto_approval_managed(enabled).await {
+                        Ok(applied) => Ok(json!({ "deferred": !applied })),
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
             }
         })
     }

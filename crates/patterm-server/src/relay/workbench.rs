@@ -11,17 +11,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
 use patterm_protocol::workbench::{ProjectWorkbench, RemoteProject, WorkbenchSnapshot};
 use serde_json::{Value, json};
 
+use super::REPEAT_AFTER;
 use super::{READ_TIMEOUT, ids::View, names, view};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::events::{self, DataChanged};
-use crate::pairing::Peers;
+use crate::pairing::{PeerError, Peers};
+
+/// How long a dropped host's records stay. Redials come after about 1, 3 and
+/// 8 seconds.
+const DROPPED_GRACE: Duration = Duration::from_secs(15);
 
 /// Paired hosts' workbenches and bots, by host ID.
 #[derive(Default)]
@@ -30,6 +36,8 @@ pub struct Remotes {
     bots: HashMap<String, Vec<Value>>,
     fetching: HashSet<String>,
     refetch: HashSet<String>,
+    /// The link generation each host last lost.
+    dropped: HashMap<String, u64>,
 }
 
 struct Remote {
@@ -49,7 +57,8 @@ enum Applied {
 
 /// Reads the host's workbench and bots again, after a connect or its
 /// `workbench.changed`. Reads for one host don't overlap; a request that
-/// arrives during one reads again once it ends.
+/// arrives during one reads again once it ends. One the host was too busy to
+/// answer is made again, as nothing else would ask until its next change.
 pub async fn refresh(app: &App, host_id: &str) {
     let peers = &app.peers;
     {
@@ -61,42 +70,49 @@ pub async fn refresh(app: &App, host_id: &str) {
             return;
         }
     }
-    let mut changed = false;
     loop {
-        match read(app, host_id).await {
-            Ok(read) => changed |= read,
+        let mut changed = false;
+        let mut repeat = false;
+        match read(app, host_id, &mut changed).await {
+            Ok(()) => {}
             Err(error) => {
+                repeat = super::worth_repeating(&error);
                 // Never log a remote error body or any workspace contents.
                 let cause = match error {
-                    crate::pairing::PeerError::Timeout => "timeout",
-                    crate::pairing::PeerError::Busy => "busy",
-                    crate::pairing::PeerError::Closed => "closed",
-                    crate::pairing::PeerError::NotConnected => "offline",
-                    crate::pairing::PeerError::Remote { .. } => "refused",
+                    PeerError::Timeout => "timeout",
+                    PeerError::Busy => "busy",
+                    PeerError::Closed => "closed",
+                    PeerError::NotConnected => "offline",
+                    PeerError::Remote { .. } => "refused",
                 };
                 tracing::warn!(host = host_id, cause, "paired workbench refresh failed");
             }
         }
+        if changed {
+            crate::workbench::Workbench::invalidate(app).await;
+        }
+        if repeat {
+            tokio::time::sleep(REPEAT_AFTER).await;
+        }
         let state = peers.relay();
         let mut inner = state.lock();
         let remotes = &mut inner.workbenches;
-        if !remotes.refetch.remove(host_id) || !peers.connected(host_id) {
+        let asked = remotes.refetch.remove(host_id);
+        if !(asked || repeat) || !peers.connected(host_id) {
             remotes.fetching.remove(host_id);
             break;
         }
-    }
-    if changed {
-        crate::workbench::Workbench::invalidate(app).await;
     }
 }
 
 /// One read, on the host's link generation now. What it brings applies
 /// only while that generation is current, so a late reply can't put back
-/// records its link's close removed.
-async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+/// records its link's close removed. Sets `changed` if it brought anything new,
+/// even when part of it failed.
+async fn read(app: &App, host_id: &str, changed: &mut bool) -> Result<(), PeerError> {
     let peers = &app.peers;
     let Some(generation) = peers.generation(host_id) else {
-        return Ok(false);
+        return Ok(());
     };
     let since = {
         let state = peers.relay();
@@ -117,11 +133,11 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
         peers.request_via(host_id, generation, "bots.read", None, READ_TIMEOUT),
     );
     let workbench = workbench?;
-    let mut changed = match apply(peers, host_id, generation, &workbench) {
+    *changed = match apply(peers, host_id, generation, &workbench) {
         Applied::Resync => {
             // Keep the last complete projection while asking for a fresh base.
             // Another local invalidation can merge it during the round trip. A
-            // real disconnect still calls forget, and apply fences late replies.
+            // lasting disconnect still calls forget, and apply fences late replies.
             let full = peers
                 .request_via(
                     host_id,
@@ -138,13 +154,15 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
     };
     let bots = match bots {
         Ok(Value::Array(bots)) => bots,
+        // Keep the bots it had until it can answer.
+        Err(error) if super::worth_repeating(&error) => return Err(error),
         _ => Vec::new(),
     };
     let bots_changed = {
         let state = peers.relay();
         let mut inner = state.lock();
         if !inner.current(host_id, generation) {
-            return Ok(changed);
+            return Ok(());
         }
         let previous = inner
             .workbenches
@@ -171,9 +189,9 @@ async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerErro
             },
         )
         .await;
-        changed = true;
+        *changed = true;
     }
-    Ok(changed)
+    Ok(())
 }
 
 fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied {
@@ -257,7 +275,11 @@ fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
         .iter()
         .filter_map(
             |project| match serde_json::from_value::<ProjectWorkbench>(project.clone()) {
-                Ok(parsed) => Some(parsed),
+                Ok(mut parsed) => {
+                    parsed.project.shares_history =
+                        (parsed.project.shares_history == Some(true)).then_some(true);
+                    Some(parsed)
+                }
                 Err(error) => {
                     tracing::debug!(host = host_id, %error, "a paired host's project could not be read");
                     None
@@ -269,7 +291,7 @@ fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
 }
 
 /// A `projects` patch applied, as the client applies it
-/// (`resources/js/lib/workbenchPatch.ts`). `None` when it doesn't read.
+/// (`ui/crates/patterm-sync/src/workbench.rs`). `None` when it doesn't read.
 fn apply_projects(current: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
     if patch.is_null() {
         return Some(current);
@@ -383,6 +405,7 @@ pub fn forget(peers: &Peers, host_id: &str) {
         let mut inner = state.lock();
         let remotes = &mut inner.workbenches;
         remotes.refetch.remove(host_id);
+        remotes.dropped.remove(host_id);
         let bots = remotes.bots.remove(host_id).is_some();
         remotes.hosts.remove(host_id).is_some() || bots
     };
@@ -393,8 +416,37 @@ pub fn forget(peers: &Peers, host_id: &str) {
     }
 }
 
-/// This host's workbench with the connected paired hosts' records whose
-/// agents show here.
+/// A host's link closed. Its records stay for a while, so a brief drop
+/// doesn't take its agents and terminals off the screen. The latest close
+/// decides when they go.
+pub fn dropped(peers: &Peers, host_id: &str, generation: u64) {
+    peers
+        .relay()
+        .lock()
+        .workbenches
+        .dropped
+        .insert(host_id.to_owned(), generation);
+    let (peers, host_id) = (peers.clone(), host_id.to_owned());
+    tokio::spawn(async move {
+        tokio::time::sleep(DROPPED_GRACE).await;
+        expire(&peers, &host_id, generation);
+    });
+}
+
+/// Forgets a dropped host unless it has returned or dropped again since.
+fn expire(peers: &Peers, host_id: &str, generation: u64) {
+    let away = {
+        let inner = peers.relay().lock();
+        !inner.connected.contains_key(host_id)
+            && inner.workbenches.dropped.get(host_id) == Some(&generation)
+    };
+    if away {
+        forget(peers, host_id);
+    }
+}
+
+/// This host's workbench with the paired hosts' records whose agents show
+/// here, as each last sent them.
 pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<WorkbenchSnapshot> {
     let peers = &app.peers;
     peers.relay().bind_app(app);
@@ -413,7 +465,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
     }
     let names = names(app).await?;
     for (name, host_id, show_agents) in &names.peers {
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let Some((_, projects)) = remotes.iter().find(|(id, _)| id == host_id) else {
@@ -428,6 +480,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                 .find(|(_, remote)| remote == remote_id)
                 .map(|(local, _)| local.clone());
             let qualified = qualify_project(&view, host_id, project.clone());
+            let shares_history = qualified.project.shares_history;
             match linked {
                 Some(local_id) => {
                     let Some(local) = snapshot
@@ -442,6 +495,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                         host_id: Some(host_id.clone()),
                         project_id: qualified.project.project.id.clone(),
                         context_revision: qualified.project.context_revision,
+                        shares_history,
                     });
                     local.project_sessions.extend(qualified.project_sessions);
                     local.processes.extend(qualified.processes);
@@ -484,6 +538,7 @@ fn qualify_project(view: &View, host_id: &str, mut project: ProjectWorkbench) ->
     project.project.project.id = format!("{}:{}", view.peer, project.project.project.id);
     project.project.project.host = Some(view.peer.clone());
     project.project.remotes.clear();
+    project.project.shares_history = (project.project.shares_history == Some(true)).then_some(true);
     // Only the authenticated link names the peer, never what it sent.
     project.project.host_id = Some(host_id.to_owned());
     for process in &mut project.processes {
@@ -514,6 +569,8 @@ fn qualify_project(view: &View, host_id: &str, mut project: ProjectWorkbench) ->
         qualify_opt(view, &mut session.worktree_id);
         qualify_opt(view, &mut session.bot_id);
         qualify_opt(view, &mut session.owner_bot_id);
+        // Native child and tool IDs stay opaque, even when they look like
+        // Patterm records; the qualified process owns their output route.
         session.host = Some(view.peer.clone());
     }
     project
@@ -540,35 +597,74 @@ pub fn announce(peers: &Peers) {
     }
 }
 
-/// This host's todos, scratchpads or links changed: tell paired hosts, so
-/// their open views of them refresh.
+/// Shared topics, each announced on its own so an older host that only
+/// knows `context` still reads it. History changes announce too so clients
+/// may cache this host's history reads.
+const SHARED_TOPICS: [(&str, ChangeTopic); 3] = [
+    ("context", ChangeTopic::Context),
+    ("history", ChangeTopic::History),
+    ("feed", ChangeTopic::Feed),
+];
+
+fn shared_topic(name: &str) -> Option<ChangeTopic> {
+    SHARED_TOPICS
+        .iter()
+        .find_map(|(topic, id)| (*topic == name).then_some(*id))
+}
+
+fn announced_topics(event: &DataChanged) -> Vec<&'static str> {
+    SHARED_TOPICS
+        .iter()
+        .filter_map(|(name, topic)| event.topics.contains(topic).then_some(*name))
+        .collect()
+}
+
+fn incoming_topics(payload: Option<&Value>) -> Vec<ChangeTopic> {
+    let Some(topics) = payload
+        .and_then(|payload| payload["topics"].as_array())
+        .filter(|topics| !topics.is_empty())
+    else {
+        return Vec::new();
+    };
+    // A payload naming a topic this host doesn't know is ignored as a whole.
+    topics
+        .iter()
+        .map(|topic| topic.as_str().and_then(shared_topic))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// This host's todos, scratchpads, links or history changed: tell paired
+/// hosts, so their views of them refresh.
 pub async fn announce_topics(app: &App, event: &DataChanged) {
-    if !event.topics.contains(&ChangeTopic::Context) {
-        return;
-    }
-    for host_id in app.peers.connected_hosts() {
-        app.peers.emit(
-            &host_id,
-            "data.changed",
-            Some(json!({ "topics": ["context"] })),
-        );
+    for topic in announced_topics(event) {
+        for host_id in app.peers.connected_hosts() {
+            app.peers
+                .emit(&host_id, "data.changed", Some(json!({ "topics": [topic] })));
+        }
     }
 }
 
-/// A paired host's todos, scratchpads or links changed: refresh this
-/// host's views without announcing the change back. Unknown topics are
-/// ignored.
+/// A paired host's todos, scratchpads, links or history changed: refresh
+/// this host's views without announcing the change back. Unknown topics
+/// reject the payload.
 pub fn data_changed(peers: &Peers, payload: Option<&Value>) {
-    let shared = payload
-        .and_then(|payload| payload["topics"].as_array())
-        .into_iter()
-        .flatten()
-        .any(|topic| topic == "context");
-    if shared && let Some(sockets) = peers.relay().sockets() {
-        sockets.broadcast(&ServerEvent::DataChanged {
-            topics: vec![ChangeTopic::Context],
-        });
+    let topics = incoming_topics(payload);
+    if topics.is_empty() {
+        return;
     }
+    if let Some(sockets) = peers.relay().sockets() {
+        sockets.broadcast(&ServerEvent::DataChanged { topics });
+    }
+}
+
+/// A paired host connected: history changes announced while its link was
+/// down were missed, so this host's clients refresh history without
+/// announcing anything back to peers.
+pub fn reconnected(app: &App) {
+    app.sockets.broadcast(&ServerEvent::DataChanged {
+        topics: vec![ChangeTopic::History],
+    });
 }
 
 /// Paired hosts' turned-on bots, for the hosts whose agents show here,
@@ -582,7 +678,7 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
         let Some(host_bots) = bots.get(host_id) else {
             continue;
         };
-        if !show_agents || !peers.connected(host_id) {
+        if !show_agents {
             continue;
         }
         let view = view(&app.db, name, host_id, &names.me).await?;
@@ -606,4 +702,105 @@ pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
         }
     }
     Ok(listed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_dropped_hosts_records_stay_until_its_latest_drop_expires() {
+        let peers = Peers::default();
+        let connect = |generation: u64| {
+            let mut inner = peers.relay().lock();
+            let name = ("workstation".to_owned(), generation);
+            inner.connected.insert("host_a".to_owned(), name);
+            let bots = &mut inner.workbenches.bots;
+            bots.insert("host_a".to_owned(), vec![json!({ "id": "bot_1" })]);
+        };
+        let kept = || peers.relay().lock().workbenches.bots.contains_key("host_a");
+        connect(1);
+        super::super::disconnected(&peers, "host_a", 1);
+        assert!(kept());
+        connect(2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it returned");
+        super::super::disconnected(&peers, "host_a", 2);
+        expire(&peers, "host_a", 1);
+        assert!(kept(), "it has only just dropped again");
+        expire(&peers, "host_a", 2);
+        assert!(!kept());
+        connect(3);
+        super::super::disconnected(&peers, "host_a", 3);
+        super::super::unpaired(&peers, "host_a");
+        assert!(!kept(), "unpairing doesn't wait");
+    }
+
+    #[test]
+    fn mixed_version_projects_keep_only_true_shares_history() {
+        let mut raw = vec![
+            json!({
+                "project": {
+                    "id": "project_new", "name": "New", "path": "/new",
+                    "kind": "workspace", "contextRevision": 0
+                },
+                "projectSessions": [], "processes": [], "worktrees": [], "timers": []
+            });
+            3
+        ];
+        raw[0]["project"]["sharesHistory"] = json!(true);
+        raw[2]["project"]["sharesHistory"] = json!(false);
+        let parsed = parse_projects("host_a", &raw);
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|project| project.project.shares_history)
+                .collect::<Vec<_>>(),
+            vec![Some(true), None, None],
+            "a new peer's flag is kept; an older host's projects don't claim it"
+        );
+        let view = View {
+            peer: "workstation".to_owned(),
+            me: "laptop".to_owned(),
+            links: Vec::new(),
+        };
+        let qualified = qualify_project(&view, "host_a", parsed[0].clone());
+        assert_eq!(qualified.project.shares_history, Some(true));
+        assert_eq!(
+            qualified.project.project.host.as_deref(),
+            Some("workstation")
+        );
+        assert_eq!(qualified.project.project.id, "workstation:project_new");
+    }
+
+    #[test]
+    fn shared_history_topics_travel_singly_and_unknown_payloads_are_ignored() {
+        let event = DataChanged {
+            topics: vec![
+                ChangeTopic::Context,
+                ChangeTopic::History,
+                ChangeTopic::Settings,
+            ],
+        };
+        assert_eq!(
+            announced_topics(&event),
+            vec!["context", "history"],
+            "each shared topic is announced alone so an older host still reads context"
+        );
+        assert_eq!(
+            incoming_topics(Some(&json!({ "topics": ["history"] }))),
+            vec![ChangeTopic::History]
+        );
+        assert_eq!(
+            incoming_topics(Some(&json!({ "topics": ["context", "history"] }))),
+            vec![ChangeTopic::Context, ChangeTopic::History]
+        );
+        assert!(
+            incoming_topics(Some(&json!({ "topics": ["history", "routines"] }))).is_empty(),
+            "a payload naming an unknown topic is ignored as a whole"
+        );
+        assert!(incoming_topics(Some(&json!({ "topics": [] }))).is_empty());
+        assert!(incoming_topics(None).is_empty());
+    }
 }

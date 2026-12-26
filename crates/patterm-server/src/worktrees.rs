@@ -1,6 +1,6 @@
 //! A project's Git worktrees: create one on a new branch, link one that
-//! exists, list them, and abandon one. Abandoning forgets the record only;
-//! the directory and branch stay.
+//! exists, list them, and abandon one. Abandoning forgets the record, and
+//! for an agent removes the directory too. The branch always stays.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ use patterm_protocol::worktrees::{
     AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, Worktree,
 };
 use serde_json::json;
+use sqlx::SqliteConnection;
 
 use crate::app::App;
 use crate::database::Database;
@@ -99,8 +100,21 @@ pub async fn create(
         )));
     }
     let worktree_path = utf8(&worktree_path)?.to_owned();
-    git::run(
-        Path::new(&repo_path),
+    let repo = Path::new(&repo_path);
+    let row = Row {
+        id: format!("worktree_{}", uuid::Uuid::new_v4()),
+        project_id: project_id.to_owned(),
+        repo_path: repo_path.clone(),
+        worktree_path: worktree_path.clone(),
+        branch: Some(branch.clone()),
+    };
+    // Recorded first, so a server stopped partway never leaves a folder
+    // Patterm doesn't know about.
+    let mut tx = app.db.begin().await?;
+    insert_in(&mut tx, &row, actor).await?;
+    tx.commit().await?;
+    let made = git::run(
+        repo,
         &[
             "worktree",
             "add",
@@ -112,21 +126,28 @@ pub async fn create(
         ],
     )
     .await
-    .map_err(GitError::into_http)?;
-    ignore_worktrees(Path::new(&repo_path)).await?;
-    insert(
-        app,
-        Row {
-            id: format!("worktree_{}", uuid::Uuid::new_v4()),
-            project_id: project_id.to_owned(),
-            repo_path,
-            worktree_path,
-            branch: Some(branch),
-        },
-        "worktree.created",
-        actor,
-    )
-    .await
+    .map_err(GitError::into_http);
+    // Git can fail after making the folder, as when a hook does. It stays
+    // listed then, rather than left on disk unseen.
+    if made.is_err() && !tokio::fs::try_exists(&worktree_path).await? {
+        forget(app, &row.id).await?;
+    }
+    // The folder may be in use already, so a failure from here keeps it, as
+    // removing its project does.
+    let finished = async {
+        made?;
+        ignore_worktrees(repo).await?;
+        let mut tx = app.db.begin().await?;
+        record_in(&mut tx, &row, "worktree.created", actor).await?;
+        tx.commit().await?;
+        AppResult::Ok(())
+    }
+    .await;
+    changed(app).await;
+    finished?;
+    Ok(CreatedWorktree {
+        worktree: row.into(),
+    })
 }
 
 /// Registers a worktree directory. One the project already registers,
@@ -148,14 +169,18 @@ pub async fn link(
             path.display()
         )));
     }
-    let real = tokio::fs::canonicalize(&path).await?;
+    let real = patterm_platform::fs::canonicalize_async(&path).await?;
     // One link at a time, so two for one checkout share its registration.
     static LINKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _linking = LINKING.lock().await;
     for row in list(&app.db, project_id).await? {
         let registered = Path::new(&row.worktree_path);
         if registered == path
-            || tokio::fs::canonicalize(registered).await.ok().as_ref() == Some(&real)
+            || patterm_platform::fs::canonicalize_async(&registered)
+                .await
+                .ok()
+                .as_ref()
+                == Some(&real)
         {
             return Ok(CreatedWorktree {
                 worktree: row.into(),
@@ -171,38 +196,60 @@ pub async fn link(
         Some(branch) => branch,
         None => git::branch(&path).await.map_err(GitError::into_http)?,
     };
-    insert(
-        app,
-        Row {
-            id: format!("worktree_{}", uuid::Uuid::new_v4()),
-            project_id: project_id.to_owned(),
-            repo_path,
-            worktree_path: utf8(&path)?.to_owned(),
-            branch,
-        },
-        "worktree.linked",
-        actor,
-    )
-    .await
+    let row = Row {
+        id: format!("worktree_{}", uuid::Uuid::new_v4()),
+        project_id: project_id.to_owned(),
+        repo_path,
+        worktree_path: utf8(&path)?.to_owned(),
+        branch,
+    };
+    let mut tx = app.db.begin().await?;
+    insert_in(&mut tx, &row, actor).await?;
+    record_in(&mut tx, &row, "worktree.linked", actor).await?;
+    tx.commit().await?;
+    changed(app).await;
+    Ok(CreatedWorktree {
+        worktree: row.into(),
+    })
 }
 
-/// A project's worktrees, oldest first.
+/// A project's worktrees whose folders aren't gone, oldest first.
 pub async fn list(db: &Database, project_id: &str) -> AppResult<Vec<Row>> {
-    Ok(
-        sqlx::query_as::<_, Row>(select_rows!("where project_id = ? order by created_at"))
+    present(
+        sqlx::query_as(select_rows!("where project_id = ? order by created_at"))
             .bind(project_id)
             .fetch_all(db.read())
             .await?,
     )
+    .await
 }
 
-/// Every project's worktrees, oldest first.
+/// Every project's worktrees whose folders aren't gone, oldest first.
 pub async fn list_all(db: &Database) -> AppResult<Vec<Row>> {
-    Ok(
-        sqlx::query_as::<_, Row>(select_rows!("order by created_at"))
+    present(
+        sqlx::query_as(select_rows!("order by created_at"))
             .fetch_all(db.read())
             .await?,
     )
+    .await
+}
+
+/// Leaves out worktrees deleted outside Patterm. Their records stay, because
+/// history links old conversations through them. One whose repository is
+/// missing too is kept: the drive may not be mounted. A linked worktree can be
+/// recorded as its own repository, which says nothing about the drive.
+async fn present(rows: Vec<Row>) -> AppResult<Vec<Row>> {
+    tokio::task::spawn_blocking(move || {
+        let gone = |path: &str| matches!(Path::new(path).try_exists(), Ok(false));
+        rows.into_iter()
+            .filter(|row| {
+                !gone(&row.worktree_path)
+                    || (row.repo_path != row.worktree_path && gone(&row.repo_path))
+            })
+            .collect()
+    })
+    .await
+    .map_err(AppError::internal)
 }
 
 pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
@@ -216,6 +263,125 @@ pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
                 format!("unknown worktree: {worktree_id}"),
             )
         })
+}
+
+/// Removes a finished worktree's directory, then forgets it. Refuses, and
+/// changes nothing, while a process runs there or Git would lose work. A main
+/// checkout, a path through a symlink, or a directory that's already gone is
+/// only forgotten.
+pub async fn remove(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<AbandonedWorktree> {
+    let row = find(&app.db, worktree_id).await?;
+    let (app, actor) = (app.clone(), actor.clone());
+    // Closing the caller can drop its MCP request, which would stop Git
+    // partway through the directory.
+    tokio::spawn(async move {
+        let deleted = remove_directory(&app, Path::new(&row.worktree_path)).await?;
+        Ok(AbandonedWorktree {
+            deleted,
+            ..abandon(&app, &row.id, &actor).await?
+        })
+    })
+    .await
+    .map_err(AppError::internal)?
+}
+
+async fn remove_directory(app: &App, path: &Path) -> AppResult<bool> {
+    let path = match patterm_platform::fs::canonicalize_async(&path).await {
+        Ok(real) if patterm_platform::path::same(&real, path) => real,
+        // A symlink may lead to another checkout than when this was linked.
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let dirs = git::run(
+        &path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    let mut dirs = dirs.lines();
+    let (own, common) = (dirs.next(), dirs.next().unwrap_or_default());
+    if own == Some(common) {
+        return Ok(false);
+    }
+    let name = path.display();
+    if let Some(user) = user_of(app, &path).await? {
+        return Err(AppError::refused(format!(
+            "{name} is still in use by {user}. Stop it, then abandon the worktree again"
+        )));
+    }
+    // Git refuses for uncommitted changes itself, except in files it was told
+    // to assume unchanged (a lowercase tag) or skip (`S`).
+    let files = git::run(&path, &["ls-files", "-v"])
+        .await
+        .map_err(GitError::into_http)?;
+    if let Some(file) = files
+        .lines()
+        .find(|file| file.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase()))
+    {
+        return Err(AppError::refused(format!(
+            "Git ignores changes to {} in {name}. Clear its assume-unchanged or skip-worktree flag, then abandon the worktree again",
+            &file[2..]
+        )));
+    }
+    // Nor does it check for commits only HEAD has.
+    let kept = git::run(
+        &path,
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            "HEAD",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    if kept.is_empty() {
+        return Err(AppError::refused(format!(
+            "{name} has commits that aren't on any branch. Put them on one, then abandon the worktree again"
+        )));
+    }
+    git::run(
+        Path::new(common),
+        &["worktree", "remove", "--", utf8(&path)?],
+    )
+    .await
+    .map_err(GitError::into_http)?;
+    Ok(true)
+}
+
+/// What still works in a directory: a live agent or command started there,
+/// asleep or not, or any other process of this user.
+async fn user_of(app: &App, directory: &Path) -> AppResult<Option<String>> {
+    let live: Vec<(String, String)> = sqlx::query_as(
+        "select processes.name, coalesce(sessions.cwd, processes.cwd) from processes
+         left join sessions on sessions.process_id = processes.id and sessions.exited_at is null
+         where processes.status = 'running' and coalesce(sessions.cwd, processes.cwd) is not null",
+    )
+    .fetch_all(app.db.read())
+    .await?;
+    if let Some((name, _)) = live.into_iter().find(|(_, cwd)| {
+        patterm_platform::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(directory))
+    }) {
+        return Ok(Some(name));
+    }
+    let directory = directory.to_owned();
+    tokio::task::spawn_blocking(move || {
+        Ok(patterm_platform::process::working_directories()?
+            .into_iter()
+            .find(|working| patterm_platform::path::contains(&directory, &working.directory))
+            .map(|working| format!("{} ({})", working.name, working.pid)))
+    })
+    .await
+    .map_err(AppError::internal)?
 }
 
 /// Forgets a worktree. Sessions and processes that worked in it lose the
@@ -256,17 +422,11 @@ pub async fn abandon(app: &App, worktree_id: &str, actor: &Actor) -> AppResult<A
     })
 }
 
-async fn insert(
-    app: &App,
-    row: Row,
-    event_type: &str,
-    actor: &Actor,
-) -> AppResult<CreatedWorktree> {
+async fn insert_in(tx: &mut SqliteConnection, row: &Row, actor: &Actor) -> AppResult<()> {
     let created_by = actor
         .id
         .clone()
         .unwrap_or_else(|| actor.kind.as_str().to_owned());
-    let mut tx = app.db.begin().await?;
     sqlx::query(
         "insert into worktrees (id, project_id, repo_path, worktree_path, branch, created_by, created_at)
          values (?, ?, ?, ?, ?, ?, ?)",
@@ -278,8 +438,26 @@ async fn insert(
     .bind(&row.branch)
     .bind(&created_by)
     .bind(now_iso())
-    .execute(&mut *tx)
+    .execute(tx)
     .await?;
+    Ok(())
+}
+
+async fn forget(app: &App, worktree_id: &str) -> AppResult<()> {
+    sqlx::query("delete from worktrees where id = ?")
+        .bind(worktree_id)
+        .execute(app.db.write())
+        .await?;
+    Ok(())
+}
+
+/// Adds the event to the timeline, refusing if the project is gone.
+async fn record_in(
+    tx: &mut SqliteConnection,
+    row: &Row,
+    event_type: &str,
+    actor: &Actor,
+) -> AppResult<()> {
     TimelineEvent {
         event_type,
         project_id: Some(&row.project_id),
@@ -293,13 +471,9 @@ async fn insert(
             "branch": row.branch,
         }),
     }
-    .append_in(&mut tx)
+    .append_in(tx)
     .await?;
-    tx.commit().await?;
-    changed(app).await;
-    Ok(CreatedWorktree {
-        worktree: row.into(),
-    })
+    Ok(())
 }
 
 /// Adds `/.worktrees/` to the repository's `info/exclude`, shared by every
@@ -332,6 +506,7 @@ async fn ignore_worktrees(repo: &Path) -> AppResult<()> {
 /// A path as Node's `path.resolve` gives it: against the server's working
 /// directory, with `.` and `..` resolved by name.
 fn absolute(path: &str) -> AppResult<PathBuf> {
+    let path = patterm_platform::path::native(path);
     Ok(crate::paths::normalise(
         &std::env::current_dir()?.join(path),
     ))

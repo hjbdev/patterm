@@ -6,8 +6,6 @@
 //! with a trained zstd dictionary, and the FTS5 index reads them back through
 //! the `history_text` function that every connection registers.
 
-#[cfg(test)]
-mod bindings;
 mod codec;
 mod families;
 mod import;
@@ -19,8 +17,6 @@ mod prose;
 mod read;
 mod redact;
 mod search;
-#[cfg(feature = "semantic")]
-pub mod semantic;
 mod sources;
 pub mod staging;
 mod summary;
@@ -50,9 +46,10 @@ pub use media::{MediaData, MediaItem, MediaList, MediaQuery, ResumedConversation
 pub use prose::label as prose_label;
 pub use read::{
     Archive, ArchiveQuery, Conversation, ConversationList, ConversationPage, GetQuery, ImportBatch,
-    ImportFile, ImportStatus, ListQuery, Media, Message, MessageText, ProseConversation,
-    ProseMessage, ProseQuery, Provider, Reader, SessionState, Tail, TailView,
+    ImportFile, ImportStatus, ListQuery, Media, Message, ProseConversation, ProseMessage,
+    ProseQuery, Provider, Reader, SessionState, Tail, TailView,
 };
+pub use redact::{Redacted, Redactor};
 pub use search::{
     ArtifactHit, ArtifactSearch, ConversationHit, ConversationHits, ConversationSearch, MessageHit,
     MessageSearch, MessageSearchResults, SearchMatch,
@@ -88,9 +85,6 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("import check failed: {0}")]
     Verification(String),
-    #[cfg(feature = "semantic")]
-    #[error(transparent)]
-    Embedding(#[from] patterm_llama::Error),
 }
 
 impl From<sqlx::Error> for Error {

@@ -8,11 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use patterm_platform::ipc;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use super::HostError;
@@ -40,7 +39,7 @@ type Pending = Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>;
 
 #[derive(Debug)]
 pub struct HostConnection {
-    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    writer: tokio::sync::Mutex<ipc::WriteHalf>,
     pending: Arc<Pending>,
     next_id: AtomicU64,
 }
@@ -61,7 +60,7 @@ impl HostConnection {
     /// Connects and starts reading. The frame channel closes when the
     /// connection ends; requests in flight then fail and are never retried.
     pub async fn connect(socket: &Path) -> std::io::Result<(Self, mpsc::Receiver<Frame>)> {
-        let (reader, writer) = UnixStream::connect(socket).await?.into_split();
+        let (reader, writer) = ipc::split(ipc::connect(socket).await?);
         let pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (frames, received) = mpsc::channel(FRAME_QUEUE);
         tokio::spawn(read_frames(reader, Arc::clone(&pending), frames));
@@ -71,6 +70,10 @@ impl HostConnection {
             next_id: AtomicU64::new(1),
         };
         Ok((connection, received))
+    }
+
+    pub fn is_open(&self) -> bool {
+        lock(&self.pending).is_some()
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Reply {
@@ -94,6 +97,7 @@ impl HostConnection {
         let written = self.writer.lock().await.write_all(&line).await;
         if let Err(error) = written {
             forget(&self.pending, id);
+            lock(&self.pending).take();
             return Err(error.into());
         }
         match tokio::time::timeout(timeout, reply).await {
@@ -107,7 +111,7 @@ impl HostConnection {
     }
 }
 
-async fn read_frames(reader: OwnedReadHalf, pending: Arc<Pending>, frames: mpsc::Sender<Frame>) {
+async fn read_frames(reader: ipc::ReadHalf, pending: Arc<Pending>, frames: mpsc::Sender<Frame>) {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let result: Result<(), HostError> = async {
         loop {

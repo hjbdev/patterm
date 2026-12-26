@@ -51,13 +51,18 @@ impl AppState {
             self.typefaces.interface = Some((saved.ui_font.clone(), pick));
             changed = true;
         }
-        if self.typefaces.terminal.as_ref().is_none_or(|(font, _)| *font != saved.terminal_font) {
+        if self
+            .typefaces
+            .terminal
+            .as_ref()
+            .is_none_or(|(font, _)| *font != saved.terminal_font)
+        {
             let (pick, preview) = fonts::use_terminal(&saved.terminal_font);
             if let Some(file) = preview {
                 tx.add_static_font(file);
             }
             self.typefaces.terminal = Some((saved.terminal_font.clone(), pick));
-            self.refit_terminal();
+            self.refit_terminals();
             changed = true;
         }
         changed

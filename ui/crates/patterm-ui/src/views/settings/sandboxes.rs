@@ -19,9 +19,7 @@ use crate::state::settings::bounded_value;
 use crate::state::settings::sandboxes::TokenForceConfirm;
 use crate::state::usage::ago_label;
 
-use super::{
-    Fit, harness_label, settings_list, settings_row, settings_section, subtle_badge,
-};
+use super::{Fit, settings_list, settings_row, settings_section, subtle_badge};
 
 pub(super) const DESCRIPTION: &str = "Run Claude or Codex agents in isolated Sprites sandboxes from an empty folder or a committed Git repository. Settings apply per host; turning this off only stops new sandbox launches and keeps existing sandboxes accessible.";
 
@@ -33,23 +31,26 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
 
     // 1. Experimental opt-in
     let enabled = view.is_some_and(|v| v.settings.enabled);
-    let mut toggle = forms::switch_only(
+    let toggle = forms::switch_only(
         enabled,
         "Enable Sprites sandboxes",
+        view.is_none() || !supported || sb.saving,
         |st: &mut AppState| st.settings_sandboxes_toggle_enabled(),
         k,
     )
     .key("settings-sandboxes-enabled");
-    if view.is_none() || !supported || sb.saving {
-        toggle = toggle.disabled(true).opacity(0.5);
-    }
 
     let mut opt_in_body = col().w_full().gap(12.0);
     if let Some(v) = view
         && !v.supported
     {
+        let reason = v
+            .unsupported_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("This host does not support Sprites sandboxes. Upgrade Patterm on this host to enable them.");
         opt_in_body = opt_in_body.child(
-            text("This host does not support Sprites sandboxes. Upgrade Patterm on this host to enable them.")
+            text(reason)
                 .key("settings-sandboxes-unsupported")
                 .role("status")
                 .font(ty::caption())
@@ -217,29 +218,20 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         SessionPlacement::Sandbox => 0,
         SessionPlacement::Local => 1,
     });
-    let placement_ctrl = if view.is_some() && supported && !sb.saving {
-        forms::segmented(
-            &["New sandbox", "Local"],
-            None,
-            Some(default_idx),
-            "Default placement",
-            |st: &mut AppState, i, _| {
-                st.settings_sandboxes_set_default_placement(if i == 0 {
-                    SessionPlacement::Sandbox
-                } else {
-                    SessionPlacement::Local
-                });
-            },
-            k,
-        )
-    } else {
-        forms::segmented_disabled(
-            &["New sandbox", "Local"],
-            Some(default_idx),
-            "Default placement",
-            k,
-        )
-    }
+    let placement_disabled = !(view.is_some() && supported && !sb.saving);
+    let placement_ctrl = forms::segmented(
+        &["New sandbox", "Local"],
+        Some(default_idx),
+        "Default placement",
+        placement_disabled,
+        |st: &mut AppState, i, _| {
+            st.settings_sandboxes_set_default_placement(if i == 0 {
+                SessionPlacement::Sandbox
+            } else {
+                SessionPlacement::Local
+            });
+        },
+    )
     .key("settings-sandboxes-default-placement");
 
     let placement_desc = match view {
@@ -303,7 +295,7 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .map(|v| {
             v.supported_harnesses
                 .iter()
-                .map(|h| harness_label(*h))
+                .map(|h| h.label())
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -457,7 +449,7 @@ fn workspace_item(s: &AppState, ws: &SandboxWorkspace, k: &Kit, fit: Fit) -> El 
         )
         .child(subtle_badge(&ws.provider_label, k))
         .child(state_badge(ws.state, k))
-        .child(subtle_badge(harness_label(ws.harness), k));
+        .child(subtle_badge(ws.harness.label(), k));
     if ws.cleanup_verified {
         title = title.child(
             Badge::new("Cleanup verified")
@@ -668,8 +660,6 @@ pub(super) fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_sandboxes_cancel_token_confirm(),
         |st: &mut AppState| st.settings_sandboxes_confirm_token_force(),

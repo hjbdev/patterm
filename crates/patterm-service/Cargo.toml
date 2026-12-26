@@ -1,0 +1,15 @@
+[package]
+name = "patterm-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+patterm-platform = { path = "../patterm-platform" }
+
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,48 +1,31 @@
 //! Bots settings pages (`BotSettings.vue` + `BotEditorSettings.vue` + `FaceMaker.vue`).
 
 use patterm_protocol::bots::{
-    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotVoiceAcknowledgements, BotVoiceName,
-    BotVoiceProfile, DiscordBotStatus, DiscordState,
+    ASSISTANT_BOT_ID, Bot, BotAvatarKind, BotVoiceAcknowledgements, BotVoiceName, BotVoiceProfile,
+    DiscordBotStatus, DiscordState,
 };
 use patterm_protocol::harnesses::{
     FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
     HarnessId, ProfileLook,
 };
-use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption, TextArea, TextInput,
 };
 
+use crate::activity::AgentActivity;
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
 use crate::state::settings::bots::{
-    self, BotEditor, BotPurviewDraft, CUSTOM_MODEL, DEFAULT_MODEL, EMOJI, FacePart, MEMORY_BUDGETS,
-    RestartNeed,
+    self, BotEditor, BotPurviewDraft, CUSTOM_MODEL, DEFAULT_MODEL, EMOJI, FacePart, RestartNeed,
 };
-use crate::state::settings::{SettingsSection, harness_label, purview_label};
+use crate::state::settings::{SettingsSection, purview_label};
+use crate::views::bots::{avatar_el, face_avatar};
 
 use super::{
-    Fit, choice_segmented, dialog_width, divider, error_line, field, settings_panel, settings_row,
+    Fit, dialog_width, divider, field, harness_picker, settings_panel, settings_row,
     settings_section,
-};
-
-static SPARKLE: Icon = Icon {
-    name: "sparkle",
-    view: 24.0,
-    body: r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" fill="currentColor"/>"#,
-};
-
-static DICES: Icon = Icon {
-    name: "dices",
-    view: 24.0,
-    body: r#"<rect width="12" height="12" x="2" y="10" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6 18h.01M10 14h.01M15 6h.01M18 9h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-static LINK_ICON: Icon = Icon {
-    name: "external-link",
-    view: 24.0,
-    body: r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Whether a bot has a running process and a live session, as Vue's list status says.
@@ -55,10 +38,7 @@ pub fn status_label(s: &AppState, bot: &Bot) -> &'static str {
     }
     let item = s.bots.bots.iter().find(|item| {
         item.id == bot.id
-            || bot
-                .host
-                .as_deref()
-                .is_some_and(|host| item.id == format!("{host}:{}", bot.id))
+            || bot.host.as_deref().is_some_and(|host| item.id == format!("{host}:{}", bot.id))
             || s.settings
                 .host
                 .selected()
@@ -66,7 +46,9 @@ pub fn status_label(s: &AppState, bot: &Bot) -> &'static str {
     });
     match item {
         None => "Starting",
-        Some(item) if item.process_id.is_some() && item.activity != "dead" => "Running",
+        Some(item) if item.process_id.is_some() && item.activity != AgentActivity::Dead => {
+            "Running"
+        }
         Some(item) if item.session_id.is_some() => "Stopped",
         Some(_) => "Starting",
     }
@@ -98,12 +80,10 @@ fn list_panel(s: &AppState, k: &Kit, fit: Fit) -> El {
             .center_y()
             .child(avatar_el(s, &bot.avatar, 22.0).key(format!("settings-bot-avatar-{}", bot.id)))
             .child(super::item_title(bot.name.clone()))
-            .children((!bot.enabled).then(|| {
-                text("Off")
-                    .font(ty::caption())
-                    .color(c.text_muted_80)
-                    .single_line()
-            }))
+            .children(
+                (!bot.enabled)
+                    .then(|| text("Off").font(ty::caption()).color(c.text_muted_80).single_line()),
+            )
             .children(bot.pinned.then(|| {
                 icon(&icons::PIN, 12.0)
                     .key(format!("settings-bot-pin-{}", bot.id))
@@ -112,7 +92,7 @@ fn list_panel(s: &AppState, k: &Kit, fit: Fit) -> El {
             }));
         let meta = format!(
             "{} · {} · {} · {}",
-            harness_label(bot.harness),
+            bot.harness.label(),
             bots::bot_model_summary(s, bot),
             purview_label(&bot.purview),
             status_label(s, bot),
@@ -120,6 +100,7 @@ fn list_panel(s: &AppState, k: &Kit, fit: Fit) -> El {
         let toggle = forms::switch_only(
             bot.enabled,
             format!("Run {}", bot.name),
+            false,
             move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
             k,
         )
@@ -203,7 +184,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let is_assistant = bot.id == ASSISTANT_BOT_ID;
     let summary = format!(
         "{} · {} · {}",
-        harness_label(bot.harness),
+        bot.harness.label(),
         purview_label(&bot.purview),
         status_label(s, bot),
     );
@@ -211,12 +192,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
-        .child(
-            text(bot.name.clone())
-                .font(ty::sidebar_title())
-                .color(c.primary)
-                .single_line(),
-        )
+        .child(text(bot.name.clone()).font(ty::sidebar_title()).color(c.primary).single_line())
         .child(text(summary).font(ty::caption()).color(c.text_muted).wrap());
     let toggle_id = bot.id.clone();
     let delete_id = bot.id.clone();
@@ -226,11 +202,8 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
         .child(
             forms::switch_only(
                 bot.enabled,
-                format!(
-                    "Turn {} {}",
-                    bot.name,
-                    if bot.enabled { "off" } else { "on" }
-                ),
+                format!("Turn {} {}", bot.name, if bot.enabled { "off" } else { "on" }),
+                false,
                 move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
                 k,
             )
@@ -244,12 +217,7 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
             .key("settings-bot-delete")
         }));
     let head = if fit.roomy {
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_start()
-            .child(heading)
-            .child(actions)
+        row().w_full().gap(16.0).items_start().child(heading).child(actions)
     } else {
         col().w_full().gap(12.0).child(heading).child(actions)
     };
@@ -268,20 +236,16 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
         .press_scale(0.97)
         .on_press(|st: &mut AppState| st.settings_back_from_bot_page())
         .child(icon(&icons::CHEVRON_LEFT, 14.0).color(c.text_muted))
-        .child(
-            text("Bots")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        .child(text("Bots").font(ty::caption()).color(c.text_muted).single_line());
 
-    let mut sections: Vec<El> = Vec::new();
-    sections.push(profile_section(s, k, fit, ed, bot));
-    sections.push(avatar_section(s, k, fit, ed, bot));
-    sections.push(model_section(s, k, fit, ed, bot, layer));
-    sections.push(projects_section(s, k, fit, ed, bot));
-    sections.push(behaviour_section(s, k, fit, ed, bot, layer));
-    sections.push(voice_section(s, k, fit, ed, bot, layer));
+    let mut sections: Vec<El> = vec![
+        profile_section(s, k, fit, ed, bot),
+        avatar_section(s, k, fit, ed, bot),
+        model_section(s, k, fit, ed, bot, layer),
+        projects_section(s, k, fit, ed, bot),
+        behaviour_section(k, fit, bot),
+        voice_section(s, k, fit, ed, bot, layer),
+    ];
     if s.settings.host.selected().is_none() {
         sections.push(discord_section(s, k, fit, ed, bot));
     }
@@ -298,13 +262,12 @@ fn editor_panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .child(back)
                 .child(head.key("settings-bot-heading"))
-                .children(s.settings.error.clone().map(|e| {
-                    text(e)
-                        .key("settings-bot-error")
-                        .font(ty::caption())
-                        .color(c.danger)
-                        .wrap()
-                }))
+                .children(
+                    s.settings
+                        .error
+                        .clone()
+                        .map(|e| components::error_line(e).key("settings-bot-error")),
+                )
                 .children(
                     s.settings
                         .bots_ui
@@ -329,7 +292,7 @@ fn restart_banner(s: &AppState, k: &Kit, fit: Fit, bot: &Bot, offer: &bots::Rest
         format!(
             "{} moves to {} when it restarts, on a new conversation or the last one it had there.",
             bot.name,
-            harness_label(bot.harness)
+            bot.harness.label()
         )
     } else {
         format!("Its new settings apply when {} restarts.", bot.name)
@@ -373,35 +336,20 @@ fn restart_banner(s: &AppState, k: &Kit, fit: Fit, bot: &Bot, offer: &bots::Rest
         .gap(2.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(
-            text(text_line)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .children(offer.error.clone().map(|error| {
-            text(error)
-                .key("settings-bot-restart-error")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
-        }));
+        .child(text(text_line).font(ty::caption()).color(c.text_muted).wrap())
+        .children(
+            offer
+                .error
+                .clone()
+                .map(|error| components::error_line(error).key("settings-bot-restart-error")),
+        );
     let body = if fit.roomy {
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(msg)
-            .child(buttons)
+        row().w_full().gap(12.0).center_y().child(msg).child(buttons)
     } else {
         col().w_full().gap(10.0).child(msg).child(buttons)
     };
     let _ = s;
-    col()
-        .key("settings-bot-restart")
-        .w_full()
-        .py(16.0)
-        .child(body)
+    col().key("settings-bot-restart").w_full().py(16.0).child(body)
 }
 
 fn row_with_error(
@@ -418,13 +366,11 @@ fn row_with_error(
         row_el = row_el.pl(24.0);
     }
     if let Some(error) = error {
-        col().w_full().gap(4.0).child(row_el).child(
-            text(error.clone())
-                .role("alert")
-                .font(ty::caption())
-                .color(ds::c().danger)
-                .wrap(),
-        )
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(row_el)
+            .child(components::error_line(error.clone()))
     } else {
         col().w_full().child(row_el)
     }
@@ -461,6 +407,7 @@ fn profile_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) -
     let pinned = forms::switch_only(
         bot.pinned,
         format!("Pin {} to rail", bot.name),
+        false,
         move |st: &mut AppState| st.settings_bot_toggle_pinned(&pin_id),
         k,
     )
@@ -508,89 +455,20 @@ fn profile_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) -
 
 // ── Avatar + FaceMaker ───────────────────────────────────────────────────
 
-/// `BotAvatar.vue`: face SVG, emoji, square picture (drawn circularly), or Patterm mark.
-pub(crate) fn avatar_el(s: &AppState, avatar: &BotAvatar, size: f32) -> El {
-    let c = ds::c();
-    match avatar.kind {
-        BotAvatarKind::Mark => col()
-            .w(size)
-            .h(size)
-            .radius(r::FULL)
-            .center()
-            .fill(c.muted)
-            .child(icon(&SPARKLE, size * 0.55).color(c.primary.alpha(0.80)))
-            .a11y_hidden(),
-        BotAvatarKind::Emoji => {
-            let px = (size * 0.84).round();
-            col().w(size).h(size).center().child(
-                text(avatar.emoji.clone().unwrap_or_default())
-                    .font(rune::TextStyle::new(px, 400.0).lh(px))
-                    .single_line()
-                    .a11y_hidden(),
-            )
-        }
-        BotAvatarKind::Picture => {
-            if let Some(img) = avatar
-                .picture
-                .as_deref()
-                .and_then(|url| s.decode_data_url(url, size.max(32.0)))
-            {
-                el().w(size)
-                    .h(size)
-                    .radius(r::FULL)
-                    .clip_rounded(size / 2.0)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
-                    .a11y_hidden()
-            } else {
-                face_el(s, &avatar.look, size)
-            }
-        }
-        BotAvatarKind::Face => face_el(s, &avatar.look, size),
-    }
-}
-
-fn face_el(s: &AppState, look: &ProfileLook, size: f32) -> El {
-    let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
-    el().w(size)
-        .h(size)
-        .pixels_fit(img.pixels(), SurfaceFit::Fit)
-        .a11y_hidden()
-}
-
-fn face_hue(color: FaceColor) -> f32 {
-    match color {
-        FaceColor::Red => 25.0,
-        FaceColor::Orange => 50.0,
-        FaceColor::Amber => 78.0,
-        FaceColor::Yellow => 102.0,
-        FaceColor::Lime => 128.0,
-        FaceColor::Green => 150.0,
-        FaceColor::Teal => 180.0,
-        FaceColor::Cyan => 205.0,
-        FaceColor::Sky => 232.0,
-        FaceColor::Blue => 258.0,
-        FaceColor::Indigo => 280.0,
-        FaceColor::Violet => 300.0,
-        FaceColor::Purple => 318.0,
-        FaceColor::Pink => 345.0,
-        FaceColor::White | FaceColor::Graphite => 0.0,
-    }
-}
-
 fn face_dot(color: FaceColor) -> El {
-    let fill = match color {
-        FaceColor::White => rune::oklcha(0.95, 0.0, 0.0, 1.0),
-        FaceColor::Graphite => rune::oklcha(0.45, 0.0, 0.0, 1.0),
-        _ => rune::oklcha(0.72, 0.16, face_hue(color), 1.0),
+    let fill = match ds::face_hue(color) {
+        Some(hue) => rune::oklcha(0.72, 0.16, hue, 1.0),
+        None if color == FaceColor::White => rune::oklcha(0.95, 0.0, 0.0, 1.0),
+        None => rune::oklcha(0.45, 0.0, 0.0, 1.0),
     };
     el().w(18.0).h(18.0).radius(9.0).fill(fill)
 }
 
 fn face_halo(color: FaceColor) -> Color {
-    match color {
-        FaceColor::White => rune::oklcha(0.8, 0.0, 0.0, 0.14),
-        FaceColor::Graphite => rune::oklcha(0.5, 0.0, 0.0, 0.16),
-        _ => rune::oklcha(0.6, 0.16, face_hue(color), 0.20),
+    match ds::face_hue(color) {
+        Some(hue) => rune::oklcha(0.6, 0.16, hue, 0.20),
+        None if color == FaceColor::White => rune::oklcha(0.8, 0.0, 0.0, 0.14),
+        None => rune::oklcha(0.5, 0.0, 0.0, 0.16),
     }
 }
 
@@ -612,12 +490,8 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         BotAvatarKind::Picture => 2,
         BotAvatarKind::Mark => 3,
     };
-    let kind_control = choice_segmented(
-        "bot-avatar-kind",
-        &kinds,
-        kind_idx,
-        "Avatar",
-        |st: &mut AppState, i| {
+    let kind_control =
+        forms::segmented(&kinds, Some(kind_idx), "Avatar", false, |st: &mut AppState, i, _| {
             let kind = match i {
                 0 => BotAvatarKind::Face,
                 1 => BotAvatarKind::Emoji,
@@ -625,14 +499,14 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
                 _ => BotAvatarKind::Mark,
             };
             st.settings_bot_choose_avatar_kind(kind);
-        },
-    );
+        })
+        .key("bot-avatar-kind");
     let mut controls = col().min_w(0.0).items_start().gap(8.0).child(kind_control);
     if ed.avatar_kind == BotAvatarKind::Face {
         let shuffle = Button::new("Shuffle")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .icon(&DICES)
+            .icon(&icons::DICES)
             .on_press(|st: &mut AppState| st.settings_bot_shuffle_face())
             .build(k)
             .key("bot-avatar-shuffle");
@@ -661,24 +535,17 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         .child(controls);
     let mut body = col().w_full().gap(12.0).child(top);
     if let Some(error) = &ed.avatar_error {
-        body = body.child(
-            text(error.clone())
-                .key("bot-avatar-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        body = body.child(components::error_line(error.clone()).key("bot-avatar-error"));
     }
     match ed.avatar_kind {
         BotAvatarKind::Face => {
             let part_labels = ["Body", "Face", "Hat", "Motion"];
-            let part_control = choice_segmented(
-                "bot-face-part",
+            let part_control = forms::segmented(
                 &part_labels,
-                ed.avatar_part.index(),
+                Some(ed.avatar_part.index()),
                 "Face part",
-                |st: &mut AppState, i| {
+                false,
+                |st: &mut AppState, i, _| {
                     st.settings_bot_set_avatar_part(match i {
                         0 => FacePart::Body,
                         1 => FacePart::Face,
@@ -686,7 +553,8 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
                         _ => FacePart::Motion,
                     });
                 },
-            );
+            )
+            .key("bot-face-part");
             body = body
                 .child(row().key("bot-face-part-row").w_full().child(part_control))
                 .children(face_maker_rows(s, ed));
@@ -739,12 +607,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
                 .width(Some(64.0))
                 .height(32.0)
                 .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .bot_editor
-                        .as_mut()
-                        .expect("bot editor")
-                        .custom_emoji
+                    &mut st.settings.bot_editor.as_mut().expect("bot editor").custom_emoji
                 })
                 .on_change(|st: &mut AppState, _| st.settings_bot_custom_emoji_changed())
                 .on_submit(|st: &mut AppState, _| st.settings_bot_custom_emoji_changed())
@@ -782,7 +645,7 @@ fn face_preview_option(
     let c = ds::c();
     let inner = match (swatch, preview) {
         (Some(color), _) => face_dot(color),
-        (_, Some(look)) => face_el(s, look, 24.0),
+        (_, Some(look)) => face_avatar(s, look, 24.0),
         _ => el(),
     };
     let size = if swatch.is_some() { 32.0 } else { 40.0 };
@@ -792,6 +655,7 @@ fn face_preview_option(
         .label(format!("{row_label} {option_label}"))
         .help(option_label.to_owned())
         .checked(selected)
+        .focus_selected(selected)
         .focusable(true)
         .w(size)
         .h(size)
@@ -836,7 +700,7 @@ fn face_row(label: &str, row_key: &str, options: Vec<El>) -> El {
                 .single_line(),
         )
         .child(
-            row()
+            forms::radio_group(row(), label)
                 .min_w(0.0)
                 .grow(1.0)
                 .gap(2.0)
@@ -1286,34 +1150,19 @@ fn select_control(
     access: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune_kit::SelectState + 'static,
     on_choose: impl Fn(&mut AppState, &str, &mut Tx) + Clone + 'static,
 ) -> El {
-    let el = if fit.mobile {
-        components::inline_select_mobile(
-            key,
-            state,
-            options,
-            access,
-            current,
-            label,
-            Placement::BottomStart,
-            on_choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::inline_select(
-            key,
-            state,
-            options,
-            access,
-            current,
-            label,
-            Placement::BottomStart,
-            on_choose,
-            k,
-            layer,
-        )
-    };
+    let el = components::inline_select(
+        key,
+        state,
+        options,
+        access,
+        current,
+        label,
+        Placement::BottomStart,
+        on_choose,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     el.min_w(176.0).shrink_by(0.0)
 }
 
@@ -1343,7 +1192,7 @@ fn disabled_choice(key: &str, label: &str, value: &str) -> El {
 
 fn profile_label(preset_harness: HarnessId, name: &str) -> String {
     if name.eq_ignore_ascii_case("default") {
-        harness_label(preset_harness).to_owned()
+        preset_harness.label().to_owned()
     } else {
         name.to_owned()
     }
@@ -1357,24 +1206,23 @@ fn model_section(
     bot: &Bot,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = ds::c();
     let _ = bot;
-    let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
-    let harness_idx = HarnessId::ALL
-        .iter()
-        .position(|h| *h == ed.model.harness)
-        .unwrap_or(0);
-    let harness = choice_segmented(
-        "bot-model-harness",
+    let harness_labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
+    let harness_idx = HarnessId::ALL.iter().position(|h| *h == ed.model.harness).unwrap_or(0);
+    let harness = forms::segmented(
         &harness_labels,
-        harness_idx,
+        Some(harness_idx),
         "Harness",
-        |st: &mut AppState, i| {
+        false,
+        |st: &mut AppState, i, _| {
             if let Some(h) = HarnessId::ALL.get(i) {
                 st.settings_bot_choose_harness(*h);
             }
         },
-    );
+    )
+    .key("bot-model-harness")
+    // Each pick starts a new conversation, so arrow keys only move and Space picks.
+    .no_focus_follows();
     let mut rows = col().w_full().gap(20.0).child(
         settings_row(
             "Harness",
@@ -1397,7 +1245,7 @@ fn model_section(
                     format!(
                         "{} · {}",
                         profile_label(preset.harness, &preset.name),
-                        harness_label(preset.harness)
+                        preset.harness.label()
                     ),
                 )
             })
@@ -1415,14 +1263,7 @@ fn model_section(
             &preset_options,
             None,
             "Copy a profile's settings",
-            |st| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .copy_select
-            },
+            |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").copy_select,
             choose,
         );
         rows = rows.child(
@@ -1463,14 +1304,7 @@ fn model_section(
         &model_options,
         Some(ed.model.model_choice.as_str()),
         "Model",
-        |st| {
-            &mut st
-                .settings
-                .bot_editor
-                .as_mut()
-                .expect("bot editor")
-                .model_select
-        },
+        |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").model_select,
         choose_model,
     );
     rows = rows.child(
@@ -1483,13 +1317,7 @@ fn model_section(
             .width(None)
             .height(32.0)
             .on_edit(|st: &mut AppState| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .model
-                    .custom_model
+                &mut st.settings.bot_editor.as_mut().expect("bot editor").model.custom_model
             })
             .on_submit(|st: &mut AppState, _| st.settings_bot_save_custom_model())
             .on_blur(|st: &mut AppState, _| st.settings_bot_save_custom_model())
@@ -1527,14 +1355,7 @@ fn model_section(
             &options,
             Some(ed.model.reasoning.as_str()),
             "Reasoning",
-            |st| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .reasoning_select
-            },
+            |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").reasoning_select,
             choose,
         )
     };
@@ -1558,28 +1379,14 @@ fn model_section(
             &options,
             Some(ed.model.service_tier.as_str()),
             "Speed",
-            |st| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .speed_select
-            },
+            |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").speed_select,
             choose,
         );
         rows =
             rows.child(settings_row("Speed", None, speed_control, false, fit).key("bot-speed-row"));
     }
     if let Some(error) = &ed.model_error {
-        rows = rows.child(
-            text(error.clone())
-                .key("bot-model-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        rows = rows.child(components::error_line(error.clone()).key("bot-model-error"));
     }
     settings_section("model", "Model", None, None, rows, fit)
 }
@@ -1609,19 +1416,20 @@ fn projects_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
         BotPurviewDraft::All => "It lists in every project.",
         BotPurviewDraft::None => "It only talks, and starts no agents.",
     };
-    let control = choice_segmented(
-        "bot-projects-kind",
+    let control = forms::segmented(
         &["None", "Chosen", "All"],
-        ed.purview_kind.index(),
+        Some(ed.purview_kind.index()),
         "Projects",
-        |st: &mut AppState, i| {
+        false,
+        |st: &mut AppState, i, _| {
             st.settings_bot_choose_purview(match i {
                 0 => BotPurviewDraft::None,
                 1 => BotPurviewDraft::Named,
                 _ => BotPurviewDraft::All,
             });
         },
-    );
+    )
+    .key("bot-projects-kind");
     let row_el =
         settings_row("Works in", Some(desc.into()), control, false, fit).key("bot-projects-row");
     let mut body = col().w_full().gap(12.0).child(row_el);
@@ -1638,12 +1446,8 @@ fn projects_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
             .radius(r::MD)
             .border(1.0, Color::WHITE.alpha(0.06));
         if projects.is_empty() {
-            list = list.child(
-                text("No projects yet.")
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .wrap(),
-            );
+            list =
+                list.child(text("No projects yet.").font(ty::caption()).color(c.text_muted).wrap());
         }
         for project in projects {
             let checked = ed.project_ids.iter().any(|id| id == &project.id);
@@ -1673,85 +1477,13 @@ fn projects_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
     settings_section("projects", "Projects", None, None, body, fit)
 }
 
-fn behaviour_section(
-    s: &AppState,
-    k: &Kit,
-    fit: Fit,
-    ed: &BotEditor,
-    bot: &Bot,
-    layer: &mut Vec<El>,
-) -> El {
-    let id = bot.id.clone();
-    let memory_on = bot.memory;
+fn behaviour_section(k: &Kit, fit: Fit, bot: &Bot) -> El {
     let digests_on = bot.digests;
     let focus_on = bot.focus;
     let requests_on = bot.requests;
-    let memory = settings_row(
-        "Memory",
-        Some(if bot.id == ASSISTANT_BOT_ID {
-            "Shared memory for the assistant, routines and agents in every project.".into()
-        } else {
-            "Reads and adds to the shared memory.".into()
-        }),
-        forms::switch_only(
-            bot.memory,
-            "Memory",
-            move |st: &mut AppState| st.settings_bot_set_memory(!memory_on),
-            k,
-        )
-        .key("bot-memory"),
-        true,
-        fit,
-    )
-    .key("bot-memory-row");
-    let mut rows = col().w_full().gap(20.0).child(memory);
-    if bot.memory {
-        let options: Vec<SelectOption> = MEMORY_BUDGETS
-            .into_iter()
-            .map(|budget| {
-                SelectOption::new(
-                    budget.to_string(),
-                    format!("≈ {} tokens", thousands(budget)),
-                )
-            })
-            .collect();
-        let _ = &id;
-        let budget = bot.memory_budget_tokens.to_string();
-        let choose =
-            |st: &mut AppState, value: &str, _: &mut Tx| st.settings_bot_set_memory_budget(value);
-        let control = select_control(
-            s,
-            k,
-            fit,
-            layer,
-            "bot-memory-budget",
-            &ed.memory_select,
-            &options,
-            Some(budget.as_str()),
-            "Memory context budget",
-            |st| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .memory_select
-            },
-            choose,
-        );
-        rows = rows.child(
-            settings_row(
-                "Budget",
-                Some("How much memory it reads at the start of a conversation.".into()),
-                control,
-                false,
-                fit,
-            )
-            .key("bot-memory-budget-row")
-            .pl(24.0),
-        );
-    }
-    rows = rows
+    let rows = col()
+        .w_full()
+        .gap(20.0)
         .child(
             settings_row(
                 "Digests",
@@ -1759,6 +1491,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.digests,
                     "Digests",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_digests(!digests_on),
                     k,
                 )
@@ -1775,6 +1508,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.focus,
                     "Focus mode",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_focus(!focus_on),
                     k,
                 )
@@ -1791,6 +1525,7 @@ fn behaviour_section(
                 forms::switch_only(
                     bot.requests,
                     "Agent requests",
+                    false,
                     move |st: &mut AppState| st.settings_bot_set_requests(!requests_on),
                     k,
                 )
@@ -1823,6 +1558,7 @@ fn voice_section(
         forms::switch_only(
             bot.voice.enabled,
             "Voice calls",
+            false,
             move |st: &mut AppState| st.settings_bot_set_voice_enabled(!voice_on),
             k,
         )
@@ -1842,11 +1578,7 @@ fn voice_section(
             };
             voice_options.push(SelectOption::new(voice.clone(), label));
         }
-        let current = bot
-            .voice
-            .voice
-            .map(BotVoiceName::as_str)
-            .unwrap_or("default");
+        let current = bot.voice.voice.map(BotVoiceName::as_str).unwrap_or("default");
         let choose =
             |st: &mut AppState, value: &str, _: &mut Tx| st.settings_bot_choose_voice(value);
         let voice_control = select_control(
@@ -1859,14 +1591,7 @@ fn voice_section(
             &voice_options,
             Some(current),
             "Voice",
-            |st| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .voice_select
-            },
+            |st| &mut st.settings.bot_editor.as_mut().expect("bot editor").voice_select,
             choose,
         );
         rows = rows.child(
@@ -1879,19 +1604,20 @@ fn voice_section(
         } else {
             0
         };
-        let profile = choice_segmented(
-            "bot-voice-profile",
+        let profile = forms::segmented(
             &["Codex default", "Patterm"],
-            profile_idx,
+            Some(profile_idx),
             "Voice profile",
-            |st: &mut AppState, i| {
+            false,
+            |st: &mut AppState, i, _| {
                 st.settings_bot_set_voice_profile(if i == 0 {
                     BotVoiceProfile::Codex
                 } else {
                     BotVoiceProfile::Patterm
                 });
             },
-        );
+        )
+        .key("bot-voice-profile");
         rows = rows.child(
             settings_row(
                 "Voice profile",
@@ -1911,19 +1637,20 @@ fn voice_section(
             BotVoiceAcknowledgements::On => 1,
             BotVoiceAcknowledgements::Off => 2,
         };
-        let ack = choice_segmented(
-            "bot-voice-acknowledgements",
+        let ack = forms::segmented(
             &["Default", "On", "Off"],
-            ack_idx,
+            Some(ack_idx),
             "Acknowledgements",
-            |st: &mut AppState, i| {
+            false,
+            |st: &mut AppState, i, _| {
                 st.settings_bot_set_voice_acknowledgements(match i {
                     0 => BotVoiceAcknowledgements::Default,
                     1 => BotVoiceAcknowledgements::On,
                     _ => BotVoiceAcknowledgements::Off,
                 });
             },
-        );
+        )
+        .key("bot-voice-acknowledgements");
         rows = rows.child(
             settings_row(
                 "Acknowledge",
@@ -1947,27 +1674,17 @@ fn discord_status_text(status: &DiscordBotStatus) -> (String, Color) {
         DiscordState::Connected => (
             format!(
                 "Connected as {}",
-                status
-                    .user
-                    .as_ref()
-                    .map(|u| u.username.as_str())
-                    .unwrap_or("the bot")
+                status.user.as_ref().map(|u| u.username.as_str()).unwrap_or("the bot")
             ),
             c.primary,
         ),
         DiscordState::Connecting => ("Connecting…".into(), c.text_muted),
         DiscordState::Error => (
-            status
-                .error
-                .clone()
-                .unwrap_or_else(|| "Couldn't connect".into()),
+            status.error.clone().unwrap_or_else(|| "Couldn't connect".into()),
             c.danger,
         ),
         DiscordState::Off => (
-            status
-                .reason
-                .clone()
-                .unwrap_or_else(|| "Not connected".into()),
+            status.reason.clone().unwrap_or_else(|| "Not connected".into()),
             c.text_muted,
         ),
     }
@@ -1982,6 +1699,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
         forms::switch_only(
             bot.discord.enabled,
             "Answer on Discord",
+            false,
             move |st: &mut AppState| st.settings_bot_set_discord_enabled(!discord_on),
             k,
         )
@@ -1992,10 +1710,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
     .key("bot-discord-row");
     let mut rows = col().w_full().gap(20.0).child(enabled);
     if bot.discord.enabled {
-        let token_saved = ed
-            .discord_status
-            .as_ref()
-            .is_some_and(|status| status.token_saved);
+        let token_saved = ed.discord_status.as_ref().is_some_and(|status| status.token_saved);
         let token_text = if ed.token.text.trim().is_empty() {
             if token_saved {
                 "Saved"
@@ -2058,12 +1773,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
             .width(None)
             .height(32.0)
             .on_edit(|st: &mut AppState| {
-                &mut st
-                    .settings
-                    .bot_editor
-                    .as_mut()
-                    .expect("bot editor")
-                    .discord_ids
+                &mut st.settings.bot_editor.as_mut().expect("bot editor").discord_ids
             })
             .on_submit(|st: &mut AppState, _| st.settings_bot_save_discord_users())
             .on_blur(|st: &mut AppState, _| st.settings_bot_save_discord_users())
@@ -2081,15 +1791,8 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
             .pl(24.0),
         );
         if let Some(error) = &ed.discord_error {
-            rows = rows.child(
-                text(error.clone())
-                    .key("bot-discord-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap()
-                    .pl(24.0),
-            );
+            rows =
+                rows.child(components::error_line(error.clone()).key("bot-discord-error").pl(24.0));
         }
         if let Some(status) = &ed.discord_status {
             let (status_text, color) = discord_status_text(status);
@@ -2133,7 +1836,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
                                 .color(c.primary)
                                 .single_line(),
                         )
-                        .child(icon(&LINK_ICON, 14.0).color(c.text_muted)),
+                        .child(icon(&icons::EXTERNAL_LINK, 14.0).color(c.text_muted)),
                 );
             }
             let mut block = col()
@@ -2142,12 +1845,7 @@ fn discord_section(_s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) 
                 .min_w(0.0)
                 .pl(24.0)
                 .gap(4.0)
-                .child(
-                    text("Status")
-                        .font(ty::tool_row())
-                        .color(c.primary)
-                        .single_line(),
-                );
+                .child(text("Status").font(ty::tool_row()).color(c.primary).single_line());
             if status.invite_url.is_some() {
                 block = block.child(
                     text("Add the bot to a server you manage, then mention it there.")
@@ -2178,11 +1876,6 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(add) = s.settings.bots_ui.add.as_ref() else {
         return;
     };
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
-    let idx = HarnessId::ALL
-        .iter()
-        .position(|h| *h == add.harness)
-        .unwrap_or(0);
     let name = TextInput::new(&add.name)
         .placeholder("Fable")
         .label("Name")
@@ -2194,29 +1887,19 @@ fn add_bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .on_submit(|st: &mut AppState, _| st.settings_bot_create())
         .build(k)
         .key("bot-add-name");
-    let harness = choice_segmented(
-        "bot-add-harness",
-        &labels,
-        idx,
-        "Harness",
-        |st: &mut AppState, i| {
-            if let Some(h) = HarnessId::ALL.get(i) {
-                st.settings_add_bot_choose_harness(*h);
-            }
-        },
-    );
+    let harness = harness_picker(add.harness, |st, h| st.settings_add_bot_choose_harness(h))
+        .key("bot-add-harness");
     let body = col()
         .key("bot-add-dialog")
         .w_full()
         .gap(14.0)
         .child(field("Name", name))
         .child(field("Harness", harness))
-        .children(error_line(&add.error));
+        .children(add.error.clone().map(components::error_line));
     components::modal_dialog(
         "bot-add-dialog",
         "Add bot",
         Some("You can set up the rest on its settings page.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(
@@ -2258,23 +1941,10 @@ fn bot_confirm_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) 
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_bot_cancel_confirm(),
         |st: &mut AppState| st.settings_bot_run_confirm(),
         k,
         layer,
     );
-}
-
-fn thousands(n: u32) -> String {
-    let mut digits = n.to_string();
-    let mut out = String::new();
-    while digits.len() > 3 {
-        let split = digits.len() - 3;
-        out = format!(",{}{}", &digits[split..], out);
-        digits.truncate(split);
-    }
-    format!("{digits}{out}")
 }

@@ -18,12 +18,13 @@ pub mod allowlist;
 pub mod client;
 pub mod conversations;
 pub mod ids;
+pub mod integrated;
 pub mod notifications;
 pub mod serve;
 pub mod terminals;
 pub mod workbench;
 
-pub use client::socket;
+pub use client::{away, socket};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -35,13 +36,15 @@ use serde_json::Value;
 use crate::app::{App, AppState};
 use crate::database::Database;
 use crate::error::AppResult;
-use crate::pairing::{Peers, hosts};
+use crate::pairing::{PeerError, Peers, hosts};
 use crate::socket::{ClientId, Sockets};
 
 /// The caller's deadline for relays (PEER-V3, Deadlines).
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Reads, such as `workbench.read`.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long to leave a busy host before asking it again.
+const REPEAT_AFTER: Duration = Duration::from_secs(3);
 /// Uploads.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the paired hosts' names are trusted before they're read again.
@@ -156,6 +159,16 @@ impl State {
     }
 }
 
+/// Whether a call that failed this way may work if it's made again on the same
+/// link: the other host was too busy or slow to answer it.
+fn worth_repeating(error: &PeerError) -> bool {
+    match error {
+        PeerError::Timeout | PeerError::Busy => true,
+        PeerError::Remote { status, .. } => *status >= 500,
+        PeerError::NotConnected | PeerError::Closed => false,
+    }
+}
+
 /// A link generation was installed.
 pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
     let peers = &app.peers;
@@ -171,18 +184,20 @@ pub fn connected(app: &App, host_id: &str, name: &str, generation: u64) {
     let host_id = host_id.to_owned();
     let name = name.to_owned();
     notifications::reset(&app.peers);
+    workbench::reconnected(&app);
     tokio::spawn(async move {
-        workbench::refresh(&app, &host_id).await;
-        terminals::reconnected(&app.peers, &host_id, generation).await;
-        conversations::reconnected(&app.peers, &host_id, generation, &name).await;
+        tokio::join!(
+            workbench::refresh(&app, &host_id),
+            terminals::reconnected(&app.peers, &host_id, generation),
+            conversations::reconnected(&app.peers, &host_id, generation, &name),
+        );
     });
 }
 
 /// A link generation closed, whether it ended or was retired by an unpair
-/// or re-pair. If it is the one this host last connected, what it held
-/// here is dropped: its records leave the workbench, and this host's
-/// browsers lose control of its processes. A newer generation keeps its
-/// own.
+/// or re-pair. If it is the one this host last connected, this host's
+/// browsers lose control of its processes, and its records leave the
+/// workbench unless it returns shortly. A newer generation keeps its own.
 pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
     let (name, client) = {
         let mut inner = peers.relay().lock();
@@ -214,16 +229,17 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         sockets.disconnect_peer(client);
     }
     if let Some(name) = name {
-        workbench::forget(peers, host_id);
+        workbench::dropped(peers, host_id, generation);
         conversations::disconnected(peers, &name);
         terminals::disconnected(peers, &name);
     }
     notifications::reset(peers);
 }
 
-/// A host was unpaired: forget the windows it sent, which a reconnect
-/// keeps. Its records go with its link generation, as for any close.
+/// A host was unpaired: forget its records and the windows it sent, which a
+/// reconnect keeps.
 pub fn unpaired(peers: &Peers, host_id: &str) {
+    workbench::forget(peers, host_id);
     let mut inner = peers.relay().lock();
     inner.peer_windows.retain(|(host, _, _)| host != host_id);
     inner.bases_refused.remove(host_id);
@@ -430,7 +446,9 @@ async fn forward_bot_event(
         return Ok(());
     };
     app.sockets
-        .broadcast(&patterm_protocol::socket::ServerEvent::AssistantEvent(event));
+        .broadcast(&patterm_protocol::socket::ServerEvent::AssistantEvent(
+            event,
+        ));
     Ok(())
 }
 
@@ -469,8 +487,8 @@ mod tests {
 
     // A reconnect keeps a host's windows as bases; an unpair drops them,
     // and only that host's.
-    #[test]
-    fn peer_windows_outlive_reconnects_but_not_unpairing() {
+    #[tokio::test]
+    async fn peer_windows_outlive_reconnects_but_not_unpairing() {
         let peers = Peers::default();
         let window = |n: usize| crate::agents::PeerWindow {
             token: n.to_string(),

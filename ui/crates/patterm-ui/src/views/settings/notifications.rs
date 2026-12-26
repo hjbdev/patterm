@@ -50,7 +50,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, fit: Fit) -> El {
     }
 
     let sections = vec![
-        sources_section(s, k, fit, loading),
+        sources_section(s, fit, loading),
         delivery_section(s, k, fit, loading),
         device_section(s, k, fit),
     ];
@@ -65,7 +65,7 @@ pub(super) fn panel(s: &AppState, k: &Kit, fit: Fit) -> El {
     )
 }
 
-fn sources_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
+fn sources_section(s: &AppState, fit: Fit, loading: bool) -> El {
     let settings = &s.settings.notifications;
     let mut content = col().w_full().gap(20.0);
     for (key, label, hint) in NOTIFICATION_SOURCES {
@@ -74,25 +74,20 @@ fn sources_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
             DeliveryLevel::InApp => 1,
             DeliveryLevel::Off => 2,
         };
-        let control = if loading {
-            forms::segmented_disabled(&DELIVERY, Some(index), label, k)
-        } else {
-            forms::segmented(
-                &DELIVERY,
-                None,
-                Some(index),
-                label,
-                move |st: &mut AppState, index, _| {
-                    let level = match index {
-                        0 => DeliveryLevel::All,
-                        1 => DeliveryLevel::InApp,
-                        _ => DeliveryLevel::Off,
-                    };
-                    st.settings_notifications_set_source(key, level);
-                },
-                k,
-            )
-        };
+        let control = forms::segmented(
+            &DELIVERY,
+            Some(index),
+            label,
+            loading,
+            move |st: &mut AppState, index, _| {
+                let level = match index {
+                    0 => DeliveryLevel::All,
+                    1 => DeliveryLevel::InApp,
+                    _ => DeliveryLevel::Off,
+                };
+                st.settings_notifications_set_source(key, level);
+            },
+        );
         content = content.child(
             settings_row(
                 label,
@@ -114,24 +109,19 @@ fn delivery_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
         NotificationUrgency::Normal => 1,
         NotificationUrgency::High => 2,
     };
-    let urgency = if loading {
-        forms::segmented_disabled(&URGENCY, Some(urgency_index), "Minimum urgency", k)
-    } else {
-        forms::segmented(
-            &URGENCY,
-            None,
-            Some(urgency_index),
-            "Minimum urgency",
-            |st: &mut AppState, index, _| {
-                st.settings_notifications_set_urgency(match index {
-                    0 => NotificationUrgency::Low,
-                    1 => NotificationUrgency::Normal,
-                    _ => NotificationUrgency::High,
-                });
-            },
-            k,
-        )
-    }
+    let urgency = forms::segmented(
+        &URGENCY,
+        Some(urgency_index),
+        "Minimum urgency",
+        loading,
+        |st: &mut AppState, index, _| {
+            st.settings_notifications_set_urgency(match index {
+                0 => NotificationUrgency::Low,
+                1 => NotificationUrgency::Normal,
+                _ => NotificationUrgency::High,
+            });
+        },
+    )
     .key("settings-notifications-urgency");
 
     let mut content = col()
@@ -197,7 +187,9 @@ fn delivery_section(s: &AppState, k: &Kit, fit: Fit, loading: bool) -> El {
     content = content.child(
         settings_row(
             "Work starts at",
-            Some("Snoozing a project until tomorrow holds its notifications until this time.".into()),
+            Some(
+                "Snoozing a project until tomorrow holds its notifications until this time.".into(),
+            ),
             workday,
             false,
             fit,
@@ -216,30 +208,16 @@ fn notification_toggle(
     k: &Kit,
     fit: Fit,
 ) -> El {
-    let switch = if loading {
-        rune_kit::Switch::new(value)
-            .flat()
-            .label(label.to_owned())
-            .hide_label()
-            .disabled(true)
-            .build(k)
-    } else {
-        forms::switch_only(
-            value,
-            label.to_owned(),
-            move |st: &mut AppState| st.settings_notifications_toggle(key),
-            k,
-        )
-    }
-    .key(format!("settings-notifications-{key}"));
-    settings_row(
-        label,
-        Some(description.to_owned()),
-        switch,
-        true,
-        fit,
+    let switch = forms::switch_only(
+        value,
+        label.to_owned(),
+        loading,
+        move |st: &mut AppState| st.settings_notifications_toggle(key),
+        k,
     )
-    .key(format!("settings-notifications-{key}-row"))
+    .key(format!("settings-notifications-{key}"));
+    settings_row(label, Some(description.to_owned()), switch, true, fit)
+        .key(format!("settings-notifications-{key}-row"))
 }
 
 fn device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
@@ -338,14 +316,8 @@ fn browser_device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         .key("settings-notifications-enable-push")
     };
     let mut content = col().w_full().gap(20.0).child(
-        settings_row(
-            label,
-            Some(description.to_owned()),
-            button,
-            false,
-            fit,
-        )
-        .key("settings-notifications-device-current"),
+        settings_row(label, Some(description.to_owned()), button, false, fit)
+            .key("settings-notifications-device-current"),
     );
     for device in &push.devices {
         let current = push.current_endpoint.as_deref() == Some(device.endpoint.as_str());
@@ -373,14 +345,7 @@ fn browser_device_section(s: &AppState, k: &Kit, fit: Fit) -> El {
         );
     }
     let hint = push.hint();
-    settings_section(
-        "device",
-        "This device",
-        Some(hint),
-        None,
-        content,
-        fit,
-    )
+    settings_section("device", "This device", Some(hint), None, content, fit)
 }
 
 fn format_delivered(value: &str) -> String {
@@ -388,10 +353,5 @@ fn format_delivered(value: &str) -> String {
         return value.to_owned();
     };
     let local = jiff::tz::TimeZone::system().to_datetime(timestamp);
-    format!(
-        "{} at {:02}:{:02}",
-        local.date(),
-        local.hour(),
-        local.minute()
-    )
+    format!("{} at {:02}:{:02}", local.date(), local.hour(), local.minute())
 }

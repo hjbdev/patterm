@@ -79,6 +79,7 @@ pub async fn list(app: &App, context: &CommandContext) -> AppResult<CommandList>
         CommandGroup::Navigation,
         CommandKind::Renderer,
     ));
+    commands.extend(restart_agents_command(&app.db).await?);
     commands.push(Command {
         hint: Some("Stop agents, commands, and timers on this machine".to_owned()),
         confirmation: quit_confirmation(app).await?,
@@ -120,7 +121,11 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
                 "Confirm Quit and stop all before shutting down",
             ));
         }
-        quit::quit(app).await?;
+        let app = app.clone();
+        // A client that goes away can't leave Quit half done.
+        tokio::spawn(async move { quit::quit(&app).await })
+            .await
+            .map_err(AppError::internal)??;
         return Ok(renderer(RendererAction::Quit));
     }
     if id == "project:create" {
@@ -149,7 +154,11 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
         if !confirmed {
             return Err(AppError::refused("Confirm restarting the agents first"));
         }
-        let result = app.restarts.restart_all(app).await?;
+        let app = app.clone();
+        // A client that goes away can't leave an agent stopped.
+        let result = tokio::spawn(async move { app.restarts.restart_all(&app).await })
+            .await
+            .map_err(AppError::internal)??;
         return Ok(CommandResult {
             refresh: true,
             message: Some(restart_all_message(&result)),
@@ -387,6 +396,34 @@ async fn run_process_command(
         refresh: true,
         ..CommandResult::default()
     })
+}
+
+/// Restarts idle top-level agents everywhere, so they pick up MCP and settings
+/// changes. Working agents are left to finish.
+async fn restart_agents_command(db: &Database) -> AppResult<Option<Command>> {
+    let (idle, working) = crate::agents::restart::idle_and_working(db).await?;
+    if idle + working == 0 {
+        return Ok(None);
+    }
+    let left = match working {
+        0 => String::new(),
+        1 => " 1 working agent keeps running.".to_owned(),
+        _ => format!(" {working} working agents keep running."),
+    };
+    Ok(Some(Command {
+        hint: Some("Resume each Integrated conversation in a new process".to_owned()),
+        confirmation: Some(format!(
+            "This restarts {} across all projects and resumes their conversations.{left}",
+            count(idle as i64, "idle agent"),
+        )),
+        confirm_verb: Some("restart them".to_owned()),
+        ..command(
+            "app:restart-agents",
+            "Restart all agents",
+            CommandGroup::App,
+            CommandKind::Backend,
+        )
+    }))
 }
 
 /// What Quit stops, when it stops anything: active agents, timers, and processes.
@@ -656,11 +693,7 @@ fn worktree_rows(project: &ProjectWorkbench) -> Vec<Command> {
                 .branch
                 .clone()
                 .or_else(|| {
-                    worktree
-                        .worktree_path
-                        .rsplit('/')
-                        .find(|part| !part.is_empty())
-                        .map(str::to_owned)
+                    patterm_platform::path::name(&worktree.worktree_path).map(str::to_owned)
                 })
                 .unwrap_or_else(|| worktree.id.clone());
             Command {

@@ -36,7 +36,11 @@ pub fn register(operations: &mut Operations) {
         Lane::Interruptible,
         Access::Controller,
         async |caller: Caller, request: AgentSend| -> AppResult<AgentSent> {
-            caller.app.agents.send_input(&caller.app, request).await
+            caller
+                .app
+                .agents
+                .send_input(&caller.app, request, !caller.relayed)
+                .await
         },
     );
     operations.add(
@@ -158,6 +162,7 @@ pub fn register(operations: &mut Operations) {
                         name: request.name,
                         text: request.text,
                     },
+                    !caller.relayed,
                 )
                 .await
         },
@@ -187,6 +192,7 @@ pub fn register(operations: &mut Operations) {
                         action,
                         objective: request.objective,
                     },
+                    !caller.relayed,
                 )
                 .await
         },
@@ -199,7 +205,7 @@ pub fn register(operations: &mut Operations) {
             caller
                 .app
                 .agents
-                .turn_command(&caller.app, &request.process_id, Command::Compact)
+                .turn_command(&caller.app, &request.process_id, Command::Compact, false)
                 .await
         },
     );
@@ -288,6 +294,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
             controlling: false,
             conversation: None,
             snapshot_error: None,
+            wake_error: None,
         });
     }
     // Subscribed first: events that race the read carry later revisions.
@@ -301,16 +308,19 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
             controlling,
             conversation: None,
             snapshot_error: None,
+            wake_error: None,
         });
     }
     let agents = &caller.app.agents;
     // The pane opening a hibernated agent's conversation wakes it, as TS's
     // controls read did; prefetches read it over HTTP and leave it asleep.
     // One that can't wake shows what it had.
+    let mut wake_error = None;
     if request.snapshot == Some(true) && agents.is_hibernated(&request.process_id) {
         let start = std::time::Instant::now();
         if let Err(error) = agents.ensure_awake(&caller.app, &request.process_id).await {
             tracing::warn!(%error, process = %request.process_id, "a hibernated agent could not wake for its conversation");
+            wake_error = Some(error.to_string());
         }
         tracing::debug!(
             target: "patterm::thread_load",
@@ -331,26 +341,31 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
                     sync: None,
                     conversation: None,
                     snapshot_error: None,
+                    wake_error,
                 });
             }
-            agents.receipts.bundle(
+            let mut reply = agents.receipts.bundle(
                 conversation,
                 request.sync.as_deref().unwrap_or_default(),
                 controlling,
                 request.text_deltas == Some(true),
-            )
+            )?;
+            reply.wake_error = wake_error;
+            Ok(reply)
         }
         Ok(conversation) => Ok(AgentSubscribed {
             sync: None,
             controlling,
             conversation: Some(conversation),
             snapshot_error: None,
+            wake_error,
         }),
         Err(error) => Ok(AgentSubscribed {
             sync: None,
             controlling,
             conversation: None,
             snapshot_error: Some(error.to_string()),
+            wake_error,
         }),
     }
 }
@@ -396,6 +411,9 @@ impl Agents {
                 last_turn_boundary_at: None,
                 mcp_failures: Vec::new(),
                 history_unavailable: None,
+                auto_managed: None,
+                auto_reviewing: None,
+                auto_approved: Vec::new(),
             };
             let harness = workspace.harness.as_str().to_owned();
             let capabilities = Some(patterm_protocol::harnesses::AgentCapabilities::of(
@@ -429,6 +447,10 @@ impl Agents {
         }
         let mut snapshot = subscribed.snapshot;
         self.with_approvals(app, process_id, &mut snapshot).await;
+        if let Some(session_id) = self.session_of(process_id) {
+            self.apply_auto_broker(app, process_id, &session_id, &mut snapshot)
+                .await;
+        }
         let prepared = start.elapsed();
         let held = self.held_queue(&app.db, process_id).await?;
         snapshot.queue.extend(held);
@@ -466,7 +488,13 @@ impl Agents {
 
     /// A browser's prompt. File references and uploads are checked against
     /// the agent's working directory and the upload store first.
-    pub async fn send_input(&self, app: &App, request: AgentSend) -> AppResult<AgentSent> {
+    /// `opens_mentions` is false for one relayed from a paired host.
+    pub async fn send_input(
+        &self,
+        app: &App,
+        request: AgentSend,
+        opens_mentions: bool,
+    ) -> AppResult<AgentSent> {
         let (references, attachments) = super::files::resolve(
             app,
             &request.process_id,
@@ -483,6 +511,7 @@ impl Agents {
                     message_id: Some(request.message_id),
                     references,
                     attachments,
+                    from_owner: opens_mentions,
                     ..Resolved::default()
                 },
             )
@@ -531,6 +560,10 @@ impl Agents {
         request_id: &str,
         reply: PermissionReply,
     ) -> AppResult<()> {
+        app.auto_permissions
+            .broker
+            .record_user_reply(&app.db, process_id, request_id, &reply)
+            .await;
         if Approvals::handles(request_id) {
             if !app
                 .approvals
@@ -599,7 +632,7 @@ impl Agents {
 
 /// The user sent the agent work: a label the agent set on itself clears,
 /// and a snoozed agent wakes. Best effort, as the work goes either way.
-async fn user_moved_on(app: &App, process_id: &str) {
+pub(crate) async fn user_moved_on(app: &App, process_id: &str) {
     if let Err(error) = crate::auto_summaries::user_input(app, process_id).await {
         tracing::warn!(process = process_id, %error, "an agent could not be enrolled for summaries");
     }

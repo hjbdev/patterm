@@ -102,7 +102,7 @@ pub fn can_apply_here(state: &UpdateState, remote: Option<&str>) -> bool {
     state.can_apply && (remote.is_none() || !state.requires_quit)
 }
 
-/// `relativeTime` in `resources/js/lib/format.ts`.
+/// How long ago `value` was, in words.
 #[must_use]
 pub fn relative_time(value: &str, now: i64) -> String {
     let Some(at) = parse_iso(value) else {
@@ -114,10 +114,7 @@ pub fn relative_time(value: &str, now: i64) -> String {
     }
     let minutes = seconds / 60;
     if minutes < 60 {
-        return format!(
-            "{minutes} {}",
-            if minutes == 1 { "minute" } else { "minutes" }
-        );
+        return format!("{minutes} {}", if minutes == 1 { "minute" } else { "minutes" });
     }
     let hours = minutes / 60;
     if hours < 24 {
@@ -149,18 +146,13 @@ pub fn update_status_line(state: Option<&UpdateState>, remote: Option<&str>, now
         .as_deref()
         .map(|at| format!(" Checked {}.", relative_time(at, now)))
         .unwrap_or_default();
-    let version = state
-        .latest
-        .as_ref()
-        .map(|release| release.version.as_str())
-        .unwrap_or("");
+    let version = state.latest.as_ref().map(|release| release.version.as_str()).unwrap_or("");
     match state.status {
         UpdateStatus::Checking => "Checking for updates…".into(),
         UpdateStatus::Installing => format!("Installing Patterm {version}…"),
-        UpdateStatus::Error => state
-            .error
-            .clone()
-            .unwrap_or_else(|| "The last check failed.".into()),
+        UpdateStatus::Error => {
+            state.error.clone().unwrap_or_else(|| "The last check failed.".into())
+        }
         UpdateStatus::UpToDate => format!("Patterm is up to date.{checked}"),
         UpdateStatus::Available => {
             if can_apply_here(state, remote) {
@@ -204,6 +196,22 @@ pub fn version_text(state: Option<&UpdateState>, remote: bool) -> String {
     }
 }
 
+/// The confirmation's description: what the server says happens to it, and, for an update to
+/// this window's own server, what happens to the window.
+#[must_use]
+pub fn confirmation_detail(confirm: &UpdateConfirm, state: Option<&UpdateState>) -> String {
+    let detail = state.map(|state| state.restart_detail.as_str()).unwrap_or_default();
+    if confirm.pin.host.is_some() || !crate::state::ui_build::can_restart() {
+        return detail.to_owned();
+    }
+    let window = "Once it’s back, this window offers to restart on the new version.";
+    if detail.is_empty() {
+        window.to_owned()
+    } else {
+        format!("{detail} {window}")
+    }
+}
+
 #[must_use]
 pub fn confirmation_stale(confirm: &UpdateConfirm, state: Option<&UpdateState>) -> bool {
     let Some(latest) = state.and_then(|state| state.latest.as_ref()) else {
@@ -220,10 +228,7 @@ pub fn confirmation_message(confirm: &UpdateConfirm, state: Option<&UpdateState>
     if latest.version != confirm.version {
         format!("Patterm {} is now the latest release.", latest.version)
     } else {
-        format!(
-            "A new package for Patterm {} is available.",
-            confirm.version
-        )
+        format!("A new package for Patterm {} is available.", confirm.version)
     }
 }
 
@@ -349,12 +354,8 @@ impl AppState {
     }
 
     pub fn settings_update_toggle_auto_check(&mut self) {
-        let Some(settings) = self
-            .settings
-            .updates
-            .state
-            .as_ref()
-            .map(|state| state.settings.clone())
+        let Some(settings) =
+            self.settings.updates.state.as_ref().map(|state| state.settings.clone())
         else {
             return;
         };
@@ -365,12 +366,8 @@ impl AppState {
     }
 
     pub fn settings_update_set_prerelease(&mut self, on: bool) {
-        let Some(settings) = self
-            .settings
-            .updates
-            .state
-            .as_ref()
-            .map(|state| state.settings.clone())
+        let Some(settings) =
+            self.settings.updates.state.as_ref().map(|state| state.settings.clone())
         else {
             return;
         };
@@ -451,13 +448,7 @@ impl AppState {
 
     /// Cancel the confirmation unless an install request is already being applied.
     pub fn settings_update_cancel_confirm(&mut self) {
-        if self
-            .settings
-            .updates
-            .confirm
-            .as_ref()
-            .is_some_and(|confirm| confirm.applying)
-        {
+        if self.settings.updates.confirm.as_ref().is_some_and(|confirm| confirm.applying) {
             return;
         }
         self.settings.updates.confirm = None;
@@ -465,12 +456,8 @@ impl AppState {
 
     /// Accept a newer release or reissued package in the open confirmation.
     pub fn settings_update_refresh_confirm(&mut self) {
-        let Some(latest) = self
-            .settings
-            .updates
-            .state
-            .as_ref()
-            .and_then(|state| state.latest.as_ref())
+        let Some(latest) =
+            self.settings.updates.state.as_ref().and_then(|state| state.latest.as_ref())
         else {
             return;
         };
@@ -520,12 +507,8 @@ impl AppState {
             version: confirm.version,
             sha256: confirm.sha256,
         };
-        let cmd = updates_apply_command(
-            &self.settings.host,
-            self.settings.updates.epoch,
-            path,
-            &apply,
-        );
+        let cmd =
+            updates_apply_command(&self.settings.host, self.settings.updates.epoch, path, &apply);
         self.settings_send(cmd);
     }
 
@@ -540,29 +523,20 @@ impl AppState {
             && self.settings.host.selected().is_some()
             && visible
             && self.settings.updates.state.as_ref().is_some_and(|state| {
-                matches!(
-                    state.status,
-                    UpdateStatus::Checking | UpdateStatus::Installing
-                )
+                matches!(state.status, UpdateStatus::Checking | UpdateStatus::Installing)
             });
         if !active {
             self.settings.updates.poll_at = None;
             return;
         }
-        let at = *self
-            .settings
-            .updates
-            .poll_at
-            .get_or_insert(now + POLL_SECONDS);
+        let at = *self.settings.updates.poll_at.get_or_insert(now + POLL_SECONDS);
         if now >= at {
             self.settings.updates.poll_at = Some(now + POLL_SECONDS);
             if !self.settings.updates.loading {
                 self.start_updates_read(false);
             }
         }
-        tx.wake_after(std::time::Duration::from_secs_f64(
-            (at.max(now) - now).max(0.05),
-        ));
+        tx.wake_after(std::time::Duration::from_secs_f64((at.max(now) - now).max(0.05)));
     }
 
     /// Handle an admitted `updates:` reply from `settings_on_net_reply`.

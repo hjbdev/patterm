@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 
 use patterm_protocol::conversation::{Message, Tool};
 use rune::Image;
+use rune_kit::zoom_pan::ZoomPan;
 use serde_json::Value;
 
 use super::{AppState, ConnState};
 use crate::net::{NetClient, NetCommand};
 
-/// The image types a project logo or bot picture may carry (`projects/logo.rs`,
-/// `app/Bots/BotAvatar.ts`).
+/// The image types a project logo or bot picture may carry (`projects/logo.rs`).
 const MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/svg+xml"];
 
 /// Device pixels per point the images rasterise at: sharp on HiDPI, mipped down elsewhere.
@@ -62,8 +62,7 @@ impl AppState {
 
     /// Rasterise SVG markup the app builds itself, such as a bot's face.
     pub fn svg_image(&self, svg: &str, size_pt: f32) -> Image {
-        self.images
-            .svg(svg.as_bytes().to_vec(), size_pt, IMAGE_SCALE)
+        self.images.svg(svg.as_bytes().to_vec(), size_pt, IMAGE_SCALE)
     }
 
     /// A loaded transcript image's pixel size, without asking the server for it.
@@ -73,8 +72,7 @@ impl AppState {
 
     /// A transcript tile came near the viewport, or left it.
     pub fn media_tile_near(&self, tile: &str, sha256: &str, near: bool) {
-        self.media
-            .set_near(self.selected_session_id.as_deref(), tile, sha256, near);
+        self.media.set_near(self.selected_session_id.as_deref(), tile, sha256, near);
     }
 
     /// [`Self::transcript_image`] for a transcript tile, which asks the server only once the
@@ -83,9 +81,7 @@ impl AppState {
         if self.media.is_near(tile) {
             return self.transcript_image(&item.sha256, item.name.as_deref());
         }
-        self.media
-            .peek(&item.sha256)
-            .filter(|image| image.error().is_none())
+        self.media.peek(&item.sha256).filter(|image| image.error().is_none())
     }
 
     /// A decoder wakes the app without changing its state: whether the view needs another run.
@@ -102,10 +98,7 @@ impl AppState {
     pub fn transcript_image(&self, sha256: &str, _name: Option<&str>) -> Option<Image> {
         if !valid_image_hash(sha256) {
             // Inline files reach the viewer only after the Markdown image has loaded.
-            return sha256
-                .starts_with("inline:")
-                .then(|| self.media.ready(sha256))
-                .flatten();
+            return sha256.starts_with("inline:").then(|| self.media.ready(sha256)).flatten();
         }
         let net = self.net.as_ref().filter(|_| self.conn == ConnState::Live);
         self.media
@@ -177,10 +170,17 @@ impl AppState {
         self.media.viewer(owner)
     }
 
+    pub(crate) fn with_media_zoom<T>(&self, f: impl FnOnce(&mut ZoomPan) -> T) -> T {
+        f(&mut self.media.lock().viewer_zoom)
+    }
+
     pub fn viewing_image(&self, sha: &str) -> bool {
         let inner = self.media.lock();
         inner.viewer_owner.as_deref() == self.active_agent_process_id()
-            && inner.viewer.as_ref().and_then(|v| v.items.get(v.index))
+            && inner
+                .viewer
+                .as_ref()
+                .and_then(|v| v.items.get(v.index))
                 .is_some_and(|item| item.sha256 == sha)
     }
 
@@ -202,11 +202,7 @@ impl AppState {
 
     pub fn retry_media(&self, hash: &str) {
         let mut inner = self.media.lock();
-        if inner
-            .entries
-            .get(hash)
-            .is_some_and(|entry| entry.status == MediaStatus::Failed)
-        {
+        if inner.entries.get(hash).is_some_and(|entry| entry.status == MediaStatus::Failed) {
             inner.entries.remove(hash);
         }
     }
@@ -219,10 +215,10 @@ impl AppState {
         result: Option<&Value>,
         error: Option<&str>,
     ) {
-        if let Some((generation, hash)) = key.split_once(':') {
-            if generation == self.media.generation {
-                self.on_media_reply(hash, ok, result, error);
-            }
+        if let Some((generation, hash)) = key.split_once(':')
+            && generation == self.media.generation
+        {
+            self.on_media_reply(hash, ok, result, error);
         }
     }
 
@@ -233,8 +229,7 @@ impl AppState {
             return;
         }
         if !ok {
-            self.media
-                .fail(sha256, error.unwrap_or("This image is no longer stored"));
+            self.media.fail(sha256, error.unwrap_or("This image is no longer stored"));
             return;
         }
         let Some((mime, data)) = parse_image_reply(result) else {
@@ -257,8 +252,7 @@ impl AppState {
         let image = if matches!(mime.as_str(), "image/gif" | "image/webp") {
             self.images.load(bytes)
         } else {
-            self.images
-                .load_scaled(bytes, TRANSCRIPT_DECODE_PT, IMAGE_SCALE)
+            self.images.load_scaled(bytes, TRANSCRIPT_DECODE_PT, IMAGE_SCALE)
         };
         self.media.accept(sha256, image);
     }
@@ -296,18 +290,21 @@ impl MediaItem {
 /// Keep images with the tool that returned them, including in older transcript pages.
 pub(super) fn tool_media(tool: &Tool) -> impl Iterator<Item = MediaItem> + '_ {
     let mut seen = HashSet::new();
-    tool.images.iter().filter_map(move |image| {
-        if !seen.insert(image.sha256.as_str()) {
-            return None;
-        }
-        MediaItem::new(
-            &image.sha256,
-            image.name.clone(),
-            image.width,
-            image.height,
-            Some(tool.name.clone()),
-        )
-    }).take(GALLERY_LIMIT)
+    tool.images
+        .iter()
+        .filter_map(move |image| {
+            if !seen.insert(image.sha256.as_str()) {
+                return None;
+            }
+            MediaItem::new(
+                &image.sha256,
+                image.name.clone(),
+                image.width,
+                image.height,
+                Some(tool.name.clone()),
+            )
+        })
+        .take(GALLERY_LIMIT)
 }
 
 /// The stored images a conversation mentions, in transcript order: tool images first, then
@@ -337,18 +334,9 @@ pub fn conversation_media(messages: &[Message]) -> Vec<MediaItem> {
                 }
                 if let Some(item) = MediaItem::new(
                     sha256,
-                    attachment
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    attachment
-                        .get("width")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
-                    attachment
-                        .get("height")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
+                    attachment.get("name").and_then(Value::as_str).map(str::to_owned),
+                    attachment.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                    attachment.get("height").and_then(Value::as_u64).map(|v| v as u32),
                     None,
                 ) {
                     push(item);
@@ -391,6 +379,7 @@ struct MediaInner {
     entries: HashMap<String, MediaEntry>,
     viewer: Option<MediaViewer>,
     viewer_owner: Option<String>,
+    viewer_zoom: ZoomPan,
     /// Transcript tiles near the viewport and the image each shows, for the session
     /// `near_owner`, whose transcript they are mounted in.
     near: HashMap<String, HashSet<String>>,
@@ -450,9 +439,7 @@ impl MediaStore {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MediaInner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn load_image(
@@ -533,32 +520,17 @@ impl MediaStore {
     }
 
     fn status(&self, sha256: &str) -> MediaStatus {
-        self.lock()
-            .entries
-            .get(sha256)
-            .map(|entry| entry.status)
-            .unwrap_or_default()
+        self.lock().entries.get(sha256).map(|entry| entry.status).unwrap_or_default()
     }
 
     fn error(&self, sha256: &str) -> Option<String> {
-        self.lock()
-            .entries
-            .get(sha256)
-            .and_then(|entry| entry.error.clone())
+        self.lock().entries.get(sha256).and_then(|entry| entry.error.clone())
     }
 
     fn should_request(&self, sha256: &str, online: bool) -> bool {
         let mut inner = self.lock();
         // Decode pressure should not grow with the number of images in a thread.
-        if online
-            && inner
-                .entries
-                .values()
-                .filter(|e| e.in_flight())
-                .take(2)
-                .count()
-                == 2
-        {
+        if online && inner.entries.values().filter(|e| e.in_flight()).take(2).count() == 2 {
             return false;
         }
         if !inner.entries.contains_key(sha256) {
@@ -611,17 +583,14 @@ impl MediaStore {
     fn settle(&self, sha256: &str, status: MediaStatus, error: Option<String>, offline: bool) {
         let mut inner = self.lock();
         let used = inner.next_tick();
-        let entry = inner
-            .entries
-            .entry(sha256.to_owned())
-            .or_insert(MediaEntry {
-                image: None,
-                decoding: false,
-                status: MediaStatus::Loading,
-                error: None,
-                offline: false,
-                used,
-            });
+        let entry = inner.entries.entry(sha256.to_owned()).or_insert(MediaEntry {
+            image: None,
+            decoding: false,
+            status: MediaStatus::Loading,
+            error: None,
+            offline: false,
+            used,
+        });
         entry.status = status;
         entry.error = error;
         entry.offline = offline;
@@ -642,7 +611,8 @@ impl MediaStore {
         let mut inner = self.lock();
         let mut any = false;
         for entry in inner.entries.values_mut().filter(|entry| entry.decoding) {
-            let done = |image: &Image| image.size().is_some() || image.error().is_some();
+            // A decoder publishes the size just before the picture can be drawn.
+            let done = |image: &Image| image.is_ready() || image.error().is_some();
             if entry.image.as_ref().is_none_or(done) {
                 entry.decoding = false;
                 any = true;
@@ -664,6 +634,7 @@ impl MediaStore {
 
     fn open(&self, owner: Option<String>, items: Vec<MediaItem>, index: usize) {
         let mut inner = self.lock();
+        inner.viewer_zoom = ZoomPan::default();
         if items.is_empty() {
             inner.viewer = None;
             inner.viewer_owner = None;
@@ -678,6 +649,7 @@ impl MediaStore {
         let mut inner = self.lock();
         inner.viewer = None;
         inner.viewer_owner = None;
+        inner.viewer_zoom = ZoomPan::default();
     }
 
     fn step(&self, delta: isize) {
@@ -690,7 +662,11 @@ impl MediaStore {
             return;
         }
         let next = viewer.index as isize + delta;
-        viewer.index = next.rem_euclid(count as isize) as usize;
+        let next = next.rem_euclid(count as isize) as usize;
+        if viewer.index != next {
+            viewer.index = next;
+            inner.viewer_zoom = ZoomPan::default();
+        }
     }
 }
 
@@ -746,10 +722,7 @@ fn reply_image_route(process: &str, src: &str) -> Option<(String, String)> {
     if let Some(hash) = path.strip_prefix("/api/transcript-images/") {
         return valid_sha256(hash).then(|| (hash.to_owned(), path.clone()));
     }
-    let path = path
-        .strip_prefix("file://")
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or(&path);
+    let path = path.strip_prefix("file://").filter(|p| p.starts_with('/')).unwrap_or(&path);
     if path.is_empty()
         || path.starts_with("//")
         || path.contains([':', '\\'])
@@ -768,10 +741,7 @@ fn reply_image_route(process: &str, src: &str) -> Option<(String, String)> {
 
 /// A stored image's SHA-256, exactly as Patterm stores it: lowercase hex, 64 digits.
 pub fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A stored image's hash as a row names it: bare, or `host:hash` for one on a paired host,
@@ -781,9 +751,7 @@ pub fn valid_image_hash(value: &str) -> bool {
         Some((host, hash)) => {
             // `valid_host_name` in the server's `pairing/hosts.rs`.
             (1..=32).contains(&host.len())
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 && !host.starts_with('-')
                 && !host.ends_with('-')
                 && valid_sha256(hash)
@@ -906,10 +874,7 @@ mod tests {
         let img = s.decode_data_url(&utf8, 16.0).expect("utf8 svg");
         assert!(img.wait().is_ok());
 
-        let b64 = format!(
-            "data:image/svg+xml;base64,{}",
-            encode_base64(svg.as_bytes())
-        );
+        let b64 = format!("data:image/svg+xml;base64,{}", encode_base64(svg.as_bytes()));
         let img = s.decode_data_url(&b64, 16.0).expect("base64 svg");
         assert!(img.wait().is_ok());
     }
@@ -972,7 +937,20 @@ mod tests {
             assert!(valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
         }
         assert!(valid_image_hash(IMAGE_SHA));
-        for host in ["", "-gpu", "gpu-", "GPU", "a/b", "..", "a%2f", "a?b", "a b", "a:b", "é", &"h".repeat(33)] {
+        for host in [
+            "",
+            "-gpu",
+            "gpu-",
+            "GPU",
+            "a/b",
+            "..",
+            "a%2f",
+            "a?b",
+            "a b",
+            "a:b",
+            "é",
+            &"h".repeat(33),
+        ] {
             assert!(!valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
         }
         for hash in ["", "aaa", &"A".repeat(64), &"a".repeat(65)] {
@@ -981,10 +959,26 @@ mod tests {
 
         let s = AppState::live();
         let hash = format!("workstation:{IMAGE_SHA}");
+        use crate::state::gallery::media_path;
+        assert_eq!(
+            media_path("workstation:p", &hash),
+            Some(format!(
+                "/api/projects/workstation%3Ap/media/workstation%3A{IMAGE_SHA}"
+            ))
+        );
+        assert_eq!(
+            media_path("p", IMAGE_SHA),
+            Some(format!("/api/projects/p/media/{IMAGE_SHA}"))
+        );
+        assert!(media_path("desk:p", &hash).is_none());
+        assert!(media_path("p", &hash).is_none());
         let reply = json!({ "mime": "image/png", "data": png_payload() });
         s.media_response(&format!("{}:{hash}", s.media.generation), true, Some(&reply), None);
         assert!(s.transcript_image(&hash, None).is_some());
-        assert!(s.media.peek(IMAGE_SHA).is_none(), "this host's own image is another one");
+        assert!(
+            s.media.peek(IMAGE_SHA).is_none(),
+            "this host's own image is another one"
+        );
     }
 
     #[test]
@@ -1026,7 +1020,9 @@ mod tests {
         s.media.mark_requested(&hash(1));
         assert!(!s.media.should_request(&hash(2), true));
         let image = s.decode_data_url(RED_PNG, 32.0).expect("png");
-        assert!(image.wait().is_ok());
+        while !image.is_ready() {
+            std::thread::yield_now();
+        }
         s.media.accept(&hash(0), image);
         assert!(!s.media.should_request(&hash(2), true), "its memory use is uncounted");
         assert!(s.poll_media(), "a finished decode runs the view again");
@@ -1048,31 +1044,201 @@ mod tests {
     fn transcript_lightbox_centres_a_decoded_image_with_and_without_arrows() {
         use base64::Engine;
         for (width, height, count, source) in [
-            (1280., 800., 2, 240), (390., 844., 2, 1600),
-            (1280., 800., 1, 1600), (390., 844., 1, 120),
+            (1280., 800., 2, 240),
+            (390., 844., 2, 1600),
+            (1280., 800., 1, 1600),
+            (390., 844., 1, 120),
         ] {
             let mut png = std::io::Cursor::new(Vec::new());
             image::RgbaImage::new(source, source / 2)
-                .write_to(&mut png, image::ImageFormat::Png).unwrap();
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
             let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
             let mut s = AppState::demo();
             s.tab = crate::state::Tab::Conversation;
             s.mobile_screen = crate::state::MobileScreen::Detail;
             s.shell.sidebar_collapsed = false;
-            s.on_media_reply(IMAGE_SHA, true, Some(&json!({ "mime": "image/png", "data": data })), None);
+            s.on_media_reply(
+                IMAGE_SHA,
+                true,
+                Some(&json!({ "mime": "image/png", "data": data })),
+                None,
+            );
             s.transcript_image(IMAGE_SHA, None).unwrap().wait().unwrap();
             let item = MediaItem {
-                sha256: IMAGE_SHA.into(), name: None, width: None, height: None, caption: None,
+                sha256: IMAGE_SHA.into(),
+                name: None,
+                width: None,
+                height: None,
+                caption: None,
             };
             s.open_media_viewer(vec![item; count], 0);
-            let mut rt = rune::Runtime::new(s, crate::views::view, (width, height), rune::Env::new(true, 1.));
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::views::view,
+                (width, height),
+                rune::Env::new(true, 1.),
+            );
             rt.frame(0.);
             rt.settle_all();
             rt.frame(1. / 60.);
-            let [x, _, w, h] = rt.elements().into_iter()
-                .find(|e| e.key.as_deref() == Some("conv-media-viewer-image")).unwrap().target;
+            let [x, y, w, h] = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("conv-media-viewer-image"))
+                .unwrap()
+                .target;
             assert!(w > 0. && (w - h * 2.).abs() <= 1., "w={w}, h={h}");
-            assert!((x + w / 2. - width / 2.).abs() <= 1., "width {width}, count {count}, x={x}, w={w}");
+            assert!(
+                (x + w / 2. - width / 2.).abs() <= 1.,
+                "width {width}, count {count}, x={x}, w={w}"
+            );
+            if source == 240 {
+                rt.pointer_down(x + w / 2., y + h + 20.);
+                rt.pointer_up(x + w / 2., y + h + 20.);
+                rt.frame(1. / 60.);
+                assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn transcript_lightbox_pinches_pans_and_resets_on_phone() {
+        use base64::Engine;
+        use rune::TouchPhase::{Ended, Moved, Started};
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(300, 200)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut app = AppState::demo();
+        app.tab = crate::state::Tab::Conversation;
+        app.mobile_screen = crate::state::MobileScreen::Detail;
+        app.on_media_reply(IMAGE_SHA, true, Some(&json!({"mime":"image/png","data":data})), None);
+        app.transcript_image(IMAGE_SHA, None).unwrap().wait().unwrap();
+        let item = MediaItem::new(IMAGE_SHA, None, None, None, None).unwrap();
+        let items = vec![item.clone(), item];
+        app.open_media_viewer(items.clone(), 0);
+        let mut rt =
+            rune::Runtime::new(app, crate::views::view, (390., 844.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(1. / 60.);
+
+        let rect = |rt: &rune::Runtime<AppState>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+        };
+        let image = "conv-media-viewer-image";
+        let [x, y, w, h] = rect(&rt, image);
+        let anchor = x + w * 0.6;
+        let mid_y = y + h / 2.;
+
+        rt.touch(1, Started, anchor, mid_y, 0.05);
+        rt.touch(1, Ended, anchor, mid_y, 0.06);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h], "tapping the photo keeps it open");
+
+        rt.touch(1, Started, anchor, mid_y, 0.1);
+        rt.touch(1, Moved, anchor + 35., mid_y, 0.11);
+        rt.touch(1, Ended, anchor + 35., mid_y, 0.12);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+
+        for (swipe_y, time) in [(y - 25., 0.14), (45., 0.17)] {
+            rt.touch(1, Started, anchor, swipe_y, time);
+            rt.touch(1, Moved, anchor + 35., swipe_y, time + 0.01);
+            rt.touch(1, Ended, anchor + 35., swipe_y, time + 0.02);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_some(),
+                "a backdrop swipe keeps it open"
+            );
+        }
+
+        rt.touch(1, Started, anchor - 25., mid_y, 0.2);
+        rt.touch(2, Started, anchor + 25., mid_y, 0.21);
+        rt.touch(1, Moved, anchor - 44., mid_y, 0.22);
+        rt.touch(2, Moved, anchor + 63., mid_y, 0.23);
+        rt.touch(1, Moved, anchor - 63., mid_y, 0.24);
+        rt.touch(2, Ended, anchor + 63., mid_y, 0.25);
+        rt.touch(1, Ended, anchor - 63., mid_y, 0.26);
+        rt.frame(1. / 60.);
+        let [zoom_x, _, zoom_w, _] = rect(&rt, image);
+        assert!(zoom_w > w * 1.5, "pinch grows the image");
+        let [visible_x, _, visible_w, _] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(image))
+            .unwrap()
+            .visible;
+        assert!(visible_x <= 1. && visible_w >= 389., "zoom fills the width");
+        assert!(
+            rt.elements().iter().all(|e| !matches!(
+                e.key.as_deref(),
+                Some("conv-media-prev" | "conv-media-next")
+            ) || e.exiting),
+            "zoom leaves no arrows to intercept a drag"
+        );
+        assert!(
+            (zoom_x + zoom_w * 0.6 - anchor).abs() < 8.,
+            "pinch stays near the fingers"
+        );
+
+        rt.touch(1, Started, anchor, mid_y, 0.3);
+        rt.touch(1, Moved, anchor + 35., mid_y, 0.31);
+        rt.touch(1, Ended, anchor + 35., mid_y, 0.32);
+        rt.frame(1. / 60.);
+        assert!(rect(&rt, image)[0] > zoom_x + 15., "a drag pans the zoomed image");
+
+        rt.touch(1, Started, anchor - 70., mid_y, 0.33);
+        rt.touch(2, Started, anchor + 70., mid_y, 0.34);
+        rt.touch(1, Moved, anchor - 10., mid_y, 0.35);
+        rt.touch(2, Moved, anchor + 10., mid_y, 0.36);
+        rt.touch(2, Ended, anchor + 10., mid_y, 0.37);
+        rt.touch(1, Ended, anchor - 10., mid_y, 0.38);
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+        assert!(
+            rect(&rt, "conv-media-prev")[2] > 0.,
+            "the previous arrow returns at fit"
+        );
+        let [nx, ny, nw, nh] = rect(&rt, "conv-media-next");
+        rt.touch(1, Started, nx + nw / 2., ny + nh / 2., 0.4);
+        rt.touch(1, Ended, nx + nw / 2., ny + nh / 2., 0.41);
+        rt.frame(1. / 60.);
+        rt.settle_all();
+        let owner = rt.state.active_agent_process_id();
+        assert_eq!(rt.state.media_viewer(owner).unwrap().index, 1);
+        assert_eq!(rect(&rt, image), [x, y, w, h]);
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1. / 60.);
+        assert!(rt.state.media_viewer(rt.state.active_agent_process_id()).is_none());
+
+        for (i, (tap_x, tap_y)) in [
+            (anchor, y - 25.),
+            (anchor, y + h + 25.),
+            (x - 8., mid_y - 40.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.update(|st, _| st.open_media_viewer(items.clone(), 0));
+            rt.frame(1. / 60.);
+            rt.settle_all();
+            let time = 0.5 + i as f64 * 0.1;
+            rt.touch(1, Started, tap_x, tap_y, time);
+            rt.touch(1, Ended, tap_x, tap_y, time + 0.01);
+            rt.frame(1. / 60.);
+            assert!(
+                rt.state.media_viewer(rt.state.active_agent_process_id()).is_none(),
+                "tapping the backdrop at {tap_x}, {tap_y} closes the fitted viewer"
+            );
         }
     }
 
@@ -1087,12 +1253,7 @@ mod tests {
             path,
             format!("/api/agents/{process}/image?path=shots%2Fridge%20one.png")
         );
-        assert_ne!(
-            key,
-            reply_image_route("another", "shots/ridge%20one.png")
-                .unwrap()
-                .0
-        );
+        assert_ne!(key, reply_image_route("another", "shots/ridge%20one.png").unwrap().0);
         assert!(reply_image_route("peer:process", "shot.png").is_none());
         for src in [
             "https://example.invalid/x.png",
@@ -1119,12 +1280,8 @@ mod tests {
             text: "Before\n\n![Mountain pass](shots/ridge%20one.png)\n\nAfter".into(),
             ..Default::default()
         }];
-        let mut rt = rune::Runtime::new(
-            s,
-            crate::views::view,
-            (1280., 800.),
-            rune::Env::new(true, 1.),
-        );
+        let mut rt =
+            rune::Runtime::new(s, crate::views::view, (1280., 800.), rune::Env::new(true, 1.));
         for _ in 0..5 {
             rt.frame(1. / 60.);
         }
@@ -1143,7 +1300,11 @@ mod tests {
                 Some(&json!({"mime":"image/png","data":data})),
                 None,
             );
-            st.transcript_image(&key, None).unwrap().wait().unwrap();
+            let image = st.transcript_image(&key, None).unwrap();
+            // `wait` can return before the picture can be drawn.
+            while !image.is_ready() {
+                std::thread::yield_now();
+            }
             st.poll_media();
         });
         rt.settle_all();
@@ -1154,11 +1315,7 @@ mod tests {
             .find(|e| e.label.as_deref() == Some("Mountain pass") && e.target[2] == 240.)
             .unwrap()
             .target;
-        assert!(
-            !rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some("Mountain pass"))
-        );
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("Mountain pass")));
         rt.pointer_move(x + w * 0.5, y + h * 0.5);
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
@@ -1177,9 +1334,7 @@ mod tests {
             None,
         );
         assert_eq!(s.transcript_media_status(IMAGE_SHA), MediaStatus::Ready);
-        let image = s
-            .transcript_image(IMAGE_SHA, Some("shot.png"))
-            .expect("ready");
+        let image = s.transcript_image(IMAGE_SHA, Some("shot.png")).expect("ready");
         assert_eq!(image.wait(), Ok([1, 1]));
     }
 
@@ -1191,12 +1346,7 @@ mod tests {
             ("image/svg+xml", "PHN2Zz48L3N2Zz4="),
             ("image/png", "not base64 *"),
         ] {
-            s.on_media_reply(
-                IMAGE_SHA,
-                true,
-                Some(&json!({ "mime": mime, "data": data })),
-                None,
-            );
+            s.on_media_reply(IMAGE_SHA, true, Some(&json!({ "mime": mime, "data": data })), None);
             assert_eq!(
                 s.transcript_media_status(IMAGE_SHA),
                 MediaStatus::Failed,

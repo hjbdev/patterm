@@ -4,13 +4,16 @@ const OFFLINE_ASSETS = ['/offline.html', '/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(OFFLINE_ASSETS)));
-  // Let open terminals keep their current worker until their windows close.
+  // Take over at once: nothing on an open page depends on which worker it has.
+  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     for (const name of await caches.keys()) {
       if (name.startsWith('patterm-offline-') && name !== CACHE) await caches.delete(name);
+      // Bot faces the Vue client drew; Rune keeps its own cache.
+      if (name === 'patterm-push-avatars') await caches.delete(name);
     }
     await self.clients.claim();
   })());
@@ -21,7 +24,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   // API responses, uploads, and terminal traffic always go straight to the server.
-  if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/projects' || url.pathname.startsWith('/projects/'))) {
+  if (request.mode === 'navigate' && request.destination === 'document' && !url.pathname.startsWith('/api/')) {
     event.respondWith(fetch(request).catch(() => caches.match('/offline.html')));
   } else if (OFFLINE_ASSETS.includes(url.pathname)) {
     event.respondWith(caches.match(url.pathname).then((cached) => cached || fetch(request)));
@@ -42,7 +45,7 @@ self.addEventListener('push', (event) => {
   // focused.
   event.waitUntil((async () => self.registration.showNotification(title, {
     body: typeof data.body === 'string' ? data.body : '',
-    icon: (bot && await botAvatar(bot)) || '/icons/icon-192.png',
+    icon: (bot && await botFace(bot)) || '/icons/icon-192.png',
     badge: '/icons/badge-96.png',
     tag,
     // Browsers reject renotify without a tag. Each message from a bot buzzes,
@@ -53,17 +56,14 @@ self.addEventListener('push', (event) => {
   }))());
 });
 
-// The app draws each bot's face into this cache (resources/js/lib/pushAvatars).
+// Rune draws each bot's face into this cache (ui/crates/patterm-ui/src/bot_faces.rs).
 // Notification icons can't be read through the worker, so it is passed inline.
-const AVATARS = 'patterm-push-avatars';
-
-async function botAvatar(botId) {
+async function botFace(botId) {
   try {
-    const cached = await (await caches.open(AVATARS)).match(`/push-avatars/${encodeURIComponent(botId)}.png`);
+    const cached = await (await caches.open('patterm-bot-faces')).match(`/bot-faces/${encodeURIComponent(botId)}`);
     if (!cached) return null;
-    const bytes = new Uint8Array(await cached.arrayBuffer());
     let binary = '';
-    for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    for (const byte of new Uint8Array(await cached.arrayBuffer())) binary += String.fromCharCode(byte);
     return `data:image/png;base64,${btoa(binary)}`;
   } catch {
     return null;

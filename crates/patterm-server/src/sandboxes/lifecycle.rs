@@ -36,11 +36,13 @@ const WORKING_ERROR: &str = "This sandbox agent is working. Wait for its turn to
 /// Validates preconditions, atomically reserves concurrency + SQLite rows
 /// (including any initial prompt), spawns async provisioning, and returns
 /// immediately so the client can show live progress and queue prompts.
-pub async fn launch(
-    app: &App,
-    input: LaunchSandboxAgent,
-    rune_figures: bool,
-) -> AppResult<LaunchedSandboxAgent> {
+pub async fn launch(app: &App, input: LaunchSandboxAgent) -> AppResult<LaunchedSandboxAgent> {
+    if !patterm_sandbox::SANDBOX_HOST_SUPPORTED {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!("{PROVIDER_LABEL} sandboxes are not supported on this platform yet."),
+        ));
+    }
     let current_settings = settings::read(&app.db).await?;
     if !current_settings.enabled {
         return Err(AppError::http(
@@ -159,7 +161,6 @@ pub async fn launch(
             service_tier: selection.service_tier.clone(),
             name: name.clone(),
             display_name,
-            rune_figures,
             source_kind,
             source_path: source_path.clone(),
             base_commit: eligibility.base_commit.clone(),
@@ -194,7 +195,6 @@ pub async fn launch(
         reasoning: selection.reasoning,
         service_tier: selection.service_tier,
         name: name.clone(),
-        rune_figures,
         source_kind,
         source_path: PathBuf::from(source_path),
         base_commit: eligibility.base_commit,
@@ -229,7 +229,6 @@ struct ProvisionPlan {
     reasoning: Option<String>,
     service_tier: Option<String>,
     name: String,
-    rune_figures: bool,
     source_kind: SandboxSourceKind,
     source_path: PathBuf,
     base_commit: Option<String>,
@@ -724,7 +723,6 @@ async fn provision_task(
         actor_id: Some("user".to_owned()),
         parent_process_id: None,
         session_role: "orchestrator".to_owned(),
-        rune_figures: plan.rune_figures,
         bot_id: None,
         name: Some(plan.name.clone()),
         resume: None,
@@ -1085,6 +1083,14 @@ pub async fn resume_by_process(
 }
 
 async fn resume_row(app: &App, row: SandboxRow, force: bool) -> AppResult<SandboxResumed> {
+    if !patterm_sandbox::SANDBOX_HOST_SUPPORTED {
+        return Err(AppError::http(
+            StatusCode::CONFLICT,
+            format!(
+                "{PROVIDER_LABEL} sandboxes are not supported on this platform yet (local fallback is disabled)."
+            ),
+        ));
+    }
     let state = SandboxState::parse(&row.state).unwrap_or(SandboxState::Failed);
     if state != SandboxState::Ready || row.sprite_created == 0 {
         return Err(AppError::http(
@@ -1154,7 +1160,6 @@ async fn resume_row(app: &App, row: SandboxRow, force: bool) -> AppResult<Sandbo
         display_name: Option<String>,
         last_title: Option<String>,
         title_set_by_user: i64,
-        rune_figures: bool,
         status: String,
         activity: Option<String>,
         activity_at: String,
@@ -1163,7 +1168,6 @@ async fn resume_row(app: &App, row: SandboxRow, force: bool) -> AppResult<Sandbo
         "select sessions.id as session_id, sessions.process_id, sessions.model,
            sessions.reasoning, sessions.service_tier, sessions.resume_id,
            sessions.display_name, sessions.last_title, sessions.title_set_by_user,
-           coalesce(json_extract(sessions.runtime_state, '$.runeFigures'), 0) as rune_figures,
            processes.status, processes.activity, ",
         crate::agents::restart::activity_at!(),
         " as activity_at
@@ -1326,11 +1330,11 @@ async fn resume_row(app: &App, row: SandboxRow, force: bool) -> AppResult<Sandbo
                 actor_id: Some("user".to_owned()),
                 parent_process_id: None,
                 session_role: "orchestrator".to_owned(),
-                rune_figures: source.rune_figures,
                 bot_id: None,
                 name: source.display_name.clone(),
                 resume: Some(Resume {
                     resume_id,
+                    resumed_conversation_id: None,
                     source_session_id: Some(source.session_id.clone()),
                     reconnect_mcp: false,
                     restore_saved_settings: true,

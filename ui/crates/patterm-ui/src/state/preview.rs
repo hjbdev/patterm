@@ -1,8 +1,8 @@
 //! Per-tab plain text for the loading frame only. Neither storage nor read-ahead
 //! supplies subscription receipts, delivery state, controls or live revisions.
 use super::{
-    AgentConversation, AppState, ConnState, MessageKind, Role, SessionEntry, chat_row,
-    conversation::{TranscriptPreview, session_ended},
+    AgentConversation, AppState, ConnState, MessageKind, Role, SessionEntry,
+    conversation::{TranscriptPreview, session_ended, window_rows},
     url_encode_component, uuid,
 };
 use crate::net::NetCommand;
@@ -156,12 +156,7 @@ impl AppState {
     pub(super) fn restore_tab_preview(&mut self, process: &str) {
         // An authoritative subscription supersedes read-ahead, even if the
         // user leaves the thread again before the HTTP response arrives.
-        if self
-            .intent
-            .reading
-            .as_ref()
-            .is_some_and(|(_, _, id)| id == process)
-        {
+        if self.intent.reading.as_ref().is_some_and(|(_, _, id)| id == process) {
             self.intent.reading = None;
         }
         self.intent.pending = None;
@@ -170,10 +165,7 @@ impl AppState {
         };
         if !eligible(s)
             || s.process_id != process
-            || self
-                .previews
-                .iter()
-                .any(|p| p.session == s.id && p.process == process)
+            || self.previews.iter().any(|p| p.session == s.id && p.process == process)
             || !allowed(false)
         {
             return;
@@ -182,18 +174,16 @@ impl AppState {
         let Ok(text) = serde_json::from_str::<Vec<(String, Role, String)>>(&raw) else {
             return;
         };
-        let rows = text
+        let messages: Vec<_> = text
             .into_iter()
             .take(12)
             .filter(|(id, role, _)| id.len() <= 512 && matches!(role, Role::User | Role::Assistant))
-            .map(|(id, role, text)| {
-                chat_row::from_message(Message::new(id, role, MessageKind::Text, text), false)
-            })
+            .map(|(id, role, text)| Message::new(id, role, MessageKind::Text, text))
             .collect();
         let preview = TranscriptPreview {
             session: s.id.clone(),
             process: process.into(),
-            rows,
+            rows: window_rows(&messages, s.activity.is_working()),
         };
         if self.previews.len() >= 4 {
             self.previews.remove(0);
@@ -206,12 +196,7 @@ impl AppState {
         {
             self.intent.pending = Some((id.into(), js_sys::Date::now() + 100.));
             tx.wake_after(std::time::Duration::from_millis(100));
-        } else if self
-            .intent
-            .pending
-            .as_ref()
-            .is_some_and(|(sid, _)| sid == id)
-        {
+        } else if self.intent.pending.as_ref().is_some_and(|(sid, _)| sid == id) {
             self.intent.pending = None;
         }
     }
@@ -222,9 +207,7 @@ impl AppState {
         };
         let left = due - js_sys::Date::now();
         if left > 0. {
-            tx.wake_after(std::time::Duration::from_millis(
-                left.min(100.).ceil() as u64
-            ));
+            tx.wake_after(std::time::Duration::from_millis(left.min(100.).ceil() as u64));
             return;
         }
         let s = self.sessions.iter().find(|s| s.id == *id);
@@ -246,20 +229,12 @@ impl AppState {
         self.intent.reading = Some((request.clone(), s.id.clone(), s.process_id.clone()));
         net.send(NetCommand::HttpGet {
             id: request,
-            path: format!(
-                "/api/agents/{}/preview",
-                url_encode_component(&s.process_id)
-            ),
+            path: format!("/api/agents/{}/preview", url_encode_component(&s.process_id)),
         });
     }
 
     pub(super) fn complete_intent(&mut self, id: &str, value: Option<serde_json::Value>) {
-        if self
-            .intent
-            .reading
-            .as_ref()
-            .is_none_or(|(request, _, _)| request != id)
-        {
+        if self.intent.reading.as_ref().is_none_or(|(request, _, _)| request != id) {
             return;
         }
         let Some((_, session, process)) = self.intent.reading.take() else {
@@ -281,6 +256,7 @@ impl AppState {
             && conv.process_id == process
         {
             store(s, &conv);
+            self.fill_preview(session, process, &conv.snapshot);
         }
     }
 }

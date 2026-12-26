@@ -1,6 +1,7 @@
-//! Remote pure-Rust workspace daemon bootstrapping/reuse, multiplexed JSON-RPC
-//! client over Sprites 2 `/exec`, private host Unix IPC server, and distributed
-//! helper binary discovery.
+//! Provider-independent remote pure-Rust workspace daemon bootstrapping/reuse,
+//! multiplexed JSON-RPC client over [`SandboxExecStream`], private host local
+//! IPC server (via `patterm-platform::ipc` for Linux, macOS, and Windows), and
+//! distributed helper binary discovery.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,25 +10,19 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message;
 
+use crate::driver::{ExecStreamEvent, SandboxDriver};
 use crate::source::shell_quote;
-use crate::sprites::{
-    STREAM_EXIT, STREAM_STDERR, STREAM_STDIN, STREAM_STDIN_EOF, STREAM_STDOUT, SpritesClient,
-};
 
 pub const WS_DAEMON_BINARY_NAME: &str = "patterm-ws-daemon";
 pub const SANDBOX_MCP_BINARY_NAME: &str = "patterm-sandbox-mcp";
 
 const WS_DAEMON_RS: &str = include_str!("bin/ws_daemon.rs");
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
-const STDIN_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_DAEMON_BINARY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Discovers the distributed `patterm-ws-daemon` binary beside the current
@@ -52,14 +47,15 @@ fn resolve_helper_binary(env_var: &str, binary_name: &str) -> Option<PathBuf> {
             }
         }
     }
+    let file_name = format!("{binary_name}{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe().ok()?;
-    let sibling = exe.with_file_name(binary_name);
+    let sibling = exe.with_file_name(&file_name);
     if sibling.is_file() {
         return Some(sibling);
     }
     // Support Rust integration/unit test binaries located in `target/<profile>/deps/`.
     if let Some(parent_dir) = exe.parent().and_then(Path::parent) {
-        let up = parent_dir.join(binary_name);
+        let up = parent_dir.join(&file_name);
         if up.is_file() {
             return Some(up);
         }
@@ -76,16 +72,16 @@ pub struct RemoteDaemonBootstrap {
 }
 
 /// Ensures the pure-Rust `patterm-ws-daemon` binary is ready inside the remote
-/// Sprite:
+/// sandbox instance:
 /// 1. Reuses an already-installed remote binary at `/tmp/patterm-ws-daemon-<id>`
 ///    when reconnecting if `<remote_bin> --version` succeeds.
-/// 2. Uploads `local_daemon_bin` over Sprites 2 `/exec` stdin (`binary-upload`)
+/// 2. On Linux hosts, uploads `local_daemon_bin` over stdin (`binary-upload`)
 ///    and verifies `<remote_bin> --version`.
 /// 3. Falls back to streaming the embedded zero-dependency `ws_daemon.rs` and
 ///    compiling remotely with `rustc --edition 2021 -O` (`remote-rustc-std`).
 pub async fn bootstrap_remote_daemon(
-    client: &SpritesClient,
-    sprite_name: &str,
+    driver: &dyn SandboxDriver,
+    instance_name: &str,
     instance_id: &str,
     local_daemon_bin: Option<&Path>,
 ) -> Result<RemoteDaemonBootstrap> {
@@ -93,9 +89,9 @@ pub async fn bootstrap_remote_daemon(
     let remote_binary_path = format!("/tmp/patterm-ws-daemon-{clean_id}");
 
     // 1. Reuse existing remote binary on reconnect if already executable.
-    let probe = client
+    let probe = driver
         .exec(
-            sprite_name,
+            instance_name,
             &[remote_binary_path.clone(), "--version".to_owned()],
             None,
             &[],
@@ -123,8 +119,11 @@ pub async fn bootstrap_remote_daemon(
         }
     }
 
-    // 2. Primary install path: stream locally built Rust binary over /exec stdin.
-    if let Some(local_bin) = local_daemon_bin
+    // 2. Primary install path (Linux hosts -> Linux sandboxes): stream locally
+    //    built Rust binary over stdin. Non-Linux hosts skip uploading a Mach-O
+    //    or PE binary and compile the embedded std-only source remotely.
+    if cfg!(target_os = "linux")
+        && let Some(local_bin) = local_daemon_bin
         && local_bin.is_file()
     {
         let bin_len = std::fs::metadata(local_bin)
@@ -134,9 +133,9 @@ pub async fn bootstrap_remote_daemon(
             "tmp={p}.tmp.$$; trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\" && chmod 0700 \"$tmp\" && mv -f \"$tmp\" {p} && {p} --version",
             p = shell_quote(&remote_binary_path)
         );
-        let upload = client
+        let upload = driver
             .exec_with_stdin_file(
-                sprite_name,
+                instance_name,
                 &["sh".to_owned(), "-c".to_owned(), upload_cmd],
                 None,
                 &[],
@@ -171,9 +170,9 @@ pub async fn bootstrap_remote_daemon(
         src = shell_quote(&remote_src_path),
         bin = shell_quote(&remote_binary_path),
     );
-    let compiled = client
+    let compiled = driver
         .exec(
-            sprite_name,
+            instance_name,
             &["sh".to_owned(), "-c".to_owned(), compile_cmd],
             None,
             &[],
@@ -224,7 +223,7 @@ struct SharedDaemonState {
 }
 
 /// Live multiplexed JSON-RPC 2.0 connection to the remote Rust
-/// `patterm-ws-daemon` binary over Sprites 2 `WS(S) /v1/sprites/{name}/exec`.
+/// `patterm-ws-daemon` binary over a provider-independent [`crate::driver::SandboxExecStream`].
 #[derive(Clone)]
 pub struct WorkspaceDaemonClient {
     writer: mpsc::UnboundedSender<String>,
@@ -237,8 +236,8 @@ pub struct WorkspaceDaemonClient {
 
 impl WorkspaceDaemonClient {
     pub async fn connect(
-        client: &SpritesClient,
-        sprite_name: &str,
+        driver: &dyn SandboxDriver,
+        instance_name: &str,
         remote_binary_path: &str,
         remote_root: &str,
     ) -> Result<Self> {
@@ -247,11 +246,10 @@ impl WorkspaceDaemonClient {
             "--root".to_owned(),
             remote_root.to_owned(),
         ];
-        let ws = client
-            .open_exec_stream(sprite_name, &argv, Some(remote_root), &[])
+        let mut remote = driver
+            .open_exec_stream(instance_name, &argv, Some(remote_root), &[])
             .await?;
 
-        let (mut ws_sink, mut ws_stream) = ws.split();
         let (writer, mut rx) = mpsc::unbounded_channel::<String>();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (disconnected_tx, disconnected_rx) = watch::channel(false);
@@ -270,80 +268,58 @@ impl WorkspaceDaemonClient {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
-                            let _ = ws_sink.send(Message::Binary(vec![STREAM_STDIN_EOF].into())).await;
-                            let _ = ws_sink.close().await;
+                            let _ = remote.send_stdin_eof().await;
+                            remote.close().await;
                             break;
                         }
                     }
                     maybe_line = rx.recv() => {
                         let Some(mut line) = maybe_line else {
-                            let _ = ws_sink.send(Message::Binary(vec![STREAM_STDIN_EOF].into())).await;
-                            let _ = ws_sink.close().await;
+                            let _ = remote.send_stdin_eof().await;
+                            remote.close().await;
                             break;
                         };
                         if !line.ends_with('\n') {
                             line.push('\n');
                         }
-                        let mut failed = false;
-                        for chunk in line.as_bytes().chunks(STDIN_CHUNK_BYTES) {
-                            let mut frame = Vec::with_capacity(1 + chunk.len());
-                            frame.push(STREAM_STDIN);
-                            frame.extend_from_slice(chunk);
-                            if ws_sink.send(Message::Binary(frame.into())).await.is_err() {
-                                failed = true;
-                                break;
-                            }
-                        }
-                        if failed {
+                        if remote.send_stdin(line.as_bytes()).await.is_err() {
                             break;
                         }
                     }
-                    maybe_frame = ws_stream.next() => {
-                        match maybe_frame {
-                            Some(Ok(Message::Binary(data))) if !data.is_empty() => {
-                                let tag = data[0];
-                                let payload = &data[1..];
-                                match tag {
-                                    STREAM_STDOUT => {
-                                        stdout_buf.extend_from_slice(payload);
-                                        if stdout_buf.len() > MAX_LINE_BYTES {
-                                            break;
-                                        }
-                                        while let Some(pos) = stdout_buf.iter().position(|&b| b == b'\n') {
-                                            let mut line: Vec<u8> = stdout_buf.drain(..=pos).collect();
-                                            line.pop();
-                                            if line.last() == Some(&b'\r') {
-                                                line.pop();
-                                            }
-                                            if line.is_empty() {
-                                                continue;
-                                            }
-                                            if let Ok(text) = std::str::from_utf8(&line) {
-                                                dispatch_daemon_reply(&state_bg, text);
-                                            }
-                                        }
+                    maybe_ev = remote.recv() => {
+                        match maybe_ev {
+                            Some(Ok(ExecStreamEvent::Stdout(payload))) => {
+                                stdout_buf.extend_from_slice(&payload);
+                                if stdout_buf.len() > MAX_LINE_BYTES {
+                                    break;
+                                }
+                                while let Some(pos) = stdout_buf.iter().position(|&b| b == b'\n') {
+                                    let mut line: Vec<u8> = stdout_buf.drain(..=pos).collect();
+                                    line.pop();
+                                    if line.last() == Some(&b'\r') {
+                                        line.pop();
                                     }
-                                    STREAM_STDERR => {
-                                        let chunk = String::from_utf8_lossy(payload);
-                                        let mut guard = lock(&state_bg);
-                                        guard.stderr_tail.push_str(&chunk);
-                                        if guard.stderr_tail.len() > 8192 {
-                                            let mut cut = guard.stderr_tail.len() - 8192;
-                                            while !guard.stderr_tail.is_char_boundary(cut) {
-                                                cut += 1;
-                                            }
-                                            guard.stderr_tail.drain(..cut);
-                                        }
+                                    if line.is_empty() {
+                                        continue;
                                     }
-                                    STREAM_EXIT => break,
-                                    _ => {}
+                                    if let Ok(text) = std::str::from_utf8(&line) {
+                                        dispatch_daemon_reply(&state_bg, text);
+                                    }
                                 }
                             }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_sink.send(Message::Pong(payload)).await;
+                            Some(Ok(ExecStreamEvent::Stderr(payload))) => {
+                                let chunk = String::from_utf8_lossy(&payload);
+                                let mut guard = lock(&state_bg);
+                                guard.stderr_tail.push_str(&chunk);
+                                if guard.stderr_tail.len() > 8192 {
+                                    let mut cut = guard.stderr_tail.len() - 8192;
+                                    while !guard.stderr_tail.is_char_boundary(cut) {
+                                        cut += 1;
+                                    }
+                                    guard.stderr_tail.drain(..cut);
+                                }
                             }
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
+                            Some(Ok(ExecStreamEvent::Exit(_))) | None | Some(Err(_)) => break,
                         }
                     }
                 }
@@ -446,9 +422,10 @@ impl WorkspaceDaemonClient {
     }
 }
 
-/// Private host-only `0600` Unix socket server proxying requests from
-/// `patterm-sandbox-mcp` and `patterm-harness` liveness checks to the active
-/// [`WorkspaceDaemonClient`] without exposing provider credentials.
+/// Private host-only local IPC server (`0600` Unix socket on Linux/macOS,
+/// user-private named pipe via `patterm-platform::ipc` on Windows) proxying
+/// requests from `patterm-sandbox-mcp` and `patterm-harness` liveness checks
+/// to the active [`WorkspaceDaemonClient`] without exposing provider tokens.
 ///
 /// Supports:
 /// - `{"id":1,"method":"status","params":{}}` -> instant local liveness reply
@@ -471,22 +448,11 @@ impl UnixIpcServer {
 
     pub fn start_at(socket_path: PathBuf, daemon: WorkspaceDaemonClient) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            patterm_platform::fs::ensure_private_dir(parent)
+                .with_context(|| format!("failed to prepare {}", parent.display()))?;
         }
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)
+        let mut listener = patterm_platform::ipc::Listener::bind(&socket_path)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        }
 
         let daemon_slot = Arc::new(RwLock::new(daemon));
         let daemon_for_task = Arc::clone(&daemon_slot);
@@ -500,13 +466,13 @@ impl UnixIpcServer {
                         }
                     }
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
+                        let Ok(stream) = accepted else {
                             break;
                         };
                         let slot = Arc::clone(&daemon_for_task);
                         let mut client_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            let _ = handle_unix_ipc_client(stream, slot, &mut client_shutdown).await;
+                            let _ = handle_ipc_client(stream, slot, &mut client_shutdown).await;
                         });
                     }
                 }
@@ -539,7 +505,7 @@ impl UnixIpcServer {
             task.abort();
             let _ = task.await;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = patterm_platform::ipc::unpublish(&self.socket_path);
     }
 }
 
@@ -549,16 +515,16 @@ impl Drop for UnixIpcServer {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = patterm_platform::ipc::unpublish(&self.socket_path);
     }
 }
 
-async fn handle_unix_ipc_client(
-    stream: UnixStream,
+async fn handle_ipc_client(
+    stream: patterm_platform::ipc::Stream,
     daemon_slot: Arc<RwLock<WorkspaceDaemonClient>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = patterm_platform::ipc::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
     let mut lines = BufReader::new(read_half).lines();
 

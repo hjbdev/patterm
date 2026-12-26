@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::stream::BoxStream;
 use reqwest::header::{HeaderName, HeaderValue};
-use rmcp::model::ClientJsonRpcMessage;
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
@@ -188,8 +188,14 @@ impl StreamableHttpClient for AuthorisedHttp {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, HttpError> {
+        let mcp_name = events_poll_mcp_name(&message);
         self.authorised(|mut headers| {
             headers.extend(custom_headers.clone());
+            if let Some(value) = mcp_name.clone() {
+                headers
+                    .entry(HeaderName::from_static("mcp-name"))
+                    .or_insert(value);
+            }
             self.http.post_message_with_response_limits(
                 uri.clone(),
                 message.clone(),
@@ -258,6 +264,27 @@ impl StreamableHttpClient for AuthorisedHttp {
         })
         .await
     }
+}
+
+/// Returns the SEP-3415 `Mcp-Name` header value (`params.name`) for outgoing
+/// `events/poll` requests, which rmcp 3.12's core header table doesn't derive
+/// for custom methods.
+fn events_poll_mcp_name(message: &ClientJsonRpcMessage) -> Option<HeaderValue> {
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    let ClientRequest::CustomRequest(custom) = &request.request else {
+        return None;
+    };
+    if custom.method != "events/poll" {
+        return None;
+    }
+    let name = custom
+        .params
+        .as_ref()?
+        .get("name")
+        .and_then(serde_json::Value::as_str)?;
+    HeaderValue::from_str(name).ok()
 }
 
 /// Says why `initialize` failed, in one of a few fixed kinds rather than

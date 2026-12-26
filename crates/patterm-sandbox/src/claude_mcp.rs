@@ -16,7 +16,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
 pub const MCP_SERVER_NAME: &str = "remote_ws";
@@ -111,13 +110,8 @@ pub fn write_strict_mcp_config(
     read_only: bool,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        patterm_platform::fs::ensure_private_dir(parent)
+            .with_context(|| format!("failed to prepare {}", parent.display()))?;
     }
     let mut args = vec![
         "--socket".to_owned(),
@@ -145,21 +139,14 @@ fn strip_remote_prefix(tool_name: &str) -> &str {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut file = opts
-            .open(path)
-            .with_context(|| format!("failed to open {} with 0600 mode", path.display()))?;
-        file.write_all(bytes)?;
-        file.flush()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)?;
-    }
+    let mut opts = std::fs::OpenOptions::new();
+    patterm_platform::fs::private(opts.write(true).create(true).truncate(true));
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed to open private file {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    let _ = patterm_platform::fs::restrict_file(path);
     Ok(())
 }
 
@@ -170,20 +157,22 @@ enum IpcCallError {
 }
 
 struct IpcClient {
-    writer: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: Arc<tokio::sync::Mutex<patterm_platform::ipc::WriteHalf>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     next_id: Arc<Mutex<u64>>,
 }
 
 impl IpcClient {
     async fn connect(socket_path: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(socket_path).await.with_context(|| {
-            format!(
-                "failed to connect to remote workspace supervisor socket {}",
-                socket_path.display()
-            )
-        })?;
-        let (read_half, write_half) = stream.into_split();
+        let stream = patterm_platform::ipc::connect(socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to remote workspace supervisor socket {}",
+                    socket_path.display()
+                )
+            })?;
+        let (read_half, write_half) = patterm_platform::ipc::split(stream);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_bg = Arc::clone(&pending);

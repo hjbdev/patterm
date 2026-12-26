@@ -25,13 +25,8 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
     };
-    let stats = nix::sys::statvfs::statvfs(probe)
-        .map_err(|error| Error::Verification(format!("statvfs failed: {error}")))?;
-    #[allow(
-        clippy::useless_conversion,
-        reason = "statvfs counters are narrower than u64 on some Unix targets"
-    )]
-    Ok(u64::from(stats.blocks_available()) * u64::from(stats.fragment_size()))
+    patterm_platform::fs::free_bytes(probe)
+        .map_err(|error| Error::Verification(format!("could not read free disk space: {error}")))
 }
 
 /// Fails unless the disk holds `reserve` plus `headroom`.

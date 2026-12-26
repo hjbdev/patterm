@@ -30,7 +30,9 @@ pub async fn quit(app: &App) -> AppResult<()> {
     app.sandboxes.shutdown();
     app.discord.shut_down();
     app.timers.cancel_all(app).await?;
-    // Clients that hear this stop reconnecting.
+    // A client that hears this says Patterm stopped. One reconnecting before
+    // the listeners close would take that back, so none is let in.
+    app.lifecycle.begin_stopping();
     app.sockets.broadcast(&ServerEvent::ApplicationStopped);
     app.sockets.close_all(1001, "Patterm quit");
     app.lifecycle.request_quit();

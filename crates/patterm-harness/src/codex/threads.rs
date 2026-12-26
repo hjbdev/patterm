@@ -1,5 +1,7 @@
 //! Turns, thread statuses and the notifications that change them.
 
+use std::collections::{HashSet, VecDeque};
+
 use super::*;
 
 /// What the agent's thread and its subagent threads are doing. Subagent
@@ -18,11 +20,26 @@ pub(super) struct Threads {
     ended: BTreeMap<String, String>,
     statuses: HashMap<String, CodexStatus>,
     status_order: Vec<String>,
-    // Every subagent thread seen starting under the agent, nested or not,
+    // Immediate native thread parent edges, including edges waiting for
+    // their own parent to be verified under this session's root.
+    edges: HashMap<String, String>,
+    // Only unresolved edges need the reverse index. Once a parent is
+    // verified, consume its waiting children in arrival order.
+    waiting: HashMap<String, VecDeque<String>>,
+    pending_order: VecDeque<String>,
+    // Every verified subagent thread under the agent, direct or nested,
     // oldest first.
-    descendants: Vec<String>,
+    descendants: VecDeque<String>,
+    descendant_set: HashSet<String>,
     start_waiters: Vec<(String, oneshot::Sender<()>)>,
 }
+
+const MAX_DESCENDANTS: usize = 4096;
+// Waiting edges are bounded too. Verified descendants keep their edges until
+// evicted, so the two budgets together cap the whole graph.
+const MAX_PENDING_EDGES: usize = 1024;
+#[cfg(test)]
+const MAX_EDGES: usize = MAX_DESCENDANTS + MAX_PENDING_EDGES;
 
 impl Threads {
     pub(super) fn active_turn(&self, thread: &str) -> Option<&str> {
@@ -40,17 +57,128 @@ impl Threads {
     }
 
     pub(super) fn is_descendant(&self, thread: &str) -> bool {
-        self.descendants.iter().any(|known| known == thread)
+        self.descendant_set.contains(thread)
     }
 
-    pub(super) fn subagents(&self) -> Vec<SubagentThread> {
+    /// Records an immediate parent edge and resolves any waiting chain under
+    /// `root`. Returns true when a newly verified descendant was added.
+    pub(super) fn note_parent(&mut self, root: &str, thread: &str, parent: &str) -> bool {
+        if root.is_empty()
+            || thread.is_empty()
+            || parent.is_empty()
+            || thread == root
+            || thread == parent
+        {
+            return false;
+        }
+        if self.edges.contains_key(thread) {
+            // Conflicting parent evidence is not merged; an existing edge
+            // needs no second resolution.
+            return false;
+        }
+        let mut current = parent;
+        for _ in 0..256 {
+            if current == thread {
+                return false;
+            }
+            if current == root {
+                break;
+            }
+            match self.edges.get(current) {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        self.edges.insert(thread.to_owned(), parent.to_owned());
+        if parent != root && !self.is_descendant(parent) {
+            self.waiting
+                .entry(parent.to_owned())
+                .or_default()
+                .push_back(thread.to_owned());
+            self.pending_order.push_back(thread.to_owned());
+            if self.pending_order.len() > MAX_PENDING_EDGES {
+                self.evict_pending();
+            }
+            return false;
+        }
+
+        self.add_descendant(thread);
+        if let Some(mut queue) = self.waiting.remove(thread) {
+            while let Some(child) = queue.pop_front() {
+                self.add_descendant(&child);
+                if let Some(mut grandchildren) = self.waiting.remove(&child) {
+                    queue.append(&mut grandchildren);
+                }
+            }
+            self.pending_order
+                .retain(|id| self.edges.contains_key(id) && !self.descendant_set.contains(id));
+        }
+        true
+    }
+
+    fn evict_pending(&mut self) {
+        let index = self
+            .pending_order
+            .iter()
+            .position(|id| !self.is_active(id))
+            .unwrap_or(0);
+        let Some(child) = self.pending_order.remove(index) else {
+            return;
+        };
+        let Some(parent) = self.edges.remove(&child) else {
+            return;
+        };
+        if let Some(siblings) = self.waiting.get_mut(&parent) {
+            siblings.retain(|id| id != &child);
+            if siblings.is_empty() {
+                self.waiting.remove(&parent);
+            }
+        }
+    }
+
+    fn add_descendant(&mut self, thread: &str) {
+        if self.descendants.len() >= MAX_DESCENDANTS {
+            // Keep active children over old finished ones.
+            let evict = self
+                .descendants
+                .iter()
+                .position(|id| !self.is_active(id))
+                .unwrap_or(0);
+            if let Some(removed) = self.descendants.remove(evict) {
+                self.edges.remove(&removed);
+                self.descendant_set.remove(&removed);
+            }
+        }
+        self.descendants.push_back(thread.to_owned());
+        self.descendant_set.insert(thread.to_owned());
+    }
+
+    fn is_active(&self, thread: &str) -> bool {
+        self.active.contains_key(thread)
+            || matches!(
+                self.statuses.get(thread),
+                Some(CodexStatus::Working | CodexStatus::Permission | CodexStatus::Question)
+            )
+    }
+
+    pub(super) fn observe_status(&mut self, thread: &str, status: CodexStatus) {
+        if self.is_descendant(thread) {
+            self.set_status(thread, status);
+        }
+    }
+
+    pub(super) fn subagents(&self, root: &str) -> Vec<SubagentThread> {
         self.descendants
             .iter()
-            .map(|thread| SubagentThread {
-                thread_id: thread.clone(),
-                status: self.statuses.get(thread).copied(),
-                active_turn: self.active.get(thread).cloned(),
-                last_turn: self.ended.get(thread).cloned(),
+            .map(|thread| {
+                let parent = self.edges.get(thread).map(String::as_str);
+                SubagentThread {
+                    thread_id: thread.clone(),
+                    parent_native_id: parent.filter(|parent| *parent != root).map(str::to_owned),
+                    status: self.statuses.get(thread).copied(),
+                    active_turn: self.active.get(thread).cloned(),
+                    last_turn: self.ended.get(thread).cloned(),
+                }
             })
             .collect()
     }
@@ -113,15 +241,6 @@ impl Threads {
 
     fn wake(&mut self, turn: &str) {
         self.start_waiters.retain(|(waiting, _)| waiting != turn);
-    }
-
-    fn add_descendant(&mut self, thread: &str) {
-        if !self.is_descendant(thread) {
-            self.descendants.push(thread.to_owned());
-            if self.descendants.len() > MAX_THREADS {
-                self.descendants.remove(0);
-            }
-        }
     }
 }
 
@@ -195,12 +314,30 @@ impl State {
                 }
             }
             ("thread/started", _) => {
-                let parent = params["thread"]["parentThreadId"].as_str();
-                if let (Some(id), Some(parent)) = (params["thread"]["id"].as_str(), parent)
-                    && (parent == self.thread_id || self.threads.is_descendant(parent))
+                if let (Some(id), Some(parent)) = (
+                    params["thread"]["id"].as_str(),
+                    params["thread"]["parentThreadId"].as_str(),
+                ) && self.threads.note_parent(&self.thread_id, id, parent)
                 {
-                    self.threads.add_descendant(id);
                     derived.push(CodexEvent::Subagents);
+                }
+            }
+            ("item/started", Some(source)) => {
+                for child in spawned_item(&params["item"]) {
+                    if self.threads.note_parent(&self.thread_id, &child, source) {
+                        derived.push(CodexEvent::Subagents);
+                    }
+                }
+            }
+            ("item/completed", Some(source)) => {
+                // Collaboration and activity items also name spawned
+                // threads. Keep the edge even while its source is waiting
+                // to be verified, so a grandchild announced early resolves
+                // with its parent.
+                for child in spawned_item(&params["item"]) {
+                    if self.threads.note_parent(&self.thread_id, &child, source) {
+                        derived.push(CodexEvent::Subagents);
+                    }
                 }
             }
             ("thread/goal/updated", Some(_)) if own => {
@@ -238,10 +375,6 @@ impl State {
                 {
                     self.close_pending(&id, &mut derived);
                 }
-            }
-            ("thread/compacted", Some(_)) if own => self.compacted(&mut derived),
-            ("item/completed", Some(_)) if own && params["item"]["type"] == "contextCompaction" => {
-                self.compacted(&mut derived);
             }
             _ => {}
         }
@@ -305,7 +438,7 @@ impl State {
         }
         let mut question = asking || own == CodexStatus::Question;
         let mut working = false;
-        for thread in self.threads.subagents() {
+        for thread in self.threads.subagents(&self.thread_id) {
             match thread.status {
                 Some(CodexStatus::Permission) => return (CodexStatus::Permission, None),
                 Some(CodexStatus::Question) => question = true,
@@ -384,14 +517,6 @@ impl State {
         }
     }
 
-    // Compaction may drop the memory Patterm injected.
-    fn compacted(&mut self, derived: &mut Vec<CodexEvent>) {
-        if !self.memory_stale {
-            self.memory_stale = true;
-            derived.push(CodexEvent::MemoryStale);
-        }
-    }
-
     fn record_usage(&mut self, tokens: &Value) {
         let usage = &mut self.usage;
         usage.context_tokens = tokens["last"]["totalTokens"].as_u64();
@@ -464,9 +589,29 @@ fn own_status(method: &str, params: &Value) -> Option<(CodexStatus, Option<Strin
     }
 }
 
+/// The child threads a native item names as spawned from its thread.
+pub(super) fn spawned_item(item: &Value) -> Vec<String> {
+    match item["type"].as_str() {
+        Some("collabAgentToolCall") if item["tool"] == "spawnAgent" => item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|thread| !thread.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some("subAgentActivity") => item["agentThreadId"]
+            .as_str()
+            .filter(|thread| !thread.is_empty())
+            .map(|thread| vec![thread.to_owned()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// A native thread status. An active thread waiting on an approval or on
 /// input is waiting for the user, not working; an approval comes first.
-fn thread_status(status: &Value) -> Option<CodexStatus> {
+pub(super) fn thread_status(status: &Value) -> Option<CodexStatus> {
     match status["type"].as_str()? {
         "active" => {
             let flags = status["activeFlags"].as_array();
@@ -509,4 +654,90 @@ pub(super) fn goal(value: &Value) -> Option<CodexGoal> {
             .as_u64()
             .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_edges_are_bounded_and_keep_active_and_recent_chains() {
+        let mut threads = Threads::default();
+        let total = MAX_EDGES + MAX_PENDING_EDGES * 2;
+        for index in 0..total {
+            let child = format!("pending-{index}");
+            let parent = format!("missing-{index}");
+            threads.note_parent("root", &child, &parent);
+            assert!(threads.edges.len() <= MAX_EDGES);
+            assert!(threads.waiting.len() <= MAX_PENDING_EDGES);
+            assert!(threads.pending_order.len() <= MAX_PENDING_EDGES);
+        }
+        let recent = format!("pending-{}", total - 1);
+        assert!(threads.edges.contains_key(&recent));
+        assert!(!threads.edges.contains_key("pending-0"));
+
+        // An active waiting child survives pending churn, and its late parent
+        // still resolves the whole waiting chain.
+        threads.turn_started("active-pending", "turn-active");
+        threads.note_parent("root", "active-pending", "late-parent");
+        for index in 0..(MAX_PENDING_EDGES * 2) {
+            threads.note_parent("root", &format!("more-{index}"), &format!("other-{index}"));
+        }
+        assert_eq!(
+            threads.edges.get("active-pending").map(String::as_str),
+            Some("late-parent")
+        );
+        threads.note_parent("root", "grandchild", "active-pending");
+        assert!(threads.note_parent("root", "late-parent", "root"));
+        assert!(threads.is_descendant("grandchild"));
+        assert!(!threads.waiting.contains_key("late-parent"));
+        assert!(!threads.waiting.contains_key("active-pending"));
+        assert!(threads.is_descendant("active-pending"));
+        assert!(threads.is_descendant("late-parent"));
+        let subagents = threads.subagents("root");
+        let active = subagents
+            .iter()
+            .find(|thread| thread.thread_id == "active-pending")
+            .expect("active waiting child resolves");
+        assert_eq!(active.parent_native_id.as_deref(), Some("late-parent"));
+        assert_eq!(active.status, Some(CodexStatus::Working));
+        assert_eq!(active.active_turn.as_deref(), Some("turn-active"));
+    }
+
+    #[test]
+    fn verified_descendants_are_bounded_and_keep_active_children() {
+        let mut threads = Threads::default();
+        assert!(threads.note_parent("root", "active-child", "root"));
+        threads.turn_started("active-child", "turn-child");
+        for index in 0..(MAX_DESCENDANTS + 500) {
+            let child = format!("child-{index}");
+            assert!(threads.note_parent("root", &child, "root"));
+        }
+        assert!(threads.descendants.len() <= MAX_DESCENDANTS);
+        assert!(threads.edges.len() <= MAX_DESCENDANTS + MAX_PENDING_EDGES);
+        assert!(threads.waiting.is_empty());
+        assert!(threads.pending_order.len() <= MAX_PENDING_EDGES);
+        assert!(threads.is_descendant("active-child"));
+        assert!(!threads.is_descendant("child-0"));
+        let last = format!("child-{}", MAX_DESCENDANTS + 499);
+        assert!(threads.is_descendant(&last));
+        // A late event on an evicted child is ignored, while the active and
+        // newest children keep their state.
+        threads.turn_started("child-0", "turn-old");
+        threads.turn_started(&last, "turn-new");
+        let subagents = threads.subagents("root");
+        let active = subagents
+            .iter()
+            .find(|thread| thread.thread_id == "active-child")
+            .expect("active child is retained");
+        assert_eq!(active.status, Some(CodexStatus::Working));
+        assert_eq!(active.active_turn.as_deref(), Some("turn-child"));
+        let newest = subagents
+            .iter()
+            .find(|thread| thread.thread_id == last)
+            .expect("newest child is retained");
+        assert_eq!(newest.status, Some(CodexStatus::Working));
+        assert_eq!(newest.active_turn.as_deref(), Some("turn-new"));
+        assert!(subagents.iter().all(|thread| thread.thread_id != "child-0"));
+    }
 }

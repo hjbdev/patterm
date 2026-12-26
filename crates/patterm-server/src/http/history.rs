@@ -140,7 +140,6 @@ async fn search(
         Vec::new()
     };
     let links = sources::parent_links(&app.db, &project_id).await?;
-    let semantic = history.semantic.query(&app.db, &query.query).await;
     let found = history
         .history
         .reader()
@@ -155,9 +154,6 @@ async fn search(
                 limit: limit(query.limit, 30, 50),
             },
             &sessions,
-            semantic
-                .as_ref()
-                .map(|(vector, deadline)| history.semantic.semantic_query(vector, *deadline)),
             &links,
         )
         .await

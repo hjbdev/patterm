@@ -12,167 +12,436 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Pinned so a new Clippy release cannot fail unrelated changes and every
+  # Rust cache stays warm across runner image updates.
+  RUST_VERSION: 1.100.1
+
 jobs:
-  check:
+  # What a pull request can affect. Pushes to main run everything.
+  changes:
     # Gitea Actions also runs .github/workflows; its mirror must not.
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust_server: ${{ steps.changes.outputs.rust_server }}
+      rust_ui: ${{ steps.changes.outputs.rust_ui }}
+      windows_rust: ${{ steps.changes.outputs.windows_rust }}
+      macos_server: ${{ steps.changes.outputs.macos_server }}
+      macos_rust: ${{ steps.changes.outputs.macos_rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # A pull request's merge commit and its base.
+      - id: changes
+        run: |
+          arm='{"arch":"arm64","runner":"macos-15"}'
+          intel='{"arch":"x64","runner":"macos-15-intel"}'
+          rust_server=true rust_ui=true windows_rust=true macos_server=true
+          macos_rust="[$arm,$intel]"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+            printf '%s\n' "$files"
+            changed() { grep -qE "$1" <<< "$files"; }
+            rust_server=false
+            if changed '^(crates/|Cargo\.(toml|lock)$|deploy/|tests/fixtures/|\.github/|scripts/ci/|scripts/release/(manifest\.mjs|minisign\.pub))'; then rust_server=true; fi
+            rust_ui=false
+            # Everything the client compiles in from outside ui/.
+            if changed '^(ui/|crates/patterm-protocol/|\.github/|scripts/ci/|(package\.json|LICENSE|THIRD_PARTY_NOTICES\.md|Cargo\.toml)$)'; then rust_ui=true; fi
+            windows_rust=false
+            if $rust_server || changed '^(scripts/release/(.*windows|install-rust\.ps1)|tests/windows)'; then windows_rust=true; fi
+            macos_server=false
+            if $rust_server || changed '^(scripts/release/.*macos|public/icons/icon-512\.png$)'; then macos_server=true; fi
+            if $macos_server || $rust_ui; then
+              # Intel runners are slow and scarce: main, releases and changes to the Mac build only.
+              changed '^(\.github/|scripts/release/.*macos)' || macos_rust="[$arm]"
+            else
+              macos_rust='[]'
+            fi
+          fi
+          printf '%s\n' \
+            "rust_server=$rust_server" \
+            "rust_ui=$rust_ui" \
+            "windows_rust=$windows_rust" \
+            "macos_server=$macos_server" \
+            "macos_rust=$macos_rust" | tee -a "$GITHUB_OUTPUT"
+
+  # The installers, the browser app's files and the licence notices.
+  scripts:
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test tests/pwaSmoke.mjs tests/launcherSmoke.mjs tests/releaseInstallerSmoke.mjs tests/windowsBrandingSmoke.mjs
+      # Fetches every platform's crates to read their licences, and compiles nothing.
+      - run: node scripts/third-party-notices.mjs --check
+
+  # Rust server workspace formatting & Clippy (runs in parallel with rust-server-test).
+  rust-server-lint:
+    needs: changes
+    if: needs.changes.outputs.rust_server == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: server-lint
+          rust-version: ${{ env.RUST_VERSION }}
+          components: clippy,rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Every Rust server workspace test (runs in parallel with rust-server-lint).
+  rust-server-test:
+    needs: changes
+    if: needs.changes.outputs.rust_server == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure git for tests that commit
+        run: |
+          git config --global user.name 'Patterm CI'
+          git config --global user.email 'ci@invalid'
+          git config --global init.defaultBranch main
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: server-test
+          rust-version: ${{ env.RUST_VERSION }}
+      - name: Test
+        run: cargo test --locked --lib --tests --bins --no-fail-fast
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Rune UI formatting & Clippy (runs in parallel with the other rust-ui jobs).
+  rust-ui-lint:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-lint
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+          components: clippy,rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Only releases build the APK, so catch code that can't compile for it here.
+  rust-ui-android:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-android
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+          components: clippy
+          target: aarch64-linux-android
+      - name: Lint the Android app
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang" AR_aarch64_linux_android="$bin/llvm-ar"
+          cargo clippy --locked --lib --target aarch64-linux-android -- -D warnings
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The client browsers get. Only releases build it.
+  rust-ui-web:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-web
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+          target: wasm32-unknown-unknown
+      - name: Check the browser client
+        run: cargo check --locked -p patterm-ui --lib --target wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Rune UI tests and Linux desktop binary check.
+  rust-ui-test:
+    needs: changes
+    if: needs.changes.outputs.rust_ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cache
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: ui-test
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+      - name: Test
+        run: cargo test --locked --lib --tests --bins --no-fail-fast
+      # Releases build it optimised, for x64 and arm64.
+      - name: Build the native Rune desktop app
+        run: |
+          cargo build --locked -p patterm-ui --bin patterm-ui
+          target/debug/patterm-ui --version # Loads, and opens no window.
+      - uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  check-windows-rust:
+    # The Rust server and its service on Windows, its release installed and updated,
+    # and the native Rune desktop app.
+    needs: changes
+    if: needs.changes.outputs.windows_rust == 'true' || needs.changes.outputs.rust_ui == 'true'
+    runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - id: server-cache
+        if: needs.changes.outputs.windows_rust == 'true'
+        uses: ./.github/actions/rust-deps-restore
         with:
-          node-version-file: .node-version
-          cache: pnpm
-      - name: Configure git for tests that commit
+          name: windows-server
+          rust-version: ${{ env.RUST_VERSION }}
+          components: clippy
+      - id: ui-cache
+        if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-restore
+        with:
+          name: windows-ui
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -- -D warnings
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo test --locked --lib --tests -p patterm-platform -p patterm-service
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service
+      - name: Run the service
+        if: needs.changes.outputs.windows_rust == 'true'
         run: |
-          git config --global user.name 'Patterm CI'
-          git config --global user.email 'ci@invalid'
-          git config --global init.defaultBranch main
-      - uses: ./.github/actions/cache-rust
-        with:
-          variant: check
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      # remoteAccessSmoke, in check, runs the installer, which needs the server build.
-      - name: Build the server using the existing renderer and MCP shim
-        run: pnpm exec tsc -p tsconfig.server.json && pnpm run build:sidecar:release
-      - uses: ./.github/actions/cache-typecheck
-      - run: pnpm run check:ci
-
-  # The Linux desktop app. Releases build it optimised, for x64 and arm64.
-  build-linux-desktop:
-    # Gitea Actions also runs .github/workflows; its mirror must not.
-    if: github.server_url == 'https://github.com'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'patterm'
+          $data = Join-Path $env:RUNNER_TEMP 'patterm-data'
+          $version = Join-Path $root 'versions\ci'
+          $bin = Join-Path $version 'target\release'
+          New-Item -ItemType Directory -Force $bin, "$version\dist\renderer" | Out-Null
+          foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "$version\dist\renderer\$file" 'ok' }
+          Copy-Item target\debug\patterm-*.exe $bin
+          & "$bin\patterm-server.exe" install-service --output-dir $root --app-root $version --data-dir $data --port 18797
+          if ($LASTEXITCODE) { throw "install-service exited with $LASTEXITCODE" }
+          # It has no console, so PowerShell only waits for it when told to. -Wait
+          # would also wait for the service that `start` leaves running.
+          function Invoke-Service($command) {
+            $process = Start-Process "$bin\patterm-service.exe" $command -PassThru
+            [void]$process.Handle
+            $process.WaitForExit()
+            if ($process.ExitCode) { throw "$command exited with $($process.ExitCode)" }
+          }
+          function Wait-Health {
+            foreach ($attempt in 1..30) {
+              try { return Invoke-WebRequest http://127.0.0.1:18797/health -TimeoutSec 2 | Out-Null } catch { Start-Sleep 1 }
+            }
+            throw 'the server did not answer'
+          }
+          function Get-Hosts { (Get-Process patterm-host).Id | Sort-Object }
+          try {
+            Invoke-Service start
+            Wait-Health
+            # The terminal host. The harness host starts with the first agent.
+            $hosts = Get-Hosts
+            # The service starts a server that died again, and it finds its hosts.
+            Stop-Process -Name patterm-server -Force
+            Start-Sleep 2
+            Wait-Health
+            Invoke-Service stop
+            if (Get-Process patterm-server -ErrorAction SilentlyContinue) { throw 'the server outlived its service' }
+            if (Compare-Object $hosts (Get-Hosts)) { throw 'the hosts did not outlive the server' }
+          } finally {
+            Get-Content "$data\logs\server.log" -ErrorAction SilentlyContinue
+            Get-Process patterm-* -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+      # Nothing else compiles it for Windows before a release.
       - name: Build the native Rune desktop app
-        run: |
-          rustup update stable --no-self-update
-          cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
-          ui/target/debug/patterm-ui --version # Loads, and opens no window.
-
-  check-windows:
-    # Gitea Actions also runs .github/workflows; its mirror must not.
-    if: github.server_url == 'https://github.com'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test the Windows installer
-        shell: powershell
-        run: ./tests/windowsInstallerSmoke.ps1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: ${{ !cancelled() && needs.changes.outputs.rust_ui == 'true' }}
+        run: cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+      - name: Show a notification
+        if: needs.changes.outputs.rust_ui == 'true'
+        run: ui\target\debug\patterm-ui.exe --check-notifications
+      # Packaging gives the app its icon with resedit.
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
           cache: pnpm
-      - name: Configure git for tests that commit
+      - if: needs.changes.outputs.windows_rust == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Stand in for the renderer
+        if: needs.changes.outputs.windows_rust == 'true'
         run: |
-          git config --global user.name 'Patterm CI'
-          git config --global user.email 'ci@invalid'
-          git config --global init.defaultBranch main
-      - uses: ./.github/actions/cache-rust
+          New-Item -ItemType Directory -Force dist\renderer | Out-Null
+          foreach ($file in 'index.html', 'app_bg.wasm') { Set-Content "dist\renderer\$file" 'ok' }
+      - name: Stand in for the desktop app when UI is unchanged
+        if: needs.changes.outputs.windows_rust == 'true' && needs.changes.outputs.rust_ui != 'true'
+        run: |
+          New-Item -ItemType Directory -Force ui\target\debug | Out-Null
+          # The install test never opens it.
+          Copy-Item target\debug\patterm-mcp.exe ui\target\debug\patterm-ui.exe
+      - name: Package, install and update
+        if: needs.changes.outputs.windows_rust == 'true'
+        uses: ./.github/actions/test-windows-release
         with:
-          variant: check
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build
-      # Linux-only checks (systemd units, the bash installer and launchers) skip themselves on win32.
-      - uses: ./.github/actions/cache-typecheck
-      - run: pnpm run check:ci
+          profile: debug
+      - if: needs.changes.outputs.windows_rust == 'true'
+        uses: ./.github/actions/rust-deps-save
+        with:
+          cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
+          key: ${{ steps.server-cache.outputs.cache-primary-key }}
+      - if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.ui-cache.outputs.cache-hit }}
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}
 
-  build-windows:
-    # Gitea Actions also runs .github/workflows; its mirror must not.
-    if: github.server_url == 'https://github.com'
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - uses: ./.github/actions/cache-rust
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build:sidecar:release
-      - name: Build the application
-        run: |
-          pnpm run build:main
-          pnpm run build:renderer
-          pnpm run build:mcp
-      # A portable zip for testing each change on Windows; releases attach the same build.
-      - name: Package
-        run: |
-          $version = "$((Get-Content package.json -Raw | ConvertFrom-Json).version)-ci.${{ github.run_number }}"
-          node scripts/release/package-windows.mjs --version $version --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
-      - name: Install the built Windows package in an isolated directory
-        shell: powershell
-        run: ./tests/windowsInstallerSmoke.ps1 -PackageDirectory "$env:RUNNER_TEMP/release" -CheckStartRegistration
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-  build-macos:
-    if: github.server_url == 'https://github.com'
+  check-macos-rust:
+    # The Rust server, native Rune desktop app, and launchd install/update on macOS.
+    needs: changes
+    if: needs.changes.outputs.macos_rust != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x64
-            runner: macos-15-intel
+        include: ${{ fromJSON(needs.changes.outputs.macos_rust) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # Intel macOS has no standalone pnpm v11 binary; install Node first.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure git for tests that commit
+        if: needs.changes.outputs.macos_server == 'true'
+        run: |
+          git config --global user.name 'Patterm CI'
+          git config --global user.email 'ci@invalid'
+          git config --global init.defaultBranch main
+      - id: server-cache
+        if: needs.changes.outputs.macos_server == 'true'
+        uses: ./.github/actions/rust-deps-restore
         with:
-          node-version-file: .node-version
-      # The pnpm action's self-update also selects a missing Intel native binary.
-      - name: Install the pinned pnpm version through npm
-        run: npm install --global "$(node -p "require('./package.json').packageManager")"
-      - name: Find the pnpm store
-        id: pnpm-store
-        run: echo "path=$(pnpm store path)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+          name: macos-server
+          rust-version: ${{ env.RUST_VERSION }}
+          components: ${{ matrix.arch == 'arm64' && 'clippy' || '' }}
+      - id: ui-cache
+        if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-restore
         with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            pnpm-${{ runner.os }}-${{ runner.arch }}-
-      - uses: ./.github/actions/cache-rust
-      - name: Build and test the sidecar
-        run: |
-          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
-          cargo test --release --locked -p patterm-terminal
-      - run: pnpm install --frozen-lockfile
-      - name: Build the application
-        run: |
-          pnpm run build:main
-          pnpm run build:renderer
-          pnpm run build:mcp
-      - name: Package
-        run: |
-          version="$(node -p "require('./package.json').version")-ci.${{ github.run_number }}"
-          node scripts/release/package-macos.mjs --version "$version" --sidecar target/release/patterm-terminal-core --out "$RUNNER_TEMP/release"
-      - name: Test the packaged Mac app
+          name: macos-ui
+          directory: ui
+          rust-version: ${{ env.RUST_VERSION }}
+      # Linux rust-server-lint/test covers the full cross-platform workspace.
+      # Here arm64 lints macOS-specific crates (x64 shares the same cfg(macos)
+      # code) and both architectures test macOS crates plus live launchd install/update.
+      - name: Lint macOS crates
+        if: needs.changes.outputs.macos_server == 'true' && matrix.arch == 'arm64'
+        run: cargo clippy --locked -p patterm-platform -p patterm-service -p patterm-host -p patterm-mcp-shim -p patterm-sandbox -p patterm-server -p patterm-terminal -- -D warnings
+      - name: Test macOS crates
+        if: needs.changes.outputs.macos_server == 'true'
+        run: cargo test --locked --lib --tests --no-fail-fast -p patterm-platform -p patterm-service -p patterm-terminal -p patterm-mcp-shim
         env:
-          MAC_PACKAGE_DIRECTORY: ${{ runner.temp }}/release
-        run: node --test tests/macInstallerSmoke.mjs tests/macPackageSmoke.mjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          # The default is behind a symlink, and too long for test sockets.
+          TMPDIR: /private/tmp
+      # Also after a failed test: a real install says more than one.
+      - name: Build server binaries
+        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
+        run: cargo build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-service -p patterm-sandbox
+      - name: Build the native Rune desktop app
+        if: ${{ !cancelled() && needs.changes.outputs.rust_ui == 'true' }}
+        run: |
+          cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+          ui/target/debug/patterm-ui --version # Loads, and opens no window.
+      - name: Stand in for the desktop app when UI is unchanged
+        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' && needs.changes.outputs.rust_ui != 'true' }}
+        run: |
+          mkdir -p ui/target/debug
+          # The install/update test never launches the GUI; a native binary satisfies lipo and codesign.
+          cp target/debug/patterm-mcp ui/target/debug/patterm-ui
+      - name: Stand in for the renderer
+        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
+        run: |
+          mkdir -p dist/renderer
+          echo ok | tee dist/renderer/index.html > dist/renderer/app_bg.wasm
+      - name: Package, install and update
+        if: ${{ !cancelled() && needs.changes.outputs.macos_server == 'true' }}
+        uses: ./.github/actions/test-macos-release
         with:
-          name: macos-${{ matrix.arch }}
-          path: ${{ runner.temp }}/release/patterm-*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+          profile: debug
+      - if: needs.changes.outputs.macos_server == 'true'
+        uses: ./.github/actions/rust-deps-save
+        with:
+          cache-hit: ${{ steps.server-cache.outputs.cache-hit }}
+          key: ${{ steps.server-cache.outputs.cache-primary-key }}
+      - if: needs.changes.outputs.rust_ui == 'true'
+        uses: ./.github/actions/rust-deps-save
+        with:
+          directory: ui
+          cache-hit: ${{ steps.ui-cache.outputs.cache-hit }}
+          key: ${{ steps.ui-cache.outputs.cache-primary-key }}

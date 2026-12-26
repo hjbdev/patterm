@@ -32,11 +32,13 @@ use crate::settings;
 use crate::time::{iso, now_iso};
 use crate::timers::Timers;
 
-fn awaiting_user(activity: &str) -> bool {
+/// The agent has stopped for the user.
+pub fn awaiting_user(activity: &str) -> bool {
     matches!(activity, "permission" | "question")
 }
 
-fn working(activity: &str) -> bool {
+/// The agent is mid-turn.
+pub fn working(activity: &str) -> bool {
     matches!(activity, "working" | "thinking")
 }
 
@@ -52,9 +54,11 @@ pub async fn turn_activity(
     activity: &str,
     snapshot: bool,
 ) -> AppResult<bool> {
-    Ok(turn_activity_detail(db, process_id, previous, activity, snapshot)
-        .await?
-        .0)
+    Ok(
+        turn_activity_detail(db, process_id, previous, activity, snapshot)
+            .await?
+            .0,
+    )
 }
 
 async fn turn_activity_detail(

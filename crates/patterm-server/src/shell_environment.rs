@@ -4,80 +4,135 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::OnceCell;
-
-use crate::harnesses::run::{self, Run};
+use tokio::sync::RwLock;
 
 type Environment = Arc<HashMap<String, String>>;
 
-const TIMEOUT: Duration = Duration::from_secs(4);
-const OUTPUT_LIMIT: usize = 1024 * 1024;
+static RESOLVED: RwLock<Option<Environment>> = RwLock::const_new(None);
 
-static RESOLVED: OnceCell<Environment> = OnceCell::const_new();
-
-/// The environment read once at start-up: the server's own, with the
-/// shell's on top.
+/// The environment as last read: the server's own, with the shell's on top.
 pub async fn resolved() -> Environment {
-    RESOLVED.get_or_init(read).await.clone()
+    if let Some(environment) = RESOLVED.read().await.as_ref() {
+        return Arc::clone(environment);
+    }
+    let mut resolved = RESOLVED.write().await;
+    // Another caller may have read it while this one waited.
+    if let Some(environment) = resolved.as_ref() {
+        return Arc::clone(environment);
+    }
+    let (environment, _) = read().await;
+    Arc::clone(resolved.insert(environment))
 }
 
 /// Reads the shell's environment again, such as after the owner installed
-/// a CLI that added itself to PATH.
+/// a CLI that added itself to PATH. Later [`resolved`] calls see it too. A
+/// failed read keeps the last one.
 pub async fn fresh() -> Environment {
-    read().await
-}
-
-async fn read() -> Environment {
-    let mut environment = crate::hosts::child_environment();
-    let shell = environment
-        .get("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-    let output = run::capture(Run {
-        executable: shell.as_ref(),
-        args: &["-ic", "env -0"],
-        environment: &environment,
-        cwd: None,
-        timeout: TIMEOUT,
-        limit: OUTPUT_LIMIT,
-    })
-    .await;
-    match output {
-        Some(output) if output.code == Some(0) && !output.overflowed => {
-            environment.extend(parse_nul_environment(&output.stdout));
-        }
-        _ => tracing::debug!(%shell, "the shell's environment could not be read"),
+    let (environment, complete) = read().await;
+    let mut resolved = RESOLVED.write().await;
+    if !complete && let Some(last) = resolved.as_ref() {
+        return Arc::clone(last);
     }
-    Arc::new(environment)
+    Arc::clone(resolved.insert(environment))
 }
 
-/// `env -0` output: `NAME=value` entries separated by NUL. Entries without
-/// a valid name are skipped.
-fn parse_nul_environment(output: &[u8]) -> HashMap<String, String> {
-    String::from_utf8_lossy(output)
-        .split('\0')
-        .filter_map(|entry| {
-            let (key, value) = entry.split_once('=')?;
-            let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            valid.then(|| (key.to_owned(), value.to_owned()))
+/// The environment, and whether the shell's part of it could be read.
+async fn read() -> (Environment, bool) {
+    let mut environment = crate::hosts::child_environment();
+    let complete = match login::variables(&environment).await {
+        Ok(variables) => {
+            for (name, value) in variables {
+                patterm_platform::environment::set(&mut environment, &name, value);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the user's environment could not be read");
+            false
+        }
+    };
+    (Arc::new(environment), complete)
+}
+
+/// Windows keeps the user's variables in the registry, not in a shell's
+/// start-up files.
+#[cfg(windows)]
+mod login {
+    use std::collections::HashMap;
+    use std::io;
+
+    pub async fn variables(_: &HashMap<String, String>) -> io::Result<HashMap<String, String>> {
+        tokio::task::spawn_blocking(patterm_platform::environment::login)
+            .await
+            .map_err(io::Error::other)?
+    }
+}
+
+#[cfg(unix)]
+mod login {
+    use std::collections::HashMap;
+    use std::io;
+    use std::time::Duration;
+
+    use crate::harnesses::run::{self, Run};
+
+    /// macOS terminals open login shells, so PATH is often set only for those.
+    const ARGUMENTS: [&str; 2] = if cfg!(target_os = "macos") {
+        ["-ilc", "env -0"]
+    } else {
+        ["-ic", "env -0"]
+    };
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    pub async fn variables(
+        environment: &HashMap<String, String>,
+    ) -> io::Result<HashMap<String, String>> {
+        let shell = patterm_platform::command::default_shell(environment);
+        let output = run::capture(Run {
+            executable: shell.as_ref(),
+            args: &ARGUMENTS,
+            environment,
+            cwd: None,
+            timeout: TIMEOUT,
+            limit: OUTPUT_LIMIT,
         })
-        .collect()
-}
+        .await;
+        match output {
+            Some(output) if output.code == Some(0) && !output.overflowed => {
+                Ok(parse_nul_environment(&output.stdout))
+            }
+            _ => Err(io::Error::other(format!("{shell} didn't print it"))),
+        }
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    /// `env -0` output: `NAME=value` entries separated by NUL. Entries without
+    /// a valid name are skipped.
+    fn parse_nul_environment(output: &[u8]) -> HashMap<String, String> {
+        String::from_utf8_lossy(output)
+            .split('\0')
+            .filter_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                valid.then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
 
-    #[test]
-    fn reads_nul_separated_variables() {
-        let parsed = parse_nul_environment(b"PATH=/a:/b\0EMPTY=\0bad-key=1\0=x\0MULTI=one\ntwo\0");
-        assert_eq!(parsed.get("PATH").map(String::as_str), Some("/a:/b"));
-        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
-        assert_eq!(parsed.get("MULTI").map(String::as_str), Some("one\ntwo"));
-        assert_eq!(parsed.len(), 3);
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reads_nul_separated_variables() {
+            let parsed =
+                parse_nul_environment(b"PATH=/a:/b\0EMPTY=\0bad-key=1\0=x\0MULTI=one\ntwo\0");
+            assert_eq!(parsed.get("PATH").map(String::as_str), Some("/a:/b"));
+            assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+            assert_eq!(parsed.get("MULTI").map(String::as_str), Some("one\ntwo"));
+            assert_eq!(parsed.len(), 3);
+        }
     }
 }

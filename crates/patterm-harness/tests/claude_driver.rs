@@ -44,12 +44,22 @@ fn main() -> ExitCode {
             ("failed_start_removes_the_context", || {
                 Box::pin(failed_start_removes_the_context())
             }),
+            ("stop_then_prompt_is_refused", || {
+                Box::pin(stop_then_prompt_is_refused())
+            }),
             ("exit_then_prompt_resumes", || {
                 Box::pin(exit_then_prompt_resumes())
             }),
             (
                 "remote_sandbox_strict_mcp_permissions_and_fail_closed",
                 || Box::pin(remote_sandbox_strict_mcp_permissions_and_fail_closed()),
+            ),
+            ("native_agents_carry_lineage", || {
+                Box::pin(native_agents_carry_lineage())
+            }),
+            (
+                "auto_approval_managed_forces_manual_and_toggles_live",
+                || Box::pin(auto_approval_managed_forces_manual_and_toggles_live()),
             ),
         ],
     )
@@ -72,9 +82,9 @@ fn launch(scratch: &Scratch) -> ClaudeLaunch {
         context: CONTEXT.into(),
         context_file: scratch.0.join("context.md"),
         settings: None,
-        memory_hook: None,
         model: None,
         effort: None,
+        auto_approval_managed: false,
         capture: None,
         remote: None,
     }
@@ -270,6 +280,28 @@ async fn failed_start_removes_the_context() {
     }
 }
 
+async fn stop_then_prompt_is_refused() {
+    let scratch = Scratch::new("claude-stopped");
+    let (driver, _events) = start(&scratch);
+    driver.stop();
+    let late = || {
+        let content = vec![UserContent::Text {
+            text: "hello".into(),
+        }];
+        driver.prompt(Uuid::new_v4(), content)
+    };
+    assert!(matches!(late(), Err(ClaudeError::NotRunning)));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while driver.snapshot().running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Claude exits");
+    assert!(matches!(late(), Err(ClaudeError::NotRunning)));
+    assert!(!driver.snapshot().running);
+}
+
 async fn exit_then_prompt_resumes() {
     let scratch = Scratch::new("claude-resume");
     let (driver, mut events) = start(&scratch);
@@ -342,9 +374,9 @@ async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
         context: CONTEXT.into(),
         context_file: scratch.0.join("context.md"),
         settings: None,
-        memory_hook: None,
         model: None,
         effort: None,
+        auto_approval_managed: false,
         capture: None,
         remote: Some(ClaudeRemote {
             server_name: "remote_ws".into(),
@@ -356,11 +388,11 @@ async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
         }),
     };
 
-    // Host memory_hook and settings are refused before launch.
-    let mut bad_hook = remote_launch(false, "ok");
-    bad_hook.memory_hook = Some(scratch.0.join("memory.md"));
+    // Host --settings files are refused before launch.
+    let mut bad_settings = remote_launch(false, "ok");
+    bad_settings.settings = Some(scratch.0.join("settings.json"));
     assert!(matches!(
-        ClaudeDriver::start(bad_hook),
+        ClaudeDriver::start(bad_settings),
         Err(ClaudeError::SandboxPolicy(_))
     ));
 
@@ -378,7 +410,7 @@ async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
     assert!(driver.snapshot().remote);
     assert_eq!(driver.snapshot().controls.mode, "manual");
 
-    // Disallowed modes fail closed.
+    // Disallowed modes fail closed and toggling auto_approval_managed never enables native auto.
     assert!(matches!(
         driver.configure(ClaudeSetting::Mode("bypassPermissions".into())),
         Err(ClaudeError::SandboxPolicy(_))
@@ -387,10 +419,9 @@ async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
         driver.configure(ClaudeSetting::Mode("auto".into())),
         Err(ClaudeError::SandboxPolicy(_))
     ));
-    assert!(matches!(
-        driver.leave_memory(None, "note"),
-        Err(ClaudeError::SandboxPolicy(_))
-    ));
+    driver.set_auto_approval_managed(true).unwrap();
+    driver.set_auto_approval_managed(false).unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
 
     // Run a turn that asks for a forbidden host tool (auto-denied) then a valid remote MCP tool
     // (routed to normal interactive permission approval).
@@ -483,6 +514,98 @@ async fn remote_sandbox_strict_mcp_permissions_and_fail_closed() {
     leaked_driver.stop();
     shutdown.store(true, Ordering::SeqCst);
     let _ = server_thread.join();
+}
+
+async fn auto_approval_managed_forces_manual_and_toggles_live() {
+    let scratch = Scratch::new("claude-auto-managed");
+    let mut cfg = launch(&scratch);
+    cfg.auto_approval_managed = true;
+    let (driver, mut events) = ClaudeDriver::start(cfg).unwrap();
+    let uuid = prompt(&driver, "hello");
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { prompt: Some(prompt), .. } if *prompt == uuid.to_string())
+    })
+    .await;
+    let argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(scratch.0.join("argv.json")).unwrap())
+            .unwrap();
+    let mode_pos = argv
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("passes --permission-mode");
+    assert_eq!(argv[mode_pos + 1], "manual", "{argv:?}");
+
+    let view = driver.snapshot().controls;
+    assert!(view.auto_approval_managed);
+    // Toggle off and verify live mode switches cleanly.
+    driver.set_auto_approval_managed(false).unwrap();
+    assert!(!driver.snapshot().controls.auto_approval_managed);
+    // Explicitly switching an unmanaged session back to manual and calling
+    // set_auto_approval_managed(false) again must be a no-op (never re-enable native auto).
+    driver
+        .configure(patterm_harness::claude::ClaudeSetting::Mode(
+            "default".into(),
+        ))
+        .unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
+    driver.set_auto_approval_managed(false).unwrap();
+    assert_eq!(driver.snapshot().controls.mode, "manual");
+    driver.stop();
+}
+
+async fn native_agents_carry_lineage() {
+    let scratch = Scratch::new("claude-native");
+    let (driver, mut events) = start(&scratch);
+    let uuid = prompt(&driver, "native");
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::TurnEnded { prompt: Some(prompt), .. } if *prompt == uuid.to_string())
+    })
+    .await;
+    next(&mut events, |event| {
+        matches!(event, ClaudeEvent::Status(ClaudeStatus::Idle))
+    })
+    .await;
+    let snapshot = driver.snapshot();
+    let task = |id: &str| {
+        snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .unwrap_or_else(|| panic!("missing task {id}"))
+    };
+    let a = task("agent_a");
+    assert_eq!(a.label, "Inspect auth paths");
+    assert_eq!(
+        a.detail,
+        Some(patterm_harness::claude::TaskDetail::Summary(
+            "Found it".into()
+        ))
+    );
+    let a_native = a.native_agent.as_ref().expect("native direct agent");
+    assert_eq!(a_native.parent_id, None);
+    assert_eq!(a_native.tool_ids, ["toolu_spawn_a"]);
+    assert!(a_native.readable);
+    let b = task("agent_b");
+    assert_eq!(b.label, "Check tokens", "summary never becomes the label");
+    let b_native = b.native_agent.as_ref().expect("native nested agent");
+    assert_eq!(b_native.parent_id.as_deref(), Some("agent_a"));
+    assert_eq!(b_native.tool_ids, ["toolu_spawn_b"]);
+    assert!(b_native.readable);
+    let frame = task("agent_frame");
+    assert_eq!(frame.label, "Quick scan");
+    assert_eq!(frame.status, "completed");
+    let frame_native = frame.native_agent.as_ref().expect("frame-only agent");
+    assert_eq!(frame_native.parent_id, None);
+    assert_eq!(frame_native.tool_ids, ["toolu_spawn_frame"]);
+    assert!(frame_native.readable);
+    let shell = task("shell_1");
+    assert!(shell.native_agent.is_none(), "shells are not native agents");
+    let remote = task("remote_1");
+    assert!(
+        !remote.native_agent.as_ref().expect("remote agent").readable,
+        "a remote agent has no local output transcript"
+    );
+    driver.stop();
 }
 
 /// The fake CLI: stream-json on stdio, scripted by prompt text.
@@ -667,6 +790,67 @@ fn fake() {
                         frame(state("idle"));
                     }
                     "hold" => frame(say("holding")),
+                    "native" => {
+                        frame(json!({
+                            "type": "assistant",
+                            "message": { "id": "msg_main_native", "content": [
+                                { "type": "tool_use", "id": "toolu_spawn_a", "name": "Agent",
+                                  "input": { "description": "Inspect auth paths", "subagent_type": "Explore" } }
+                            ] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "agent_a", "task_type": "local_agent", "subagent_type": "Explore",
+                            "description": "Inspect auth\npaths", "tool_use_id": "toolu_spawn_a",
+                            "is_backgrounded": false, "spawn_depth": 1
+                        }));
+                        frame(json!({
+                            "type": "assistant", "parent_tool_use_id": "toolu_spawn_a",
+                            "agent_id": "agent_a", "subagent_type": "Explore",
+                            "task_description": "Inspect auth paths",
+                            "message": { "id": "msg_child_a", "content": [
+                                { "type": "text", "text": "Looking" },
+                                { "type": "tool_use", "id": "toolu_spawn_b", "name": "Agent",
+                                  "input": { "description": "Check tokens", "subagent_type": "general-purpose" } }
+                            ] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "agent_b", "task_type": "local_agent", "subagent_type": "general-purpose",
+                            "description": "Check tokens", "tool_use_id": "toolu_spawn_b",
+                            "is_backgrounded": true, "spawn_depth": 2
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_progress", "task_id": "agent_b",
+                            "summary": "All done?", "last_tool_name": "Grep"
+                        }));
+                        frame(json!({
+                            "type": "assistant", "parent_tool_use_id": "toolu_spawn_frame",
+                            "agent_id": "agent_frame", "subagent_type": "Explore",
+                            "task_description": "Quick scan",
+                            "message": { "id": "msg_frame", "content": [{ "type": "text", "text": "Scan" }] }
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "shell_1", "task_type": "local_bash", "description": "npm test",
+                            "is_backgrounded": true
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_started",
+                            "task_id": "remote_1", "task_type": "remote_agent", "description": "Cloud worker",
+                            "is_backgrounded": true
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_notification", "task_id": "agent_a",
+                            "status": "completed", "summary": "Found it"
+                        }));
+                        frame(json!({
+                            "type": "system", "subtype": "task_notification", "task_id": "agent_b",
+                            "status": "completed", "summary": "Checked tokens"
+                        }));
+                        finish(&mut frame, &uuid);
+                        frame(state("idle"));
+                    }
                     "crash" => std::process::exit(1),
                     _ => {
                         frame(say("hi"));

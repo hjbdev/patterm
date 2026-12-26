@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use hyper::Method;
+pub(super) use patterm_platform::fs::Stamp;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -42,37 +43,26 @@ pub struct OpenCodeLaunch {
     /// Reconnect the user's MCP servers even when their configs are
     /// unchanged, as after the user fixed one.
     pub reconnect_mcp: bool,
+    /// When true, apply a session-scoped `*: ask` ruleset so OpenCode routes
+    /// permission requests through Patterm Auto mode without editing config.
+    pub auto_approval_managed: bool,
+}
+
+/// Session-scoped OpenCode `Permission.Ruleset` applied on `POST /api/session`
+/// and `PATCH /api/session/:id`. Child subagent sessions inherit the parent's
+/// ruleset automatically.
+pub(crate) fn managed_permissions(enabled: bool) -> Value {
+    if enabled {
+        json!([{ "action": "*", "resource": "*", "effect": "ask" }])
+    } else {
+        json!([])
+    }
 }
 
 /// Identifies one build of a CLI executable, so its version is asked once.
-#[derive(PartialEq, Eq)]
-pub(super) struct Stamp {
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    // None for a command name resolved through PATH, which is not cached.
-    fn of(executable: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata = std::fs::metadata(executable).ok()?;
-            Some(Self {
-                inode: metadata.ino(),
-                size: metadata.size(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = executable;
-            None
-        }
-    }
+/// None for a command name resolved through PATH, which is not cached.
+fn stamp_of(executable: &Path) -> Option<Stamp> {
+    patterm_platform::fs::path_stamp(executable).ok()
 }
 
 struct Versions {
@@ -82,7 +72,7 @@ struct Versions {
 }
 
 impl OpenCodeDaemon {
-    /// Installs Patterm's bridge and the user's MCP servers in the launch
+    /// Installs Patterm's bridge and starts the user's MCP servers in the launch
     /// directory, then creates or resumes the native session and leaves
     /// Patterm's context in it. Returns OpenCode's session id.
     ///
@@ -223,16 +213,16 @@ impl Shared {
         // so a failed bridge never creates an orphan session or changes an
         // existing session's model or instructions.
         let install = (self.config.mcp)();
-        let instructions = |session: &str| {
+        let instructions = |session: &str, key: &str| {
             format!(
-                "/api/experimental/session/{}/instructions/entries/patterm",
+                "/api/experimental/session/{}/instructions/entries/{key}",
                 component(session)
             )
         };
         if let Some(session) = &launch.resume_id {
             let route = format!("/api/session/{}", component(session));
             let (installed, existing) = tokio::join!(
-                self.install_mcp(&cli, &install, launch.reconnect_mcp),
+                self.start_mcp(&cli, install, launch.reconnect_mcp),
                 self.get(&cli, &route),
             );
             installed?;
@@ -242,7 +232,13 @@ impl Shared {
                     "OpenCode session directory does not match the Patterm launch directory",
                 ));
             }
-            let (entry, selection) = (instructions(session), format!("{route}/model"));
+            // Older versions left saved notes in the session, which OpenCode
+            // keeps giving the model. Deleting an absent entry succeeds.
+            for key in ["patterm-memory", "patterm-memory-changes"] {
+                self.api(&cli, Method::DELETE, &instructions(session, key), None)
+                    .await?;
+            }
+            let (entry, selection) = (instructions(session, "patterm"), format!("{route}/model"));
             let instructed = self.api(&cli, Method::PUT, &entry, Some(context));
             match model {
                 Some(model) => {
@@ -256,17 +252,28 @@ impl Shared {
                 }
                 None => drop(instructed.await?),
             }
+            if launch.auto_approval_managed {
+                self.api(
+                    &cli,
+                    Method::PATCH,
+                    &route,
+                    Some(json!({ "permissions": managed_permissions(true) })),
+                )
+                .await?;
+            }
             return Ok(session.clone());
         }
 
-        self.install_mcp(&cli, &install, launch.reconnect_mcp)
-            .await?;
+        self.start_mcp(&cli, install, launch.reconnect_mcp).await?;
         let mut body = json!({ "location": { "directory": launch.cwd.to_string_lossy() } });
         if let Some(name) = launch.name.as_deref().filter(|name| !name.is_empty()) {
             body["title"] = name.into();
         }
         if let Some(model) = model {
             body["model"] = model;
+        }
+        if launch.auto_approval_managed {
+            body["permissions"] = managed_permissions(true);
         }
         let created = self
             .api(&cli, Method::POST, "/api/session", Some(body))
@@ -275,13 +282,18 @@ impl Shared {
             .as_str()
             .filter(|id| id.starts_with("ses"))
             .ok_or_else(|| OpenCodeError::refused("OpenCode did not return a session ID"))?;
-        self.api(&cli, Method::PUT, &instructions(session), Some(context))
-            .await?;
+        self.api(
+            &cli,
+            Method::PUT,
+            &instructions(session, "patterm"),
+            Some(context),
+        )
+        .await?;
         Ok(session.to_owned())
     }
 
     async fn cli_version(&self, cli: &Cli) -> Result<Option<String>, OpenCodeError> {
-        let stamp = Stamp::of(&cli.executable);
+        let stamp = stamp_of(&cli.executable);
         if let Some(stamp) = &stamp
             && let Some((held, version)) = lock(&self.state).cli_versions.get(&cli.executable)
             && held == stamp

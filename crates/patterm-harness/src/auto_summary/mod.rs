@@ -308,6 +308,31 @@ struct CachedProbe {
 }
 
 fn summary_environment(env: &HashMap<String, String>) -> HashMap<String, String> {
+    /// What Windows programs need to start, find the user's profile and run
+    /// scripts.
+    const WINDOWS: &[&str] = &[
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "ComSpec",
+        "PATHEXT",
+        "USERNAME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "PROCESSOR_ARCHITECTURE",
+    ];
     // Preserve native login locations and omit provider overrides and API keys.
     let names = [
         "HOME",
@@ -326,8 +351,12 @@ fn summary_environment(env: &HashMap<String, String>) -> HashMap<String, String>
         "CLAUDE_CODE_OAUTH_TOKEN",
     ];
     let mut result: HashMap<_, _> = names
-        .into_iter()
-        .filter_map(|name| env.get(name).map(|value| (name.to_owned(), value.clone())))
+        .iter()
+        .chain(if cfg!(windows) { WINDOWS } else { &[] })
+        .filter_map(|name| {
+            patterm_platform::environment::value(env, name)
+                .map(|value| ((*name).to_owned(), value.to_owned()))
+        })
         .collect();
     result.insert(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
@@ -384,7 +413,6 @@ fn claude_output(output: &str) -> Result<String, SummaryError> {
 mod tests {
     use std::fs;
     use std::future::{pending, ready};
-    use std::os::unix::fs::PermissionsExt as _;
 
     use patterm_protocol::auto_summaries::{SummaryModels, SummaryReasoning};
     use serde_json::json;
@@ -393,8 +421,15 @@ mod tests {
 
     fn fixture(directory: &Path, script: &str) -> PathBuf {
         let path = directory.join("summary-cli");
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // A child writes it. If this process did, a test starting something at that moment would
+        // inherit the open file, and Linux refuses to run a file that is open for writing.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\nset -eu\n{script}"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         path
     }
 

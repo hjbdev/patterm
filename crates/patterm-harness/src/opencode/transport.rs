@@ -19,7 +19,6 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpStream;
-use tokio::process::Command;
 
 use super::{OpenCodeError, Shared, text};
 
@@ -152,7 +151,7 @@ impl Shared {
             }
         }
         // `opencode api` takes a body only as an argument, where `ps` shows
-        // it, and bodies carry prompts, context, memory and the bridge
+        // it, and bodies carry prompts, context and the bridge
         // credential. So the CLI stands in for bodiless requests alone; one
         // with a body was never sent.
         match body()? {
@@ -396,19 +395,24 @@ impl Shared {
         cli: &Cli,
         args: &[String],
     ) -> Result<String, OpenCodeError> {
-        let mut command = Command::new(&cli.executable);
+        let mut command = patterm_platform::command::command(
+            &cli.executable,
+            self.config.env.iter().map(|(key, value)| (key, value)),
+        );
         command
             .args(args)
             .current_dir(&cli.cwd)
-            .env_clear()
-            .envs(self.config.env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| match error.kind() {
             // These happen before the CLI starts.
-            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ArgumentListTooLong => {
+            ErrorKind::NotFound
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ArgumentListTooLong
+            // Windows calls a command line over its limit a bad filename.
+            | ErrorKind::InvalidFilename => {
                 OpenCodeError::definitive(
                     "OpenCode could not start the native CLI; check the executable and permissions.",
                 )

@@ -1,27 +1,35 @@
-//! Reusable production Sprites sandbox runtime for Patterm.
+//! Reusable production sandbox runtime for Patterm.
 //!
-//! Provides:
-//! - [`sprites`]: Direct Sprites 2 HTTP/WebSocket API client (`2026-12-01`),
-//!   owned-prefix safety enforcement, verified deletion (`GET -> 404`),
-//!   credential hygiene, and scoped loopback WebSocket <-> `/exec` stdio
-//!   bridging.
-//! - [`source`]: Clean workspace preparation (`empty`, `clone-public`, and
-//!   committed-only `clean-bundle`) and atomic change recovery (binary git
-//!   patches + commit bundles, or bounded `tar.gz` archives for empty folders).
-//! - [`codex`]: Remote Codex `exec-server` probing/bootstrapping and scoped
-//!   loopback bridge (`CodexSandboxBridge`).
-//! - [`daemon`]: Remote pure-Rust `patterm-ws-daemon` bootstrapping/reuse,
-//!   multiplexed JSON-RPC client, private host Unix IPC server with live
-//!   reconnect support, and distributed helper binary discovery.
-//! - [`claude_mcp`]: Remote-only Claude Code MCP stdio server (`remote_ws`),
-//!   strict `0600` MCP config generation, and forbidden host built-in tool
-//!   guards.
+//! Architecture:
+//! - [`driver`]: Small provider-independent [`SandboxDriver`] and
+//!   [`SandboxExecStream`] traits covering ONLY lifecycle, reconnect, streamed
+//!   exec/file transfer, and verified destruction.
+//! - [`sprites`]: Fly.io Sprites 2 [`SpritesDriver`] implementing
+//!   [`SandboxDriver`] (`2026-12-01` API).
+//! - [`source`]: Provider-independent workspace preparation (`empty`,
+//!   `clone-public`, and committed-only `clean-bundle` with named
+//!   `patterm/<friendly_id>` branch, host author identity, and declarative
+//!   outside-checkout `patterm-publish` helper) and atomic change retrieval.
+//! - [`codex`]: Provider-independent remote Codex `exec-server` probing and
+//!   scoped loopback bridge ([`CodexSandboxBridge`]).
+//! - [`daemon`]: Provider-independent pure-Rust `patterm-ws-daemon`
+//!   bootstrapping/reuse, multiplexed JSON-RPC client, cross-platform private
+//!   local IPC server, and distributed helper binary discovery.
+//! - [`claude_mcp`]: Provider-independent remote-only Claude Code MCP stdio
+//!   server (`remote_ws`), private strict MCP config writer, and host built-in
+//!   tool guards.
 
 pub mod claude_mcp;
 pub mod codex;
 pub mod daemon;
+pub mod driver;
 pub mod source;
 pub mod sprites;
+
+/// Whether remote sandboxes are enabled/supported on this host OS (`true` on
+/// Linux and macOS; `false` on Windows while Windows sandbox hosting remains
+/// unsupported, though this crate still compiles cleanly on all three OSes).
+pub const SANDBOX_HOST_SUPPORTED: bool = cfg!(unix);
 
 pub use claude_mcp::{
     FORBIDDEN_HOST_BUILTINS, MCP_SERVER_NAME, MUTATING_OR_SHELL_TOOLS, READ_ONLY_TOOLS,
@@ -37,6 +45,11 @@ pub use daemon::{
     WorkspaceDaemonClient, bootstrap_remote_daemon, resolve_sandbox_mcp_binary,
     resolve_ws_daemon_binary,
 };
+pub use driver::{
+    BoxFuture, ExecOutput, ExecStreamEvent, MAX_EXEC_OUTPUT_BYTES, STRIPPED_SANDBOX_ENV_VARS,
+    SandboxDriver, SandboxExecStream, SandboxInstance, make_owned_instance_name, scrub_sandbox_env,
+    validate_owned_instance_name,
+};
 pub use source::{
     AgentGitPublishRequest, DEFAULT_EMPTY_EXPORT_MAX_BYTES, DEFAULT_MAX_CLEAN_BUNDLE_BYTES,
     DEFAULT_SANDBOX_GIT_AUTHOR_EMAIL, DEFAULT_SANDBOX_GIT_AUTHOR_NAME, GitAuthorIdentity,
@@ -49,8 +62,7 @@ pub use source::{
     retrieve_git_changes, retrieve_workspace, validate_sandbox_branch_name,
 };
 pub use sprites::{
-    DEFAULT_API_URL, DEFAULT_OWNED_PREFIX, ExecOutput, ExecStdioBridge, MAX_EXEC_OUTPUT_BYTES,
-    MAX_HTTP_RESPONSE_BYTES, PROVIDER_LABEL, SPRITES_API_VERSION, SPRITES_API_VERSION_HEADER,
-    STRIPPED_SANDBOX_ENV_VARS, SpriteRecord, SpritesClient, SpritesWsStream,
-    make_owned_sprite_name, scrub_sandbox_env, validate_owned_sprite_name,
+    DEFAULT_API_URL, DEFAULT_OWNED_PREFIX, MAX_HTTP_RESPONSE_BYTES, PROVIDER_LABEL,
+    SPRITES_API_VERSION, SPRITES_API_VERSION_HEADER, SpriteRecord, SpritesClient, SpritesDriver,
+    SpritesWsStream, make_owned_sprite_name, validate_owned_sprite_name,
 };

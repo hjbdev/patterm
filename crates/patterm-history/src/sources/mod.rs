@@ -557,8 +557,8 @@ pub(crate) fn walk_files(root: &str, accept: &dyn Fn(&str) -> bool) -> Vec<Strin
 
 /// A file's mtime as Node's `Math.round(stat.mtimeMs)`.
 pub(crate) fn mtime_ms(meta: &fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt;
-    js::round(meta.mtime() as f64 * 1000.0 + meta.mtime_nsec() as f64 / 1e6) as i64
+    let (seconds, nanos) = patterm_platform::fs::modified(meta);
+    js::round(seconds as f64 * 1000.0 + nanos as f64 / 1e6) as i64
 }
 
 pub(crate) fn file_mtime_ms(path: &str) -> i64 {
@@ -694,8 +694,7 @@ pub(crate) fn truthy(value: &Value) -> bool {
 
 /// `path.basename`.
 pub(crate) fn basename(path: &str) -> &str {
-    let path = path.trim_end_matches('/');
-    path.rsplit('/').next().unwrap_or(path)
+    patterm_platform::path::name(path).unwrap_or("")
 }
 
 /// `nonNegative`: token counts from transcripts; anything else is zero.

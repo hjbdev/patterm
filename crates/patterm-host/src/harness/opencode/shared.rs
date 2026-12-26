@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use patterm_harness::opencode::{
-    BridgeToken, DaemonConfig, McpInstall, OpenCodeDaemon, OpenCodeLaunch,
+    BridgeToken, DaemonConfig, InstalledMcp, McpInstall, OpenCodeDaemon, OpenCodeLaunch,
 };
 use patterm_protocol::harness_host;
 use serde_json::Value;
@@ -18,7 +18,11 @@ use tokio::sync::watch;
 use super::super::sessions::lock;
 
 #[derive(Default)]
-pub(in crate::harness) struct Slot(Mutex<Weak<Daemon>>);
+pub(in crate::harness) struct Slot {
+    daemon: Mutex<Weak<Daemon>>,
+    /// Kept between clients: the daemon keeps the servers they installed.
+    installed_mcp: InstalledMcp,
+}
 
 /// One host generation's client for the daemon, while sessions use it.
 pub(super) struct Daemon {
@@ -38,7 +42,7 @@ impl Slot {
         &self,
         spec: &harness_host::OpenCodeDaemon,
     ) -> Result<Arc<Daemon>, String> {
-        let mut slot = lock(&self.0);
+        let mut slot = lock(&self.daemon);
         if let Some(daemon) = slot.upgrade().filter(|daemon| !daemon.is_failed()) {
             if daemon.spec != *spec {
                 return Err(
@@ -59,15 +63,17 @@ impl Slot {
                 servers: lock(&servers).clone(),
             })
         };
+        let mut config = DaemonConfig::new(
+            spec.state_home.clone(),
+            spec.home.clone(),
+            spec.env.clone(),
+            token,
+            source,
+        );
+        config.installed_mcp = self.installed_mcp.clone();
         let daemon = Arc::new(Daemon {
             spec: spec.clone(),
-            client: OpenCodeDaemon::new(DaemonConfig::new(
-                spec.state_home.clone(),
-                spec.home.clone(),
-                spec.env.clone(),
-                token,
-                source,
-            )),
+            client: OpenCodeDaemon::new(config),
             servers,
             failed: watch::Sender::new(None),
         });
@@ -85,7 +91,9 @@ impl Slot {
         &self,
         request: harness_host::OpenCodeRestart,
     ) -> Result<String, String> {
-        let live = lock(&self.0).upgrade().filter(|daemon| !daemon.is_failed());
+        let live = lock(&self.daemon)
+            .upgrade()
+            .filter(|daemon| !daemon.is_failed());
         let daemon = match live {
             Some(daemon) => daemon,
             None => self.daemon(&request.daemon)?,
@@ -111,7 +119,9 @@ impl Slot {
         &self,
         request: harness_host::OpenCodeSessionDirectory,
     ) -> Result<Option<std::path::PathBuf>, String> {
-        let live = lock(&self.0).upgrade().filter(|daemon| !daemon.is_failed());
+        let live = lock(&self.daemon)
+            .upgrade()
+            .filter(|daemon| !daemon.is_failed());
         let daemon = match live {
             Some(daemon) => daemon,
             None => self.daemon(&request.daemon)?,

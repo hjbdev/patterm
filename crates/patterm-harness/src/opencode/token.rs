@@ -25,9 +25,7 @@ impl BridgeToken {
         let path = directory.join("opencode-bridge-token");
         let mut options = OpenOptions::new();
         options.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-        match options.open(&path) {
+        match patterm_platform::fs::no_follow(&mut options).open(&path) {
             Ok(file) => read(file),
             Err(error) if error.kind() == ErrorKind::NotFound => create(&path),
             Err(error) => Err(unreadable(error)),
@@ -46,15 +44,7 @@ impl BridgeToken {
 
 fn read(mut file: File) -> Result<BridgeToken, OpenCodeError> {
     let metadata = file.metadata().map_err(unreadable)?;
-    #[cfg(unix)]
-    let private = {
-        use std::os::unix::fs::MetadataExt as _;
-        // SAFETY: geteuid(2) takes no arguments and cannot fail.
-        metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() }
-    };
-    #[cfg(not(unix))]
-    let private = true;
-    if !metadata.is_file() || !private {
+    if !metadata.is_file() || !patterm_platform::fs::is_private(&file).map_err(unreadable)? {
         return Err(OpenCodeError::refused(
             "OpenCode bridge token must be an owner-only file",
         ));
@@ -75,13 +65,14 @@ fn create(path: &Path) -> Result<BridgeToken, OpenCodeError> {
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&temporary).and_then(|mut file| {
-        file.write_all(token.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    });
+    let written = patterm_platform::fs::private(&mut options)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, path)
+        });
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

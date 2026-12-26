@@ -16,8 +16,8 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
-if ! command_exists pnpm; then
-  printf 'error: pnpm is required\n' >&2
+if ! command_exists node; then
+  printf 'error: node is required\n' >&2
   exit 1
 fi
 
@@ -28,8 +28,9 @@ fi
 
 cd "$SCRIPT_DIR"
 
-pnpm install --frozen-lockfile
-pnpm run build:renderer
+# The web client the server hands to browsers. An earlier build may be Vue's.
+rm -rf dist/renderer
+RUNE_WEB_OUT="$SCRIPT_DIR/dist/renderer" RUNE_SKIP_SIZES=1 bash ui/scripts/build-web.sh
 
 CARGO_ARGS=(build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim -p patterm-sandbox)
 if ! $DEBUG; then

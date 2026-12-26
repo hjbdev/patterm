@@ -9,29 +9,300 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Experimental per-host Sprites sandboxes for Codex and Claude sessions, off by default under Settings › Experimental › Sandboxes. Configure a write-only Sprites token in Patterm’s sealed vault, choose a default placement and configurable concurrency limit (default 5), and manage paired hosts independently.
-- Launch sandboxed Codex or Claude agents from an empty folder or a committed Git repository through a dedicated sandbox launch flow. Prompts sent while a sandbox provisions queue immediately and deliver once after the sandbox is ready, with explicit cancellation, native resume recovery without local fallback, explicit change retrieval, and confirmed destruction with verified remote cleanup.
-- Disabling Experimental › Sandboxes blocks only new sandbox launches; existing sandbox workspaces stay visible for inspection, resume, change retrieval, and destruction. Sandboxed agents cannot silently spawn local child agents or run host-local tools.
-- Host-owned Git bring-forward for Git-backed Sprites sandboxes: each sandbox checks out an immutable `patterm/sb-<id>` branch with zero remote credentials, separates captured commits from dirty patches, supports optional review-only `patterm-publish` requests outside the checkout, and lets the owner explicitly review committed-only diffs, import commits into `patterm/sb-<id>` without modifying their current checkout, push non-force to project `origin` (respecting `pre-push` hooks and destination fingerprints), and open pull requests via native host `gh` or `tea`.
+- Try Sprites in Rune under Settings › Experimental › Sandboxes. Each host has its own token, default placement and concurrency limit. Sandboxes are off by default.
+- Choose Local or New sandbox when starting Codex or Claude Code in an empty folder or a committed Git project. You can send messages while the sandbox starts. Turning the feature off leaves existing sandboxes available to resume, retrieve changes from or destroy.
+- Review commits and uncommitted edits separately in Git & Publish. You can import commits onto a dedicated host branch without changing your checkout, then confirm a push or pull request using the host’s Git credentials.
+
+### Fixed
+
+- Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
+- `uninstall.sh` removes an install you put somewhere else with `PATTERM_HOME`. Before, it left it there and said Patterm was uninstalled. It keeps any other files in that directory.
+- `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
+- When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
+
+## [0.9.0] - 2026-12-25
+
+The main changes since 0.8.0. The 0.9.0 beta sections below list every change.
+
+### Added
+
+- Rune, Patterm’s new interface, on Linux, Windows, macOS, Android and in the browser.
+- The Rust server on Windows and macOS, experimental: nobody has tried it by hand on a real Windows PC or Mac yet.
+- Feed, where agents from every project and paired computer post what they changed and ask questions.
+- Auto mode, which can approve safe agent actions and ask you about the rest. It is off by default.
 
 ### Changed
 
+- Browsers open Rune at Patterm’s normal address, and `patterm` on Linux opens a native app instead of a web window.
+- The Windows and macOS downloads are the Rust server and Rune instead of the Electron app. The Electron app can’t update itself to this version, and its projects, conversations and settings aren’t carried over. They stay on disk.
+
+### Removed
+
+- The earlier web client, the Electron app and the TypeScript server.
+- Saved memory. Nothing reads the notes you already have, so copy any you need before updating.
+- Semantic history search, with its model and index. Older versions can’t open the history database afterwards.
+- HTML figures, sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+
+### Fixed
+
+- A new Linux install starts the server, and starts it again when you sign in. Before, the app opened to “Connection lost” until you ran `patterm --headless`.
+- `--migrate` brings across the projects and conversations of the 0.6 desktop app on Linux. Before, it left them in `~/.config/patterm-desktop` without saying so and started empty. If you used the background server too, it migrates that data and names the desktop app’s, which it leaves alone.
+- `--migrate` no longer refuses data from an install that has updated itself.
+
+## [0.9.0-beta.16] - 2026-12-25
+
+### Added
+
+- Rune shows desktop notifications on Windows and macOS, by the same settings and rules as on Linux. macOS asks for your permission with the first one.
+- Rune shows how many notifications are unread on the macOS Dock icon, the Windows taskbar button, and Linux docks that support it, such as Ubuntu’s and KDE’s.
+- Clicking a desktop notification in Rune, on Linux too, brings the window forward and opens what it is about. On Windows that works after Patterm has quit, too.
+- `patterm-ui --check-notifications` shows a notification and says whether the system took it.
+- Built-in Patterm Auto mode: opt-in central permission approver across Claude Code, Codex, Antigravity, and OpenCode sessions (including routines by default). Forces harnesses into per-action ask mode while managed, evaluates requests with deterministic fast-path/escalation rules and a configurable System One classifier, hides native "Always allow" on escalated cards, records a forward-only audit log with JSONL export, and adds Settings › Agents › Auto mode plus conversation status, review, and auto-approved strip UI in Rune.
+- Push notifications from a bot show its face, emoji or picture in Rune, as they did in the earlier web client.
+- Rune has a Feed: agents post what changed, with pictures, and ask questions there, across all your projects and paired hosts. Reply from the feed and your answer goes straight to the agent.
+- Rune’s command palette has Quit Patterm, which stops the server and everything it runs on that machine, and Restart all agents, which restarts idle agents so they pick up changed settings. Both ask first. After Quit, the desktop window that asked closes, and other windows and browsers say Patterm has stopped.
+- Drag the top edge of Rune’s terminal drawer to resize it, in the browser and the desktop app, or double-click it to reset it. The height is remembered on each device, and browsers keep the one you set in the earlier web client.
+
+### Changed
+
+- The Windows and macOS downloads, and the `install.ps1` and `install-macos.sh` commands, are now the Rust server and Rune instead of the Electron app. Projects, conversations and settings from the Electron app aren’t carried over: its data and the app itself stay on disk, untouched. The Electron app can’t update itself to this version and says the release has no package for it, so quit it and run the install command.
+- Browsers now open Rune at Patterm’s normal address instead of the earlier web client. Links to pages, `/experimental/` links, installed browser apps and push notifications keep working. Reload any tab that was open during the update.
+- Agents show charts, diagrams and mockups as native figures, including agents resumed after the update. One still running from before is told to use the new tools if it tries the old ones.
+- An installed browser app on a computer always has its title bar.
+- Installing from source with `./install.sh` builds the web client with `wasm-bindgen` and no longer needs pnpm.
+
+### Removed
+
+- The earlier web client is no longer served, and with it go sidebar folders and manual ordering, the quota history chart, viewed marks on diffs, the recap button for automatic summaries, voice calls to bots on another machine, and copying from tmux or Vim to your clipboard.
+- HTML figures and their templates. Older conversations show a note where one was.
+- The source of the earlier web client, the Electron app and the TypeScript server. Upgrading a Linux install from 0.6 or earlier with `--migrate` still works, and so does pairing with computers on earlier versions.
+
+### Fixed
+
+- Choosing files to attach, and bot pictures, opens the system’s file picker in Rune on Windows and macOS.
+- Rune on Windows has Patterm’s icon and no longer opens a console window beside it.
+- The licence notices in Settings › About now cover every Rust crate shipped on macOS, Windows, Linux, Android and the web, including the ones only the macOS and Windows apps use.
+- Reinstalling an agent CLI another way, such as moving Codex from npm to its native installer, no longer needs a Patterm restart. Rescan in Settings › Harnesses, formerly Discover models, reads your PATH again and finds the CLIs before refreshing their models.
+
+## [0.9.0-beta.15] - 2026-12-24
+
+### Added
+
+- Mention agents from your other projects in Rune: `@` lists them below the current project’s, each with its project’s name. The agent you’re writing to can then read that conversation and message its agent, which can reply. It gets no other access to that project.
+
+### Changed
+
+- Rune calls the computer it is connected to by its host name, as set in Settings, instead of “This computer” or “This host”.
+- Claude Code, Codex and Antigravity agents, including those a routine starts, are told at launch which MCP servers they can reach through Patterm's `help` and `execute`.
+
+### Fixed
+
+- Checking for updates with prereleases on works again on Linux. It failed once GitHub's list of releases passed 1 MB.
+- A past conversation reopened in Rune loads its earlier messages by itself again, instead of showing a blank transcript until you press Load earlier messages.
+
+## [0.9.0-beta.14] - 2026-12-24
+
+### Added
+
+- Links to a page of Patterm open in Rune: agents, terminals, bots, todos, scratchpads, worktrees, media, history, usage, automations, settings and new conversations. Clicking a push notification opens what it is about when Rune is already open.
+- Rune in the browser has Patterm’s icon, can be installed as an app, shows a page when you are offline, and counts unread notifications in its title and on the installed app’s icon.
+- Rune opens the conversation of an automation that belongs to no project while its agent is running, so you can follow it and answer what it asks. When the agent stops, Rune goes back to Automations.
+- In Rune, a prompt waiting in OpenCode’s own queue shows as Queued or Steering, and Edit takes it back to the composer. One that left the queue without reaching the agent says Not delivered, with Send again and Dismiss.
+- Drop files onto a terminal in Rune, or paste copied files or an image: they upload to the terminal’s host and their paths are pasted.
+- Type into Rune’s terminals from a phone or tablet browser: a line to type or paste into, with Esc, Tab, Ctrl+C, arrows and other keys below it, as the Android app has.
+- Set or clear an agent’s status label from its menu in Rune.
+- The command palette in Rune lists timers, with Pause, Resume, Cancel and Go to agent. Timers on a paired host only lead to their agent.
+- Edit an attached link’s type, URL, identifier and title in Rune.
+- Rune’s agent list can be grouped by status (Needs you, Working, Idle), can show snoozed agents under their own heading, and can leave out agents that bots started. Its view options are remembered on each device, or until the app closes on Android.
+- Rune has the web client’s keyboard shortcuts: Ctrl+N starts a conversation, Ctrl and the backtick key open the terminal drawer, Ctrl with + or - changes a focused terminal’s text size, and Ctrl+Space lets single keys move between agents until Escape. A focused terminal doesn’t also receive the ones Rune takes.
+- In Rune, todos can be deleted, assigned to any agent in the project, made to wait on other todos, and filtered by assignee.
+- In Rune, scratchpads can be deleted and copied as Markdown, and text copied from a terminal can be saved to a new one.
+- Rune shows the Get started checklist, on desktop and phones: install an agent, sign in, add a project and start an agent. Hide it at any time and reopen it from the dock, or from Library on a phone.
+
+### Changed
+
+- Rune hides snoozed agents unless you turn on Show snoozed in the list’s view options.
+
+### Fixed
+
+- Rune no longer takes the agent of an automation that belongs to no project for the assistant’s own conversation.
+- Opening a todo or scratchpad from a bot’s context in Rune reads it from the bot’s own project, instead of sometimes finding nothing.
+- Reopening Rune after the agent you were reading has closed shows another agent in the project, or Automations if it was an automation’s, instead of an empty conversation.
+- A prompt sent from Rune no longer disappears between the agent accepting it and listing it.
+- Rune’s terminals in a desktop browser take accents, dead keys and text from input methods.
+- Pasting into an agent’s browser from Rune works again.
+- An automation that belongs to no project runs even if the assistant has never been opened.
+
+## [0.9.0-beta.13] - 2026-12-23
+
+### Added
+
+- Patterm’s Rust server runs on Windows 10 (1809 or later) and 11, and does there what it does on Linux: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust.ps1`. It has only been tested in CI and under Wine so far, so treat it as experimental. This prerelease’s downloads don’t include it yet.
+- Patterm’s Rust server runs on macOS, on Apple silicon and Intel, with the same behaviour: agents and terminals keep running when it restarts, it starts when you sign in, and it updates itself from Settings › About. Install it with `install-rust-macos.sh`, which also adds Rune to your Applications. It has only been tested in CI so far, so treat it as experimental. This prerelease’s downloads don’t include it yet.
+- Rune tiles panels beside a conversation, as the web client does: todos, scratchpads, worktrees, links, servers, subagents, secrets and the browser, and now terminals too, several at once. Pin one from its chip, the terminal drawer or `+`, or drag it into place. Drag tiles to rearrange or group them as tabs and drag the gaps to resize. Alt with H, J, K, L or an arrow moves between them; add Shift to move a tile or Ctrl to resize it. Alt+F is full screen, Alt+G groups and Alt+Q unpins. Each agent keeps its layout on this device, or until the app closes on Android.
+
+### Fixed
+
+- Showing a pairing code in Settings › Hosts no longer crashes Rune in the browser. Times for delivered notifications there now use your time zone instead of UTC.
+- Words dictated with a phone keyboard in Rune can be sent straight away, and are kept when you leave the conversation. Send used to stay disabled until the keyboard committed them.
+- Opening a call to one of Patterm’s own tools in Rune shows the message, prompt or report it carried, who it went to by name, and a readable reply, instead of only the raw reply such as `"ok"`.
+- Updating from Settings › About no longer leaves your windows on the old version. Once the server is back, each window and browser tab says the new version is installed and offers to restart (or reload) on it.
+
+## [0.9.0-beta.11] - 2026-12-20
+
+### Changed
+
+- Agents use less context: shorter launch instructions and tool notes, compact JSON results, and `help` lists that give names and one-line descriptions until you search or ask about one tool.
+- `execute` reports each tool a successful program used once, instead of every call. Failed calls and failed programs are still reported in full.
+- `assistant_overview` is offered only to the assistant and workspace routines, and `whoami` is reached through `execute`. `get_project_status` still says who the agent is.
+
+### Removed
+
+- Saved memory: its tools, the notes loaded into agents, bots and voice calls, the nightly review tools, and the Memory settings for bots. Notes already saved stay in the database but nothing reads them. Delete any routine that reviews memory, since its tools are gone.
+
+## [0.9.0-beta.10] - 2026-12-19
+
+### Added
+
+- Pinch to zoom images in Rune’s conversation lightbox on a phone, then drag to see more of the image.
+- Terminal programs that use the mouse, such as `htop`, `lazygit` and `vim` with mouse support on, now get clicks, drags and mouse movement in Rune. Hold Shift to select text instead.
+- Click a link in a Rune terminal to open it, or tap it on a phone. Pointing at one shows its address. When a program is using the mouse, hold Ctrl or Cmd as you click.
+- Creating a project in Rune lists the folders on the chosen computer. Type to narrow them down, or click one to open it.
+- Rune’s command palette also searches what was said in agents and saved conversations, in every project on this computer. Opening a result goes to the matching message.
+- Answer an agent’s request for a key or login in Rune, and add, change or remove the secrets an agent can use. A “Secret needed” chip above the conversation shows when one is waiting.
+- Rune searches conversation history across linked hosts and merges the results. Resume opens the conversation on the machine that owns it.
+- Choose a connected host when creating a project in Rune.
+- Rune lists native subagents beneath their parent in the sidebar. Open a child to follow its work without leaving your draft or sending messages to the parent.
+
+### Changed
+
+- Rune names Patterm’s own tools in a conversation, so a group reads “Spawn Agent, 2 Message Agent, Bash” instead of “3 MCP, Bash”. Opening it shows who or what each call was about. Other MCP servers’ tools still show as MCP.
+- Rune no longer shows messages and reports from other agents in a conversation. Turn them back on in Settings › Conversations › Agent messages. Agents receive them either way.
+- Opening a conversation in Rune keeps what you last saw in place and loads newer messages in below it, instead of swapping one copy for another. Tool calls and timers show from the start.
+- Timer callbacks, notification digests and focus digests in Rune look like the muted tool summary, with the outcome on one line and the details a click away.
+- Rune’s option buttons, such as the harness choice and most settings, now share one compact look: the chosen option is filled and every name shows in full. A long list of presets scrolls instead of cutting names short.
+- Patterm does less background work: adding to a long conversation saves only its new summary text, and auto-summaries no longer recheck every idle agent each second.
+- Conversation history lists load faster, most of all the first time, because counting each conversation’s messages no longer reads them.
+- Agents that abandon a worktree now delete its folder too, so finished worktrees no longer pile up on disk. Patterm refuses if the folder has uncommitted work or something is still running in it, and the branch always stays. “Unlink worktree” still keeps the files.
 - Automations is one page in Rune. The list shows what needs you, what runs next and how the last ten runs went. Opening an automation shows its newest report, its earlier runs and a link to the conversation.
 - Create or edit an automation in Rune by filling in a sentence: when it runs, who it asks and in which project. The form shows the next three runs before you save, and can start a new agent with a saved preset or send its report to a bot.
 - “Scheduled” in Rune’s sidebar, command palette and phone Library is now “Automations”.
 - The project sidebar in Rune on desktop gives each thread more room. Idle subagents fold into a count, while working ones and any that need you stay visible. Close a thread from its context menu or with a middle click.
 
+### Removed
+
+- Semantic history search. History search matches keywords, as it already did when semantic search was off or too slow to answer. The first start after updating deletes the downloaded model and the search index, which can’t be undone; your conversations stay. `history.db` doesn’t shrink, but reuses the space for new history. Older versions can’t open it afterwards.
+- The old WebKitGTK window, `patterm-shell`, and the browser client’s support for it. The native Rune app replaced it on Linux.
+- The `since_offset` option and `new_offset` result of `get_process_output`. They never did anything on the Rust server, so agents asking for new output got the whole screen back.
+
 ### Fixed
 
+- A long tool summary in Rune no longer runs off the side of a phone.
+- A callback from waiting on a terminal’s output no longer looks like a message you sent.
+- The Rune app reconnects much sooner after your network changes. It could look connected for most of a minute, then spend up to another minute trying connections that no longer worked.
+- Your own terminal or agent no longer asks you to take control after a dropped connection. Control moves straight to the new connection unless another window has taken it.
+- Paired hosts notice a dead link within 20 seconds, down from 30. Typing to a host that is away now says it isn’t connected instead of asking you to take control.
+- A worktree no longer goes missing from the list when Patterm stops, or a Git hook fails, while it’s being created.
+- Setting a timer for an agent that has closed, or for longer than a year, and saving something to a project that has just been deleted now say what’s wrong instead of “Internal server error”.
+- In Rune, `/restart` and `/resume` work when an agent stops while you are writing a goal. Send used to do nothing.
+- A bot’s Session context in Rune shows the bot’s own worktrees, todos, scratchpads and links. It used to show the last agent you had open, and changes made there went to that agent.
+- In Rune, “Manage bots” and links to a settings page open that page even if you left an old search in Settings. On a phone, “Manage bots” and “Bot settings” now work from the Bots tab, where they used to do nothing you could see.
+- An idle agent whose folder has been deleted now says which folder is missing when it can’t wake. It used to say its CLI “could not start: No such file or directory”.
+- `/new` no longer closes the old agent if it was given work while the new one was starting. Both stay open.
+- OpenCode agents lose an MCP server’s tools once you’ve turned it off or deleted it and another OpenCode agent starts in the same folder. They used to keep them until OpenCode restarted.
+- Checking OpenCode’s history for changes no longer reads every message it has ever saved. On a large history this could keep the disk busy for seconds at a time.
+- In Rune, arrow keys pick between options in Bots settings and the diff layout. For a bot’s harness, label colours and a todo’s status and priority, arrow keys move and Space picks. Tab now treats each set as one stop.
+- Screen readers announce more of Rune’s error messages, such as a wrong password at sign-in or an agent that failed to start.
+- Waiting for text in a busy agent’s or terminal’s output no longer delays other timers.
+- Fixed several small problems in Rune:
+  - The New agent dialog shows each harness’s name in full. On a phone it shows icons, with the chosen name above them.
+  - Opening a search result in History goes to the matching message. It used to open above it.
+  - A bot’s Session context opens from its menu on a phone, and choosing a todo, scratchpad or worktree there opens it.
+  - Choosing `/restart` or `/resume` from the menu for a stopped agent says so when Patterm isn’t connected.
+  - Losing the connection during a slash command, `/new`, or a bot or agent restart no longer leaves Send or the bot’s buttons stuck.
+  - A worktree’s diff goes away with the worktree.
+  - Restarting OpenCode to recover an agent only restarts that agent, not whichever one you have open by then.
+  - A form tells you when a number isn’t valid. It used to send nothing in its place.
+  - `@` no longer offers this computer’s bots to an agent on a paired host, which can’t reach them.
+  - The status choices in a todo wrap on a phone.
+  - An automation that ended before reporting gives the reason once.
+  - The sign-in screen no longer has a “Preview Demo” button.
+- Antigravity messages with an image sent while the agent is working, or with very long text, no longer say they may not have arrived when they did.
+- A failed update no longer leaves Patterm stuck on “Installing” if it can’t save what happened, and an update check can no longer wipe the record of an update being installed.
+- A damaged backup no longer stops Patterm starting after an update. It makes a new backup instead.
+- Turning off an HTTP MCP server now stops Antigravity and OpenCode agents that are already running from using it. They used to keep the last sign-in and carry on.
+- Changing an MCP server’s OAuth scopes now signs you out of it, so the next sign-in asks for the new ones. Patterm used to keep the old access.
+- Codex starts even if Patterm’s local MCP proxy can’t, without your HTTP servers. It used to refuse to start.
+- Importing MCP servers no longer skips an OpenCode config that has a comment after a trailing comma.
+- Bots see the right agents on paired hosts when they look at one project.
+- `get_process_output` returns the last 16,000 bytes of an agent’s conversation by default instead of all of it. Pass `max_bytes` for more.
+- Rune keeps what you typed in a question, form or denial note until the agent has taken it. If the answer is refused, you can send it again without retyping it.
+- If Codex can’t take your answer to a plan, such as while it compacts the conversation, Patterm says so and asks again. It used to close the plan as if your answer had arrived.
+- Watching a busy terminal on a paired host no longer drops the connection between the two hosts when the network is slow.
+- A busy terminal no longer disconnects Patterm on a slow connection. A window that can’t keep up skips ahead to the latest screen instead, and typing stays quick while it does.
+- Settings in Rune no longer shows a change as made when it couldn’t be sent, such as a new font, a deleted label or an unpaired host. It says Patterm isn’t connected and leaves the setting as it was.
+- An agent, terminal or paired host that stops responding no longer holds up typing in the others. A stalled paired host could block a local terminal for up to 30 seconds.
+- Rune says when it can’t do something because it isn’t connected. Some buttons did nothing, and others, such as Stop, Restart and cancelling a queued message, looked as if they had worked.
+- If a paired host drops before it answers, Patterm says to check whether the request worked. It used to say the host wasn’t connected, so trying again could start a second agent or process. Rune now shows these errors when you open a terminal or close an agent or terminal, and marks a prompt like that “Unconfirmed” rather than “Not sent”.
+- Stopping a Claude or Codex agent works straight away. If it was partway through a request, such as taking a prompt, it carried on until that finished, though Patterm said it had stopped.
+- A paired host’s terminal says why when its screen is too large to send. It used to just stop updating.
+- Requests waiting on a paired host that has stopped answering no longer stop the rest of Patterm loading or reconnecting. Enough of them made everything else say “Patterm is busy” until they timed out.
+- New agents and terminals on a paired host show up even if that host was too busy to answer at first. They could stay missing until something else changed there.
+- A paired host that’s out of reach is tried again every 10 seconds or so, instead of once a minute, so it’s back soon after the network is.
+- Rune keeps a paired host’s terminal open, with its last screen, while that host is unavailable, instead of switching to another terminal.
+- A paired host’s agents and terminals stay on screen when its connection drops briefly, instead of vanishing until it returns. They go after 15 seconds without it.
+- Losing the connection to a terminal host no longer restarts Patterm, which disconnected every client. Patterm reconnects to it, and open terminals redraw.
+- Terminals in Rune stay on screen while reconnecting instead of going blank, and no longer flash a notice that another window has control.
+- Rune no longer turns off sending, saving and other actions when refreshing the workspace fails once. It keeps working with the last lists it loaded and retries in the background.
+- Rune recovers from a dropped connection faster and more quietly. It retries after a quarter of a second, says “Reconnecting…” only if that takes more than two seconds, and gives up on a connection attempt that gets no answer. The desktop and Android apps also notice when a connected server goes silent.
+- The installed service keeps retrying every 5 seconds when Patterm can't start, instead of staying down after five failures in a minute. Reinstall or update to get the new service file.
+- Worktrees whose folders were deleted outside Patterm no longer fill the Worktrees page and agents’ worktree lists. Their records stay, so old conversations keep their project.
+- Rune keeps the line breaks in replies, reports and notes instead of running the lines together, and code blocks in conversations have a Copy button again.
+- Rune says when an action fails: stopping an agent or task, taking control, answering a request, changing the model, goal or queue, pasting into a terminal or running a palette command. It then shows the agent’s real state again.
+- Rune keeps trying to load a conversation after a failed read, so a thread opened while its host was restarting fills in by itself. It shows the error, under the last message, only after three tries.
+- A saved bot this version of Patterm can’t read, such as after going back to an older one, is no longer deleted. Saving bot settings is refused, with the bot’s name, until a version that can read it runs.
+- Images in Rune replies no longer sometimes stay as a placeholder after they have loaded.
+- Saving a long scratchpad in Rune no longer deletes everything after line 200, and saving one before its text has loaded no longer empties it.
+- Rune shows a todo’s notes when you open it. They were always blank, so saving any change to the todo deleted them.
+- Saving a todo or scratchpad in Rune no longer overwrites changes an agent made while you had it open. Rune keeps your text, says it changed and lets you discard your edits to load the latest. Text you haven’t saved also stays when you open another record.
+- External MCP servers that support `io.modelcontextprotocol/events` (such as Erode) now negotiate the extension on Patterm’s live hub connection and poll subscribed `issue.mentioned` events into the Assistant’s workspace inbox/relay.
+- If a host loses its launch reply, Patterm can now pick up the agent when it appears or release the conversation when the host confirms it never started.
+- Rune checks which conversations are already running before offering Resume in History, the palette and the conversation picker.
+- Long Codex and Claude sessions keep less tracking data from finished subagents.
+- Resuming a conversation in Rune or on the web now allows the same startup time as creating one, including on paired hosts.
+- A slow or unavailable optional MCP server no longer blocks later OpenCode prompts after the Rust server restores an idle directory.
+- OpenCode keeps native children visible in busy conversations and shows successful continuations correctly. Restarting an agent keeps its new children separate from the previous session.
+- On the Rust server, OpenCode opens a conversation while slower MCP servers connect. Rune shows progress in the send button and keeps the conversation corners rounded on phones.
+- Rune keeps the owning host when opening worktree diffs, loading media, updating project logos, checking bot restarts and running palette actions.
+- Resuming an Antigravity conversation restores its saved controls and permission policy.
+- A paired host no longer breaks the links between native subagents and the tools that started them. Rune keeps child output out of the parent’s replies even when the tool has scrolled out of history.
 - Editing an automation in Rune keeps its preset, reasoning level, service tier, worktree and report bot.
 - Automations saved on a paired host from Rune wake that host’s bot instead of one on this machine.
 - Giving a finished one-off automation a new time in Rune schedules it again.
+- A bot that has never run, such as the assistant on a new installation, has a Start button in Rune. Its page used to say it was starting and never did.
+- Creating a worktree in Rune uses the path you enter.
+- Rune’s diff header names the branch the changes are compared with, instead of always saying “since main”.
 - A prompt sent to Claude Code in Rune no longer appears twice while the harness confirms it.
 - Losing a local harness connection no longer restarts Patterm or disconnects paired hosts. The server refreshes the affected conversations without resending commands.
 - A large conversation snapshot can arrive alongside status updates without disconnecting the harness.
 - Rune stays interactive while reconnecting. You can switch threads, read saved previews and edit drafts. Send your draft when the connection returns.
 - Rune keeps the open conversation and draft visible when a paired host drops out. It resumes the thread when the same host returns unless you have switched threads.
 - A paired workspace stays visible during a full refresh. Delayed heartbeat checks no longer run back to back after a stall.
+- If Patterm stops while an automation is starting, the automation no longer runs twice. The interrupted run shows as failed in its history.
+- An automation that can’t run is no longer retried five times a second, and no longer holds up the others.
+- An automation that expired while Patterm was stopped no longer runs once more at the next start.
+- Waiting for agents to report no longer reads the whole activity log twice a second.
+- Conversation history on a new installation is now compressed, as it already was for databases moved from the TypeScript server. Compression starts after the first 6,000 messages.
+- If Patterm stops while sending a queued prompt, the prompt is no longer lost. It stays in the queue, marked as possibly not delivered, and is never sent twice.
+- Queued prompts now follow an agent you restart or resume, and are sent once it’s ready. They used to stay with the old process.
+- Cancelling a queued prompt just as it’s picked up no longer sends it anyway.
+- When a shell command in an automation script hits its time limit, the commands it started are stopped too, except any that moved to a process group of their own. Commands that print a lot are no longer cut off before they finish.
+- The values held by an automation script, or by code an agent runs through Patterm, can take up at most 256 MB of memory. A web page an automation fetches is no longer downloaded past the 256 KB it can read.
+- Agents started by an automation are told to report back when they finish, so their results reach you.
+- An automation run whose agent closed no longer shows as running for ever. If the agent never reported, the run shows as failed.
+- Deleting an automation made as a routine in an older version no longer brings it back at the next start.
+- A command that finishes the moment it starts no longer shows as running for ever.
+- Restarting a command just as it exits no longer marks the new one as exited.
 
 ## [0.9.0-beta.9] - 2026-12-16
 

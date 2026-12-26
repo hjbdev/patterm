@@ -1,6 +1,6 @@
 //! Shared conversion from protocol `conversation::Message` into UI `ChatRow` records.
 //!
-//! Mirrors `app/Services/TranscriptProjection.ts`: tool family, title, target, status,
+//! Covers tool family, title, target, status,
 //! changes and errors (`buildTranscriptTool`), the sender headers Patterm types into a
 //! user turn (`transcriptMessageOrigin`), `notify_user` requests and quiet memory reads.
 
@@ -8,7 +8,8 @@ use patterm_protocol::conversation::{Message, MessageKind, Role, Tool};
 use patterm_protocol::tool_family::{ToolFamily, opencode_bridge_tool};
 use serde_json::{Map, Value};
 
-use super::types::{AttachmentKind, ChatAttachment, ChatRow, PattermIcon, RowSender};
+use super::types::{AttachmentKind, ChatAttachment, ChatRow, RowSender};
+use super::{patterm_tool_view, patterm_tools};
 
 pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     let sender = if m.role == Role::User && m.kind == MessageKind::Text {
@@ -18,10 +19,12 @@ pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     };
     let mut attachments = m.attachments.iter().filter_map(attachment).collect();
     let mut text = m.text;
-    if m.role == Role::User && m.kind == MessageKind::Text && sender == RowSender::User {
-        if let Some(typed) = super::video_notes::take(&text, &mut attachments) {
-            text = typed;
-        }
+    if m.role == Role::User
+        && m.kind == MessageKind::Text
+        && sender == RowSender::User
+        && let Some(typed) = super::video_notes::take(&text, &mut attachments)
+    {
+        text = typed;
     }
 
     let mut row = ChatRow {
@@ -68,28 +71,28 @@ pub fn sender_of(text: &str) -> RowSender {
                 harness: None,
                 status,
                 close_requested: close,
+                timer: appended_timer(&body),
                 body,
             }
         };
 
     if had_newline {
-        if let Some(id) = inner.strip_prefix("message from ") {
-            if sender_id(id, false) {
-                return agent(id, None, None, false, strip_hint(rest, REPLY_HINT));
-            }
+        if let Some(id) = inner.strip_prefix("message from ")
+            && sender_id(id, false)
+        {
+            return agent(id, None, None, false, strip_hint(rest, REPLY_HINT));
         }
         if let Some(tail) = inner
             .strip_prefix("agent message from ")
             .and_then(|t| t.strip_suffix(", not the user"))
+            && let Some((id, name)) = split_sender(tail, true)
         {
-            if let Some((id, name)) = split_sender(tail, true) {
-                return agent(id, name, None, false, rest.to_owned());
-            }
+            return agent(id, name, None, false, rest.to_owned());
         }
-        if let Some(tail) = inner.strip_prefix("Close requested by ") {
-            if let Some((id, name)) = split_sender(tail, false) {
-                return agent(id, name, None, true, strip_hint(rest, CLOSE_HINT));
-            }
+        if let Some(tail) = inner.strip_prefix("Close requested by ")
+            && let Some((id, name)) = split_sender(tail, false)
+        {
+            return agent(id, name, None, true, strip_hint(rest, CLOSE_HINT));
         }
         for prefix in [
             "Attention requested by ",
@@ -117,45 +120,37 @@ pub fn sender_of(text: &str) -> RowSender {
         }
     }
 
-    if let Some(tail) = inner.strip_prefix("report from ") {
-        if let Some((id, status)) = tail.split_once(": ") {
-            let id_ok = !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == ':');
-            if id_ok && !status.is_empty() && !inner.contains(']') {
-                return agent(
-                    id,
-                    None,
-                    Some(status.trim().to_owned()),
-                    false,
-                    rest.to_owned(),
-                );
-            }
+    if let Some(tail) = inner.strip_prefix("report from ")
+        && let Some((id, status)) = tail.split_once(": ")
+    {
+        let id_ok = !id.is_empty() && !id.contains(|c: char| c.is_whitespace() || c == ':');
+        if id_ok && !status.is_empty() && !inner.contains(']') {
+            return agent(id, None, Some(status.trim().to_owned()), false, rest.to_owned());
         }
     }
 
     if let Some(tail) = inner.strip_prefix("Patterm ") {
-        for (kind, label, icon) in [
-            ("timer", "Timer", PattermIcon::Timer),
-            ("notifications", "Notifications", PattermIcon::Bell),
-            ("focus digest", "Focus digest", PattermIcon::Focus),
+        for (kind, label) in [
+            ("timer", "Timer"),
+            ("wait_for_pattern", "Timer"),
+            ("notifications", "Notifications"),
+            ("focus digest", "Focus digest"),
         ] {
             let Some(detail) = tail.strip_prefix(kind) else {
                 continue;
             };
-            if detail
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            {
+            if detail.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
                 continue;
             }
             let detail = detail.trim();
             let summary = if detail.is_empty() {
                 rest.trim().lines().next().unwrap_or("").to_owned()
+            } else if label == "Timer" {
+                timer_outcome(detail)
             } else {
                 detail.to_owned()
             };
             return RowSender::Patterm {
-                icon_kind: icon,
                 label: label.to_owned(),
                 summary,
                 body: rest.to_owned(),
@@ -163,6 +158,26 @@ pub fn sender_of(text: &str) -> RowSender {
         }
     }
     RowSender::User
+}
+
+/// The callback of a timer that a report set off, which arrives after it in the same message.
+fn appended_timer(body: &str) -> Option<(String, String)> {
+    let (at, _) = timer_headers(body).find(|(at, _)| is_timer_paragraph(body, *at))?;
+    match sender_of(&body[at..]) {
+        RowSender::Patterm { summary, body, .. } => Some((summary, body)),
+        _ => None,
+    }
+}
+
+/// `timer_<id> (<label>): <outcome>` without the ID, which means nothing to the reader.
+fn timer_outcome(detail: &str) -> String {
+    let Some((name, outcome)) = detail.rsplit_once(": ") else {
+        return detail.to_owned();
+    };
+    match name.split_once(" (").and_then(|(_, label)| label.strip_suffix(')')) {
+        Some(label) => format!("{label}: {outcome}"),
+        None => outcome.to_owned(),
+    }
 }
 
 fn sender_id(id: &str, no_comma: bool) -> bool {
@@ -307,10 +322,7 @@ fn timer_headers(text: &str) -> impl Iterator<Item = (usize, &str)> {
         let rest = line.strip_prefix("[Patterm timer ")?;
         let id = rest.get(..18)?;
         let hex = id.strip_prefix("timer_")?;
-        if !hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return None;
         }
         let rest = &rest[18..];
@@ -345,11 +357,7 @@ fn is_patterm_timer(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("[Patterm timer") else {
         return false;
     };
-    if rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
         return false;
     }
     let line = match rest.split_once('\n') {
@@ -421,11 +429,7 @@ fn is_atx_heading(line: &str) -> bool {
     }
     let rest = &line[indent..];
     let hashes = rest.bytes().take_while(|b| *b == b'#').count();
-    (1..=6).contains(&hashes)
-        && rest[hashes..]
-            .chars()
-            .next()
-            .is_none_or(|c| c == ' ' || c == '\t')
+    (1..=6).contains(&hashes) && rest[hashes..].chars().next().is_none_or(|c| c == ' ' || c == '\t')
 }
 
 fn is_thematic_break(line: &str) -> bool {
@@ -433,10 +437,7 @@ fn is_thematic_break(line: &str) -> bool {
     if indent > 3 {
         return false;
     }
-    let rest: Vec<char> = line[indent..]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let rest: Vec<char> = line[indent..].chars().filter(|c| !c.is_whitespace()).collect();
     rest.len() >= 3 && matches!(rest[0], '-' | '*' | '_') && rest.iter().all(|c| *c == rest[0])
 }
 
@@ -454,10 +455,7 @@ pub(super) fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     let has_image_hash = hash.is_some();
     let name = s("name")
         .map(str::to_owned)
-        .or_else(|| {
-            path.and_then(|p| p.rsplit(['/', '\\']).next())
-                .map(str::to_owned)
-        })
+        .or_else(|| path.and_then(|p| p.rsplit(['/', '\\']).next()).map(str::to_owned))
         .or_else(|| has_image_hash.then(|| "Image".to_owned()))
         .filter(|n| !n.is_empty());
     if name.is_none() && path.is_none() {
@@ -535,10 +533,7 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
     // The tool's own title wins, as `ConversationToolRow.vue` reads `tool.title`.
     row.title = Some(title);
     row.tool_plan = handoff.and_then(|h| h.plan);
-    row.tool_server = mcp
-        .as_ref()
-        .and_then(|c| c.server.clone())
-        .or(tool.server.clone());
+    row.tool_server = mcp.as_ref().and_then(|c| c.server.clone()).or(tool.server.clone());
 
     if family == ToolFamily::Shell {
         row.tool_command = first_str(&[
@@ -598,12 +593,7 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         let target = row.tool_target.as_deref().unwrap_or("");
         if status != Status::Failed && patterm_tool(target, &["notify_user", "notify.user"]) {
             row.is_notify_user = true;
-            let s = |k: &str| {
-                call.args
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-            };
+            let s = |k: &str| call.args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
             row.title = Some(s("title").unwrap_or("Needs your input").to_owned());
             row.notify_message = s("message").unwrap_or("").to_owned();
             row.notify_urgent = s("urgency") == Some("high");
@@ -628,7 +618,8 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         if status != Status::Failed && patterm_tool(target, &["figure_render", "figure.render"]) {
             row.figure = figure_create_from_call(&call.args, &result, &state, &output);
         }
-        if status == Status::Completed && !row.tool_failed
+        if status == Status::Completed
+            && !row.tool_failed
             && patterm_tool(target, &["html_render", "html.render"])
         {
             row.html_figure_id = find_reply_value(&result, &state, &output, "ref", &|value| {
@@ -638,6 +629,23 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
         }
         if status != Status::Failed && patterm_tool(target, &["execute"]) {
             row.execute_figures = executed_figures(&result, &state, &output);
+        }
+        // Patterm's own tools read as actions, not as "MCP". A request to the user keeps the
+        // title it was given.
+        if let Some(name) = own_tool(call.server.as_deref(), call.tool.as_deref())
+            && !row.is_notify_user
+            && !row.is_quiet_memory
+        {
+            row.title = Some(patterm_tools::title(name));
+            row.tool_target = if name == "execute" {
+                parsed_output(&output, &state).and_then(|reply| patterm_tools::executed(&reply))
+            } else {
+                let reply = parsed_output(&output, &state);
+                patterm_tools::target(&call.args, reply.as_ref())
+            };
+            row.tool_args.extend(patterm_tools::recipient(&call.args));
+            let reply = (status == Status::Completed).then(|| reply_text(&output, &state));
+            row.tool_view = Some(patterm_tool_view::sections(name, &call.args, reply.as_deref()));
         }
     }
 }
@@ -666,9 +674,7 @@ fn figure_create_from_call(
         .or_else(|| {
             find_reply_value(result, state, output, "ref", &|value| {
                 let reference = value.as_str()?;
-                let id = reference
-                    .strip_prefix("[patterm_figure:")?
-                    .strip_suffix(']')?;
+                let id = reference.strip_prefix("[patterm_figure:")?.strip_suffix(']')?;
                 crate::figure::valid_figure_id(id).then(|| id.to_owned())
             })
         })?;
@@ -688,10 +694,7 @@ fn figure_create_from_call(
     let template_ref = find_reply_value(result, state, output, "template", &|value| {
         let object = value.as_object()?;
         let name = object.get("name")?.as_str()?;
-        let version = object
-            .get("version")?
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())?;
+        let version = object.get("version")?.as_u64().and_then(|v| u32::try_from(v).ok())?;
         (version > 0 && !name.is_empty()).then(|| (name.to_owned(), version))
     });
     let source = if let Some(name) = template {
@@ -739,10 +742,10 @@ fn executed_figures(
         candidates.push(parsed);
     }
     for value in candidates {
-        if let Some(found) = extract_execute_figures(&value, 0) {
-            if !found.is_empty() {
-                return found;
-            }
+        if let Some(found) = extract_execute_figures(&value, 0)
+            && !found.is_empty()
+        {
+            return found;
         }
     }
     Vec::new()
@@ -764,30 +767,25 @@ fn extract_execute_figures(
     }
     if let Value::Array(items) = value {
         for item in items {
-            if let Some(found) = extract_execute_figures(item, depth + 1) {
-                if !found.is_empty() {
-                    return Some(found);
-                }
+            if let Some(found) = extract_execute_figures(item, depth + 1)
+                && !found.is_empty()
+            {
+                return Some(found);
             }
         }
         return None;
     }
     let object = value.as_object()?;
     if object.get("ok").is_some_and(Value::is_boolean) {
-        let entries = object
-            .get("figures")?
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let entries = object.get("figures")?.as_array().cloned().unwrap_or_default();
         return Some(parse_execute_figure_refs(&entries));
     }
     for key in ["structuredContent", "content", "text", "result", "output"] {
-        if let Some(nested) = object.get(key) {
-            if let Some(found) = extract_execute_figures(nested, depth + 1) {
-                if !found.is_empty() {
-                    return Some(found);
-                }
-            }
+        if let Some(nested) = object.get(key)
+            && let Some(found) = extract_execute_figures(nested, depth + 1)
+            && !found.is_empty()
+        {
+            return Some(found);
         }
     }
     None
@@ -829,15 +827,15 @@ fn find_reply_value<T>(
     key: &str,
     accept: &impl Fn(&Value) -> Option<T>,
 ) -> Option<T> {
-    if !result.is_null() {
-        if let Some(found) = find_in_reply(result, key, 0, accept) {
-            return Some(found);
-        }
+    if !result.is_null()
+        && let Some(found) = find_in_reply(result, key, 0, accept)
+    {
+        return Some(found);
     }
-    if !state.is_null() {
-        if let Some(found) = find_in_reply(state, key, 0, accept) {
-            return Some(found);
-        }
+    if !state.is_null()
+        && let Some(found) = find_in_reply(state, key, 0, accept)
+    {
+        return Some(found);
     }
     parsed_output(output, state).and_then(|parsed| find_in_reply(&parsed, key, 0, accept))
 }
@@ -869,16 +867,16 @@ fn find_in_reply<T>(
         return None;
     }
     let object = value.as_object()?;
-    if let Some(candidate) = object.get(key) {
-        if let Some(found) = accept(candidate) {
-            return Some(found);
-        }
+    if let Some(candidate) = object.get(key)
+        && let Some(found) = accept(candidate)
+    {
+        return Some(found);
     }
     for nested_key in ["structuredContent", "content", "text", "result", "output"] {
-        if let Some(nested) = object.get(nested_key) {
-            if let Some(found) = find_in_reply(nested, key, depth + 1, accept) {
-                return Some(found);
-            }
+        if let Some(nested) = object.get(nested_key)
+            && let Some(found) = find_in_reply(nested, key, depth + 1, accept)
+        {
+            return Some(found);
         }
     }
     None
@@ -907,10 +905,7 @@ fn tool_status(state: &Value, output: &str) -> Status {
         return fallback;
     }
     if raw.contains("progress")
-        || matches!(
-            raw.as_str(),
-            "running" | "streaming" | "pending" | "started"
-        )
+        || matches!(raw.as_str(), "running" | "streaming" | "pending" | "started")
     {
         Status::Running
     } else if raw.contains("fail") || raw.contains("error") {
@@ -924,11 +919,7 @@ fn tool_status(state: &Value, output: &str) -> Status {
 }
 
 fn first_str<'a>(values: &[Option<&'a Value>]) -> Option<&'a str> {
-    values
-        .iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
-        .find(|s| !s.is_empty())
+    values.iter().flatten().filter_map(|v| v.as_str()).find(|s| !s.is_empty())
 }
 
 fn basename(path: &str) -> String {
@@ -1003,12 +994,12 @@ struct McpCall {
 }
 
 fn mcp_name_parts(name: &str) -> (Option<String>, Option<String>) {
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        if let Some((server, tool)) = rest.split_once("__") {
-            if !server.is_empty() && !tool.is_empty() {
-                return (Some(server.to_owned()), Some(tool.to_owned()));
-            }
-        }
+    if let Some(rest) = name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return (Some(server.to_owned()), Some(tool.to_owned()));
     }
     if let Some(tool) = name.strip_prefix("mcp_patterm_").filter(|t| !t.is_empty()) {
         return (Some("patterm".to_owned()), Some(tool.to_owned()));
@@ -1019,17 +1010,13 @@ fn mcp_name_parts(name: &str) -> (Option<String>, Option<String>) {
     if let Some(tool) = opencode_bridge_tool(name) {
         return (Some("patterm".to_owned()), Some(tool.to_owned()));
     }
-    if name.to_ascii_lowercase().starts_with("patterm") {
-        if let Some(idx) = name.find([':', '.']) {
-            let server = &name[..idx];
-            let tool = name[idx + 1..].trim_start();
-            if server
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                && !tool.is_empty()
-            {
-                return (Some(server.to_owned()), Some(tool.to_owned()));
-            }
+    if name.to_ascii_lowercase().starts_with("patterm")
+        && let Some(idx) = name.find([':', '.'])
+    {
+        let server = &name[..idx];
+        let tool = name[idx + 1..].trim_start();
+        if server.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') && !tool.is_empty() {
+            return (Some(server.to_owned()), Some(tool.to_owned()));
         }
     }
     (None, None)
@@ -1049,11 +1036,21 @@ fn json_args(value: Option<&Value>) -> Map<String, Value> {
     map
 }
 
+/// The tool, when Patterm's own server has it. Codex can know another server as
+/// `patterm_<name>`, so only the exact name counts.
+fn own_tool<'a>(server: Option<&str>, tool: Option<&'a str>) -> Option<&'a str> {
+    tool.filter(|_| server.is_some_and(|server| server.eq_ignore_ascii_case("patterm")))
+}
+
+/// The title of a saved call to one of Patterm's own tools, from its raw name.
+pub(super) fn own_tool_title(name: &str) -> Option<String> {
+    let (server, tool) = mcp_name_parts(name);
+    own_tool(server.as_deref(), tool.as_deref()).map(patterm_tools::title)
+}
+
 fn is_patterm_server(server: &str) -> bool {
     server.to_ascii_lowercase().starts_with("patterm")
-        && server
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        && server.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
 fn unwrap_mcp(tool: &Tool, input: &Map<String, Value>) -> McpCall {
@@ -1095,15 +1092,12 @@ fn unwrap_mcp(tool: &Tool, input: &Map<String, Value>) -> McpCall {
         m.remove("toolSummary");
         m
     };
-    if server.as_deref().is_some_and(is_patterm_server) && call_tool.as_deref() == Some("call") {
-        if let Some(inner) = args
-            .get("tool")
-            .and_then(Value::as_str)
-            .filter(|t| !t.is_empty())
-        {
-            call_tool = Some(inner.to_owned());
-            args = json_args(args.get("arguments").or_else(|| args.get("args")));
-        }
+    if server.as_deref().is_some_and(is_patterm_server)
+        && call_tool.as_deref() == Some("call")
+        && let Some(inner) = args.get("tool").and_then(Value::as_str).filter(|t| !t.is_empty())
+    {
+        call_tool = Some(inner.to_owned());
+        args = json_args(args.get("arguments").or_else(|| args.get("args")));
     }
     McpCall {
         server,
@@ -1164,10 +1158,8 @@ fn tool_target(
         ToolFamily::Skill => first_str(&[g("skill"), g("name"), g("id")]),
         ToolFamily::Mcp => {
             let call = mcp?;
-            let joined: Vec<&str> = [call.server.as_deref(), call.tool.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect();
+            let joined: Vec<&str> =
+                [call.server.as_deref(), call.tool.as_deref()].into_iter().flatten().collect();
             return (!joined.is_empty()).then(|| joined.join(": "));
         }
         ToolFamily::Todo => {
@@ -1222,11 +1214,7 @@ fn checklist_summary(input: &Map<String, Value>) -> Option<String> {
             "completed" | "done" => done += 1,
             "failed" | "error" => failed += 1,
             "inprogress" if current.is_none() => {
-                current = Some(
-                    first_str(&[item.get("activeForm")])
-                        .unwrap_or(text)
-                        .to_owned(),
-                );
+                current = Some(first_str(&[item.get("activeForm")]).unwrap_or(text).to_owned());
             }
             _ => {}
         }
@@ -1249,9 +1237,7 @@ fn tool_args(family: ToolFamily, input: &Map<String, Value>) -> Vec<String> {
     let mut args = Vec::new();
     match family {
         ToolFamily::Read => {
-            let offset = num("offset")
-                .or_else(|| num("line"))
-                .or_else(|| num("StartLine"));
+            let offset = num("offset").or_else(|| num("line")).or_else(|| num("StartLine"));
             match (offset, num("EndLine"), num("limit")) {
                 (Some(o), Some(end), _) => args.push(format!("lines {o}-{end}")),
                 (Some(o), None, Some(limit)) => args.push(format!("lines {o}-{}", o + limit)),
@@ -1273,10 +1259,10 @@ fn tool_args(family: ToolFamily, input: &Map<String, Value>) -> Vec<String> {
             ]) {
                 args.push(agent.to_owned());
             }
-            if let Some(model) = first_str(&[input.get("Model"), input.get("model")]) {
-                if model != "inherit" {
-                    args.push(model.to_owned());
-                }
+            if let Some(model) = first_str(&[input.get("Model"), input.get("model")])
+                && model != "inherit"
+            {
+                args.push(model.to_owned());
             }
         }
         _ => {}
@@ -1296,19 +1282,13 @@ fn change_set(
     state: &Value,
     result: &Value,
 ) -> Option<ChangeSet> {
-    if !matches!(
-        family,
-        ToolFamily::Edit | ToolFamily::Write | ToolFamily::Patch
-    ) {
+    if !matches!(family, ToolFamily::Edit | ToolFamily::Write | ToolFamily::Patch) {
         return None;
     }
     let metadata = state.get("metadata").unwrap_or(&Value::Null);
     let mut patches: Vec<String> = Vec::new();
     let mut named = false;
-    if let Some(changes) = input
-        .get("changes")
-        .and_then(Value::as_array)
-        .filter(|c| !c.is_empty())
+    if let Some(changes) = input.get("changes").and_then(Value::as_array).filter(|c| !c.is_empty())
     {
         for change in changes {
             let path = first_str(&[change.get("path"), change.get("file")]);
@@ -1371,27 +1351,17 @@ fn change_set(
 
 fn extract_unified_diff(value: &str) -> Option<String> {
     let lines: Vec<&str> = value.split('\n').collect();
-    let start = lines
-        .iter()
-        .position(|l| l.starts_with("@@") || l.starts_with("diff --git "))?;
+    let start = lines.iter().position(|l| l.starts_with("@@") || l.starts_with("diff --git "))?;
     if !lines.iter().any(|l| l.starts_with("@@")) {
         return None;
     }
-    Some(
-        lines[start..]
-            .join("\n")
-            .trim_end_matches(['\r', '\n'])
-            .to_owned(),
-    )
+    Some(lines[start..].join("\n").trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// Bare hunks for one file of a multi-file change get git headers naming it, so the inline
 /// diff can title each file and colour it by its language (`filesPatch` in `toolDetail.ts`).
 fn with_file_header(patch: String, path: Option<&str>) -> String {
-    let Some(path) = path
-        .map(|p| p.trim_start_matches('/'))
-        .filter(|p| !p.is_empty())
-    else {
+    let Some(path) = path.map(|p| p.trim_start_matches('/')).filter(|p| !p.is_empty()) else {
         return patch;
     };
     if patch.starts_with("diff --git ") {
@@ -1477,30 +1447,30 @@ fn tool_error(state: &Value, failed: bool, output: &str) -> Option<String> {
     }
 }
 
-/// The tool's output as JSON, unwrapping MCP `content[].text` (`parseToolOutput`).
-fn parsed_output(output: &str, state: &Value) -> Option<Value> {
-    let raw = if output.trim().is_empty() {
+/// The tool's output as text, without Antigravity's times and unwrapping MCP
+/// `content[].text`.
+fn reply_text(output: &str, state: &Value) -> String {
+    let mut text = if output.trim().is_empty() {
         state.get("output").and_then(Value::as_str).unwrap_or("")
     } else {
         output
     };
-    let mut text = raw;
     for header in ["Created At:", "Completed At:"] {
         if text.starts_with(header) {
             text = text.split_once('\n').map(|(_, r)| r).unwrap_or("");
         }
     }
-    let parsed: Value = serde_json::from_str(text.trim()).ok()?;
-    if let Some(content) = parsed.get("content").and_then(Value::as_array) {
-        let joined: Vec<&str> = content
-            .iter()
-            .filter_map(|c| c.get("text").and_then(Value::as_str))
-            .collect();
-        if !joined.is_empty() {
-            return serde_json::from_str(joined.join("\n").trim()).ok();
-        }
-    }
-    Some(parsed)
+    let content = serde_json::from_str::<Value>(text.trim()).ok().and_then(|reply| {
+        let content = reply.get("content")?.as_array()?;
+        let parts: Vec<&str> = content.iter().filter_map(|c| c.get("text")?.as_str()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    });
+    content.unwrap_or_else(|| text.to_owned())
+}
+
+/// The tool's output as JSON (`parseToolOutput`).
+fn parsed_output(output: &str, state: &Value) -> Option<Value> {
+    serde_json::from_str(reply_text(output, state).trim()).ok()
 }
 
 /// Memory off, or no changes since the agent's revision (`isQuietMemoryRead`).
@@ -1515,10 +1485,10 @@ fn quiet_memory_output(output: &str) -> bool {
         let from: String = tail.chars().take_while(char::is_ascii_digit).collect();
         if !from.is_empty() {
             let after = &tail[from.len()..];
-            if let Some(to_tail) = after.strip_prefix(" → ") {
-                if to_tail.starts_with(&format!("{from}.")) {
-                    return true;
-                }
+            if let Some(to_tail) = after.strip_prefix(" → ")
+                && to_tail.starts_with(&format!("{from}."))
+            {
+                return true;
             }
         }
         rest = tail;
@@ -1607,29 +1577,37 @@ mod tests {
     }
 
     #[test]
-    fn patterm_headers_parse_with_icon_and_summary() {
+    fn patterm_headers_parse_with_label_and_summary() {
         match sender_of("[Patterm timer timer_abc: condition met]\nReviewer reported") {
             RowSender::Patterm {
-                icon_kind,
                 label,
                 summary,
                 body,
             } => {
-                assert_eq!(icon_kind, PattermIcon::Timer);
                 assert_eq!(label, "Timer");
-                assert_eq!(summary, "timer_abc: condition met");
+                assert_eq!(summary, "condition met");
                 assert_eq!(body, "Reviewer reported");
             }
             other => panic!("expected patterm, got {other:?}"),
         }
         match sender_of("[Patterm focus digest]\nThree things happened\nmore") {
-            RowSender::Patterm {
-                icon_kind, summary, ..
-            } => {
-                assert_eq!(icon_kind, PattermIcon::Focus);
+            RowSender::Patterm { label, summary, .. } => {
+                assert_eq!(label, "Focus digest");
                 assert_eq!(summary, "Three things happened");
             }
             other => panic!("expected patterm, got {other:?}"),
+        }
+        for (header, expected) in [
+            ("timer timer_abc (CI: main): time elapsed", "CI: main: time elapsed"),
+            (
+                "wait_for_pattern timer_abc (server up): matched",
+                "server up: matched",
+            ),
+        ] {
+            assert!(matches!(
+                sender_of(&format!("[Patterm {header}]")),
+                RowSender::Patterm { label, summary, .. } if label == "Timer" && summary == expected
+            ));
         }
         assert_eq!(sender_of("[Patterm timers]\nx"), RowSender::User);
     }
@@ -1713,10 +1691,7 @@ mod tests {
     fn change_counts_skip_only_file_headers() {
         let patch = "@@ -1 +1 @@\n-a\n+b\n--- a/next\n+++ b/next\n@@ -1 +1 @@\n--- sql comment\n+c";
         assert_eq!(diff_change_counts(patch), (2, 2));
-        assert_eq!(
-            diff_change_counts("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"),
-            (1, 1)
-        );
+        assert_eq!(diff_change_counts("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"), (1, 1));
     }
 
     #[test]
@@ -1746,10 +1721,53 @@ mod tests {
             false,
         );
         assert!(quiet.is_quiet_memory);
-        assert_eq!(
-            quiet.tool_target.as_deref(),
-            Some("patterm: assistant_memory_read")
+
+        for (name, input, title, target) in [
+            (
+                "mcp__patterm__spawn_agent",
+                json!({"name": "Reviewer", "prompt": "Review it"}),
+                "Spawn Agent",
+                "Reviewer",
+            ),
+            (
+                "patterm_0123456789ab_send_message",
+                json!({"target_process_id": "process_1", "message": "\nRebase first\nthen test"}),
+                "Message Agent",
+                "Rebase first",
+            ),
+        ] {
+            let row =
+                from_message(tool_msg(name, input, json!({"status": "completed"}), "{}"), false);
+            assert_eq!(row.title.as_deref(), Some(title));
+            assert_eq!(row.tool_target.as_deref(), Some(target));
+        }
+        let external = from_message(
+            tool_msg(
+                "mcp__railway__list_projects",
+                json!({}),
+                json!({"status": "completed"}),
+                "{}",
+            ),
+            false,
         );
+        assert_eq!(external.title.as_deref(), Some("MCP"));
+        let aliased = from_message(
+            tool_msg(
+                "mcp__patterm_docs__list_issues",
+                json!({}),
+                json!({"status": "completed"}),
+                "{}",
+            ),
+            false,
+        );
+        assert_eq!(aliased.title.as_deref(), Some("MCP"));
+        assert_eq!(
+            own_tool_title("mcp__patterm__todo_list").as_deref(),
+            Some("List Todos")
+        );
+        assert_eq!(own_tool_title("Read"), None);
+        assert_eq!(external.tool_target.as_deref(), Some("railway: list_projects"));
+        assert_eq!(quiet.tool_target.as_deref(), Some("patterm: assistant_memory_read"));
     }
 
     #[test]
@@ -1821,10 +1839,7 @@ mod tests {
         assert!(matches!(rows[1].sender, RowSender::Patterm { .. }));
 
         // Other providers keep the text.
-        assert_eq!(
-            hidden(&contaminated, Some(&report), Some("claude")),
-            contaminated
-        );
+        assert_eq!(hidden(&contaminated, Some(&report), Some("claude")), contaminated);
         assert_eq!(hidden(&contaminated, Some(&report), None), contaminated);
 
         // An unaccepted delivery does not confirm it.
@@ -1839,10 +1854,7 @@ mod tests {
         let no_footer = format!("{reply}\n\n{callback}");
         let continued = format!("{contaminated}\nContinued reply.");
         let fenced = format!("Example:\n\n```text\n\n{callback}{footer}");
-        let quoted = format!(
-            "Example:\n\n> \n> {}{footer}",
-            callback.replace('\n', "\n> ")
-        );
+        let quoted = format!("Example:\n\n> \n> {}{footer}", callback.replace('\n', "\n> "));
         let cases: [(&str, Option<&str>); 9] = [
             (&contaminated, None),
             (&contaminated, Some(&other_timer)),

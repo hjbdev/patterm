@@ -20,7 +20,7 @@ const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 macro_rules! bundled {
     ($dir:literal: $($file:literal),+ $(,)?) => {
         &[$(include_bytes!(concat!(
-            "../../../../resources/js/assets/fonts/", $dir, "/", $dir, "-", $file, ".woff2"
+            "../../../assets/fonts/", $dir, "/", $dir, "-", $file, ".woff2"
         ))),+]
     };
 }
@@ -60,11 +60,17 @@ pub struct Pick {
 
 impl Pick {
     fn drawn(family: &str) -> Self {
-        Self { family: family.to_owned(), missing: None }
+        Self {
+            family: family.to_owned(),
+            missing: None,
+        }
     }
 
     fn instead(family: &str, missing: impl Into<String>) -> Self {
-        Self { family: family.to_owned(), missing: Some(missing.into()) }
+        Self {
+            family: family.to_owned(),
+            missing: Some(missing.into()),
+        }
     }
 }
 
@@ -126,7 +132,11 @@ pub fn interface(font: &UiFont) -> (Pick, Files) {
                 if let Some((family, files)) = bundled_ui(name) {
                     return (Pick::drawn(family), files);
                 }
-                let found = if is_generic(name) { installed::system_ui() } else { installed::family(name) };
+                let found = if is_generic(name) {
+                    installed::system_ui()
+                } else {
+                    installed::family(name)
+                };
                 if let Some(family) = found {
                     return (Pick::drawn(&family), &[]);
                 }
@@ -152,7 +162,9 @@ fn name_family(sfnt: &mut [u8], family: &str) -> Option<()> {
     const FAMILY: usize = 1;
     const TYPOGRAPHIC_FAMILY: usize = 16;
     let u16_at = |data: &[u8], at: usize| {
-        Some(usize::from(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?)))
+        Some(usize::from(u16::from_be_bytes(
+            data.get(at..at + 2)?.try_into().ok()?,
+        )))
     };
     let table = (0..u16_at(sfnt, 4)?)
         .filter_map(|i| sfnt.get(12 + i * 16..28 + i * 16))
@@ -168,7 +180,11 @@ fn name_family(sfnt: &mut [u8], family: &str) -> Option<()> {
         let (len, offset) = (u16_at(sfnt, record + 8)?, u16_at(sfnt, record + 10)?);
         let text = sfnt.get(strings + offset..strings + offset + len)?;
         // Macintosh names are one byte a character; the others are UTF-16.
-        let wanted = if u16_at(sfnt, record)? == 1 { family.as_bytes() } else { &utf16 };
+        let wanted = if u16_at(sfnt, record)? == 1 {
+            family.as_bytes()
+        } else {
+            &utf16
+        };
         if text.starts_with(wanted) {
             let short = u16::try_from(wanted.len()).ok()?.to_be_bytes();
             sfnt[record + 8..record + 10].copy_from_slice(&short);
@@ -179,9 +195,15 @@ fn name_family(sfnt: &mut [u8], family: &str) -> Option<()> {
 
 /// The CSS keywords for whatever this computer uses.
 fn is_generic(name: &str) -> bool {
-    ["system-ui", "ui-sans-serif", "sans-serif", "ui-monospace", "monospace"]
-        .iter()
-        .any(|generic| generic.eq_ignore_ascii_case(name))
+    [
+        "system-ui",
+        "ui-sans-serif",
+        "sans-serif",
+        "ui-monospace",
+        "monospace",
+    ]
+    .iter()
+    .any(|generic| generic.eq_ignore_ascii_case(name))
 }
 
 /// The faces terminals draw with: the chosen family, then IBM Plex Mono for what it lacks.
@@ -211,7 +233,11 @@ impl TerminalFaces {
         let face = self.faces.iter().find(|face| face.has_glyph(ch)).unwrap_or(self.primary());
         let cell = |font: &Font| font.metrics('M', px).advance_width;
         let (ours, theirs) = (cell(self.primary()), cell(face));
-        let px = if ours > 1.0 && theirs > ours { px * ours / theirs } else { px };
+        let px = if ours > 1.0 && theirs > ours {
+            px * ours / theirs
+        } else {
+            px
+        };
         face.rasterize(ch, px)
     }
 }
@@ -335,8 +361,12 @@ mod installed {
     }
 
     pub fn system_ui() -> Option<String> {
-        generic(&[GenericFamily::SystemUi, GenericFamily::UiSansSerif, GenericFamily::SansSerif])
-            .map(|family| family.name().to_owned())
+        generic(&[
+            GenericFamily::SystemUi,
+            GenericFamily::UiSansSerif,
+            GenericFamily::SansSerif,
+        ])
+        .map(|family| family.name().to_owned())
     }
 
     /// The regular face of an installed monospace family.
@@ -346,9 +376,13 @@ mod installed {
         } else {
             find(name)?
         };
-        let info = family.match_font(FontWidth::NORMAL, FontStyle::Normal, FontWeight::NORMAL, false)?;
+        let info =
+            family.match_font(FontWidth::NORMAL, FontStyle::Normal, FontWeight::NORMAL, false)?;
         let data = info.load(None).filter(|data| data.as_ref().len() <= MAX_FONT_BYTES)?;
-        let settings = FontSettings { collection_index: info.index(), ..Default::default() };
+        let settings = FontSettings {
+            collection_index: info.index(),
+            ..Default::default()
+        };
         let face = Font::from_bytes(data.as_ref(), settings).ok()?;
         face.has_glyph('M').then(|| (family.name().to_owned(), face))
     }

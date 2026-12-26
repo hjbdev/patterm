@@ -269,6 +269,8 @@ fn handle(
 struct MockHelper {
     path: PathBuf,
     rejected: Arc<Mutex<Vec<Value>>>,
+    /// Answers every lookup instead, when set.
+    failure: Arc<Mutex<Option<Value>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -278,6 +280,8 @@ impl MockHelper {
         let path = dir.path().join("mcp.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let rejected: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let failure: Arc<Mutex<Option<Value>>> = Arc::default();
+        let failing = Arc::clone(&failure);
         let current = Arc::new(Mutex::new(format!("Bearer {bearer}")));
         let (url, refreshed) = (url.to_owned(), format!("Bearer {refreshed}"));
         let seen = Arc::clone(&rejected);
@@ -286,6 +290,7 @@ impl MockHelper {
                 let Ok(stream) = stream else { continue };
                 let (url, refreshed) = (url.clone(), refreshed.clone());
                 let (seen, current) = (Arc::clone(&seen), Arc::clone(&current));
+                let failing = Arc::clone(&failing);
                 thread::spawn(move || {
                     let mut writer = stream.try_clone().unwrap();
                     for line in BufReader::new(stream).lines() {
@@ -298,6 +303,11 @@ impl MockHelper {
                         if !request["rejected"].is_null() {
                             seen.lock().unwrap().push(request["rejected"].clone());
                             *current.lock().unwrap() = refreshed.clone();
+                        }
+                        if let Some(mut reply) = failing.lock().unwrap().clone() {
+                            reply["id"] = request["id"].clone();
+                            writeln!(writer, "{reply}").unwrap();
+                            continue;
                         }
                         let authorization = current.lock().unwrap().clone();
                         let reply = json!({ "id": request["id"], "result": {
@@ -312,6 +322,7 @@ impl MockHelper {
         Self {
             path,
             rejected,
+            failure,
             _dir: dir,
         }
     }
@@ -524,10 +535,34 @@ fn does_not_retry_when_the_bearer_is_unchanged() {
 }
 
 #[test]
+fn stops_when_patterm_refuses_but_not_when_it_fails() {
+    let server = MockServer::start(None);
+    let helper = MockHelper::start(&server.url, "token-synthetic", "token-synthetic");
+    let mut harness = Harness::start(&helper);
+    let mut ping = |id: u64, failure: Option<Value>| {
+        *helper.failure.lock().unwrap() = failure;
+        harness.send(&json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+        harness.next()
+    };
+    assert_eq!(ping(1, None)["result"], json!({}));
+    let failed = json!({ "error": "Server Error", "refused": false });
+    assert_eq!(ping(2, Some(failed))["result"], json!({}));
+    let refused = json!({ "error": "Mock is not enabled for this agent", "refused": true });
+    assert_eq!(
+        ping(3, Some(refused))["error"]["message"],
+        "Mock is not enabled for this agent"
+    );
+    // A later fault can't bring back a server already refused.
+    let failed = json!({ "error": "Server Error", "refused": false });
+    assert_eq!(ping(4, Some(failed))["error"]["message"], "Server Error");
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(ping(5, None)["result"], json!({}));
+}
+
+#[test]
 fn answers_with_an_error_when_the_server_is_down() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/mcp", closed.local_addr().unwrap());
-    drop(closed);
+    // Not a port just closed, which another test's server may be given.
+    let url = "http://127.0.0.1:1/mcp".to_owned();
     let helper = MockHelper::start(&url, "token-synthetic", "token-synthetic");
     let mut harness = Harness::start(&helper);
     harness.send(&json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }));

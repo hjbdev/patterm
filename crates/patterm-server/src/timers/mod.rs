@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::util::lock;
 
 /// How often idle and report watches look again.
@@ -36,7 +36,9 @@ mod store;
 mod watch;
 
 use format::callback_text;
-use runner::{Trigger, changed, deadline, entry, new_timer, owner_gone, satisfied};
+use runner::{
+    MAX_WAIT_SECONDS, Trigger, after, changed, deadline, entry, new_timer, owner_gone, satisfied,
+};
 use store::{forget, now_ms};
 use watch::{output_watched, report_states, watched_process};
 
@@ -300,15 +302,17 @@ impl Timers {
         body: String,
         label: Option<String>,
     ) -> AppResult<Timer> {
+        if seconds > MAX_WAIT_SECONDS {
+            return Err(AppError::refused("A timer can wait at most a year"));
+        }
         let now = now_ms();
-        let delay = (seconds.max(0.0) * 1000.0) as i64;
         let saved = new_timer(
             TimerKind::Delay,
             owner_process_id,
             Vec::new(),
             body,
             label,
-            Some(now + delay),
+            Some(after(now, seconds)),
             now,
         );
         self.register(app, saved, None)

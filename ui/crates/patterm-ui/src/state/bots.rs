@@ -10,7 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use patterm_protocol::agents::{AgentConversation, ConversationEvents, FormChoice, PermissionChoice};
+use patterm_protocol::agents::{
+    AgentConversation, ConversationEvents, FormChoice, PermissionChoice,
+};
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotMessage as WireMessage, BotMessageChannel,
     BotMessageRole, BotPresence, BotPresenceCategory, BotPurview, BotRelayState, BotState,
@@ -30,6 +32,7 @@ use serde_json::Value;
 use super::conversation::{ConversationUiState, answer_key};
 use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
 use super::{AppState, Tab, url_encode_component, uuid};
+use crate::activity::AgentActivity;
 use crate::net::NetCommand;
 use crate::voice::{self, SignalKind};
 
@@ -74,10 +77,7 @@ impl BotMessage {
     /// `localMessage`: the row shown the moment the user sends.
     fn local(bot_id: &str, client_id: &str, text: &str, created_at: String) -> Self {
         let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "clientMessageId".into(),
-            Value::String(client_id.to_owned()),
-        );
+        metadata.insert("clientMessageId".into(), Value::String(client_id.to_owned()));
         Self {
             message: WireMessage {
                 id: format!("{LOCAL_PREFIX}{client_id}"),
@@ -127,12 +127,7 @@ impl BotMessage {
 
     /// `attachmentNames`: each attachment's name, else its path's last part.
     pub fn attachment_names(&self) -> Vec<String> {
-        let Some(list) = self
-            .message
-            .metadata
-            .get("attachments")
-            .and_then(Value::as_array)
-        else {
+        let Some(list) = self.message.metadata.get("attachments").and_then(Value::as_array) else {
             return Vec::new();
         };
         list.iter()
@@ -184,9 +179,7 @@ fn upsert_message(rows: &mut Vec<BotMessage>, incoming: WireMessage) -> bool {
 /// reply. A peer host that doesn't keep client IDs returns a copy without one, so this matches
 /// on the ID the client sent; if the live event already added that copy, the local row goes.
 fn confirm_local(rows: &mut Vec<BotMessage>, client_id: &str, stored: WireMessage) {
-    let local = rows
-        .iter()
-        .position(|m| m.is_local() && m.client_id() == Some(client_id));
+    let local = rows.iter().position(|m| m.is_local() && m.client_id() == Some(client_id));
     let Some(local) = local else {
         upsert_message(rows, stored);
         return;
@@ -197,20 +190,17 @@ fn confirm_local(rows: &mut Vec<BotMessage>, client_id: &str, stored: WireMessag
         rows.remove(local);
     } else {
         let mut stored = stored;
-        stored.metadata.insert(
-            "clientMessageId".into(),
-            Value::String(client_id.to_owned()),
-        );
+        stored
+            .metadata
+            .insert("clientMessageId".into(), Value::String(client_id.to_owned()));
         rows[local] = BotMessage::stored(stored);
     }
 }
 
 /// `withLocalRows`: a fresh page from the server, keeping the rows still on their way to it.
 fn with_local_rows(page: Vec<WireMessage>, current: &[BotMessage]) -> Vec<BotMessage> {
-    let stored: HashSet<String> = page
-        .iter()
-        .filter_map(|m| client_message_id(m).map(str::to_owned))
-        .collect();
+    let stored: HashSet<String> =
+        page.iter().filter_map(|m| client_message_id(m).map(str::to_owned)).collect();
     let mut rows: Vec<BotMessage> = page.into_iter().map(BotMessage::stored).collect();
     rows.extend(
         current
@@ -255,14 +245,8 @@ fn parse_page(value: &Value) -> Option<(Vec<WireMessage>, bool, Option<String>)>
         .iter()
         .filter_map(parse_wire_message)
         .collect();
-    let has_more = object
-        .get("hasMore")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let next_before = object
-        .get("nextBefore")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let has_more = object.get("hasMore").and_then(Value::as_bool).unwrap_or(false);
+    let next_before = object.get("nextBefore").and_then(Value::as_str).map(str::to_owned);
     Some((messages, has_more, next_before))
 }
 
@@ -460,23 +444,6 @@ impl BotControl {
         }
         self.requests.snapshot = Some(snapshot);
     }
-
-    /// Drop an answered request and the answers drafted for it.
-    fn forget(&mut self, key: &str) {
-        if let Some(snapshot) = &mut self.requests.snapshot {
-            snapshot.permissions.retain(|p| p.id != key);
-            snapshot.questions.retain(|q| q.id != key);
-            snapshot.forms.retain(|f| f.id != key);
-        }
-        let prefix = format!("{key}:");
-        self.requests.answers.retain(|k, _| !k.starts_with(&prefix));
-        self.requests.drafts.retain(|k, _| !k.starts_with(&prefix));
-        self.requests.question_other.retain(|k| !k.starts_with(&prefix));
-        self.requests.reject_notes.remove(key);
-        self.requests.question_step.remove(key);
-        self.requests.question_attempted.remove(key);
-        self.requests.form_errors.remove(key);
-    }
 }
 
 /// The option value a chosen label stands for (`formOptionValue`).
@@ -561,13 +528,11 @@ fn form_field_visible(ui: &ConversationUiState, form: &FormRequest, field: &Form
 
 /// `formAsQuestions`: a form whose visible fields are all choices, as a question request.
 pub fn form_questions(ui: &ConversationUiState, form: &FormRequest) -> Option<QuestionRequest> {
-    let fields: Vec<&FormField> = form
-        .fields
-        .iter()
-        .filter(|f| form_field_visible(ui, form, f))
-        .collect();
+    let fields: Vec<&FormField> =
+        form.fields.iter().filter(|f| form_field_visible(ui, form, f)).collect();
     let choice = |f: &&FormField| {
-        matches!(f.kind, FormFieldType::String | FormFieldType::Multiselect) && !f.options.is_empty()
+        matches!(f.kind, FormFieldType::String | FormFieldType::Multiselect)
+            && !f.options.is_empty()
     };
     if fields.is_empty() || !fields.iter().all(choice) {
         return None;
@@ -606,18 +571,15 @@ pub fn form_questions(ui: &ConversationUiState, form: &FormRequest) -> Option<Qu
 /// Seed a form's defaults the first time it shows (`applyForms`).
 fn seed_form_defaults(ui: &mut ConversationUiState, form: &FormRequest) {
     for field in &form.fields {
-        let Some(default) = &field.default_value else { continue };
+        let Some(default) = &field.default_value else {
+            continue;
+        };
         let key = answer_key(&form.id, &field.key);
         if ui.answers.contains_key(&key) || ui.drafts.contains_key(&key) {
             continue;
         }
-        let label = |value: &str| {
-            field
-                .options
-                .iter()
-                .find(|o| o.value == value)
-                .map(|o| o.label.clone())
-        };
+        let label =
+            |value: &str| field.options.iter().find(|o| o.value == value).map(|o| o.label.clone());
         match default {
             Value::String(value) => match label(value) {
                 Some(label) => {
@@ -629,11 +591,8 @@ fn seed_form_defaults(ui: &mut ConversationUiState, form: &FormRequest) {
                 None => {}
             },
             Value::Array(values) => {
-                let labels: Vec<String> = values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(label)
-                    .collect();
+                let labels: Vec<String> =
+                    values.iter().filter_map(Value::as_str).filter_map(label).collect();
                 ui.answers.insert(key, labels);
             }
             _ => {}
@@ -678,10 +637,16 @@ fn build_form_answer(
                     return Err(format!("\"{label}\" must be a whole number."));
                 }
                 if field.minimum.is_some_and(|min| value < min) {
-                    return Err(format!("\"{label}\" must be at least {}.", field.minimum.unwrap_or_default()));
+                    return Err(format!(
+                        "\"{label}\" must be at least {}.",
+                        field.minimum.unwrap_or_default()
+                    ));
                 }
                 if field.maximum.is_some_and(|max| value > max) {
-                    return Err(format!("\"{label}\" must be at most {}.", field.maximum.unwrap_or_default()));
+                    return Err(format!(
+                        "\"{label}\" must be at most {}.",
+                        field.maximum.unwrap_or_default()
+                    ));
                 }
                 let number = if field.kind == FormFieldType::Integer {
                     Value::from(value as i64)
@@ -797,7 +762,7 @@ pub struct BotsState {
     pub control: BotControl,
     /// Numbers each bot subscription, so a reply to an older one can't set control.
     sub_seq: u64,
-    loaded: bool,
+    pub(super) loaded: bool,
     pub(crate) settings_in_flight: bool,
     states_in_flight: bool,
 }
@@ -880,12 +845,10 @@ impl BotsState {
     /// The bot's agent is mid-turn (any turn, background ones included): the composer's
     /// Stop shows. This never turns the avatar's ring; [`AppState::bot_responding`] does.
     pub fn is_working(&self, bot: &BotItem) -> bool {
-        if bot.activity == "working" {
+        if bot.activity.is_working() {
             return true;
         }
-        self.work_log
-            .get(&bot.id)
-            .is_some_and(|rows| rows.iter().any(|m| m.streaming))
+        self.work_log.get(&bot.id).is_some_and(|rows| rows.iter().any(|m| m.streaming))
     }
 
     /// `botRows` `responding`: the bot is live (not exited) and its chat shows it typing a
@@ -894,15 +857,13 @@ impl BotsState {
         let Some(bot) = self.bots.iter().find(|b| b.id == bot_id) else {
             return false;
         };
-        let live = bot.activity != "dead" && bot.process_id.is_some();
+        let live = bot.activity != AgentActivity::Dead && bot.process_id.is_some();
         live && self.presences.get(bot_id).is_some_and(|p| p.active)
     }
 
     /// The selected bot's presence while it is responding, for the typing row's label.
     pub fn responding_presence(&self, bot_id: &str) -> Option<&BotPresence> {
-        self.is_responding(bot_id)
-            .then(|| self.presences.get(bot_id))
-            .flatten()
+        self.is_responding(bot_id).then(|| self.presences.get(bot_id)).flatten()
     }
 
     fn selected_id(&self) -> Option<String> {
@@ -951,19 +912,20 @@ impl BotsState {
         if next == self.selected_bot_id {
             return;
         }
-        if let Some(id) = self.selected_bot_id.take() {
-            if !self.composer.text.is_empty() {
-                self.drafts.insert(id, std::mem::take(&mut self.composer));
-            }
+        self.composer.finish_composition();
+        if let Some(id) = self.selected_bot_id.take()
+            && !self.composer.text.is_empty()
+        {
+            self.drafts.insert(id, std::mem::take(&mut self.composer));
         }
-        self.composer = next
-            .as_ref()
-            .and_then(|id| self.drafts.remove(id))
-            .unwrap_or_default();
+        self.composer = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
         self.selected_bot_id = next;
     }
 
     pub(super) fn interrupted(&mut self) {
+        if std::mem::take(&mut self.busy) {
+            self.error = Some("Connection lost. Check the bot before trying again.".into());
+        }
         for row in self.conversations.values_mut().flatten() {
             if row.send == SendState::Pending {
                 row.send = SendState::Failed;
@@ -988,10 +950,7 @@ impl BotsState {
         let key = self
             .conversations
             .iter()
-            .find(|(_, rows)| {
-                rows.iter()
-                    .any(|m| m.is_local() && m.client_id() == Some(client_id))
-            })
+            .find(|(_, rows)| rows.iter().any(|m| m.is_local() && m.client_id() == Some(client_id)))
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| self.timeline_key(&stored.bot_id));
         let rows = self.conversations.entry(key).or_default();
@@ -1035,10 +994,7 @@ impl BotsState {
         has_more: bool,
         next_before: Option<String>,
     ) {
-        prepend_older(
-            self.conversations.entry(bot_id.to_owned()).or_default(),
-            messages,
-        );
+        prepend_older(self.conversations.entry(bot_id.to_owned()).or_default(), messages);
         let page = self.pages.entry(bot_id.to_owned()).or_default();
         page.loading_older = false;
         page.has_more = has_more;
@@ -1080,10 +1036,10 @@ impl BotsState {
             .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
             .collect();
         self.work_log.insert(bot_id.to_owned(), rows);
-        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-            if streaming {
-                bot.activity = "working".into();
-            }
+        if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id)
+            && streaming
+        {
+            bot.activity = AgentActivity::Working;
         }
     }
 
@@ -1127,9 +1083,9 @@ impl BotsState {
                 Change::Status { status, .. } => {
                     if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                         bot.activity = if matches!(status, DeliveryStatus::Working) {
-                            "working".into()
+                            AgentActivity::Working
                         } else {
-                            "idle".into()
+                            AgentActivity::Idle
                         };
                     }
                     if !matches!(status, DeliveryStatus::Working) {
@@ -1151,17 +1107,11 @@ impl BotsState {
     }
 
     fn apply_overview(&mut self, wire: BotsOverviewWire) {
-        let states: HashMap<String, BotState> = wire
-            .states
-            .into_iter()
-            .map(|state| (state.bot_id.clone(), state))
-            .collect();
+        let states: HashMap<String, BotState> =
+            wire.states.into_iter().map(|state| (state.bot_id.clone(), state)).collect();
 
-        let previous: HashMap<String, BotItem> = self
-            .bots
-            .drain(..)
-            .map(|item| (item.id.clone(), item))
-            .collect();
+        let previous: HashMap<String, BotItem> =
+            self.bots.drain(..).map(|item| (item.id.clone(), item)).collect();
 
         let mut items: Vec<BotItem> = Vec::new();
         let avatars = &mut self.avatars;
@@ -1173,13 +1123,14 @@ impl BotsState {
                 item.pinned = pinned;
             }
             if let Some(old) = previous.get(&item.id) {
-                item.activity = old.activity.clone();
+                item.activity = old.activity;
                 if item.process_id.is_none() {
                     item.process_id = old.process_id.clone();
                 }
                 if item.session_id.is_none() {
                     item.session_id = old.session_id.clone();
                 }
+                item.project_id = old.project_id.clone();
             }
             items.push(item);
         };
@@ -1212,10 +1163,8 @@ impl BotsState {
                 continue;
             };
             let live = !session.exited && !session.process_id.is_empty();
-            let item = if let Some(item) = self
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id || bot_ids_match(&b.id, &bot_id))
+            let item = if let Some(item) =
+                self.bots.iter_mut().find(|b| b.id == bot_id || bot_ids_match(&b.id, &bot_id))
             {
                 item
             } else {
@@ -1224,24 +1173,23 @@ impl BotsState {
                 self.bots.push(stub_bot_from_session(&session));
                 self.bots.last_mut().expect("just pushed")
             };
+            item.project_id = Some(session.project_id.clone());
             if live {
                 item.process_id = Some(session.process_id.clone());
                 item.session_id = Some(session.id.clone());
-                item.activity = if session.activity.is_empty() {
-                    "idle".into()
-                } else {
-                    session.activity.clone()
-                };
+                item.activity = session.activity;
                 if item.harness.is_empty() {
                     item.harness = session.harness.clone();
                 }
                 if item.model.is_none() {
                     item.model = session.model.clone();
                 }
-            } else if item.process_id.as_deref() == Some(session.process_id.as_str()) {
+            } else if item.process_id.as_ref().is_none_or(|process| *process == session.process_id)
+            {
+                // Ended sessions come oldest first, so a stopped bot keeps its latest.
                 item.process_id = None;
                 item.session_id = Some(session.id.clone());
-                item.activity = "dead".into();
+                item.activity = AgentActivity::Dead;
             }
         }
         self.apply_pending_states();
@@ -1256,11 +1204,7 @@ impl BotsState {
     }
 
     fn apply_live_state(&mut self, state: BotRelayState) -> bool {
-        let Some(item) = self
-            .bots
-            .iter_mut()
-            .find(|b| bot_ids_match(&b.id, &state.bot_id))
-        else {
+        let Some(item) = self.bots.iter_mut().find(|b| bot_ids_match(&b.id, &state.bot_id)) else {
             // `/api/bots/state` can answer before `/api/settings/bots`; keep the
             // state until the bot list catches up rather than dropping voice and
             // Focus support for the session.
@@ -1270,14 +1214,12 @@ impl BotsState {
         self.pending_states.remove(&item.id);
         self.pending_states.remove(&state.bot_id);
         let changed_process = item.process_id != state.process_id;
-        self.focus
-            .insert(item.id.clone(), (state.focus.allowed, state.focus.enabled));
-        self.voice_available
-            .insert(item.id.clone(), state.voice.available);
+        self.focus.insert(item.id.clone(), (state.focus.allowed, state.focus.enabled));
+        self.voice_available.insert(item.id.clone(), state.voice.available);
         item.enabled = state.enabled;
         item.process_id = state.process_id.clone();
-        if state.process_id.is_none() && item.activity == "working" {
-            item.activity = "idle".into();
+        if state.process_id.is_none() && item.activity.is_working() {
+            item.activity = AgentActivity::Idle;
         }
         changed_process
     }
@@ -1302,11 +1244,8 @@ impl BotsState {
     /// Apply states that raced ahead of the bot list. Each counts as newer than
     /// any snapshot already in flight.
     fn apply_pending_states(&mut self) {
-        let pending: Vec<BotRelayState> = self
-            .pending_states
-            .drain()
-            .map(|(_, state)| state)
-            .collect();
+        let pending: Vec<BotRelayState> =
+            self.pending_states.drain().map(|(_, state)| state).collect();
         for state in pending {
             self.note_relay_event(&state.bot_id);
             self.apply_live_state(state);
@@ -1318,11 +1257,7 @@ impl BotsState {
     fn poll_sends(&mut self, now: f64) -> (bool, Option<f64>) {
         let mut changed = false;
         let mut next: Option<f64> = None;
-        for m in self
-            .conversations
-            .values_mut()
-            .flat_map(|rows| rows.iter_mut())
-        {
+        for m in self.conversations.values_mut().flat_map(|rows| rows.iter_mut()) {
             if m.send != SendState::Pending || m.slow {
                 continue;
             }
@@ -1373,13 +1308,7 @@ impl AppState {
             .iter()
             .rev()
             .find(|m| m.message.role == BotMessageRole::Bot)
-            .and_then(|m| {
-                m.message
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-            })
+            .and_then(|m| m.message.text.lines().map(str::trim).find(|l| !l.is_empty()))
             .map(str::to_owned)
     }
 
@@ -1453,6 +1382,9 @@ impl AppState {
             // microphone rather than keeping it in the background.
             self.end_bot_voice();
         }
+        if self.context.sidebar_open {
+            self.ensure_session_context_loaded();
+        }
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
         self.enter_mobile_detail();
@@ -1501,10 +1433,7 @@ impl AppState {
         }
         net.send(NetCommand::HttpGet {
             id: format!("bot_conv:{process_id}"),
-            path: format!(
-                "/api/agents/{}/conversation",
-                url_encode_component(&process_id)
-            ),
+            path: format!("/api/agents/{}/conversation", url_encode_component(&process_id)),
         });
         self.bots_ensure_conversation();
     }
@@ -1532,13 +1461,20 @@ impl AppState {
             return;
         };
         self.bots.error = None;
+        if !self.can_mutate() {
+            self.bots.error = Some(format!(
+                "Not connected. Start {} again once Patterm reconnects.",
+                bot.name
+            ));
+            return;
+        }
         if self.conn != ConnState::Live {
             // Offline demo: the bot simply comes back, its Work log fresh when asked.
             if fresh {
                 self.bots.work_log.insert(bot.id.clone(), Vec::new());
             }
             if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
-                item.activity = "idle".into();
+                item.activity = AgentActivity::Idle;
                 item.enabled = true;
                 if item.process_id.is_none() {
                     item.process_id = Some(format!("bot_proc_{}", item.id));
@@ -1580,7 +1516,7 @@ impl AppState {
             return;
         };
         let (allowed, enabled) = self.bots.focus.get(&bot_id).copied().unwrap_or_default();
-        if !allowed {
+        if !allowed || !self.can_change() {
             return;
         }
         self.bots.focus.insert(bot_id.clone(), (allowed, !enabled));
@@ -1601,21 +1537,21 @@ impl AppState {
         let Some(bot) = self.bots.selected().cloned() else {
             return;
         };
-        if !self.bot_controlling() {
+        if !self.can_change() || !self.bot_controlling() {
             return;
         }
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone()) {
-                net.send(NetCommand::Rpc {
-                    id: format!("bot_interrupt:{process_id}"),
-                    tool: "patterm:agent:interrupt".into(),
-                    arguments: serde_json::json!({ "process_id": process_id }),
-                });
-                return;
-            }
+        if self.conn == ConnState::Live
+            && let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone())
+        {
+            net.send(NetCommand::Rpc {
+                id: format!("bot_interrupt:{process_id}"),
+                tool: "patterm:agent:interrupt".into(),
+                arguments: serde_json::json!({ "process_id": process_id }),
+            });
+            return;
         }
         if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
-            item.activity = "idle".into();
+            item.activity = AgentActivity::Idle;
         }
         if let Some(p) = self.bots.presences.get_mut(&bot.id) {
             p.active = false;
@@ -1630,11 +1566,7 @@ impl AppState {
     /// Whether the bot's relay says it can take a voice call
     /// (`relay.voice.available`): voice is on and it runs a Codex profile.
     pub fn bot_voice_available(&self, bot_id: &str) -> bool {
-        self.bots
-            .voice_available
-            .get(bot_id)
-            .copied()
-            .unwrap_or(false)
+        self.bots.voice_available.get(bot_id).copied().unwrap_or(false)
     }
 
     /// The open voice call, if one is showing.
@@ -1672,7 +1604,9 @@ impl AppState {
             return;
         }
         let bot_id = bot.id.clone();
-        let Some(process_id) = bot.process_id.clone() else { return };
+        let Some(process_id) = bot.process_id.clone() else {
+            return;
+        };
         // The root poll closes a call whose bot is no longer the selected one;
         // pin the selection before the call exists.
         self.bots.selected_bot_id = Some(bot_id.clone());
@@ -1750,7 +1684,9 @@ impl AppState {
         let Some(call) = self.bots.voice.as_ref().filter(|c| c.id == call_id) else {
             return;
         };
-        if call.status.ended() { return; }
+        if call.status.ended() {
+            return;
+        }
         let Some(net) = self.net.clone() else {
             self.voice_fail(call_id, "Patterm is not connected.");
             return;
@@ -1813,12 +1749,7 @@ impl AppState {
     /// Apply one browser-peer signal. A signal for another call, or a newer one,
     /// is ignored.
     fn apply_voice_signal(&mut self, signal: voice::Signal) -> bool {
-        if self
-            .bots
-            .voice
-            .as_ref()
-            .is_none_or(|call| call.id != signal.call_id)
-        {
+        if self.bots.voice.as_ref().is_none_or(|call| call.id != signal.call_id) {
             return false;
         }
         match signal.kind {
@@ -1858,12 +1789,7 @@ impl AppState {
         let params = payload.get("params").cloned().unwrap_or(Value::Null);
         let mut hang_up: Option<String> = None;
         {
-            let Some(call) = self
-                .bots
-                .voice
-                .as_mut()
-                .filter(|call| call.bot_id == bot_id)
-            else {
+            let Some(call) = self.bots.voice.as_mut().filter(|call| call.bot_id == bot_id) else {
                 return;
             };
             if !call.owns(params.get("call_id").and_then(Value::as_str)) {
@@ -1905,9 +1831,14 @@ impl AppState {
     /// A call survives only while its bot is live with voice. Losing voice, a
     /// restart or a stopped session closes the pane and releases the microphone.
     fn voice_reconcile(&mut self) -> bool {
-        let Some(call) = self.bots.voice.as_ref() else { return false };
+        let Some(call) = self.bots.voice.as_ref() else {
+            return false;
+        };
         if self.bots.bots.iter().any(|bot| {
-            bot.id == call.bot_id && bot.enabled && !bot.remote && bot.host.is_none()
+            bot.id == call.bot_id
+                && bot.enabled
+                && !bot.remote
+                && bot.host.is_none()
                 && bot.process_id.as_ref() == Some(&call.process_id)
                 && self.bot_voice_available(&bot.id)
         }) {
@@ -1921,11 +1852,15 @@ impl AppState {
         true
     }
 
-    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`).
-    pub fn open_bot_context(&mut self) {
+    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`), or over it on
+    /// a phone.
+    pub fn open_bot_context(&mut self, mobile: bool) {
         self.bots.menu_open = false;
-        self.context.sidebar_open = true;
-        self.ensure_context_loaded();
+        if mobile {
+            self.context.mobile_sheet_open = true;
+        } else {
+            self.context.sidebar_open = true;
+        }
         self.ensure_session_context_loaded();
     }
 
@@ -2029,10 +1964,7 @@ impl AppState {
         if self.bots.work_log_open {
             net.send(NetCommand::HttpGet {
                 id: format!("bot_conv:{process_id}"),
-                path: format!(
-                    "/api/agents/{}/conversation",
-                    url_encode_component(&process_id)
-                ),
+                path: format!("/api/agents/{}/conversation", url_encode_component(&process_id)),
             });
         }
     }
@@ -2062,9 +1994,10 @@ impl AppState {
     /// Send the composer to the selected bot, optimistically: the bubble shows and the
     /// composer clears at once, and the stored copy replaces the bubble when it arrives.
     pub fn send_bot_message(&mut self) {
-        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+        if !self.can_change() {
             return;
         }
+        self.bots.composer.finish_composition();
         let raw = self.bots.composer.text.clone();
         let files = self.ready_files();
         if self.attachments_block_send().is_some() || (raw.trim().is_empty() && files.is_empty()) {
@@ -2091,9 +2024,7 @@ impl AppState {
             self.supplemental_files
                 .remove(&super::conversation::UploadOwner::Bot(bot_id.clone()));
             if let Some(row) = self.bots.find_local_mut(&client_id) {
-                row.message
-                    .metadata
-                    .insert("attachments".into(), serde_json::json!(files));
+                row.message.metadata.insert("attachments".into(), serde_json::json!(files));
             }
         }
         self.deliver_bot_message(&bot_id, &client_id, raw, process_id);
@@ -2101,7 +2032,7 @@ impl AppState {
 
     /// Retry a failed send under the same client ID, so the server stores it once.
     pub fn retry_bot_message(&mut self, client_id: &str) {
-        if self.bot_observing() {
+        if !self.can_change() || self.bot_observing() {
             return;
         }
         let Some((bot_id, text)) = self
@@ -2156,9 +2087,7 @@ impl AppState {
                         }),
                     });
                 }
-                _ => self
-                    .bots
-                    .mark_failed(client_id, "This bot is not running".into()),
+                _ => self.bots.mark_failed(client_id, "This bot is not running".into()),
             }
             return;
         }
@@ -2207,9 +2136,12 @@ impl AppState {
             self.bots.loading = false;
             if ok {
                 if let Some(wire) = result.as_ref().and_then(parse_overview) {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::bot_faces::sync(&wire.bots);
                     self.bots.apply_overview(wire);
                     self.bots.loaded = true;
                     self.bots_ensure_conversation();
+                    self.open_pending_link();
                     return;
                 }
                 self.bots.error = Some("Bots could not be read".into());
@@ -2252,8 +2184,7 @@ impl AppState {
             let parsed = result.as_ref().filter(|_| ok).and_then(parse_page);
             match parsed {
                 Some((messages, has_more, next_before)) => {
-                    self.bots
-                        .apply_page(bot_id, messages, has_more, next_before);
+                    self.bots.apply_page(bot_id, messages, has_more, next_before);
                 }
                 None => {
                     if let Some(page) = self.bots.pages.get_mut(bot_id) {
@@ -2269,8 +2200,7 @@ impl AppState {
             let parsed = result.as_ref().filter(|_| ok).and_then(parse_page);
             match parsed {
                 Some((messages, has_more, next_before)) => {
-                    self.bots
-                        .apply_older(bot_id, messages, has_more, next_before);
+                    self.bots.apply_older(bot_id, messages, has_more, next_before);
                 }
                 None => {
                     if let Some(page) = self.bots.pages.get_mut(bot_id) {
@@ -2305,23 +2235,19 @@ impl AppState {
 
         if let Some(client_id) = id.strip_prefix("bot_send:") {
             if !ok {
-                self.bots
-                    .mark_failed(client_id, error.unwrap_or_else(|| "Send failed".into()));
+                self.bots.mark_failed(client_id, error.unwrap_or_else(|| "Send failed".into()));
                 return;
             }
-            let stored = result
-                .as_ref()
-                .and_then(|v| v.get("message"))
-                .and_then(parse_wire_message);
+            let stored =
+                result.as_ref().and_then(|v| v.get("message")).and_then(parse_wire_message);
             match stored {
                 Some(message) => self.bots.confirm_send(client_id, message),
                 None => self.bots.mark_sent(client_id),
             }
             return;
         }
-        if let Some(bot_id) = id
-            .strip_prefix("bot_restart:")
-            .or_else(|| id.strip_prefix("bot_start:"))
+        if let Some(bot_id) =
+            id.strip_prefix("bot_restart:").or_else(|| id.strip_prefix("bot_start:"))
         {
             self.bots.busy = false;
             if !ok {
@@ -2335,7 +2261,7 @@ impl AppState {
                 if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
                     item.process_id = state.process_id;
                     item.session_id = state.session_id.or(item.session_id.take());
-                    item.activity = "idle".into();
+                    item.activity = AgentActivity::Idle;
                 }
                 self.bots.subscribed_process = None;
                 self.bots_ensure_conversation();
@@ -2358,9 +2284,8 @@ impl AppState {
             }
             return;
         }
-        if let Some((seq, process_id)) = id
-            .strip_prefix("bot_sub:")
-            .and_then(|rest| rest.split_once(':'))
+        if let Some((seq, process_id)) =
+            id.strip_prefix("bot_sub:").and_then(|rest| rest.split_once(':'))
         {
             if seq.parse().ok() == Some(self.bots.sub_seq) {
                 self.bot_subscribed(process_id, ok, result.as_ref());
@@ -2383,7 +2308,10 @@ impl AppState {
             }
             return;
         }
-        // bot_unsub / bot_interrupt replies need no work.
+        if id.starts_with("bot_interrupt:") && !ok {
+            self.bots.error = Some(error.unwrap_or_else(|| "Could not stop the bot".into()));
+        }
+        // bot_unsub replies need no work.
     }
 
     /// Apply a pushed `assistant-event` (`BotEvent`). Returns true when it was one.
@@ -2403,10 +2331,7 @@ impl AppState {
                     self.bots.note_relay_event(&state.bot_id);
                     let changed_process = self.bots.apply_live_state(state);
                     if changed_process
-                        && self
-                            .bots
-                            .selected()
-                            .is_some_and(|bot| bot.process_id.is_some())
+                        && self.bots.selected().is_some_and(|bot| bot.process_id.is_some())
                     {
                         self.bots_ensure_conversation();
                     }
@@ -2457,11 +2382,7 @@ impl AppState {
     }
 
     fn demo_bot_reply(&mut self, bot_id: &str, sent: &str) {
-        let rows = self
-            .bots
-            .conversations
-            .entry(bot_id.to_owned())
-            .or_default();
+        let rows = self.bots.conversations.entry(bot_id.to_owned()).or_default();
         let reply = demo_message(
             &format!("demo-reply-{}", rows.len() + 1),
             bot_id,
@@ -2537,13 +2458,12 @@ impl AppState {
             self.bots.control.controlling = true;
             return;
         }
-        if self.conn != ConnState::Live {
+        if !self.can_change() {
             return;
         }
-        let (Some(net), Some(process_id)) = (
-            self.net.clone(),
-            self.selected_bot_process().map(str::to_owned),
-        ) else {
+        let (Some(net), Some(process_id)) =
+            (self.net.clone(), self.selected_bot_process().map(str::to_owned))
+        else {
             return;
         };
         if !self.bots.control.holds(&process_id) {
@@ -2592,10 +2512,7 @@ impl AppState {
         self.bots.control.reading = true;
         net.send(NetCommand::HttpGet {
             id: format!("bot_snap:{process_id}"),
-            path: format!(
-                "/api/agents/{}/conversation",
-                url_encode_component(&process_id)
-            ),
+            path: format!("/api/agents/{}/conversation", url_encode_component(&process_id)),
         });
     }
 
@@ -2618,17 +2535,16 @@ impl AppState {
 
     /// Send one answer for the request `key`. Only the controller answers, once at a time.
     fn send_bot_interaction(&mut self, key: &str, tool: &str, mut arguments: Value) -> bool {
-        if !self.bot_controlling() || self.bots.control.is_responding(key) {
+        if !self.can_change() || !self.bot_controlling() || self.bots.control.is_responding(key) {
             return false;
         }
         if self.conn == ConnState::Demo {
-            self.bots.control.forget(key);
+            self.bots.control.requests.forget_request(key);
             return true;
         }
-        let (Some(net), Some(process_id)) = (
-            self.net.clone(),
-            self.selected_bot_process().map(str::to_owned),
-        ) else {
+        let (Some(net), Some(process_id)) =
+            (self.net.clone(), self.selected_bot_process().map(str::to_owned))
+        else {
             return false;
         };
         if let Some(object) = arguments.as_object_mut() {
@@ -2654,7 +2570,7 @@ impl AppState {
         };
         self.bots.control.requests.responding.remove(&key);
         if ok {
-            self.bots.control.forget(&key);
+            self.bots.control.requests.forget_request(&key);
         } else {
             self.bots.error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
         }
@@ -2683,11 +2599,7 @@ impl AppState {
 
     /// Show one question of a multi-question card.
     pub fn bot_question_go(&mut self, request_id: &str, step: usize) {
-        self.bots
-            .control
-            .requests
-            .question_step
-            .insert(request_id.to_owned(), step);
+        self.bots.control.requests.question_step.insert(request_id.to_owned(), step);
     }
 
     /// The question card's Send: show the first unanswered question, or reply. A choice form
@@ -2697,11 +2609,7 @@ impl AppState {
         let unanswered = request.questions.iter().position(|q| !ui.ready(request, q));
         if let Some(index) = unanswered {
             self.bot_question_go(&request.id, index);
-            self.bots
-                .control
-                .requests
-                .question_attempted
-                .insert(request.id.clone());
+            self.bots.control.requests.question_attempted.insert(request.id.clone());
             return;
         }
         self.bots.control.requests.question_attempted.remove(&request.id);
@@ -2756,11 +2664,7 @@ impl AppState {
                 );
             }
             Err(error) => {
-                self.bots
-                    .control
-                    .requests
-                    .form_errors
-                    .insert(form.id.clone(), error);
+                self.bots.control.requests.form_errors.insert(form.id.clone(), error);
             }
         }
     }
@@ -2812,13 +2716,7 @@ struct BotsOverviewWire {
 /// `None` only when the body is not an object at all.
 fn parse_overview(value: &Value) -> Option<BotsOverviewWire> {
     let object = value.as_object()?;
-    let list = |key: &str| {
-        object
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    };
+    let list = |key: &str| object.get(key).and_then(Value::as_array).into_iter().flatten();
     Some(BotsOverviewWire {
         bots: list("bots").filter_map(parse_bot).collect(),
         states: list("states").filter_map(parse_state).collect(),
@@ -2856,48 +2754,20 @@ fn parse_bot(value: &Value) -> Option<Bot> {
         id,
         name,
         host: opt_str("host"),
-        harness: field_or(
-            object,
-            "harness",
-            patterm_protocol::harnesses::HarnessId::Codex,
-        ),
+        harness: field_or(object, "harness", patterm_protocol::harnesses::HarnessId::Codex),
         model: opt_str("model"),
         reasoning: opt_str("reasoning"),
         service_tier: opt_str("serviceTier"),
         avatar: parse_avatar(object.get("avatar")),
         purview: field_or(object, "purview", BotPurview::None),
         instructions: opt_str("instructions").unwrap_or_default(),
-        enabled: object
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        memory: object
-            .get("memory")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        memory_budget_tokens: object
-            .get("memoryBudgetTokens")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(4000),
+        enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         voice: field_or(object, "voice", Default::default()),
-        digests: object
-            .get("digests")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        focus: object
-            .get("focus")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        requests: object
-            .get("requests")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        digests: object.get("digests").and_then(Value::as_bool).unwrap_or(false),
+        focus: object.get("focus").and_then(Value::as_bool).unwrap_or(false),
+        requests: object.get("requests").and_then(Value::as_bool).unwrap_or(false),
         discord: field_or(object, "discord", Default::default()),
-        pinned: object
-            .get("pinned")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        pinned: object.get("pinned").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -2906,9 +2776,7 @@ fn parse_avatar(value: Option<&Value>) -> BotAvatar {
     let field = |key: &str| value.and_then(|v| v.get(key)).cloned();
     let text = |key: &str| field(key).and_then(|v| v.as_str().map(str::to_owned));
     BotAvatar {
-        kind: field("kind")
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
+        kind: field("kind").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
         look: parse_look(value.and_then(|v| v.get("look"))),
         emoji: text("emoji"),
         picture: text("picture"),
@@ -2980,10 +2848,7 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
     BotItem {
         id: bot.id.clone(),
         name: bot.name.clone(),
-        host: bot
-            .host
-            .clone()
-            .or_else(|| is_remote.then(|| "paired host".into())),
+        host: bot.host.clone().or_else(|| is_remote.then(|| "paired host".into())),
         harness: bot.harness.as_str().to_owned(),
         model: bot.model.clone(),
         reasoning: bot.reasoning.clone(),
@@ -2998,10 +2863,11 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
         initial,
         process_id: state.and_then(|s| s.process_id.clone()),
         session_id: state.and_then(|s| s.session_id.clone()),
+        project_id: None,
         activity: if state.and_then(|s| s.process_id.as_ref()).is_some() {
-            "idle".into()
+            AgentActivity::Idle
         } else {
-            "dead".into()
+            AgentActivity::Dead
         },
     }
 }
@@ -3038,12 +2904,11 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
         process_id: (!session.exited && !session.process_id.is_empty())
             .then(|| session.process_id.clone()),
         session_id: Some(session.id.clone()),
+        project_id: Some(session.project_id.clone()),
         activity: if session.exited {
-            "dead".into()
-        } else if session.activity.is_empty() {
-            "idle".into()
+            AgentActivity::Dead
         } else {
-            session.activity.clone()
+            session.activity
         },
     }
 }
@@ -3059,9 +2924,9 @@ fn bot_ids_match(item_id: &str, state_id: &str) -> bool {
 }
 
 fn accent_for(id: &str) -> usize {
-    let hash = id.bytes().fold(0u32, |acc, byte| {
-        acc.wrapping_mul(31).wrapping_add(byte as u32)
-    });
+    let hash = id
+        .bytes()
+        .fold(0u32, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as u32));
     (hash % 6) as usize
 }
 
@@ -3162,10 +3027,7 @@ impl BotsState {
                 picture: None,
             },
         );
-        avatars.insert(
-            "catwalk".into(),
-            demo_avatar(BotAvatarKind::Face, FaceColor::Violet),
-        );
+        avatars.insert("catwalk".into(), demo_avatar(BotAvatarKind::Face, FaceColor::Violet));
         avatars.insert(
             "workstation:sentinel".into(),
             demo_avatar(BotAvatarKind::Face, FaceColor::Teal),
@@ -3216,9 +3078,7 @@ fn demo_assistant_timeline() -> Vec<BotMessage> {
     use BotMessageRole::{Bot, Event, User};
     let b = "assistant";
     let mut call_ended = demo_message("bot-a0", b, Event, Voice, "Voice call · 4 min", 180);
-    call_ended
-        .metadata
-        .insert("status".into(), Value::String("ended".into()));
+    call_ended.metadata.insert("status".into(), Value::String("ended".into()));
     let mut rows: Vec<BotMessage> = vec![
         call_ended,
         demo_message(
@@ -3460,6 +3320,7 @@ fn demo_bot(
             .unwrap_or_else(|| "B".into()),
         process_id: process_id.map(str::to_owned),
         session_id: session_id.map(str::to_owned),
+        project_id: session_id.map(|_| format!("project_bot_{id}")),
         activity: activity.into(),
     }
 }
@@ -3517,10 +3378,7 @@ mod tests {
         let mut state = BotsState::live();
         state.apply_overview(parse_overview(&overview).expect("overview"));
         let pinned = |id: &str| state.bots.iter().find(|b| b.id == id).unwrap().pinned;
-        assert!(
-            !pinned("assistant"),
-            "the assistant follows its own setting"
-        );
+        assert!(!pinned("assistant"), "the assistant follows its own setting");
         assert!(pinned("catwalk"));
         state.pin_overrides.insert("catwalk".into(), false);
         state.apply_overview(parse_overview(&overview).unwrap());
@@ -3541,11 +3399,7 @@ mod tests {
         let rows = &state.conversations["assistant"];
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].message.id, "m-1");
-        assert_eq!(
-            rows[0].key(),
-            "c-1",
-            "the row keeps its key across the swap"
-        );
+        assert_eq!(rows[0].key(), "c-1", "the row keeps its key across the swap");
         assert_eq!(rows[0].send, SendState::Sent);
     }
 
@@ -3566,11 +3420,7 @@ mod tests {
         state.confirm_send("c-3", user_msg("m-3", None));
         let rows = &state.conversations["assistant"];
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].key(),
-            "c-3",
-            "the client ID is kept on the stored copy"
-        );
+        assert_eq!(rows[0].key(), "c-3", "the client ID is kept on the stored copy");
     }
 
     #[test]
@@ -3618,19 +3468,9 @@ mod tests {
         app.bots.composer = TextEdit::new("for catwalk");
         app.send_bot_message();
         app.select_bot("assistant");
-        assert!(
-            app.bots
-                .messages()
-                .iter()
-                .all(|m| m.message.text != "for catwalk")
-        );
+        assert!(app.bots.messages().iter().all(|m| m.message.text != "for catwalk"));
         app.select_bot("catwalk");
-        assert!(
-            app.bots
-                .messages()
-                .iter()
-                .any(|m| m.message.text == "for catwalk")
-        );
+        assert!(app.bots.messages().iter().any(|m| m.message.text == "for catwalk"));
     }
 
     #[test]
@@ -3651,10 +3491,7 @@ mod tests {
         state.push_optimistic("assistant", "c-6", "still going");
         let (messages, has_more, next) = parse_page(&page).expect("page");
         state.apply_page("assistant", messages, has_more, next);
-        let keys: Vec<_> = state.conversations["assistant"]
-            .iter()
-            .map(BotMessage::key)
-            .collect();
+        let keys: Vec<_> = state.conversations["assistant"].iter().map(BotMessage::key).collect();
         assert_eq!(
             keys,
             vec!["c-5", "m-6", "c-6"],
@@ -3675,10 +3512,8 @@ mod tests {
         });
         let (messages, has_more, next) = parse_page(&older).expect("older");
         state.apply_older("assistant", messages, has_more, next);
-        let ids: Vec<_> = state.conversations["assistant"]
-            .iter()
-            .map(|m| m.message.id.as_str())
-            .collect();
+        let ids: Vec<_> =
+            state.conversations["assistant"].iter().map(|m| m.message.id.as_str()).collect();
         assert_eq!(ids[0], "m-1");
         assert_eq!(ids.iter().filter(|id| **id == "m-6").count(), 1);
         assert!(!state.pages["assistant"].can_load_older());
@@ -3701,10 +3536,7 @@ mod tests {
             "createdAt": "2026-12-11T09:00:00Z"
         })));
         assert!(discord.is_discord() && !discord.is_voice_marker());
-        assert_eq!(
-            discord.attachment_names(),
-            vec!["notes.md", "shot.png", "Attachment"]
-        );
+        assert_eq!(discord.attachment_names(), vec!["notes.md", "shot.png", "Attachment"]);
     }
 
     #[test]
@@ -3735,18 +3567,10 @@ mod tests {
     fn responding_needs_live_presence_not_background_work() {
         let mut app = AppState::demo();
         app.bots.presences.clear();
-        let catwalk = app
-            .bots
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "catwalk")
-            .unwrap();
-        catwalk.activity = "working".into();
+        let catwalk = app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap();
+        catwalk.activity = AgentActivity::Working;
         let catwalk = catwalk.clone();
-        assert!(
-            app.bots.is_working(&catwalk),
-            "Stop still shows for the turn"
-        );
+        assert!(app.bots.is_working(&catwalk), "Stop still shows for the turn");
         assert!(
             !app.bot_responding("catwalk"),
             "background work doesn't spin the ring"
@@ -3758,22 +3582,13 @@ mod tests {
         app.bots_on_server_push("assistant-event", presence);
         assert!(app.bot_responding("catwalk"));
         assert_eq!(
-            app.bots
-                .responding_presence("catwalk")
-                .and_then(|p| p.label.as_deref()),
+            app.bots.responding_presence("catwalk").and_then(|p| p.label.as_deref()),
             Some("Replying")
         );
 
-        app.bots
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "catwalk")
-            .unwrap()
-            .activity = "dead".into();
-        assert!(
-            !app.bot_responding("catwalk"),
-            "an exited bot never responds"
-        );
+        app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap().activity =
+            AgentActivity::Dead;
+        assert!(!app.bot_responding("catwalk"), "an exited bot never responds");
         assert!(!app.bot_responding("nobody"));
     }
 
@@ -3822,21 +3637,13 @@ mod tests {
         assert!(app.bots.work_log_open && !app.bots.menu_open);
         assert!(!app.bots.work_log_rows().is_empty());
         assert!(app.close_bot_work_log());
-        assert!(
-            !app.close_bot_work_log(),
-            "a second Escape has nothing to close"
-        );
+        assert!(!app.close_bot_work_log(), "a second Escape has nothing to close");
 
         app.open_bot_work_log();
         app.select_bot("catwalk");
         assert!(!app.bots.work_log_open, "switching bots closes the drawer");
 
-        app.bots
-            .bots
-            .iter_mut()
-            .find(|b| b.id == "catwalk")
-            .unwrap()
-            .process_id = None;
+        app.bots.bots.iter_mut().find(|b| b.id == "catwalk").unwrap().process_id = None;
         app.open_bot_work_log();
         assert!(!app.bots.work_log_open, "no process, no Work log");
 
@@ -3961,19 +3768,10 @@ mod tests {
     fn a_call_without_an_answer_fails_with_the_bot_name() {
         let mut app = AppState::demo();
         app.bots.voice = Some(voice_call("call-1"));
-        app.voice_on_start_reply(
-            "call-1",
-            true,
-            Some(serde_json::json!({ "sdp": null })),
-            None,
-        );
+        app.voice_on_start_reply("call-1", true, Some(serde_json::json!({ "sdp": null })), None);
         let call = app.bots.voice.as_ref().unwrap();
         assert_eq!(call.status, VoiceStatus::Failed);
-        assert!(
-            call.failure.contains("Patterm Assistant"),
-            "{}",
-            call.failure
-        );
+        assert!(call.failure.contains("Patterm Assistant"), "{}", call.failure);
         assert!(call.failure.contains("did not answer"), "{}", call.failure);
     }
 
@@ -3997,7 +3795,8 @@ mod tests {
         let mut app = AppState::demo();
         app.bots.voice_available.insert("assistant".into(), true);
         app.bots.voice = Some(connected_voice("call-1"));
-        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id = Some("replacement".into());
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id =
+            Some("replacement".into());
         assert!(app.voice_reconcile());
         assert!(app.bots.voice.is_none());
     }
@@ -4149,19 +3948,31 @@ mod tests {
         app.bots.composer = TextEdit::new("hello");
         app.send_bot_message();
         assert_eq!(app.bots.composer.text, "hello", "an observer doesn't send");
-        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().activity = "working".into();
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().activity =
+            AgentActivity::Working;
         app.interrupt_bot();
-        assert_eq!(app.bots.selected().unwrap().activity, "working", "nor stops");
+        assert_eq!(
+            app.bots.selected().unwrap().activity,
+            AgentActivity::Working,
+            "nor stops"
+        );
         app.restart_bot(false);
         assert!(!app.bots.busy, "nor restarts");
         assert!(app.bots.error.as_deref().is_some_and(|e| e.starts_with("Take control")));
         app.take_bot_control();
-        assert!(app.bot_observing(), "control comes only from the server's owner change");
+        assert!(
+            app.bot_observing(),
+            "control comes only from the server's owner change"
+        );
 
         app.bots_on_control_change("proc_bot", true);
         assert!(app.bot_controlling() && !app.bot_observing());
         app.interrupt_bot();
-        assert_eq!(app.bots.selected().unwrap().activity, "idle", "the controller stops");
+        assert_eq!(
+            app.bots.selected().unwrap().activity,
+            AgentActivity::Idle,
+            "the controller stops"
+        );
     }
 
     #[test]
@@ -4215,15 +4026,31 @@ mod tests {
         app.bots.control.replies.insert("lost".into(), "perm".into());
         app.conn = ConnState::Disconnected;
         assert!(!app.bot_controlling());
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id = None;
+        app.restart_bot(false);
+        assert_eq!(
+            app.bots.selected().unwrap().process_id,
+            None,
+            "a start isn't faked offline"
+        );
+        assert!(app.bots.error.take().is_some_and(|e| e.starts_with("Not connected")));
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id =
+            Some("proc_bot".into());
         app.conn = ConnState::Live;
         app.bots_on_connected();
         assert!(!app.bot_controlling() && app.bot_observing());
         assert!(app.bots.control.replies.is_empty());
-        assert!(!app.bots.control.is_responding("perm"), "the card can be answered again");
+        assert!(
+            !app.bots.control.is_responding("perm"),
+            "the card can be answered again"
+        );
         app.bot_interaction_reply("lost", true, None);
         assert!(app.bots.control.permission().is_some(), "a stale ack changes nothing");
         app.reply_bot_permission("perm", PermissionChoice::Once);
-        assert!(app.bots.control.replies.is_empty(), "still no write before confirmation");
+        assert!(
+            app.bots.control.replies.is_empty(),
+            "still no write before confirmation"
+        );
 
         // Offline demo keeps working without a server.
         let mut demo = AppState::demo();
@@ -4241,7 +4068,10 @@ mod tests {
             "snapshot": serde_json::to_value(requests_snapshot()).unwrap(),
         });
         app.bot_snapshot_reply("proc_other", true, Some(conv.clone()));
-        assert!(app.bots.control.requests.snapshot.is_none(), "another process's snapshot");
+        assert!(
+            app.bots.control.requests.snapshot.is_none(),
+            "another process's snapshot"
+        );
         app.bot_snapshot_reply("proc_bot", true, Some(conv));
         let control = app.bot_requests().unwrap();
         assert_eq!(control.permission().map(|p| p.id.as_str()), Some("perm"));
@@ -4275,7 +4105,11 @@ mod tests {
         app.bots.control.requests.responding.insert("perm".into());
         app.bots.control.replies.insert("t1".into(), "perm".into());
         app.reply_bot_permission("perm", PermissionChoice::Reject);
-        assert_eq!(app.bots.control.replies.len(), 1, "a reply in flight isn't sent twice");
+        assert_eq!(
+            app.bots.control.replies.len(),
+            1,
+            "a reply in flight isn't sent twice"
+        );
 
         app.bot_interaction_reply("t1", false, Some("Refused".into()));
         assert_eq!(app.bots.error.as_deref(), Some("Refused"));
@@ -4284,7 +4118,11 @@ mod tests {
         app.bot_interaction_reply("t1", true, None);
         assert!(app.bots.control.permission().is_some(), "a reply is handled once");
 
-        app.bots.control.requests.reject_notes.insert("perm".into(), TextEdit::new("no"));
+        app.bots
+            .control
+            .requests
+            .reject_notes
+            .insert("perm".into(), TextEdit::new("no"));
         app.bots.control.replies.insert("t2".into(), "perm".into());
         app.bot_interaction_reply("t2", true, None);
         assert!(app.bots.control.permission().is_none());
@@ -4310,6 +4148,9 @@ mod tests {
         assert!(app.bots.control.permission().is_none());
         let (_, form) = app.bots.control.choice_forms().pop().map(|(f, q)| (f.clone(), q)).unwrap();
         app.send_bot_question(&form);
-        assert!(app.bots.control.choice_forms().is_empty(), "the form submits as a form");
+        assert!(
+            app.bots.control.choice_forms().is_empty(),
+            "the form submits as a form"
+        );
     }
 }

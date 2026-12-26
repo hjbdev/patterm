@@ -1,6 +1,7 @@
 //! Core UI state enums and projected workbench records.
 
-use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
+use crate::activity::AgentActivity;
+use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role, Task, TaskStatus};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::sandboxes::{SessionPlacement, SessionSandboxSummary};
 use patterm_protocol::snooze::AgentSnooze;
@@ -22,13 +23,14 @@ pub enum Tab {
     Settings,
     Routines,
     Usage,
+    Feed,
 }
 
 impl Tab {
-    /// Settings, Usage and Routines open as full-screen pages without the rail or sidebar
-    /// (`WorkbenchLayout.vue` `showStandalonePage`).
+    /// Settings, Usage, Routines and the Feed open as full-screen pages without the rail or
+    /// sidebar (`WorkbenchLayout.vue` `showStandalonePage`); the Feed keeps the rail.
     pub fn is_standalone(self) -> bool {
-        matches!(self, Self::Settings | Self::Usage | Self::Routines)
+        matches!(self, Self::Settings | Self::Usage | Self::Routines | Self::Feed)
     }
 
     /// The standalone page's header title.
@@ -37,6 +39,7 @@ impl Tab {
             Self::Settings => "Settings",
             Self::Usage => "Usage",
             Self::Routines => "Automations",
+            Self::Feed => "Feed",
             _ => "",
         }
     }
@@ -77,6 +80,17 @@ pub enum ConnState {
     Live,
     AuthRequired,
     Disconnected,
+}
+
+/// Whether Patterm itself was quit, which stops the server and everything it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quit {
+    #[default]
+    No,
+    /// This client asked and is waiting for the server to finish.
+    Stopping,
+    /// The server said it stopped. It holds until the server answers again.
+    Stopped,
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +145,7 @@ pub struct SessionEntry {
     pub title: String,
     pub process_id: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,
@@ -145,6 +159,9 @@ pub struct SessionEntry {
     pub snooze: Option<AgentSnooze>,
     /// The session of the agent that spawned this one (`SessionDto.parent_id`).
     pub parent_id: Option<String>,
+    /// Harness-owned children of this session, for family navigation only. Only tasks
+    /// carrying `native_agent` are listed; shells and jobs stay on the task shelf.
+    pub native_agents: Vec<Task>,
     /// When the process last changed activity, status or name (`SessionDto.activity_at`),
     /// falling back to `started_at`; drives All agents day grouping.
     pub activity_at: Option<String>,
@@ -159,7 +176,98 @@ pub struct SessionEntry {
 impl SessionEntry {
     pub fn is_snoozed(&self) -> bool {
         self.snooze.as_ref().is_some_and(|s| s.snoozed_at.is_some())
+            && !super::conversation::session_ended(&self.status)
     }
+
+    /// Real native children of this session, in the order the workbench sends them.
+    pub fn native_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.native_agents.iter().filter(|task| task.native_agent.is_some())
+    }
+
+    /// Top-level native children: no native parent, or a parent absent from this session.
+    pub fn native_root_tasks(&self) -> Vec<&Task> {
+        let ids: std::collections::HashSet<&str> =
+            self.native_tasks().map(|task| task.id.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        self.native_tasks()
+            .filter(|task| {
+                let parent =
+                    task.native_agent.as_ref().and_then(|agent| agent.parent_native_id.as_deref());
+                let root =
+                    parent.is_none_or(|parent| parent == task.id.as_str() || !ids.contains(parent));
+                root && seen.insert(task.id.as_str())
+            })
+            .collect()
+    }
+
+    /// Direct native children of one native child.
+    pub fn native_children_of(&self, parent_native_id: &str) -> Vec<&Task> {
+        let mut seen = std::collections::HashSet::new();
+        self.native_tasks()
+            .filter(|task| {
+                task.id.as_str() != parent_native_id
+                    && task
+                        .native_agent
+                        .as_ref()
+                        .and_then(|agent| agent.parent_native_id.as_deref())
+                        == Some(parent_native_id)
+                    && seen.insert(task.id.as_str())
+            })
+            .collect()
+    }
+
+    /// Every native child below one native child, depth first.
+    pub fn native_descendants_of(&self, parent_native_id: &str) -> Vec<&Task> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        self.collect_native_descendants(Some(parent_native_id), &mut seen, &mut out);
+        out
+    }
+
+    fn collect_native_descendants<'a>(
+        &'a self,
+        parent_native_id: Option<&str>,
+        seen: &mut std::collections::HashSet<&'a str>,
+        out: &mut Vec<&'a Task>,
+    ) {
+        for task in self.native_tasks() {
+            let matches =
+                task.native_agent.as_ref().and_then(|agent| agent.parent_native_id.as_deref())
+                    == parent_native_id;
+            if matches && seen.insert(task.id.as_str()) {
+                out.push(task);
+                self.collect_native_descendants(Some(task.id.as_str()), seen, out);
+            }
+        }
+    }
+}
+
+/// The activity indicator a native child row shows for its task status.
+pub fn native_task_activity(task: &Task) -> AgentActivity {
+    match task.status {
+        TaskStatus::Running | TaskStatus::Pending | TaskStatus::Paused => AgentActivity::Working,
+        TaskStatus::Failed => AgentActivity::Error,
+        TaskStatus::Stopped => AgentActivity::Dead,
+        TaskStatus::Completed => AgentActivity::Idle,
+    }
+}
+
+/// Whether a native child is at work.
+pub fn native_task_working(task: &Task) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::Running | TaskStatus::Pending | TaskStatus::Paused
+    )
+}
+
+/// Whether a native child needs the user's attention (it failed).
+pub fn native_task_attention(task: &Task) -> bool {
+    task.status == TaskStatus::Failed
+}
+
+/// Whether a folded family keeps this native child's row on screen.
+pub fn native_task_holds_row(task: &Task) -> bool {
+    native_task_working(task) || native_task_attention(task)
 }
 
 /// A status label as a session row shows it.
@@ -193,7 +301,7 @@ pub struct ProcessEntry {
     pub name: String,
     pub command: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub pty_process_id: String,
     pub worktree_id: Option<String>,
     pub host: Option<String>,
@@ -236,8 +344,9 @@ pub struct BotItem {
     /// The bot's live session process, when it is running.
     pub process_id: Option<String>,
     pub session_id: Option<String>,
-    /// `idle`, `working`, `permission`, `question`, `error` or `dead`.
-    pub activity: String,
+    /// The bot's own hidden project, once it has had a session.
+    pub project_id: Option<String>,
+    pub activity: AgentActivity,
 }
 
 /// A bot/assistant session projected from the hidden `bots` and `assistant`
@@ -250,22 +359,11 @@ pub struct BotSessionEntry {
     pub process_id: String,
     pub title: String,
     pub status: String,
-    pub activity: String,
+    pub activity: AgentActivity,
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,
     pub exited: bool,
-}
-
-/// Which glyph a Patterm-typed turn shows (`ConversationAgentMessage.vue` `PATTERM_ICONS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PattermIcon {
-    /// Notifications and anything unrecognised.
-    #[default]
-    Bell,
-    Timer,
-    /// Focus digests.
-    Focus,
 }
 
 /// Who wrote a user turn (`TranscriptProjection.ts` `TranscriptOrigin`): the user, Patterm
@@ -275,10 +373,10 @@ pub enum RowSender {
     #[default]
     User,
     Patterm {
-        icon_kind: PattermIcon,
         /// `Timer`, `Notifications` or `Focus digest`.
         label: String,
-        /// The header detail, or else the body's first line.
+        /// The header detail, or else the body's first line. A timer's is its own label and
+        /// how it ended.
         summary: String,
         /// The text without Patterm's header.
         body: String,
@@ -295,6 +393,8 @@ pub enum RowSender {
         close_requested: bool,
         /// The text without the header or reply hint.
         body: String,
+        /// The timer callback delivered with a report, as a Patterm turn's summary and body.
+        timer: Option<(String, String)>,
     },
 }
 
@@ -320,7 +420,9 @@ pub struct ChatAttachment {
 /// The source of a native Rune figure carried by a `figure_render` tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FigureSource {
-    Script { script: String },
+    Script {
+        script: String,
+    },
     Template {
         name: String,
         version: Option<u32>,
@@ -389,6 +491,8 @@ pub struct ChatRow {
     /// Extra arguments for the meta strip, such as `lines 1-40`.
     pub tool_args: Vec<String>,
     pub tool_server: Option<String>,
+    /// What an opened call to one of Patterm's own tools shows.
+    pub tool_view: Option<Vec<super::patterm_tool_view::ToolSection>>,
     /// Nested subagent steps, when known up front.
     pub tool_steps: usize,
     pub is_notify_user: bool,
@@ -439,6 +543,7 @@ impl Default for ChatRow {
             tool_duration_ms: None,
             tool_args: Vec::new(),
             tool_server: None,
+            tool_view: None,
             tool_steps: 0,
             is_notify_user: false,
             notify_urgent: false,

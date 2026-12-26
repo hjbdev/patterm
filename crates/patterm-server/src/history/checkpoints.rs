@@ -10,14 +10,13 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
 use crate::events::ActivityChanged;
-
-const BUSY: [&str; 2] = ["working", "thinking"];
+use crate::notifications::activity::working;
 
 /// Listens to `ActivityChanged`. A turn that ends, stops for the user or
 /// waits on a permission flushes the session's provider; a turn that is
 /// still busy, or a process with no imported provider, does nothing.
 pub async fn activity_changed(app: &App, change: &ActivityChanged) {
-    if !busy(&change.previous) || busy(&change.activity) {
+    if !working(&change.previous) || working(&change.activity) {
         return;
     }
     let provider = match provider_for(&app.db, &change.process_id).await {
@@ -40,10 +39,6 @@ pub async fn activity_changed(app: &App, change: &ActivityChanged) {
     }
 }
 
-fn busy(activity: &str) -> bool {
-    BUSY.contains(&activity)
-}
-
 /// The imported provider of the session running `process_id`, as
 /// TypeScript's listener read it from `sessions.harness`.
 async fn provider_for(db: &Database, process_id: &str) -> AppResult<Option<Provider>> {
@@ -64,11 +59,11 @@ mod tests {
 
     #[test]
     fn busy_states_match_the_typescript_listener() {
-        for activity in BUSY {
-            assert!(busy(activity));
+        for activity in ["working", "thinking"] {
+            assert!(working(activity));
         }
         for activity in ["idle", "error", "permission", "question", "unknown"] {
-            assert!(!busy(activity), "{activity}");
+            assert!(!working(activity), "{activity}");
         }
     }
 }

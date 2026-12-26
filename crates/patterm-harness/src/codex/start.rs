@@ -3,8 +3,6 @@
 
 use std::path::Path;
 
-use tokio::process::Command;
-
 use super::*;
 
 /// Where [`CodexLaunch::identity`] is written. MCP launch settings name this
@@ -51,7 +49,6 @@ impl CodexDriver {
                 mcp_failures: Vec::new(),
                 early_mcp: Vec::new(),
                 reported_mcp: BoundedSet::default(),
-                memory_stale: false,
                 models: None,
                 realtime_wait: None,
                 realtime_stop_wait: None,
@@ -168,10 +165,14 @@ impl CodexDriver {
         }
         lock(&self.state).files = files;
 
-        let mut command = Command::new(&launch.executable);
-        command.current_dir(&launch.cwd).env_clear();
-        if launch.remote.is_some() {
-            command.envs(
+        let reviewer_config = if launch.settings.auto_approval_managed {
+            "approvals_reviewer=\"user\""
+        } else {
+            "approvals_reviewer=\"auto_review\""
+        };
+        let mut command = if launch.remote.is_some() {
+            let mut command = patterm_platform::command::command(
+                &launch.executable,
                 launch
                     .env
                     .iter()
@@ -180,7 +181,7 @@ impl CodexDriver {
                     })
                     .map(|(key, value)| (key, value)),
             );
-            command.args([
+            command.current_dir(&launch.cwd).args([
                 "--disable",
                 "plugins",
                 "--disable",
@@ -194,21 +195,25 @@ impl CodexDriver {
                 "-c",
                 "sandbox_mode=\"workspace-write\"",
                 "-c",
-                "approvals_reviewer=\"auto_review\"",
+                reviewer_config,
             ]);
             for entry in extra_disable_config {
                 command.args(["-c", entry]);
             }
-        } else {
             command
-                .envs(launch.env.iter().map(|(key, value)| (key, value)))
-                .args([
-                    "-c",
-                    "approval_policy=\"on-request\"",
-                    "-c",
-                    "approvals_reviewer=\"auto_review\"",
-                ]);
-        }
+        } else {
+            let mut command = patterm_platform::command::command(
+                &launch.executable,
+                launch.env.iter().map(|(key, value)| (key, value)),
+            );
+            command.current_dir(&launch.cwd).args([
+                "-c",
+                "approval_policy=\"on-request\"",
+                "-c",
+                reviewer_config,
+            ]);
+            command
+        };
         for value in &launch.config {
             command.args(["-c", value]);
         }
@@ -546,17 +551,25 @@ impl CodexDriver {
     ) -> Result<(), CodexError> {
         let tier = launch.settings.service_tier.as_ref();
         let model = launch.settings.model.as_ref();
+        let reviewer = if launch.settings.auto_approval_managed {
+            "user"
+        } else {
+            "auto_review"
+        };
         let (method, mut params) = match &launch.resume_id {
             Some(thread) => (
                 "thread/resume",
                 json!({
                     "threadId": thread, "cwd": launch.cwd, "developerInstructions": launch.context,
-                    "approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "excludeTurns": true,
+                    "approvalPolicy": "on-request", "approvalsReviewer": reviewer, "excludeTurns": true,
                 }),
             ),
             None => (
                 "thread/start",
-                json!({ "cwd": launch.cwd, "developerInstructions": launch.context, "ephemeral": false }),
+                json!({
+                    "cwd": launch.cwd, "developerInstructions": launch.context, "ephemeral": false,
+                    "approvalPolicy": "on-request", "approvalsReviewer": reviewer,
+                }),
             ),
         };
         if let Some(model) = model {
@@ -564,7 +577,7 @@ impl CodexDriver {
         }
         if let Some(remote) = &launch.remote {
             params["approvalPolicy"] = json!("on-request");
-            params["approvalsReviewer"] = json!("auto_review");
+            params["approvalsReviewer"] = json!(reviewer);
             params["sandbox"] = json!("workspace-write");
             if !disabled_mcps.is_empty() {
                 let mut disabled = Map::new();
@@ -616,7 +629,7 @@ impl CodexDriver {
                 let mut update = json!({
                     "threadId": thread,
                     "approvalPolicy": "on-request",
-                    "approvalsReviewer": "auto_review",
+                    "approvalsReviewer": reviewer,
                     "sandboxPolicy": workspace_write_policy(&remote.remote_cwd),
                     "environments": [{
                         "environmentId": remote.environment_id,

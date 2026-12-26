@@ -12,9 +12,12 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::protocol::{Elicitation, Frame, Message, permission_request};
-use super::receipt::{Receipt, inbox_text, parse_timestamp};
-use super::subagents::{TaskStatus, WorkflowAgent, WorkflowLog};
-use super::{configured_mcp_server, option_values, raw_output_text};
+use super::receipt::{Receipt, inbox_input, parse_timestamp};
+use super::subagents::{TaskStatus, Tracker, WorkflowAgent, WorkflowLog};
+use super::{
+    AcpControls, AcpStatus, AcpTask, AcpUsage, McpPolicy, configured_mcp_server, option_values,
+    raw_output_text,
+};
 
 fn frames() -> Vec<Frame> {
     include_str!("../../tests/fixtures/acp_frames.jsonl")
@@ -162,10 +165,16 @@ fn timestamps_parse_to_milliseconds() {
 }
 
 // A user-input step as agy files it: field 1 the step type (14), field 4
-// its source (3, explicit), field 19 the input with its text in field 2.
-fn inbox_step(text: &str) -> String {
+// its source (3, explicit), field 19 the input with its text in field 2 and
+// each image in a field 9, whose field 1 is its type.
+fn inbox_step(text: &str, images: &[&str]) -> String {
     let mut input = vec![0x12, u8::try_from(text.len()).unwrap()];
     input.extend_from_slice(text.as_bytes());
+    for image in images {
+        let length = u8::try_from(image.len()).unwrap();
+        input.extend([0x4a, length + 2, 0x0a, length]);
+        input.extend_from_slice(image.as_bytes());
+    }
     let mut step = vec![
         0x08,
         14,
@@ -182,18 +191,18 @@ fn inbox_step(text: &str) -> String {
 #[test]
 fn inbox_steps_decode_their_text() {
     assert_eq!(
-        inbox_text(&inbox_step("steer left")).as_deref(),
-        Some("steer left")
+        inbox_input(&inbox_step("steer left", &["image/png"])),
+        Some(("steer left".to_owned(), vec!["image/png".to_owned()]))
     );
     let mut model_step = base64::engine::general_purpose::STANDARD
-        .decode(inbox_step("x"))
+        .decode(inbox_step("x", &[]))
         .unwrap();
     model_step[1] = 15;
     assert_eq!(
-        inbox_text(&base64::engine::general_purpose::STANDARD.encode(model_step)),
+        inbox_input(&base64::engine::general_purpose::STANDARD.encode(model_step)),
         None
     );
-    assert_eq!(inbox_text("not base64!"), None);
+    assert_eq!(inbox_input("not base64!"), None);
 }
 
 struct Brain(PathBuf);
@@ -212,13 +221,14 @@ impl Brain {
 
     fn append(&self, row: &Value) {
         use std::io::Write as _;
-        let path = self.generated().join("logs/transcript.jsonl");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        writeln!(file, "{row}").unwrap();
+        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.generated().join("logs").join(name))
+                .unwrap();
+            writeln!(file, "{row}").unwrap();
+        }
     }
 }
 
@@ -264,15 +274,22 @@ fn transcript_receipts_skip_history_and_allow_png_as_jpeg() {
 #[test]
 fn inbox_receipts_confirm_steers() {
     let brain = Brain::new();
-    let mut receipt = Receipt::new(path(&brain), "sess-0001", "steer left", Vec::new()).unwrap();
-    assert_eq!(receipt.poll(), None);
-    let record = json!({ "sender": "user", "recipient": "sess-0001", "timestamp": "2099-01-01T00:00:00.5Z", "stepPayload": inbox_step("steer left") });
-    std::fs::write(
-        brain.generated().join("messages/0001.json"),
-        record.to_string(),
-    )
-    .unwrap();
-    assert_eq!(receipt.poll(), Some(true));
+    let steer = |images: &[&str]| json!({ "sender": "user", "recipient": "sess-0001", "timestamp": "2099-01-01T00:00:00.5Z", "stepPayload": inbox_step("steer left", images) });
+    for (name, sent, recorded, confirmed) in [
+        ("text", &[][..], &[][..], true),
+        ("image", &["image/png"][..], &["image/jpeg"][..], true),
+        ("lost-image", &["image/png"][..], &[][..], false),
+    ] {
+        let sent = sent.iter().map(|&image| image.to_owned()).collect();
+        let mut receipt = Receipt::new(path(&brain), "sess-0001", "steer left", sent).unwrap();
+        assert_eq!(receipt.poll(), None);
+        std::fs::write(
+            brain.generated().join(format!("messages/{name}.json")),
+            steer(recorded).to_string(),
+        )
+        .unwrap();
+        assert_eq!(receipt.poll(), Some(confirmed), "{name}");
+    }
 }
 
 #[test]
@@ -315,6 +332,153 @@ fn workflow_logs_give_phases_agents_and_status() {
 }
 
 #[test]
+fn native_agent_tasks_carry_lineage_and_readability() {
+    use super::AcpSnapshot;
+    use super::projection::AcpProjection;
+    use patterm_protocol::conversation::NativeAgent;
+
+    let brain = Brain::new();
+    let mut tracker = Tracker::new(path(&brain), "sess-0001");
+    let input = json!({
+        "Role": "Scout",
+        "TypeName": "research",
+        "Prompt": "Inspect",
+    });
+    tracker.observe_tool_call(
+        "tc-1",
+        "invoke_subagent",
+        input.as_object().unwrap(),
+        "",
+        Some(&json!({ "conversationId": "child-0001" })),
+    );
+
+    let mut tasks: Vec<AcpTask> = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    tasks.push(AcpTask::Command {
+        id: "tc-2".into(),
+        label: "sleep 1".into(),
+        status: TaskStatus::Running,
+        stoppable: true,
+        stop_scope: None,
+    });
+    let mut driver = AcpSnapshot {
+        revision: 0,
+        session_id: Some("sess-0001".into()),
+        status: AcpStatus::Idle,
+        last_turn_boundary_at: None,
+        controls: AcpControls {
+            model: None,
+            config_options: Vec::new(),
+            mcp_policy: McpPolicy::Allow,
+            commands: Vec::new(),
+            title: None,
+            auto_approval_managed: false,
+        },
+        pending: Vec::new(),
+        tasks,
+        usage: AcpUsage::default(),
+    };
+    let mut projection = AcpProjection::new(None, Vec::new());
+    let first = projection.snapshot(&driver);
+    let child = first
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(child.label, "Scout");
+    assert_eq!(child.kind.as_deref(), Some("research"));
+    assert_eq!(
+        child.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["tool:tc-1".into()],
+            readable: false,
+        })
+    );
+    let command = first
+        .tasks
+        .iter()
+        .find(|task| task.id == "tool:tc-2")
+        .unwrap();
+    assert_eq!(command.native_agent, None);
+
+    let child_logs = brain.0.join("child-0001/.system_generated/logs");
+    std::fs::create_dir_all(&child_logs).unwrap();
+    std::fs::write(
+        child_logs.join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "content": "done",
+                "status": "DONE",
+            })
+        ),
+    )
+    .unwrap();
+    tracker.sync(false);
+    driver.tasks = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    let second = projection.snapshot(&driver);
+    let child = second
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(
+        child.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: vec!["tool:tc-1".into()],
+            readable: true,
+        })
+    );
+
+    // A child learned only from the parent transcript has no verified spawn row,
+    // and a missing Role falls back to a generic label rather than the prompt.
+    brain.append(&json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "tool_calls": [{
+            "name": "invoke_subagent",
+            "args": { "Prompt": "Draft a private plan", "TypeName": "self" },
+        }],
+    }));
+    brain.append(&json!({
+        "step_index": 2,
+        "type": "GENERIC",
+        "source": "MODEL",
+        "content": "{\"conversationId\":\"child-0002\"}",
+    }));
+    tracker.sync(false);
+    driver.tasks = tracker.tasks().into_iter().map(AcpTask::Agent).collect();
+    let third = projection.snapshot(&driver);
+    let unlinked = third
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0002")
+        .unwrap();
+    assert_eq!(
+        unlinked.native_agent,
+        Some(NativeAgent {
+            parent_native_id: None,
+            tool_ids: Vec::new(),
+            readable: false,
+        })
+    );
+    assert_eq!(unlinked.label, "Subagent");
+    assert!(!unlinked.label.contains("private"));
+    assert_eq!(unlinked.kind.as_deref(), Some("self"));
+    let child = third
+        .tasks
+        .iter()
+        .find(|task| task.id == "child-0001")
+        .unwrap();
+    assert_eq!(child.native_agent.as_ref().unwrap().tool_ids, ["tool:tc-1"]);
+}
+
+#[test]
 fn saved_controls_keep_null_apart_from_absent() {
     use super::settings::{McpPolicy, SavedControls};
     let saved: SavedControls =
@@ -331,4 +495,68 @@ fn saved_controls_keep_null_apart_from_absent() {
         serde_json::to_value(&saved).unwrap(),
         json!({ "model": "m", "reasoning": null, "mcpPolicy": "ask" })
     );
+}
+
+#[test]
+fn legacy_session_controls_prefer_the_stable_file_and_regular_paths() {
+    use super::settings::{McpPolicy, SavedControls, read_resume, write};
+    let root = std::env::temp_dir().join(format!(
+        "patterm-acp-settings-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let stable = root.join("harness/acp/settings");
+    let legacy = root.join("agents/session_old/settings");
+    write(
+        &legacy,
+        "native",
+        &SavedControls {
+            mcp_policy: Some(McpPolicy::Ask),
+            ..SavedControls::default()
+        },
+    )
+    .unwrap();
+    let (saved, migrated) = read_resume(&stable, "native").unwrap();
+    assert!(migrated);
+    assert_eq!(saved.mcp_policy, Some(McpPolicy::Ask));
+
+    write(
+        &stable,
+        "native",
+        &SavedControls {
+            mcp_policy: Some(McpPolicy::Allow),
+            ..SavedControls::default()
+        },
+    )
+    .unwrap();
+    let (saved, migrated) = read_resume(&stable, "native").unwrap();
+    assert!(!migrated);
+    assert_eq!(saved.mcp_policy, Some(McpPolicy::Allow));
+
+    std::fs::remove_file(
+        std::fs::read_dir(&stable)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let path = std::fs::read_dir(&legacy)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let target = root.join("outside.json");
+        std::fs::write(&target, br#"{"mcpPolicy":"ask"}"#).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let (saved, migrated) = read_resume(&stable, "native").unwrap();
+        assert!(!migrated);
+        assert_eq!(saved.mcp_policy, None);
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

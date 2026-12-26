@@ -2,19 +2,18 @@
 //! from the image so viewing a thumbnail never navigates away from the gallery.
 use crate::{
     components::forms,
+    ds,
     ds::{r, ty},
     state::{
         AppState, Tab,
         context::ProjectPageKind,
         gallery::{Item, PAGE},
     },
-    theme,
 };
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
-use rune_kit::Kit;
 
 fn action(key: &str, label: &str, click: impl Fn(&mut AppState) + 'static) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key.to_owned())
         .label(label.to_owned())
@@ -26,23 +25,14 @@ fn action(key: &str, label: &str, click: impl Fn(&mut AppState) + 'static) -> El
         .radius(r::MD)
         .hover_fill(c.muted.alpha(0.6))
         .on_press(click)
-        .child(
-            text(label.to_owned())
-                .font(ty::ui_row())
-                .color(c.primary)
-                .truncate(),
-        )
+        .child(text(label.to_owned()).font(ty::ui_row()).color(c.primary).truncate())
 }
 
 fn picture(item: &Item) -> El {
     if let Some(img) = &item.image
         && img.error().is_none()
     {
-        return el()
-            .grow(1.)
-            .min_h(0.)
-            .w_full()
-            .pixels_fit(img.pixels(), SurfaceFit::Fit);
+        return el().grow(1.).min_h(0.).w_full().pixels_fit(img.pixels(), SurfaceFit::Fit);
     }
     text(if item.unavailable || item.image.is_some() {
         "Image unavailable"
@@ -50,12 +40,12 @@ fn picture(item: &Item) -> El {
         "Loading…"
     })
     .font(ty::compact())
-    .color(theme::c().text_muted)
+    .color(ds::c().text_muted)
     .grow(1.)
 }
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+pub fn view(s: &AppState, mobile: bool) -> El {
+    let c = ds::c();
     let g = &s.gallery;
     if let Some(index) = g.selected
         && let Some(item) = g.items.get(index)
@@ -83,19 +73,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                     })),
             )
             .child(picture(item).role("img").label(item.label().to_owned()))
-            .child(
-                text(item.label().to_owned())
-                    .font(ty::ui_row())
-                    .color(c.primary)
-                    .truncate(),
-            );
+            .child(text(item.label().to_owned()).font(ty::ui_row()).color(c.primary).truncate());
     }
     let filters = forms::segmented_tabs(
         &["All", "Pasted", "Viewed"],
         Some(g.filter),
         "Show images",
         |st: &mut AppState, i, _| st.load_gallery(i, 0),
-        k,
     );
     let mut body = col()
         .key("media-list")
@@ -105,29 +89,19 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .padding(if mobile { 12. } else { 24. })
         .gap(12.)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(filters)
-                .child(
-                    text(format!(
-                        "{} {}",
-                        g.total,
-                        if g.total == 1 { "image" } else { "images" }
-                    ))
-                    .font(ty::compact())
-                    .color(c.text_muted),
-                ),
+            row().w_full().center_y().justify_between().child(filters).child(
+                text(format!(
+                    "{} {}",
+                    g.total,
+                    if g.total == 1 { "image" } else { "images" }
+                ))
+                .font(ty::compact())
+                .color(c.text_muted),
+            ),
         );
     if let Some(error) = &g.error {
         body = body
-            .child(
-                text(error.clone())
-                    .role("alert")
-                    .font(ty::ui_row())
-                    .color(c.primary),
-            )
+            .child(text(error.clone()).role("alert").font(ty::ui_row()).color(c.primary))
             .child(action("media-retry", "Retry", |st| {
                 st.load_gallery(st.gallery.filter, st.gallery.offset)
             }));
@@ -155,9 +129,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                     .label(format!(
                         "{} · {}",
                         item.label(),
-                        item.conversation_title
-                            .as_deref()
-                            .unwrap_or("Untitled conversation")
+                        item.conversation_title.as_deref().unwrap_or("Untitled conversation")
                     ))
                     .focusable(true)
                     .grow(1.)
@@ -178,10 +150,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                             .truncate(),
                     )
                     .children(item.conversation_title.as_ref().map(|name| {
-                        text(name.clone())
-                            .font(ty::compact())
-                            .color(c.text_muted)
-                            .truncate()
+                        text(name.clone()).font(ty::compact()).color(c.text_muted).truncate()
                     })),
             );
         }
@@ -199,16 +168,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                     st.load_gallery(st.gallery.filter, st.gallery.offset.saturating_sub(PAGE))
                 })
             }))
-            .children(
-                (!g.items.is_empty() && g.offset + g.items.len() < g.total).then(|| {
-                    action("media-next", "Next images", |st| {
-                        st.load_gallery(
-                            st.gallery.filter,
-                            st.gallery.offset + st.gallery.items.len(),
-                        )
-                    })
-                }),
-            ),
+            .children((!g.items.is_empty() && g.offset + g.items.len() < g.total).then(|| {
+                action("media-next", "Next images", |st| {
+                    st.load_gallery(st.gallery.filter, st.gallery.offset + st.gallery.items.len())
+                })
+            })),
     );
     col()
         .key("media-page")

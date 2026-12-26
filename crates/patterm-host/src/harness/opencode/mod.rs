@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use patterm_harness::opencode::{
-    self, GoalAction, MemoryUpdate, OpenCodeError, OpenCodeEvent, OpenCodeProjection,
-    OpenCodeSession, OpenCodeSetting, PromptFile, QueueAction, SessionSpec,
+    self, GoalAction, OpenCodeError, OpenCodeEvent, OpenCodeProjection, OpenCodeSession,
+    OpenCodeSetting, PromptFile, QueueAction, SessionSpec,
 };
 use patterm_harness::projection::{Change, DeliveryStatus, OlderPage, Snapshot, iso};
 use patterm_harness::{Delivery, FormAction, PermissionReply};
@@ -74,6 +74,7 @@ pub(super) async fn start(
         model: launch.model.clone(),
         reasoning: launch.reasoning.clone(),
         reconnect_mcp: launch.reconnect_mcp,
+        auto_approval_managed: launch.auto_approval_managed,
     };
     let native_id = daemon.launch(native.clone(), launch.mcp_servers).await?;
     let (session, events) = daemon.client.session(SessionSpec {
@@ -310,19 +311,6 @@ impl OpenCode {
                 let title = session.title().await.map_err(|error| error.to_string())?;
                 Ok(json!({ "title": title }))
             }
-            Command::Memory {
-                changes,
-                snapshot,
-                full,
-            } => done(
-                session
-                    .update_memory(MemoryUpdate {
-                        changes,
-                        full,
-                        snapshot: Box::new(move || snapshot),
-                    })
-                    .await,
-            ),
             Command::Goal { action, objective } => {
                 let action = match action {
                     harness_host::GoalAction::Set => {
@@ -340,6 +328,9 @@ impl OpenCode {
             | Command::RealtimeStop
             | Command::RealtimeAppendAudio(_)
             | Command::RealtimeAppendText { .. } => Err("Voice is only supported on Codex".into()),
+            Command::SetAutoApprovalManaged { enabled } => {
+                done(session.set_auto_approval_managed(enabled).await)
+            }
         }
     }
 }

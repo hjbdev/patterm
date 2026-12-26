@@ -9,8 +9,8 @@ use patterm_protocol::usage::{
 };
 use serde_json::Value;
 
-use super::routines::{DEMO_NOW, format_iso, now_secs, parse_iso};
 use super::hosts::HostScope;
+use super::routines::{DEMO_NOW, format_iso, now_secs, parse_iso};
 use super::{AppState, ConnState};
 use crate::net::NetCommand;
 
@@ -147,10 +147,7 @@ pub fn pace_label(limit: &UsageLimit, now: i64) -> (String, bool) {
             return (format!("Runs out in {until} at this pace"), true);
         }
     } else if let Some(p) = limit.projected_percent {
-        return (
-            format!("On pace for {}% left at reset", remaining_percent(p)),
-            false,
-        );
+        return (format!("On pace for {}% left at reset", remaining_percent(p)), false);
     }
     (seen_label(&limit.observed_at, now), false)
 }
@@ -193,10 +190,7 @@ pub fn quota_groups(summary: &UsageSummary) -> Vec<QuotaGroup<'_>> {
             groups.push(QuotaGroup {
                 harness: &limit.harness,
                 windows: vec![limit],
-                plan: summary
-                    .plans
-                    .iter()
-                    .find(|p| p.harness.as_str() == limit.harness),
+                plan: summary.plans.iter().find(|p| p.harness.as_str() == limit.harness),
             });
         }
     }
@@ -228,7 +222,7 @@ pub fn format_usd(value: f64) -> String {
         let s = whole.to_string();
         let mut out = String::new();
         for (i, ch) in s.chars().enumerate() {
-            if i > 0 && (s.len() - i) % 3 == 0 {
+            if i > 0 && (s.len() - i).is_multiple_of(3) {
                 out.push(',');
             }
             out.push(ch);
@@ -507,18 +501,13 @@ impl AppState {
             return;
         };
         self.usage.loading = false;
-        let days = id
-            .strip_prefix("usage:")
-            .and_then(|d| d.parse::<u32>().ok());
+        let days = id.strip_prefix("usage:").and_then(|d| d.parse::<u32>().ok());
         // A reply for a range the user has already left is dropped.
         if days != Some(self.usage.period.days()) {
             self.ensure_usage_loaded();
             return;
         }
-        match result
-            .filter(|_| ok)
-            .map(serde_json::from_value::<UsageSummary>)
-        {
+        match result.filter(|_| ok).map(serde_json::from_value::<UsageSummary>) {
             Some(Ok(summary)) => {
                 self.usage.summary = Some(summary);
                 self.usage.loaded_days = days;
@@ -703,23 +692,42 @@ mod tests {
         s.conn = ConnState::Live;
         let labels = |s: &AppState, sel: Option<&str>| s.host_options(HostList::Connected, sel);
         let opt = rune_kit::SelectOption::new;
-        assert_eq!(labels(&s, None), [opt("", "This host"), opt("mac-studio", "mac-studio")]);
+        assert_eq!(
+            labels(&s, None),
+            [opt("", "workstation"), opt("mac-studio", "mac-studio")]
+        );
         assert_eq!(
             labels(&s, Some("travel-laptop")),
-            [opt("", "This host"), opt("mac-studio", "mac-studio"), opt("travel-laptop", "travel-laptop (offline)")]
+            [
+                opt("", "workstation"),
+                opt("mac-studio", "mac-studio"),
+                opt("travel-laptop", "travel-laptop (offline)")
+            ]
         );
-        assert_eq!(on_host("/api/usage?days=30", Some("mac studio/2")), "/api/usage?days=30&host=mac%20studio%2F2");
+        assert_eq!(
+            on_host("/api/usage?days=30", Some("mac studio/2")),
+            "/api/usage?days=30&host=mac%20studio%2F2"
+        );
         assert_eq!(on_host("/api/usage", None), "/api/usage");
 
         let local = s.usage.host.fence("usage:30");
         let local_pin = s.usage.host.pin();
         s.select_usage_host(Some("mac-studio".into()));
         assert!(s.usage.summary.is_none(), "this host's figures are dropped");
-        assert_eq!(s.usage.host.path("/api/usage?days=30"), "/api/usage?days=30&host=mac-studio");
+        assert_eq!(
+            s.usage.host.path("/api/usage?days=30"),
+            "/api/usage?days=30&host=mac-studio"
+        );
         let summary = serde_json::to_value(demo_summary(30)).unwrap();
         s.on_usage_reply(&local, true, Some(summary.clone()), None);
-        assert!(s.usage.summary.is_none(), "a late reply from this host is not admitted");
-        assert!(s.host_write_path(HostList::Connected, &s.usage.host, &local_pin, "/x").is_none());
+        assert!(
+            s.usage.summary.is_none(),
+            "a late reply from this host is not admitted"
+        );
+        assert!(
+            s.host_write_path(HostList::Connected, &s.usage.host, &local_pin, "/x")
+                .is_none()
+        );
 
         let remote = s.usage.host.fence("usage:30");
         let pin = s.usage.host.pin();
@@ -748,7 +756,11 @@ mod tests {
         assert!(!s.usage.host.holds(&pin), "an old dialog's pin no longer holds");
         assert!(s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").is_none());
         assert!(s.usage.host.admit(&owed).is_none());
-        assert_eq!(s.usage.host.selected(), Some("mac-studio"), "the page keeps its host by name");
+        assert_eq!(
+            s.usage.host.selected(),
+            Some("mac-studio"),
+            "the page keeps its host by name"
+        );
         let pin = s.usage.host.pin();
 
         // Offline: the host stays chosen and writes are refused, never sent to this host.
@@ -756,7 +768,13 @@ mod tests {
             patterm_protocol::hosts::PeerLinkState::Offline;
         assert_eq!(s.usage.host.selected(), Some("mac-studio"));
         assert!(s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").is_none());
-        assert_eq!(labels(&s, Some("mac-studio")), [opt("", "This host"), opt("mac-studio", "mac-studio (offline)")]);
+        assert_eq!(
+            labels(&s, Some("mac-studio")),
+            [
+                opt("", "workstation"),
+                opt("mac-studio", "mac-studio (offline)")
+            ]
+        );
     }
 
     #[test]
@@ -815,10 +833,7 @@ mod tests {
     #[test]
     fn daily_columns_stack_per_harness_in_fixed_order() {
         let s = demo_summary(30);
-        assert_eq!(
-            chart_series(&s, UsageMetric::Tokens),
-            ["claude", "codex", "opencode"]
-        );
+        assert_eq!(chart_series(&s, UsageMetric::Tokens), ["claude", "codex", "opencode"]);
         let cols = daily_columns(&s, UsageMetric::Tokens);
         let totals = daily_totals(&s, UsageMetric::Tokens);
         assert_eq!(cols.len(), 30);
@@ -830,10 +845,7 @@ mod tests {
                 .iter()
                 .map(|(h, _)| HARNESSES.iter().position(|x| x == h).unwrap())
                 .collect();
-            assert!(
-                order.windows(2).all(|w| w[0] < w[1]),
-                "segments keep harness order"
-            );
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "segments keep harness order");
         }
         assert_ne!(series_color("claude"), series_color("codex"));
         // `niceTicks`: a fourth tick only when the third falls short of the maximum.
@@ -841,10 +853,7 @@ mod tests {
             chart_ticks(2_900.0, UsageMetric::Tokens),
             [0.0, 1_000.0, 2_000.0, 3_000.0]
         );
-        assert_eq!(
-            chart_ticks(1_800.0, UsageMetric::Tokens),
-            [0.0, 1_000.0, 2_000.0]
-        );
+        assert_eq!(chart_ticks(1_800.0, UsageMetric::Tokens), [0.0, 1_000.0, 2_000.0]);
         assert_eq!(format_tick(2_500_000.0, UsageMetric::Tokens), "2.5M");
         assert_eq!(format_tick(12.5, UsageMetric::Cost), "$12.5");
         assert_eq!(format_tick(0.0, UsageMetric::Cost), "$0");
@@ -853,10 +862,8 @@ mod tests {
 
     #[test]
     fn ranges_match_vue_pills() {
-        let pills: Vec<(&str, u32)> = UsagePeriod::ALL
-            .iter()
-            .map(|p| (p.label(), p.days()))
-            .collect();
+        let pills: Vec<(&str, u32)> =
+            UsagePeriod::ALL.iter().map(|p| (p.label(), p.days())).collect();
         assert_eq!(pills, [("Today", 1), ("7d", 7), ("30d", 30), ("90d", 90)]);
         let mut s = AppState::demo();
         for period in UsagePeriod::ALL {
@@ -881,11 +888,7 @@ mod tests {
             let s = demo_summary(days);
             assert_eq!(s.day_keys.len(), days as usize);
             assert_eq!(s.day_keys.last().map(String::as_str), Some("2026-12-10"));
-            assert!(
-                daily_totals(&s, UsageMetric::Tokens)
-                    .iter()
-                    .all(|(_, v)| *v > 0.0)
-            );
+            assert!(daily_totals(&s, UsageMetric::Tokens).iter().all(|(_, v)| *v > 0.0));
         }
     }
 }

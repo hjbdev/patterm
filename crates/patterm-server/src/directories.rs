@@ -8,6 +8,7 @@ use patterm_protocol::directories::{DirectoryEntry, DirectoryListing, DirectoryQ
 
 use crate::error::{AppError, AppResult};
 use crate::paths;
+use patterm_platform::fs::HAS_DRIVES;
 
 const MAX_ENTRIES: usize = 500;
 
@@ -19,7 +20,14 @@ pub async fn list(query: DirectoryQuery) -> AppResult<DirectoryListing> {
         .map_err(AppError::internal)?
 }
 
+/// On a Windows server the level above a drive's root lists the drives.
+/// Mirrors `DRIVES_PATH` in the clients.
+const DRIVES_PATH: &str = r"\\";
+
 fn read(query: &DirectoryQuery, home: &Path) -> AppResult<DirectoryListing> {
+    if HAS_DRIVES && query.path.trim() == DRIVES_PATH {
+        return Ok(drives(query, home));
+    }
     let requested = paths::expand_home(query.path.trim(), home);
     let folder = paths::normalise(&home.join(requested));
     let refused = |message: String| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
@@ -73,9 +81,30 @@ fn read(query: &DirectoryQuery, home: &Path) -> AppResult<DirectoryListing> {
         path: paths::utf8(&folder)?.to_owned(),
         parent: folder
             .parent()
-            .map(|parent| parent.to_string_lossy().into_owned()),
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .or_else(|| HAS_DRIVES.then(|| DRIVES_PATH.to_owned())),
         home: home.to_string_lossy().into_owned(),
         entries,
         truncated,
     })
+}
+
+fn drives(query: &DirectoryQuery, home: &Path) -> DirectoryListing {
+    let needle = query.filter.to_lowercase();
+    let entries = patterm_platform::fs::drives()
+        .into_iter()
+        .filter(|path| path.to_lowercase().contains(&needle))
+        .map(|path| DirectoryEntry {
+            name: path.trim_end_matches('\\').to_owned(),
+            path,
+            git: false,
+        })
+        .collect();
+    DirectoryListing {
+        path: DRIVES_PATH.to_owned(),
+        parent: None,
+        home: home.to_string_lossy().into_owned(),
+        entries,
+        truncated: false,
+    }
 }

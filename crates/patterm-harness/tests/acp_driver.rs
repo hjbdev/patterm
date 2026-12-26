@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{ContentBlock, TextContent};
-use patterm_harness::acp::{AcpDriver, AcpEvent, AcpLaunch, AcpStatus};
+use patterm_harness::acp::{
+    AcpDriver, AcpEvent, AcpLaunch, AcpNotice, AcpSetting, AcpStatus, McpPolicy,
+};
 use patterm_harness::{Event, PermissionReply};
 use serde_json::{Value, json};
 use support::Scratch;
@@ -40,6 +42,19 @@ fn main() -> ExitCode {
             ("resume_reapplies_saved_controls", || {
                 Box::pin(resume_reapplies_saved_controls())
             }),
+            ("resume_restores_ask_and_missing_policy", || {
+                Box::pin(resume_restores_ask_and_missing_policy())
+            }),
+            ("resume_fails_closed_for_unreadable_settings", || {
+                Box::pin(resume_fails_closed_for_unreadable_settings())
+            }),
+            ("resume_migrates_legacy_per_session_settings", || {
+                Box::pin(resume_migrates_legacy_per_session_settings())
+            }),
+            (
+                "auto_approval_managed_forces_default_and_disables_mcp_auto_allow",
+                || Box::pin(auto_approval_managed_forces_default_and_disables_mcp_auto_allow()),
+            ),
         ],
     )
 }
@@ -64,6 +79,7 @@ fn launch(scratch: &Scratch, resume_id: Option<&str>) -> AcpLaunch {
         mcp_servers: Vec::new(),
         settings_directory: scratch.0.join("settings"),
         brain,
+        auto_approval_managed: false,
         capture: None,
     }
 }
@@ -247,6 +263,206 @@ async fn resume_reapplies_saved_controls() {
     }
 }
 
+async fn resume_restores_ask_and_missing_policy() {
+    let scratch = Scratch::new("acp-policy-ask");
+    let settings = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = settings.clone();
+    let (driver, _events) = start(fresh).await;
+    driver
+        .configure(AcpSetting::McpPolicy(McpPolicy::Ask))
+        .await
+        .unwrap();
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = settings;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+
+    // A conversation with no saved file keeps the default allow policy.
+    let missing = Scratch::new("acp-policy-missing");
+    let mut resumed = launch(&missing, Some(SESSION));
+    resumed.settings_directory = missing.0.join("harness/acp/settings");
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, mut events) = AcpDriver::start(resumed).unwrap();
+    let mut unreadable = false;
+    loop {
+        let event = next(&mut events, |_| true).await;
+        if matches!(&event, AcpEvent::Notice(AcpNotice::SettingsUnreadable(_))) {
+            unreadable = true;
+        }
+        if matches!(event, AcpEvent::Status(AcpStatus::Idle)) {
+            break;
+        }
+    }
+    assert!(!unreadable);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
+}
+
+async fn resume_fails_closed_for_unreadable_settings() {
+    let scratch = Scratch::new("acp-policy-unreadable");
+    let settings = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = settings.clone();
+    let (driver, _events) = start(fresh).await;
+    driver.stop().await;
+    let path = std::fs::read_dir(&settings)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&path, b"not json").unwrap();
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = settings;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, mut events) = AcpDriver::start(resumed).unwrap();
+    let mut unreadable = false;
+    loop {
+        let event = next(&mut events, |_| true).await;
+        if matches!(&event, AcpEvent::Notice(AcpNotice::SettingsUnreadable(_))) {
+            unreadable = true;
+        }
+        if matches!(event, AcpEvent::Status(AcpStatus::Idle)) {
+            break;
+        }
+    }
+    assert!(unreadable);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+}
+
+async fn resume_migrates_legacy_per_session_settings() {
+    let scratch = Scratch::new("acp-policy-legacy");
+    let legacy = scratch.0.join("agents/session_old/settings");
+    let stable = scratch.0.join("harness/acp/settings");
+    let mut fresh = launch(&scratch, None);
+    fresh.settings_directory = legacy.clone();
+    let (driver, _events) = start(fresh).await;
+    driver
+        .configure(AcpSetting::McpPolicy(McpPolicy::Ask))
+        .await
+        .unwrap();
+    driver.stop().await;
+
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = stable.clone();
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Ask);
+    driver.stop().await;
+    assert_eq!(std::fs::read_dir(&stable).unwrap().count(), 1);
+
+    // A stale legacy Ask must not override the stable saved policy.
+    let stable_path = std::fs::read_dir(&stable)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&stable_path, br#"{"mcpPolicy":"allow"}"#).unwrap();
+    let legacy_path = std::fs::read_dir(&legacy)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&legacy_path, br#"{"mcpPolicy":"ask"}"#).unwrap();
+    let mut resumed = launch(&scratch, Some(SESSION));
+    resumed.settings_directory = stable;
+    resumed.model = None;
+    resumed.reasoning = None;
+    let (driver, _events) = start(resumed).await;
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    driver.stop().await;
+}
+
+async fn auto_approval_managed_forces_default_and_disables_mcp_auto_allow() {
+    let scratch = Scratch::new("acp-auto-managed");
+    let mut cfg = launch(&scratch, None);
+    cfg.auto_approval_managed = true;
+    let (driver, mut events) = start(cfg).await;
+    let mode_of = |d: &AcpDriver| {
+        d.snapshot()
+            .controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "mode")
+            .and_then(|o| o["currentValue"].as_str())
+            .map(str::to_owned)
+    };
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(
+        mode_of(&driver).as_deref(),
+        Some("default"),
+        "managed ACP session forces default mode"
+    );
+    // Toggle off restores unmanaged state without corrupting saved policy, and waits for native confirmation.
+    assert!(driver.set_auto_approval_managed(false).await.unwrap());
+    assert!(!driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(driver.snapshot().controls.mcp_policy, McpPolicy::Allow);
+    // Toggle back on confirms native `default` mode synchronously against the fake ACP daemon.
+    assert!(driver.set_auto_approval_managed(true).await.unwrap());
+    assert_eq!(mode_of(&driver).as_deref(), Some("default"));
+
+    // Busy turn: On -> Off(deferred) keeps auto_approval_managed=true until native restore,
+    // and reversing back Off -> On before turn end cancels the deferred disable immediately.
+    prompt(&driver, "hold").await;
+    next(&mut events, |event| says(event, "holding")).await;
+    assert!(
+        !driver.set_auto_approval_managed(false).await.unwrap(),
+        "disabling while busy must defer until turn ends"
+    );
+    assert!(
+        driver.snapshot().controls.auto_approval_managed,
+        "deferred disable must not clear auto_approval_managed before native restore"
+    );
+    assert!(
+        driver.set_auto_approval_managed(true).await.unwrap(),
+        "reversing a deferred toggle back to confirmed state must cancel pending immediately"
+    );
+    driver.interrupt().unwrap();
+    next(&mut events, |event| {
+        matches!(event, AcpEvent::Status(AcpStatus::Idle))
+    })
+    .await;
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    assert_eq!(
+        mode_of(&driver).as_deref(),
+        Some("default"),
+        "cancelled deferred disable must not restore native auto after turn ends"
+    );
+
+    // Busy turn: On -> Off(deferred) stays managed while busy and only transitions to Idle
+    // after the deferred native restore confirms `mode = auto` and `auto_approval_managed = false`.
+    prompt(&driver, "hold").await;
+    next(&mut events, |event| says(event, "holding")).await;
+    assert!(!driver.set_auto_approval_managed(false).await.unwrap());
+    assert!(driver.snapshot().controls.auto_approval_managed);
+    driver.interrupt().unwrap();
+    next(&mut events, |event| {
+        matches!(event, AcpEvent::Status(AcpStatus::Idle))
+    })
+    .await;
+    assert!(
+        !driver.snapshot().controls.auto_approval_managed,
+        "deferred disable must be confirmed before Idle is emitted"
+    );
+    assert_eq!(mode_of(&driver).as_deref(), Some("auto"));
+
+    driver.stop().await;
+}
+
 /// The fake agent: ACP JSON-RPC on stdio, scripted by prompt text. It
 /// writes the transcript rows agy writes, which confirm a prompt arrived.
 fn fake() {
@@ -254,7 +470,7 @@ fn fake() {
         .join(SESSION)
         .join(".system_generated/logs");
     std::fs::create_dir_all(&transcript).unwrap();
-    let transcript = transcript.join("transcript.jsonl");
+    let transcript = transcript.join("transcript_full.jsonl");
     let mut out = std::io::stdout();
     let mut send = |value: Value| {
         writeln!(out, "{value}").unwrap();

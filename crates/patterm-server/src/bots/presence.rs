@@ -41,7 +41,9 @@ struct ProcessState {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl super::Bots {
@@ -376,7 +378,6 @@ fn classify_execute_code(code: &str) -> (BotPresenceCategory, &'static str) {
     for needle in [
         "send_chat_message",
         "discord_reply",
-        "assistant_memory",
         "browser_",
         "html_render",
         "figure_render",
@@ -394,12 +395,8 @@ pub fn classify_tool_name(name: &str) -> (BotPresenceCategory, &'static str) {
     if name == "send_chat_message" || name == "discord_reply" {
         return (BotPresenceCategory::Replying, "Replying");
     }
-    if name.starts_with("assistant_memory")
-        || matches!(name, "session_context" | "todo_list" | "scratchpad_list")
-        || name.starts_with("todo_")
-        || name.starts_with("scratchpad_")
-    {
-        return (BotPresenceCategory::Memory, "Checking memory");
+    if name == "session_context" || name.starts_with("todo_") || name.starts_with("scratchpad_") {
+        return (BotPresenceCategory::Memory, "Checking notes");
     }
     if name.starts_with("spawn_agent")
         || name == "invoke_subagent"
@@ -464,8 +461,8 @@ mod tests {
             (BotPresenceCategory::Replying, "Replying")
         );
         assert_eq!(
-            classify_tool_name("assistant_memory_search"),
-            (BotPresenceCategory::Memory, "Checking memory")
+            classify_tool_name("todo_list"),
+            (BotPresenceCategory::Memory, "Checking notes")
         );
         assert_eq!(
             classify_tool_name("spawn_agent"),

@@ -24,7 +24,6 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
 use crate::app::App;
-use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::DataChanged;
 use crate::{processes, projects};
@@ -195,7 +194,15 @@ impl Workbench {
     /// Versions this host's own projects for paired hosts. True when they
     /// changed since the last version.
     fn publish_local(&self, state: &mut State, local: &WorkbenchSnapshot) -> AppResult<bool> {
-        let json = serde_json::json!({ "projects": serde_json::to_value(&local.projects)? });
+        // Projects read by paired hosts say this host announces history
+        // changes, so their clients may cache this host's history reads.
+        let mut projects = serde_json::to_value(&local.projects)?;
+        for project in projects.as_array_mut().into_iter().flatten() {
+            if let Some(project) = project.get_mut("project").and_then(Value::as_object_mut) {
+                project.insert("sharesHistory".to_owned(), Value::Bool(true));
+            }
+        }
+        let json = serde_json::json!({ "projects": projects });
         let changes = state
             .local
             .as_ref()
@@ -311,7 +318,7 @@ impl Workbench {
             .chain(projects::list_hidden(&app.db).await?)
         {
             let project_sessions =
-                sessions::for_workbench(&app.db, &project.id, &since, &mut status_labels).await?;
+                sessions::for_workbench(app, &project.id, &since, &mut status_labels).await?;
             workbench.push(ProjectWorkbench {
                 worktrees: worktrees.remove(&project.id).unwrap_or_default(),
                 timers: timers.remove(&project.id).unwrap_or_default(),
@@ -321,6 +328,7 @@ impl Workbench {
                     project,
                     remotes: Vec::new(),
                     host_id: None,
+                    shares_history: None,
                 },
                 project_sessions,
             });
@@ -335,13 +343,13 @@ impl Workbench {
 }
 
 /// A process whether or not the snapshot still lists it.
-pub async fn record(db: &Database, query: WorkbenchRecordQuery) -> AppResult<WorkbenchRecord> {
+pub async fn record(app: &App, query: WorkbenchRecordQuery) -> AppResult<WorkbenchRecord> {
     let process = match &query.process_id {
-        Some(process_id) => processes::in_project(db, &query.project_id, process_id).await?,
+        Some(process_id) => processes::in_project(&app.db, &query.project_id, process_id).await?,
         None => None,
     };
     let session = sessions::record(
-        db,
+        app,
         &query.project_id,
         query.session_id.as_deref(),
         query.process_id.as_deref(),
@@ -367,4 +375,68 @@ fn not_built() -> AppError {
         StatusCode::SERVICE_UNAVAILABLE,
         "The workbench is not built yet",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patterm_protocol::projects::{Project, ProjectKind};
+
+    #[test]
+    fn paired_host_reads_mark_projects_as_announcing_history() {
+        let workbench = Workbench::default();
+        let mut state = State::default();
+        let project = ProjectWorkbench {
+            project: WorkbenchProject {
+                project: Project {
+                    id: "project_a".to_owned(),
+                    name: "Alpha".to_owned(),
+                    path: "/a".to_owned(),
+                    logo: None,
+                    kind: ProjectKind::Workspace,
+                    snoozed_until: None,
+                    host: None,
+                },
+                context_revision: 0,
+                remotes: Vec::new(),
+                host_id: None,
+                shares_history: None,
+            },
+            project_sessions: Vec::new(),
+            processes: Vec::new(),
+            worktrees: Vec::new(),
+            timers: Vec::new(),
+        };
+        let mut snapshot = WorkbenchSnapshot {
+            projects: vec![project],
+            harnesses: Vec::new(),
+            sidebar_state: SidebarState::default(),
+            terminal_available: true,
+        };
+        assert!(
+            workbench
+                .publish_local(&mut state, &snapshot)
+                .expect("first publish")
+        );
+        assert_eq!(
+            state.local.as_ref().expect("local")["projects"][0]["project"]["sharesHistory"],
+            Value::Bool(true),
+            "a project read by a paired host advertises its history announcements"
+        );
+        snapshot.projects[0].project.project.name = "Alpha renamed".into();
+        assert!(
+            workbench
+                .publish_local(&mut state, &snapshot)
+                .expect("patch")
+        );
+        let patch = state.local_history.back().expect("patch");
+        assert_eq!(
+            patch.changes.projects.as_ref().expect("projects").change[0]
+                .project
+                .as_ref()
+                .expect("project")["sharesHistory"],
+            Value::Bool(true),
+            "a project summary patch keeps the capability"
+        );
+    }
 }

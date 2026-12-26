@@ -31,7 +31,7 @@ impl Agents {
         let Some(native_id) = focus_native_id(digest_id) else {
             return Ok(FocusOutcome::NotAdmitted);
         };
-        // Before waking or pushing memory, make sure the bot is still on
+        // Before waking, make sure the bot is still on
         // with Focus off. The writer repeats this at the fence.
         let Some(bot) = crate::bots::settings::bot(&app.db, bot_id).await? else {
             return Ok(FocusOutcome::NotAdmitted);
@@ -39,10 +39,10 @@ impl Agents {
         if !bot.enabled || inbox::focus(&app.db, bot_id).await?.enabled {
             return Ok(FocusOutcome::NotAdmitted);
         }
-        // Before waking or pushing memory, make sure this process is both
+        // Before waking, make sure this process is both
         // the bot's current trusted database route and the route this
         // server has tracked. A digest ID alone must not let a stale or
-        // arbitrary process be woken or given memory, even if a lingering
+        // arbitrary process be woken, even if a lingering
         // host registration still exists.
         let Some(tracked_before) = self.session_of(process_id) else {
             return Ok(FocusOutcome::NotAdmitted);
@@ -62,8 +62,7 @@ impl Agents {
         if session_id != before || self.session_of(process_id).as_deref() != Some(&session_id) {
             return Ok(FocusOutcome::NotAdmitted);
         }
-        self.push_memory(app, process_id, &session_id).await;
-        // A prompt held while waking or pushing memory still goes first.
+        // A prompt held while waking still goes first.
         if next_held(&app.db, process_id).await?.is_some() {
             return Ok(FocusOutcome::Backlog);
         }

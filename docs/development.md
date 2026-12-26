@@ -1,175 +1,169 @@
 # Development
 
-Use Node >=24 <27, pnpm v11, Rust/Cargo, Git, and the agent CLIs you want to run.
-Source builds require Node >=24.11 <27 for the pinned Vite+ renderer toolchain.
-The packaged server retains its Node >=24 <27 runtime requirement.
-Building from source on Linux also requires glibc >=2.35 for the native
-TypeScript checker; Alpine/musl is unsupported. This applies to development
-commands and `./install.sh` from source. Packaged releases omit the compiler
-and do not acquire this requirement.
-The server uses Node's built-in `node:sqlite`; it does not need Electron or a
-graphical session at runtime.
+You need Rust 1.100 or later, Git, and the agent CLIs you want to run. There are
+two Cargo workspaces: the server and its helpers at the root, and the Rune client
+in `ui/`. `AGENTS.md` lists the checks to run on both.
+
+The web client also needs the `wasm32-unknown-unknown` target, and
+`wasm-bindgen` at the version in `ui/Cargo.lock`. Build it with
+`bash ui/scripts/build-web.sh`; a server run from a checkout finds it in
+`ui/target/web`. `./install.sh` builds its own copy.
+
+Node 24 or later runs the release scripts and their tests. Their one dependency
+comes from `pnpm install`, with pnpm 11; in a worktree inside another checkout,
+add `--ignore-workspace`.
+
+To try a server without touching an installed one, give it a data directory and
+port of its own:
 
 ```sh
-pnpm install
-pnpm run typecheck
-pnpm run check
-pnpm run build:server
-node --test tests/serviceInstallerSmoke.mjs
+cargo build
+PATTERM_DATA_DIR=/tmp/patterm-dev PATTERM_PORT=18787 \
+  PATTERM_PUBLIC_ORIGIN=http://localhost:18787 target/debug/patterm-server
+PATTERM_SERVER_URL=http://localhost:18787 cargo run --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
 ```
 
-`build:server` compiles the Node application, renderer, MCP shim, and release
-Rust sidecar. `start:server` runs the built server. For desktop development,
-use `pnpm run dev`; `pnpm run build` builds desktop artefacts.
-Install the desktop app and background server from source with `./install.sh`. Launch the GUI
-with `patterm`, or start the systemd user service without a window:
+Install the desktop app and background server from source with `./install.sh`,
+and update them with `./update.sh`; pass `--debug` for debug builds. Launch the
+app with `patterm`, or start the systemd user service without a window:
 
 ```sh
 patterm --headless
 ```
 
-`install.sh` and `update.sh` install the release build of the terminal sidecar.
-Pass `--debug` to give the desktop app the debug build instead; the service
-always runs the release build.
+To open Patterm from your other devices, choose **Tailscale** in Settings ›
+Remote access. Tailscale must already be installed and connected. Restrict the
+machine's TCP port 443 to your identity in tailnet policy first. If Tailscale
+requires administrator permission, grant your account operator access once with
+`sudo tailscale set --operator="$USER"`. Run Patterm without sudo. See
+[running from source](running-from-source.md) for what each choice does.
+Patterm manages the route only for the default service data directory. With a
+custom `PATTERM_DATA_DIR`, don't apply a Remote access choice, because it
+replaces `PATTERM_PUBLIC_ORIGIN`. Set that origin and Tailscale Serve up
+yourself, as that page describes.
 
-For automatic Tailscale hostname detection and HTTPS proxy setup, run this on the
-machine hosting Patterm:
-
-```sh
-patterm --headless --tailscale-serve
-```
-
-Tailscale must already be installed and connected. Restrict the machine's TCP
-port 443 to your identity in tailnet policy before running this command. If
-Tailscale requires administrator permission, grant your account operator access
-once with `sudo tailscale set --operator="$USER"`. Run Patterm without sudo.
-Tailscale may print a link to enable HTTPS during setup.
-
-The command detects the machine's full Tailscale DNS name, prepares the user
-service, starts it, and configures `tailscale serve --bg --https=443` to proxy to
-the service's local port. It prints the HTTPS URL when setup succeeds. Existing
-service settings are retained, with only the browser origin updated if needed.
-If that update requires stopping a running service, it exits with instructions
-instead of interrupting agents. Conflicting routes and Funnel exposure on the
-endpoint are rejected. Repeating the command reuses a matching Serve route.
-It does not enable service startup at login or lingering.
-
-The first headless launch prepares `patterm.service` with a localhost origin
-(`http://localhost:8787` by default). Set `PATTERM_PUBLIC_ORIGIN` for a configured
-Tailscale origin. Existing service configuration is preserved. Subsequent launches
-start the same service; they do not restart it or interrupt its agents.
+The installer prepares `patterm.service`, and `patterm --headless` starts it. Later
+launches start the same service; they do not restart it or interrupt its agents.
 Use `systemctl --user stop patterm.service` to stop it. Starting the service does
 not enable startup at login or persistence after logout; see [running from source](running-from-source.md).
-Desktop and server keep separate data directories.
 
-The installer replaces the `patterm-desktop` launcher with `patterm`. It retains
-the existing desktop application and data paths so projects and history remain
-available. Remove any unrelated `/usr/local/bin/patterm` installation before using
-the new command. Stop the background service before reinstalling.
+Remove any unrelated `/usr/local/bin/patterm` installation before using the new
+command. Stop the background service before reinstalling.
 
-## macOS
+## macOS and Windows
 
-Install or update the latest release without administrator access:
+Releases carry the Rust server and the Rune app for macOS (Apple silicon and
+Intel) and Windows 10 (1809 or later) and 11 on x64. They are experimental:
+automated checks pass, but hands-on testing with agent CLIs is still needed.
+No administrator access is needed. On macOS:
 
 ```sh
 curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash
 ```
 
-Quit Patterm and rerun the same command to update. The installer checks the
-archive checksum and app signature, installs in `~/Applications`, and keeps
-`Patterm.previous.app`. If Patterm is already in `/Applications`, it updates
-that copy instead; that directory must be writable. Set
-`PATTERM_MAC_APPLICATIONS_DIR` to choose another directory. It refuses updates
-while the installed app runs, accidental downgrades, and concurrent installs.
-A failed app switch restores the old app; app data stays separate. Use
-`--version` to select a release, and `--allow-downgrade` only with a matching
-pre-migration database backup. Gatekeeper approval may still be required.
-
-You can also download `patterm-<version>-macos-arm64.zip` for Apple Silicon or
-`patterm-<version>-macos-x64.zip` for Intel from the
-[release assets](https://github.com/hjbdev/patterm/releases). Each zip has a
-matching `.sha256` file. Unzip it, move `Patterm.app` to Applications, and open it.
-Install and sign into your agent CLIs separately.
-
-These experimental builds are ad-hoc signed, not signed with an Apple Developer
-ID or notarized. macOS may block opening a downloaded app; after attempting to
-open it, use **System Settings → Privacy & Security → Open Anyway** if you trust
-the build. Hands-on testing with agent CLIs is still needed before treating
-these builds as supported. The Linux service installer does not apply to macOS.
-
-CI uploads both architectures as `macos-arm64` and `macos-x64` artifacts on pull
-requests and pushes to main. Tagged releases attach the same app zip format.
-To package locally on a Mac of the target architecture:
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run build:main
-pnpm run build:renderer
-pnpm run build:mcp
-pnpm run build:sidecar:release
-node scripts/release/package-macos.mjs --version 0.1.0 --sidecar target/release/patterm-terminal-core --out out/release
-MAC_PACKAGE_DIRECTORY=out/release node --test tests/macPackageSmoke.mjs
-```
-
-## Windows
-
-Windows desktop builds are experimental, including those attached to stable
-releases. Automated checks pass, but hands-on testing with agent CLIs is still
-needed before treating these builds as supported.
-
-Install the latest Windows x64 release from PowerShell (no administrator access needed):
+On Windows, from PowerShell:
 
 ```powershell
 irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1 | iex
-patterm
 ```
 
-The installer checks the zip’s SHA-256 and installs under `%LOCALAPPDATA%\Patterm`,
-with a Patterm entry in your Start menu and a `patterm` command on your user PATH.
-Run the installer again to select the latest release; the Start menu shortcut
-follows the selected version. The installer refuses updates while the installed
-app runs; quit Patterm and rerun the same command. It blocks concurrent installs
-and accidental downgrades, and switches the launcher only after setup succeeds.
-If an update fails, the previous launcher remains usable; rerun to retry.
-App data and native CLI transcripts stay separate from the installed versions.
-For a specific release, download `install.ps1` and run it with `-Version 0.1.1`.
-Use `-AllowDowngrade` only with a matching pre-migration database backup.
+The installer starts Patterm's service, which also starts when you sign in, and
+adds Patterm to `~/Applications` or the Start menu and a `patterm` command. The
+service listens on port 8787, or `PATTERM_PORT` if you set it for the first
+install; the installer stops if another program has the port. For another port it
+also writes the app's server to `~/.config/patterm-shell/config.json`, unless that
+file exists. If you change the port later, change it there too. Install and sign in
+to your agent CLIs separately.
 
-The desktop app runs natively on Windows 10 (1809 or later) and 11. To run from
-source instead, install Node 24 or later, pnpm 11, Rust with the MSVC toolchain,
-and Git for Windows, then run from PowerShell:
+Update from Settings › About, or by hand:
 
-```powershell
-pnpm install
-pnpm run dev
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install-macos.sh | bash -s -- --update
 ```
 
-Agents use Integrated hosts on Windows. Terminals and commands use PowerShell
-7 when it is installed, otherwise Windows PowerShell. Agent CLIs installed by
-npm or pnpm as `.cmd` shims are started through their Node scripts. Data lives
-in `%LOCALAPPDATA%\patterm-desktop` (`patterm-desktop-dev` for development
-builds).
-
-Terminals run in detached hosts, so they keep running when the app restarts.
-**Quit Patterm** stops every host. If the app crashes, its hosts keep their
-agents until the next start reconnects to them or a quit stops them.
-Integrated Codex agents talk to `codex app-server` over stdio on Windows.
-
-Some tests create symbolic links and skip those checks unless Windows allows
-it (Developer Mode or an elevated shell).
-
-Releases attach `patterm-<version>-windows-x64.zip`, and each CI run
-uploads the same build as an artifact. Unzip it anywhere and run `Patterm.cmd`.
-Build one locally after `pnpm run build:main`, `build:renderer`, `build:mcp`,
-and `build:sidecar:release`:
-
 ```powershell
-node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar target/release/patterm-terminal-core.exe --out release
+& ([scriptblock]::Create((irm https://github.com/hjbdev/patterm/releases/latest/download/install.ps1))) -Update
+```
+
+Add `--version 1.2.0` or `-Version 1.2.0` to choose a release. The installers
+refuse to go back to an older one.
+
+Releases aren't signed with an Apple Developer ID, notarised, or signed for
+Windows. Neither command marks its download as coming from the internet, so
+Gatekeeper and SmartScreen don't ask. They may if you download files in a
+browser. The zips need the installer: unpacking one doesn't install it.
+
+### Coming from the Electron app
+
+Releases up to 0.8 and the 0.9.0 prereleases to beta.15 had an Electron app on
+macOS and Windows. It doesn't update to this version: it says the release has no
+package for it. Quit it, then run the command above, which refuses to install
+while it runs. Its projects and conversations aren't carried over. Its data stays
+untouched in `~/Library/Application Support/patterm-desktop` or
+`%LOCALAPPDATA%\patterm-desktop`, and so does the app:
+
+- On macOS, `~/Applications/Patterm.app` becomes `Patterm (earlier version).app`
+  there. A copy in `/Applications` stays where it is.
+- On Windows it stays in `%LOCALAPPDATA%\Patterm\versions`; run `Patterm.cmd` in
+  its version's directory to open it. The Start menu entry and the `patterm`
+  command open the new version. Electron points that entry back at the old app
+  when it first shows a notification.
+
+## macOS and Windows: the Rust server
+
+Releases attach `patterm-<version>-macos-arm64.zip`, `-macos-x64.zip` and
+`-windows-x64.zip`, with the installers `install-macos.sh` and `install.ps1`,
+which are `install-rust-macos.sh` and `install-rust.ps1` in `scripts/release`.
+The signed manifest names the zips under `macos-rust-<arch>` and
+`windows-rust-<arch>`, which the Electron app doesn't read. The server
+behaves as on Linux; only how the system is asked differs:
+
+| Linux | macOS | Windows |
+| --- | --- | --- |
+| systemd user service | `patterm-service`, a launchd agent started at sign-in | `patterm-service.exe`, started at sign-in from the user's `Run` key |
+| Host units (`systemd-run`) | launchd jobs of their own | Named job objects, outside the service's own job |
+| A unit's control group | The job's coalition | The job object |
+| SIGTERM | SIGTERM | The service closes the server's stdin; a unit's stop event |
+| Unix sockets, mode 0600 | The same | Named pipes only this user can open |
+| File modes 0600 and 0700 | The same | Access lists naming this user, SYSTEM and Administrators |
+| `~/.local/share/patterm-server` | The same: a socket's path has to stay under 104 bytes | `%LOCALAPPDATA%\patterm-server` |
+| Shell's environment | Login shell's environment | The user's variables in the registry |
+| `/proc` | `libproc` and `sysctl` | The Win32 equivalents |
+| The journal | `logs/server.log` in the data directory, `host.log` beside each host | The same |
+
+`crates/patterm-platform` holds these. Code elsewhere calls it and does not
+branch on the platform. The exceptions are a module with one implementation per
+platform (`hosts/units.rs`, `updates/installer.rs`, `patterm-service`) and facts
+about an agent CLI, which stay beside that CLI's code.
+
+On macOS the service needs someone signed in to the desktop, since agent CLIs
+keep their logins in that session's keychain. If a host is killed outright, what
+had detached from its terminals keeps running: launchd doesn't reliably say
+which processes a dead job left. The releases are ad-hoc signed, so macOS may
+ask again after an update before agents can read Desktop, Documents or
+Downloads. To uninstall on macOS, choose **Quit** in Patterm, then:
+
+```sh
+~/.local/share/patterm/current/target/release/patterm-service stop
+rm ~/Library/LaunchAgents/cloud.bayliss.patterm.*.plist ~/.local/bin/patterm
+rm -r ~/.local/share/patterm ~/Applications/Patterm.app
+```
+
+To build and test every package a tag would publish, without publishing anything,
+run the **Release rehearsal** workflow (`release-rust.yml`) on your branch.
+
+Check either build from Linux with zig as the C compiler
+(`pip install ziglang cargo-zigbuild`):
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+cargo-zigbuild clippy --workspace --target aarch64-apple-darwin
+cargo-zigbuild clippy --workspace --target x86_64-pc-windows-gnu
 ```
 
 ## Bot guidance
 
-`AgentContextService` supplies a shared delegation default to every bot,
+Patterm supplies a shared delegation default to every bot,
 including the built-in assistant: delegate substantial implementation,
 investigation, and review to Patterm task agents; handle simple questions, quick
 lookups, trivial actions, and coordination directly. Bots reuse the agent already
@@ -184,16 +178,21 @@ from the user”. The existing OpenCode context size limit still applies; long
 project lists and notes may be trimmed in the delivered context, without changing
 the saved settings.
 
-`BotService.context` builds the context and `HarnessLauncher` passes it through
-the same Integrated launch/resume path for all supported bot harnesses: Codex
+`crates/patterm-server/src/agents/context.rs` builds the context, which reaches
+each harness through the same Integrated launch/resume path for all supported bot harnesses: Codex
 developer instructions, Claude's appended system prompt, and OpenCode's Patterm
-session instruction entry. No harness configuration or memory setting is changed.
+session instruction entry. No harness configuration is changed.
 
 After updating Patterm, restart each running bot, including the assistant, to
 pick up changed runtime guidance. Resume its existing conversation when restarting;
 a fresh conversation is not required. A browser refresh or reconnect to an
 already running native host does not replace its launch context. Newly started
 bots receive the guidance immediately.
+
+## Native subagents
+
+The [native subagent guide](native-subagents/README.md) covers sidebar ownership,
+paired transcript references and the controls each harness supports.
 
 ## OpenCode
 
@@ -204,39 +203,11 @@ native sessions are rejected. It does not edit global OpenCode configuration.
 
 Stop and Close interrupt the attached session without stopping the shared server
 or unrelated sessions. Imported history remains readable; resuming requires the
-session to exist in OpenCode's server. Run `pnpm run test:opencode` for bridge
-regressions, or set `PATTERM_TEST_OPENCODE` to the absolute binary path for
-temporary-only shared-server acceptance tests without model calls.
-
-
-## Linux launch troubleshooting
-
-Patterm uses Electron's automatic Linux windowing behavior by default. On some Electron/Chromium GPU stacks, native Wayland can create a window but grey-screen before the renderer paints. The default launch path is the supported mode on Electron 42:
-
-```sh
-pnpm run dev
-patterm
-```
-
-Forced native Wayland is available as an experimental opt-in for testing virtual-keyboard tools such as Sotto or `wtype`:
-
-```sh
-PATTERM_ENABLE_WAYLAND=1 pnpm run dev
-PATTERM_ENABLE_WAYLAND=1 patterm
-```
-
-If native Wayland grey-screens, `PATTERM_DISABLE_GPU=1` can help diagnose the compositor path but is not expected to fix every Ozone failure:
-
-```sh
-PATTERM_ENABLE_WAYLAND=1 PATTERM_DISABLE_GPU=1 pnpm run dev
-```
-
-The selected launch mode is written to `debug.log` as `startup` / `launch.windowing`.
-
+session to exist in OpenCode's server.
 
 ## Bot notification replies
 
-`AgentContextService` supplies the same notification rule to every bot, including
+Patterm supplies the same notification rule to every bot, including
 the assistant, independently of digest subscriptions. Process notifications,
 reports, messages and timer callbacks and perform any required internal work;
 only send user-facing text when there is a useful update or user action. Important
@@ -244,10 +215,10 @@ failures, user decisions and substantive progress or results still warrant a
 reply. Silence must never be implemented by muting, dropping or suppressing
 operational notifications.
 
-`BotService.context` builds this application guidance on launch and resume for
+`context.rs` builds this application guidance on launch and resume for
 existing and new bots. Codex receives developer instructions on thread start or
 resume, Claude receives an appended system prompt, and OpenCode receives the
-`patterm` session instruction entry. No saved bot settings or shared memory need
+`patterm` session instruction entry. No saved bot settings need
 changing. After updating the application, restart already-running bots (including
 the assistant) with **resume** to load it; a fresh conversation is unnecessary.
 This change does not restart bots or the live service automatically.

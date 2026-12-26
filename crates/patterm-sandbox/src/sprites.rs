@@ -1,6 +1,6 @@
-//! Direct Sprites 2 HTTP/WebSocket API client (`Sprites-Api-Version: 2026-12-01`),
-//! owned-prefix safety enforcement, verified deletion, credential hygiene, and
-//! scoped loopback WebSocket <-> Sprites `/exec` stdio bridging.
+//! Direct Fly.io Sprites 2 [`SandboxDriver`] implementation
+//! (`Sprites-Api-Version: 2026-12-01`) covering ONLY lifecycle, reconnect,
+//! streamed exec/file transfer, and verified 404 destruction.
 //!
 //! Uses only Sprites 2 `2026-12-01` routes:
 //! - `GET /v1/sprites`
@@ -10,26 +10,28 @@
 //! - `WS(S) /v1/sprites/{name}/exec` (non-TTY binary stream protocol)
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use crate::driver::{BoxFuture, validate_owned_prefix};
+pub use crate::driver::{
+    ExecOutput, ExecStreamEvent, MAX_EXEC_OUTPUT_BYTES, STRIPPED_SANDBOX_ENV_VARS, SandboxDriver,
+    SandboxExecStream, SandboxInstance, make_owned_instance_name as make_owned_sprite_name,
+    scrub_sandbox_env, validate_owned_instance_name as validate_owned_sprite_name,
+};
 
 /// Product-facing provider label.
 pub const PROVIDER_LABEL: &str = "Sprites";
@@ -38,11 +40,6 @@ pub const SPRITES_API_VERSION_HEADER: &str = "Sprites-Api-Version";
 pub const SPRITES_API_VERSION: &str = "2026-12-01";
 pub const DEFAULT_OWNED_PREFIX: &str = "patterm-sb-";
 
-/// Environment variables stripped from sandboxed harness child processes and
-/// helper commands so provider tokens never leak outside the server runtime.
-pub const STRIPPED_SANDBOX_ENV_VARS: &[&str] =
-    &["SPRITES_TOKEN", "FLY_API_TOKEN", "PATTERM_SPRITES_TOKEN"];
-
 // Sprites 2 non-TTY binary exec stream tags.
 pub const STREAM_STDIN: u8 = 0;
 pub const STREAM_STDOUT: u8 = 1;
@@ -50,13 +47,16 @@ pub const STREAM_STDERR: u8 = 2;
 pub const STREAM_EXIT: u8 = 3;
 pub const STREAM_STDIN_EOF: u8 = 4;
 
-const MAX_SPRITE_NAME_LEN: usize = 63;
 const STDIN_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_EXEC_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BRIDGE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const DELETE_VERIFY_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Backward-compatible alias for [`SandboxInstance`].
+pub type SpriteRecord = SandboxInstance;
+
+/// Backward-compatible alias for [`SpritesDriver`].
+pub type SpritesClient = SpritesDriver;
 
 pub trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
@@ -72,113 +72,18 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Removes Sprites/Fly provider token variables from a process environment list.
-pub fn scrub_sandbox_env(env: &mut Vec<(String, String)>) {
-    env.retain(|(key, _)| {
-        !STRIPPED_SANDBOX_ENV_VARS
-            .iter()
-            .any(|stripped| key.eq_ignore_ascii_case(stripped))
-    });
-}
-
-/// Constructs a DNS-safe Sprite name guaranteed to carry `prefix`.
-pub fn make_owned_sprite_name(prefix: &str, id_suffix: &str) -> Result<String> {
-    validate_owned_prefix(prefix)?;
-    let max_suffix_len = MAX_SPRITE_NAME_LEN
-        .checked_sub(prefix.len())
-        .filter(|&n| n > 0)
-        .ok_or_else(|| anyhow!("owned sprite prefix '{prefix}' leaves no room for suffix"))?;
-
-    let mut clean = String::new();
-    let mut prev_dash = false;
-    for ch in id_suffix.chars() {
-        if clean.len() >= max_suffix_len {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            clean.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if matches!(ch, '-' | '_' | '.' | ' ') && !clean.is_empty() && !prev_dash {
-            clean.push('-');
-            prev_dash = true;
-        }
-    }
-    let clean = clean.trim_matches('-');
-    if clean.is_empty() {
-        bail!("sprite id suffix '{id_suffix}' contains no usable alphanumeric characters");
-    }
-    let candidate = format!("{prefix}{clean}");
-    validate_owned_sprite_name(prefix, &candidate)?;
-    Ok(candidate)
-}
-
-/// Enforces that `name` is a valid Sprite name owned by Patterm (`prefix`).
-pub fn validate_owned_sprite_name(prefix: &str, name: &str) -> Result<()> {
-    validate_owned_prefix(prefix)?;
-    if !name.starts_with(prefix) {
-        bail!("refusing operation on non-owned sprite '{name}': expected prefix '{prefix}'");
-    }
-    if name.len() <= prefix.len() {
-        bail!("sprite name '{name}' is missing an identifier after prefix '{prefix}'");
-    }
-    if name.len() > MAX_SPRITE_NAME_LEN {
-        bail!("sprite name '{name}' exceeds {MAX_SPRITE_NAME_LEN} characters");
-    }
-    let bytes = name.as_bytes();
-    if !bytes
-        .first()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        || !bytes
-            .last()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        bail!("sprite name '{name}' must start and end with a lowercase ASCII letter or digit");
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        bail!("sprite name '{name}' may contain only lowercase ASCII letters, digits, and '-'");
-    }
-    Ok(())
-}
-
-fn validate_owned_prefix(prefix: &str) -> Result<()> {
-    if prefix.is_empty() {
-        bail!("owned sprite prefix must be non-empty");
-    }
-    if prefix.len() >= MAX_SPRITE_NAME_LEN {
-        bail!("owned sprite prefix '{prefix}' is too long");
-    }
-    if !prefix
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        bail!(
-            "owned sprite prefix '{prefix}' must contain only lowercase ASCII letters, digits, and '-'"
-        );
-    }
-    if !prefix
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        bail!("owned sprite prefix '{prefix}' must start with a lowercase ASCII letter or digit");
-    }
-    Ok(())
-}
-
+/// Fly.io Sprites 2 implementation of [`SandboxDriver`].
 #[derive(Clone)]
-pub struct SpritesClient {
+pub struct SpritesDriver {
     base_url: String,
     token: String,
     owned_prefix: String,
     http: reqwest::Client,
 }
 
-impl fmt::Debug for SpritesClient {
+impl fmt::Debug for SpritesDriver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SpritesClient")
+        f.debug_struct("SpritesDriver")
             .field("base_url", &self.base_url)
             .field("owned_prefix", &self.owned_prefix)
             .field("token", &"<redacted>")
@@ -186,93 +91,7 @@ impl fmt::Debug for SpritesClient {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpriteRecord {
-    pub name: String,
-    pub id: Option<String>,
-    pub status: Option<String>,
-    pub url: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ExecOutput {
-    pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-impl ExecOutput {
-    pub fn stdout_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.stdout).into_owned()
-    }
-
-    pub fn stderr_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).into_owned()
-    }
-}
-
-/// Scoped loopback WebSocket bridge authenticating `codex app-server` with a
-/// per-session capability bearer token (constant-time SHA-256 check) and
-/// forwarding JSON-RPC frames over Sprites 2 `WS(S) /v1/sprites/{name}/exec`
-/// running `codex exec-server --listen stdio` inside the Sprite.
-///
-/// When the remote `/exec` stream drops or [`Self::close`] runs, active
-/// loopback connections are closed and no new connections are accepted so
-/// Codex `environment/status` transitions away from `ready`.
-pub struct ExecStdioBridge {
-    pub local_port: u16,
-    connected: Arc<AtomicBool>,
-    disconnected_rx: watch::Receiver<bool>,
-    shutdown_tx: watch::Sender<bool>,
-    stderr_tail: Arc<Mutex<String>>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl ExecStdioBridge {
-    pub fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}", self.local_port)
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
-    }
-
-    pub async fn wait_disconnected(&self) {
-        let mut rx = self.disconnected_rx.clone();
-        if *rx.borrow() || !self.is_connected() {
-            return;
-        }
-        while rx.changed().await.is_ok() {
-            if *rx.borrow() || !self.is_connected() {
-                return;
-            }
-        }
-    }
-
-    pub fn stderr_tail(&self) -> String {
-        match self.stderr_tail.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-
-    pub async fn close(mut self) {
-        self.connected.store(false, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
-    }
-}
-
-impl Drop for ExecStdioBridge {
-    fn drop(&mut self) {
-        self.connected.store(false, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
-    }
-}
-
-impl SpritesClient {
+impl SpritesDriver {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
         Self::with_owned_prefix(base_url, token, DEFAULT_OWNED_PREFIX)
     }
@@ -311,6 +130,10 @@ impl SpritesClient {
             owned_prefix,
             http,
         })
+    }
+
+    pub fn into_arc(self) -> Arc<dyn SandboxDriver> {
+        Arc::new(self)
     }
 
     pub fn base_url(&self) -> &str {
@@ -390,7 +213,7 @@ impl SpritesClient {
         Ok(())
     }
 
-    /// Lists only Sprites whose names start with this client's `owned_prefix`.
+    /// Lists only Sprites whose names start with this driver's `owned_prefix`.
     pub async fn list_owned_sprites(&self) -> Result<Vec<SpriteRecord>> {
         let mut records = Vec::new();
         let mut continuation: Option<String> = None;
@@ -561,7 +384,7 @@ impl SpritesClient {
         argv: &[String],
         cwd: Option<&str>,
         env: &[(String, String)],
-        stdin_file: &std::path::Path,
+        stdin_file: &Path,
         max_stdin_bytes: u64,
         timeout: Duration,
     ) -> Result<ExecOutput> {
@@ -586,6 +409,32 @@ impl SpritesClient {
             timeout,
         )
         .await
+    }
+
+    /// Opens a raw Sprites 2 `WS(S) /v1/sprites/{name}/exec` stream.
+    pub async fn open_raw_exec_stream(
+        &self,
+        name: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+    ) -> Result<SpritesWsStream> {
+        self.require_owned_name(name)?;
+        let path_and_query = self.build_exec_path_and_query(name, argv, cwd, env)?;
+        self.ws_connect(&path_and_query).await
+    }
+
+    /// Opens a provider-independent [`SandboxExecStream`] backed by Sprites 2
+    /// `WS(S) /v1/sprites/{name}/exec`.
+    pub async fn open_exec_stream(
+        &self,
+        name: &str,
+        argv: &[String],
+        cwd: Option<&str>,
+        env: &[(String, String)],
+    ) -> Result<Box<dyn SandboxExecStream>> {
+        let ws = self.open_raw_exec_stream(name, argv, cwd, env).await?;
+        Ok(Box::new(SpritesExecStream { ws }))
     }
 
     async fn exec_streaming_inner(
@@ -706,126 +555,6 @@ impl SpritesClient {
             .map_err(|_| anyhow!("Sprites exec timed out after {}s", timeout.as_secs()))?
     }
 
-    /// Opens a raw Sprites 2 `WS(S) /v1/sprites/{name}/exec` stream for
-    /// long-lived bidirectional stdio protocols (such as `patterm-ws-daemon`).
-    pub async fn open_exec_stream(
-        &self,
-        name: &str,
-        argv: &[String],
-        cwd: Option<&str>,
-        env: &[(String, String)],
-    ) -> Result<SpritesWsStream> {
-        self.require_owned_name(name)?;
-        let path_and_query = self.build_exec_path_and_query(name, argv, cwd, env)?;
-        self.ws_connect(&path_and_query).await
-    }
-
-    /// Starts a scoped loopback WebSocket listener on `127.0.0.1:0` requiring
-    /// `Authorization: Bearer <capability_token>` (constant-time SHA-256 check)
-    /// and bridging authorized connections to `codex exec-server --listen stdio`
-    /// inside the Sprite.
-    pub async fn open_codex_exec_bridge(
-        &self,
-        sprite_name: &str,
-        remote_codex_bin: &str,
-        remote_dir: &str,
-        capability_token: &str,
-    ) -> Result<ExecStdioBridge> {
-        self.require_owned_name(sprite_name)?;
-        if capability_token.trim().is_empty() {
-            bail!("Codex bridge capability token must be non-empty");
-        }
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("failed to bind loopback Codex exec-server bridge")?;
-        let local_port = listener
-            .local_addr()
-            .context("failed to read Codex bridge local address")?
-            .port();
-
-        let expected_sha256: [u8; 32] = Sha256::digest(capability_token.as_bytes()).into();
-        let connected = Arc::new(AtomicBool::new(true));
-        let (disconnected_tx, disconnected_rx) = watch::channel(false);
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-
-        let client = self.clone();
-        let sprite_name = sprite_name.to_owned();
-        let remote_codex_bin = remote_codex_bin.to_owned();
-        let remote_dir = remote_dir.to_owned();
-        let connected_for_task = Arc::clone(&connected);
-        let disconnected_tx_for_task = disconnected_tx.clone();
-        let shutdown_tx_for_task = shutdown_tx.clone();
-        let stderr_tail_for_task = Arc::clone(&stderr_tail);
-
-        let task = tokio::spawn(async move {
-            let mut active = Vec::<tokio::task::JoinHandle<()>>::new();
-            loop {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((socket, _)) = accepted else {
-                            break;
-                        };
-                        if !connected_for_task.load(Ordering::SeqCst) {
-                            drop(socket);
-                            break;
-                        }
-                        let _ = socket.set_nodelay(true);
-                        let client = client.clone();
-                        let sprite_name = sprite_name.clone();
-                        let remote_codex_bin = remote_codex_bin.clone();
-                        let remote_dir = remote_dir.clone();
-                        let mut conn_shutdown = shutdown_rx.clone();
-                        let connected_flag = Arc::clone(&connected_for_task);
-                        let disconnect_signal = disconnected_tx_for_task.clone();
-                        let shutdown_signal = shutdown_tx_for_task.clone();
-                        let stderr_slot = Arc::clone(&stderr_tail_for_task);
-
-                        let handle = tokio::spawn(async move {
-                            let outcome = bridge_ws_to_exec_stdio(
-                                socket,
-                                expected_sha256,
-                                &client,
-                                &sprite_name,
-                                &remote_codex_bin,
-                                &remote_dir,
-                                &mut conn_shutdown,
-                                &stderr_slot,
-                            )
-                            .await;
-                            if matches!(outcome, BridgeExit::RemoteDisconnected) {
-                                connected_flag.store(false, Ordering::SeqCst);
-                                let _ = disconnect_signal.send(true);
-                                let _ = shutdown_signal.send(true);
-                            }
-                        });
-                        active.retain(|h| !h.is_finished());
-                        active.push(handle);
-                    }
-                }
-            }
-            connected_for_task.store(false, Ordering::SeqCst);
-            let _ = disconnected_tx_for_task.send(true);
-            for handle in active {
-                let _ = tokio::time::timeout(Duration::from_millis(800), handle).await;
-            }
-        });
-
-        Ok(ExecStdioBridge {
-            local_port,
-            connected,
-            disconnected_rx,
-            shutdown_tx,
-            stderr_tail,
-            task: Some(task),
-        })
-    }
-
     fn build_exec_path_and_query(
         &self,
         name: &str,
@@ -862,10 +591,7 @@ impl SpritesClient {
         })
     }
 
-    async fn ws_connect(
-        &self,
-        path_and_query: &str,
-    ) -> Result<tokio_tungstenite::WebSocketStream<Pin<Box<dyn AsyncIo>>>> {
+    async fn ws_connect(&self, path_and_query: &str) -> Result<SpritesWsStream> {
         let parsed = url::Url::parse(&self.base_url).context("invalid Sprites API base URL")?;
         let secure = parsed.scheme() == "https";
         let host = parsed
@@ -921,199 +647,160 @@ impl SpritesClient {
     }
 }
 
-enum ExecStdin {
-    Bytes(Option<Vec<u8>>),
-    File {
-        path: std::path::PathBuf,
-        max_bytes: u64,
-    },
+impl SandboxDriver for SpritesDriver {
+    fn provider_label(&self) -> &str {
+        PROVIDER_LABEL
+    }
+
+    fn owned_prefix(&self) -> &str {
+        &self.owned_prefix
+    }
+
+    fn verify_credentials(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(SpritesDriver::verify_credentials(self))
+    }
+
+    fn create_instance<'a>(
+        &'a self,
+        name: &'a str,
+        labels: &'a [String],
+        config: Option<Value>,
+    ) -> BoxFuture<'a, Result<SandboxInstance>> {
+        Box::pin(SpritesDriver::create_sprite(self, name, labels, config))
+    }
+
+    fn get_instance<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<SandboxInstance>>> {
+        Box::pin(SpritesDriver::get_sprite(self, name))
+    }
+
+    fn list_owned_instances(&self) -> BoxFuture<'_, Result<Vec<SandboxInstance>>> {
+        Box::pin(SpritesDriver::list_owned_sprites(self))
+    }
+
+    fn delete_instance<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(SpritesDriver::delete_sprite(self, name))
+    }
+
+    fn exec<'a>(
+        &'a self,
+        name: &'a str,
+        argv: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [(String, String)],
+        stdin: Option<&'a [u8]>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<ExecOutput>> {
+        Box::pin(SpritesDriver::exec(
+            self, name, argv, cwd, env, stdin, timeout,
+        ))
+    }
+
+    fn exec_with_stdin_file<'a>(
+        &'a self,
+        name: &'a str,
+        argv: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [(String, String)],
+        stdin_file: &'a Path,
+        max_stdin_bytes: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<ExecOutput>> {
+        Box::pin(SpritesDriver::exec_with_stdin_file(
+            self,
+            name,
+            argv,
+            cwd,
+            env,
+            stdin_file,
+            max_stdin_bytes,
+            timeout,
+        ))
+    }
+
+    fn open_exec_stream<'a>(
+        &'a self,
+        name: &'a str,
+        argv: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxExecStream>>> {
+        Box::pin(SpritesDriver::open_exec_stream(self, name, argv, cwd, env))
+    }
 }
 
-enum BridgeExit {
-    LocalClosedOrUnauthorized,
-    RemoteDisconnected,
-    ShutdownRequested,
+struct SpritesExecStream {
+    ws: SpritesWsStream,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn bridge_ws_to_exec_stdio(
-    socket: TcpStream,
-    expected_token_sha256: [u8; 32],
-    client: &SpritesClient,
-    sprite_name: &str,
-    remote_codex_bin: &str,
-    remote_dir: &str,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    stderr_tail: &Arc<Mutex<String>>,
-) -> BridgeExit {
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_WS_FRAME_BYTES))
-        .max_frame_size(Some(MAX_WS_FRAME_BYTES));
-
-    // Authenticate local loopback caller with constant-time SHA-256 comparison
-    // BEFORE opening any remote exec session.
-    let Ok(local_ws) = tokio_tungstenite::accept_hdr_async_with_config(
-        socket,
-        move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
-            let authorized = req
-                .headers()
-                .get(reqwest::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|raw| {
-                    let digest: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
-                    bool::from(digest.ct_eq(&expected_token_sha256))
-                })
-                .unwrap_or(false);
-            if !authorized {
-                let mut err = ErrorResponse::new(Some("unauthorized capability token".to_owned()));
-                *err.status_mut() = StatusCode::UNAUTHORIZED;
-                return Err(err);
+impl SandboxExecStream for SpritesExecStream {
+    fn send_stdin<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for chunk in bytes.chunks(STDIN_CHUNK_BYTES) {
+                let mut frame = Vec::with_capacity(1 + chunk.len());
+                frame.push(STREAM_STDIN);
+                frame.extend_from_slice(chunk);
+                self.ws
+                    .send(Message::Binary(frame.into()))
+                    .await
+                    .context("Sprites exec stream stdin write failed")?;
             }
-            Ok(resp)
-        },
-        Some(config),
-    )
-    .await
-    else {
-        return BridgeExit::LocalClosedOrUnauthorized;
-    };
+            Ok(())
+        })
+    }
 
-    let argv = vec![
-        remote_codex_bin.to_owned(),
-        "exec-server".to_owned(),
-        "--listen".to_owned(),
-        "stdio".to_owned(),
-    ];
-    let Ok(path_and_query) =
-        client.build_exec_path_and_query(sprite_name, &argv, Some(remote_dir), &[])
-    else {
-        return BridgeExit::RemoteDisconnected;
-    };
-    let remote_ws = match client.ws_connect(&path_and_query).await {
-        Ok(ws) => ws,
-        Err(err) => {
-            append_stderr_tail(
-                stderr_tail,
-                &format!("remote exec-server connect failed: {err}\n"),
-            );
-            let (mut local_sink, _) = local_ws.split();
-            let _ = local_sink.close().await;
-            return BridgeExit::RemoteDisconnected;
-        }
-    };
+    fn send_stdin_eof(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.ws
+                .send(Message::Binary(vec![STREAM_STDIN_EOF].into()))
+                .await
+                .context("Sprites exec stream stdin EOF write failed")
+        })
+    }
 
-    let (mut local_sink, mut local_stream) = local_ws.split();
-    let (mut remote_sink, mut remote_stream) = remote_ws.split();
-    let mut stdout_buf = Vec::<u8>::new();
-
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = remote_sink.send(Message::Binary(vec![STREAM_STDIN_EOF].into())).await;
-                    let _ = remote_sink.close().await;
-                    let _ = local_sink.close().await;
-                    return BridgeExit::ShutdownRequested;
-                }
-            }
-            local_msg = local_stream.next() => {
-                match local_msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let mut bytes = text.as_bytes().to_vec();
-                        if !bytes.ends_with(b"\n") {
-                            bytes.push(b'\n');
-                        }
-                        for chunk in bytes.chunks(STDIN_CHUNK_BYTES) {
-                            let mut frame = Vec::with_capacity(1 + chunk.len());
-                            frame.push(STREAM_STDIN);
-                            frame.extend_from_slice(chunk);
-                            if remote_sink.send(Message::Binary(frame.into())).await.is_err() {
-                                let _ = local_sink.close().await;
-                                return BridgeExit::RemoteDisconnected;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        let _ = local_sink.send(Message::Pong(payload)).await;
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                        let _ = remote_sink.send(Message::Binary(vec![STREAM_STDIN_EOF].into())).await;
-                        let _ = remote_sink.close().await;
-                        return BridgeExit::LocalClosedOrUnauthorized;
-                    }
-                    _ => {}
-                }
-            }
-            remote_msg = remote_stream.next() => {
-                match remote_msg {
+    fn recv(&mut self) -> BoxFuture<'_, Option<Result<ExecStreamEvent>>> {
+        Box::pin(async move {
+            loop {
+                match self.ws.next().await {
                     Some(Ok(Message::Binary(data))) if !data.is_empty() => {
                         let tag = data[0];
                         let payload = &data[1..];
                         match tag {
                             STREAM_STDOUT => {
-                                stdout_buf.extend_from_slice(payload);
-                                if stdout_buf.len() > MAX_BRIDGE_LINE_BYTES {
-                                    let _ = local_sink.close().await;
-                                    let _ = remote_sink.close().await;
-                                    return BridgeExit::RemoteDisconnected;
-                                }
-                                while let Some(pos) = stdout_buf.iter().position(|&b| b == b'\n') {
-                                    let mut line: Vec<u8> = stdout_buf.drain(..=pos).collect();
-                                    line.pop(); // remove '\n'
-                                    if line.last() == Some(&b'\r') {
-                                        line.pop();
-                                    }
-                                    if line.is_empty() {
-                                        continue;
-                                    }
-                                    if let Ok(text) = String::from_utf8(line)
-                                        && local_sink.send(Message::Text(text.into())).await.is_err()
-                                    {
-                                        let _ = remote_sink.send(Message::Binary(vec![STREAM_STDIN_EOF].into())).await;
-                                        let _ = remote_sink.close().await;
-                                        return BridgeExit::LocalClosedOrUnauthorized;
-                                    }
-                                }
+                                return Some(Ok(ExecStreamEvent::Stdout(payload.to_vec())));
                             }
                             STREAM_STDERR => {
-                                let chunk = String::from_utf8_lossy(payload);
-                                append_stderr_tail(stderr_tail, &chunk);
+                                return Some(Ok(ExecStreamEvent::Stderr(payload.to_vec())));
                             }
                             STREAM_EXIT => {
-                                let _ = local_sink.close().await;
-                                return BridgeExit::RemoteDisconnected;
+                                let code = payload.first().copied().map_or(0, i32::from);
+                                return Some(Ok(ExecStreamEvent::Exit(code)));
                             }
-                            _ => {}
+                            _ => continue,
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = remote_sink.send(Message::Pong(payload)).await;
+                        let _ = self.ws.send(Message::Pong(payload)).await;
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                        let _ = local_sink.close().await;
-                        return BridgeExit::RemoteDisconnected;
+                    Some(Ok(Message::Close(_))) | None => return None,
+                    Some(Err(err)) => {
+                        return Some(Err(anyhow!("Sprites exec stream error: {err}")));
                     }
-                    _ => {}
+                    _ => continue,
                 }
             }
-        }
+        })
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.ws.close(None).await;
+        })
     }
 }
 
-fn append_stderr_tail(stderr_tail: &Arc<Mutex<String>>, chunk: &str) {
-    let mut guard = match stderr_tail.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    guard.push_str(chunk);
-    if guard.len() > 8192 {
-        let mut cut = guard.len() - 8192;
-        while !guard.is_char_boundary(cut) {
-            cut += 1;
-        }
-        guard.drain(..cut);
-    }
+enum ExecStdin {
+    Bytes(Option<Vec<u8>>),
+    File { path: PathBuf, max_bytes: u64 },
 }
 
 fn encode_segment(value: &str) -> String {

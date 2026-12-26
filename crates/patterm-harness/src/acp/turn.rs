@@ -42,6 +42,15 @@ impl State {
     }
 
     pub(super) fn update_status(&mut self) {
+        if self.loaded
+            && !self.busy()
+            && !self.configuring
+            && !self.failed
+            && !self.stopping
+            && let Some(target) = self.pending_auto_managed.take()
+        {
+            self.sync_auto_mode_to(target, None);
+        }
         let next = if self.failed {
             AcpStatus::Failed(self.status_detail.clone())
         } else if self
@@ -52,7 +61,10 @@ impl State {
             AcpStatus::Permission
         } else if !self.pending.is_empty() {
             AcpStatus::Question
-        } else if self.busy() {
+        } else if self.busy()
+            || self.auto_mode_syncing
+            || (self.configuring && self.pending_auto_managed.is_some())
+        {
             AcpStatus::Working(if self.cancelling {
                 Some(WorkingDetail::Stopping)
             } else if self.active {
@@ -204,13 +216,13 @@ impl State {
         }
         self.drain_tracker();
         self.check_session_layout();
+        self.save_settings();
         if !self.stopping && !matches!(self.status, AcpStatus::Failed(_)) {
             self.update_status();
             if !self.running.is_empty() {
                 self.emit(AcpEvent::Tasks);
             }
         }
-        self.save_settings();
     }
 
     // A session's own files appear with its first input; once a turn has
@@ -220,17 +232,21 @@ impl State {
             return;
         }
         self.layout_checked = true;
-        let transcript = self
+        let logs = self
             .launch
             .brain
             .join(&self.session_id)
             .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if !transcript.is_file() {
-            tracing::error!(
-                "Antigravity wrote no brain/<id>/.system_generated/logs/transcript.jsonl for this session; agy may have changed its layout, so prompt receipts and subagents will not work"
-            );
+            .join("logs");
+        for (name, affected) in [
+            ("transcript.jsonl", "subagents"),
+            ("transcript_full.jsonl", "prompt receipts"),
+        ] {
+            if !logs.join(name).is_file() {
+                tracing::error!(
+                    "Antigravity wrote no brain/<id>/.system_generated/logs/{name} for this session; agy may have changed its layout, so {affected} will not work"
+                );
+            }
         }
     }
 

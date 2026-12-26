@@ -183,11 +183,7 @@ impl Uploads {
             return Err(UploadError::TooLarge);
         }
         let _saving = self.saving.lock().await;
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
-            .await?;
+        patterm_platform::fs::create_private_dir_async(&self.directory).await?;
         let (total, count) = self.count_stored().await?;
         if total + body.len() as u64 > MAX_STORED_BYTES || count >= MAX_STORED_FILES {
             return Err(UploadError::Full);
@@ -206,12 +202,7 @@ impl Uploads {
         let filename = self
             .directory
             .join(format!("{}-{}", uuid::Uuid::new_v4(), stored_name));
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&filename)
-            .await?;
+        let mut file = patterm_platform::fs::create_new_private_async(&filename).await?;
         file.write_all(body).await?;
         file.flush().await?;
         Ok(filename)
@@ -316,19 +307,10 @@ impl Uploads {
             .await
             .map_err(|_| UploadError::Busy)?
             .map_err(|_| UploadError::Busy)?;
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.partial)
-            .await?;
+        patterm_platform::fs::create_private_dir_async(&self.partial).await?;
         let id = uuid::Uuid::new_v4().to_string();
         let path = self.partial.join(format!("{id}.part"));
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .await?;
+        let file = patterm_platform::fs::create_new_private_async(&path).await?;
         let now = Instant::now();
         self.state.sessions.lock().await.insert(
             id.clone(),
@@ -416,11 +398,7 @@ impl Uploads {
         self.finish_owned(id, Some(host_id)).await
     }
 
-    async fn finish_owned(
-        &self,
-        id: &str,
-        owner: Option<&str>,
-    ) -> Result<PathBuf, UploadError> {
+    async fn finish_owned(&self, id: &str, owner: Option<&str>) -> Result<PathBuf, UploadError> {
         let session = {
             let mut sessions = self.state.sessions.lock().await;
             let allowed = sessions
@@ -474,11 +452,7 @@ impl Uploads {
     }
 
     /// Ends a peer-owned streamed upload without committing it.
-    pub async fn abort_upload_for_peer(
-        &self,
-        id: &str,
-        host_id: &str,
-    ) -> Result<(), UploadError> {
+    pub async fn abort_upload_for_peer(&self, id: &str, host_id: &str) -> Result<(), UploadError> {
         self.abort_owned(id, Some(host_id)).await
     }
 
@@ -516,11 +490,7 @@ impl Uploads {
             return Err(UploadError::TooLarge);
         }
         let _saving = self.saving.lock().await;
-        tokio::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
-            .await?;
+        patterm_platform::fs::create_private_dir_async(&self.directory).await?;
         let (total, count) = self.count_stored().await?;
         if total + size > MAX_STORED_BYTES || count >= MAX_STORED_FILES {
             return Err(UploadError::Full);
@@ -692,10 +662,10 @@ impl Uploads {
         if candidate.is_empty() || candidate.contains('\0') {
             return Err(DescribeError::Invalid);
         }
-        let root = tokio::fs::canonicalize(&self.directory)
+        let root = patterm_platform::fs::canonicalize_async(&self.directory)
             .await
             .map_err(|_| DescribeError::Unavailable)?;
-        let real = tokio::fs::canonicalize(candidate)
+        let real = patterm_platform::fs::canonicalize_async(&candidate)
             .await
             .map_err(|_| DescribeError::NotManaged)?;
         if !real.starts_with(&root) {
@@ -828,12 +798,7 @@ impl Uploads {
         let derived = original.with_file_name(format!("{file_name}.txt"));
         let temporary = original.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
         let write = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .await?;
+            let mut file = patterm_platform::fs::create_new_private_async(&temporary).await?;
             file.write_all(body.as_bytes()).await?;
             file.flush().await?;
             // Renaming replaces whatever was there, never following a link.

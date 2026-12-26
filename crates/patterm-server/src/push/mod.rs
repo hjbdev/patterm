@@ -22,7 +22,6 @@ pub mod presence;
 pub mod webpush;
 
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -122,6 +121,9 @@ struct Payload<'a> {
     url: &'a str,
     tag: &'a str,
     urgency: NotificationUrgency,
+    /// The bot it is from, whose face the device shows as the icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_id: Option<&'a str>,
 }
 
 impl Push {
@@ -248,7 +250,11 @@ impl Push {
             .process_id
             .as_deref()
             .unwrap_or(&notification.id);
-        let payload = payload(notification, tag)?;
+        let bot = match notification.process_id.as_deref() {
+            Some(process) => app.bots.bot_for(&app.db, process).await?,
+            None => None,
+        };
+        let payload = payload(notification, tag, bot.as_deref())?;
         let topic: String = BASE64URL
             .encode(Sha256::digest(tag.as_bytes()))
             .chars()
@@ -364,11 +370,7 @@ impl Push {
                     public_key: public_key.clone(),
                     private_key: private_key.clone(),
                 })?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)?;
+                let mut file = patterm_platform::fs::create_new_private(&path)?;
                 file.write_all(&json)?;
                 file.sync_all()?;
                 Vapid::from_base64(&public_key, &private_key)
@@ -442,7 +444,11 @@ async fn record(db: &Database, row: &Row, sent: Sent) -> AppResult<()> {
 }
 
 /// The payload, its body shortened if it wouldn't fit in one push.
-fn payload(notification: &NotificationRecord, tag: &str) -> AppResult<Vec<u8>> {
+fn payload(
+    notification: &NotificationRecord,
+    tag: &str,
+    bot_id: Option<&str>,
+) -> AppResult<Vec<u8>> {
     let mut body = notification.body.clone();
     loop {
         let json = serde_json::to_vec(&Payload {
@@ -452,6 +458,7 @@ fn payload(notification: &NotificationRecord, tag: &str) -> AppResult<Vec<u8>> {
             url: &notification.url,
             tag,
             urgency: notification.urgency,
+            bot_id,
         })?;
         if json.len() <= MAX_PLAINTEXT || body.is_empty() {
             return Ok(json);
@@ -491,4 +498,30 @@ fn check_endpoint(endpoint: &str) -> AppResult<url::Url> {
         return Err(unsupported());
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn only_a_bots_push_names_the_bot() {
+        let notification: NotificationRecord = serde_json::from_value(json!({
+            "id": "notification_1", "project_id": null, "process_id": "process_1",
+            "session_id": null, "source": "mcp", "kind": "message", "urgency": "normal",
+            "delivery": "all", "held": false, "audience": "user", "routed_to_process_id": null,
+            "title": "Build is green", "body": "", "occurrences": 1, "created_at": "now",
+            "updated_at": "now", "read_at": null, "resolved_at": null, "url": "/",
+            "project_name": null, "process_name": null
+        }))
+        .expect("a notification");
+        let sent = |bot| -> Value {
+            serde_json::from_slice(&payload(&notification, "process_1", bot).expect("a payload"))
+                .expect("JSON")
+        };
+        assert_eq!(sent(Some("bot_fox"))["bot_id"], "bot_fox");
+        assert_eq!(sent(None).get("bot_id"), None);
+    }
 }

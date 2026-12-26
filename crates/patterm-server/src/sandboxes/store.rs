@@ -11,7 +11,6 @@ use patterm_protocol::sandboxes::{
     SandboxPublishRequest, SandboxRetrievalSummary, SandboxSourceKind, SandboxState,
     SandboxWorkspace, SessionPlacement, SessionSandboxSummary,
 };
-use serde_json::json;
 
 use crate::agents::prompts::Resolved;
 use crate::database::Database;
@@ -106,7 +105,6 @@ pub struct ReserveLaunch {
     pub service_tier: Option<String>,
     pub name: String,
     pub display_name: Option<String>,
-    pub rune_figures: bool,
     pub source_kind: SandboxSourceKind,
     pub source_path: String,
     pub base_commit: Option<String>,
@@ -252,20 +250,13 @@ pub async fn reserve_launch(
     .execute(&mut *tx)
     .await?;
 
-    let mut runtime = serde_json::Map::new();
-    if input.rune_figures {
-        runtime.insert("runeFigures".into(), json!(true));
-    }
-    let runtime_json =
-        (!runtime.is_empty()).then(|| serde_json::Value::Object(runtime).to_string());
-
     sqlx::query(
         "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
            session_role, resume_status, started_at, cwd, worktree_id, last_title,
            display_name, model, reasoning, service_tier, created_by_actor, placement,
            sandbox_id, runtime_state)
          values (?, ?, ?, ?, ?, 'integrated', 'orchestrator', 'unknown', ?, ?, ?, ?, ?, ?, ?, ?,
-           'user', 'sandbox', ?, ?)",
+           'user', 'sandbox', ?, null)",
     )
     .bind(&session_id)
     .bind(&input.project_id)
@@ -281,7 +272,6 @@ pub async fn reserve_launch(
     .bind(input.reasoning.as_deref())
     .bind(input.service_tier.as_deref())
     .bind(&sandbox_id)
-    .bind(runtime_json)
     .execute(&mut *tx)
     .await?;
 
@@ -358,21 +348,16 @@ pub async fn reserve_launch(
     })
 }
 
-/// Creates a private (`0700`) empty host working directory for a sandboxed
-/// harness process so zero local project files are ever present in its cwd.
+/// Creates a private (`0700` on Unix / owner-only ACL on Windows) empty host
+/// working directory for a sandboxed harness process so zero local project
+/// files are ever present in its cwd.
 pub fn ensure_empty_private_dir(path: &std::path::Path) -> AppResult<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .map_err(|error| {
-            AppError::http(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("could not create sandbox host directory: {error}"),
-            )
-        })?;
-    Ok(())
+    patterm_platform::fs::create_private_dir(path).map_err(|error| {
+        AppError::http(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not create sandbox host directory: {error}"),
+        )
+    })
 }
 
 /// Removes already-destroyed, cleanup-verified (or never-created) sandbox rows
@@ -1249,7 +1234,6 @@ mod tests {
                 service_tier: None,
                 name: "Haiku Sandbox".to_owned(),
                 display_name: Some("Haiku Sandbox".to_owned()),
-                rune_figures: false,
                 source_kind: SandboxSourceKind::Empty,
                 source_path: dir.path().to_string_lossy().into_owned(),
                 base_commit: None,

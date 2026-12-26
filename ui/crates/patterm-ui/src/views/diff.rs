@@ -9,10 +9,9 @@ use rune_kit::Kit;
 use rune_kit::diff::{DiffMode, DiffView};
 
 use crate::components;
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::diff::{TreeRow, dir_name, file_name, status_letter};
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
 
 /// `w-72` changed-file tree.
 pub const TREE_W: f32 = 288.0;
@@ -27,11 +26,15 @@ const KIT_FILE_HEADER_H: f32 = 44.0;
 
 /// The tree's width for a viewport `viewport_w` points wide (`w-72 xl:w-80`).
 pub fn tree_width(viewport_w: f32) -> f32 {
-    if viewport_w >= TREE_XL_MIN { TREE_W_XL } else { TREE_W }
+    if viewport_w >= TREE_XL_MIN {
+        TREE_W_XL
+    } else {
+        TREE_W
+    }
 }
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let deck = s.settings.appearance.diff_viewer == patterm_protocol::settings::DiffViewer::Deck;
     let active_wt = s.selected_worktree_id.as_deref();
     let wt_branch = active_wt
@@ -39,8 +42,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .map(|w| w.branch.clone())
         .unwrap_or_else(|| "worktree".into());
     let scope_label = match s.diff_scope {
-        DiffScope::Branch => "since main",
-        DiffScope::Uncommitted => "uncommitted changes",
+        DiffScope::Branch => s.diff_review.base.as_ref().map(|base| format!("since {base}")),
+        DiffScope::Uncommitted => Some("uncommitted changes".to_owned()),
     };
     let stat_label = s.diff_summary_label.replace('-', "−");
 
@@ -67,34 +70,18 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     }
     title_group = title_group
         .child(icon(&icons::BRANCH, 14.0).color(c.text_muted))
-        .child(
-            text(wt_branch)
-                .font(ty::ui_control())
-                .color(c.primary)
-                .shrink()
-                .truncate(),
+        .child(text(wt_branch).font(ty::ui_control()).color(c.primary).shrink().truncate())
+        .children(
+            scope_label
+                .filter(|_| !mobile)
+                .map(|label| text(label).font(ty::caption()).color(c.text_muted).single_line()),
         )
-        .children((!mobile).then(|| {
-            text(scope_label)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line()
-        }))
-        .child(
-            text(stat_label)
-                .font(ty::mono_xs())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        .child(text(stat_label).font(ty::mono_xs()).color(c.text_muted).single_line());
 
     let scope_groove = components::diff_seg_groove([
-        components::seg_button(
-            "Branch",
-            s.diff_scope == DiffScope::Branch,
-            |st: &mut AppState| {
-                st.toggle_diff_scope(DiffScope::Branch);
-            },
-        ),
+        components::seg_button("Branch", s.diff_scope == DiffScope::Branch, |st: &mut AppState| {
+            st.toggle_diff_scope(DiffScope::Branch);
+        }),
         components::seg_button(
             if mobile { "Local" } else { "Uncommitted" },
             s.diff_scope == DiffScope::Uncommitted,
@@ -127,11 +114,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 c.row_hover
             })
             .on_press(|st: &mut AppState| st.toggle_diff_mode(DiffMode::Split))
-            .child(icon(&icons::COLUMNS_2, 14.0).color(if s.diff_mode == DiffMode::Split {
-                c.primary
-            } else {
-                c.text_muted
-            })),
+            .child(
+                icon(&icons::COLUMNS_2, 14.0).color(if s.diff_mode == DiffMode::Split {
+                    c.primary
+                } else {
+                    c.text_muted
+                }),
+            ),
         row()
             .key("diff-mode-unified")
             .role("tab")
@@ -227,12 +216,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .child(diff_body(s, k)),
         );
 
-    let mut body = row()
-        .key("diff-split")
-        .grow(1.0)
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0);
+    let mut body = row().key("diff-split").grow(1.0).w_full().min_w(0.0).min_h(0.0);
     if !mobile && !deck && !s.diff_review.tree_hidden {
         body = body.child(tree_panel(s, tree_width(s.diff_review.viewport_w)));
     }
@@ -283,7 +267,7 @@ fn filter_toggle(
     on: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key.to_owned())
         .role("button")
@@ -341,21 +325,18 @@ fn diff_body(s: &AppState, k: &Kit) -> El {
         .min_h(0.0)
         .clip_rounded(0.0)
         .child(
-            DiffView::new(
-                |st: &AppState| &st.diff_state,
-                |st: &mut AppState| &mut st.diff_state,
-            )
-            .file_header(|_: &AppState, _, _| rune::el())
-            .scroll_bar(true)
-            .build(s, k)
-            .mt(-KIT_FILE_HEADER_H),
+            DiffView::new(|st: &AppState| &st.diff_state, |st: &mut AppState| &mut st.diff_state)
+                .file_header(|_: &AppState, _, _| rune::el())
+                .scroll_bar(true)
+                .build(s, k)
+                .mt(-KIT_FILE_HEADER_H),
         )
 }
 
 /// `WorktreeDiffDrawer.vue` file bar: `h-9 border-b border-border/60`, status chip + path
 /// (folder muted, name foreground, mono 12px) + DiffStat, `2 of 4`, Previous / Next.
 fn file_bar(s: &AppState, mobile: bool) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let review = &s.diff_review;
     let file = review.selected_file()?;
     let total = review.visible().len();
@@ -388,10 +369,7 @@ fn file_bar(s: &AppState, mobile: bool) -> Option<El> {
                 .on_press(|st: &mut AppState| st.diff_review.sheet_open = true)
                 .child(icon(&icons::LIST_TREE, 14.0).color(c.text_muted))
                 .child(
-                    text(total.to_string())
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
+                    text(total.to_string()).font(ty::caption()).color(c.text_muted).single_line(),
                 ),
         );
     }
@@ -461,7 +439,7 @@ fn step_button(
     disabled: bool,
     delta: i32,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let mut btn = row()
         .key(key.to_owned())
         .role("button")
@@ -485,7 +463,7 @@ fn step_button(
 
 /// `DiffFileStatus.vue`: `h-4 w-4 rounded-[4px]` letter chip tinted by status.
 fn status_chip(status: DiffFileStatus) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let tint = match status {
         DiffFileStatus::Added => c.success,
         DiffFileStatus::Deleted => c.diff_remove,
@@ -508,17 +486,12 @@ fn status_chip(status: DiffFileStatus) -> El {
         .radius(r::BASE)
         .center()
         .fill(tint.alpha(0.10))
-        .child(
-            text(status_letter(status))
-                .font(ty::status_chip())
-                .color(tint)
-                .single_line(),
-        )
+        .child(text(status_letter(status)).font(ty::status_chip()).color(tint).single_line())
 }
 
 /// `DiffStat.vue`: `+N` in diff-add, `−N` (U+2212) in diff-remove.
 fn diff_stat(additions: u64, deletions: u64) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .label(format!("{additions} additions, {deletions} deletions"))
         .gap(6.0)
@@ -540,7 +513,7 @@ fn diff_stat(additions: u64, deletions: u64) -> El {
 /// The desktop `aside` (`w-72 xl:w-80 border-r border-border/60`): `Files` + count, the tree, and
 /// the filter footnote.
 fn tree_panel(s: &AppState, width: f32) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key("diff-tree")
         .w(width)
@@ -589,7 +562,7 @@ fn tree_panel(s: &AppState, width: f32) -> El {
 /// `DiffFileTree.vue`: `h-7` rows, `text-[13px]`, indent `depth * 12 + 10`, selected
 /// `bg-primary/10`, deleted names struck through, folder chevrons turning `rotate-90` open.
 fn tree_rows(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let selected = s.diff_review.selected.as_deref();
     col()
         .key("diff-tree-rows")
@@ -619,7 +592,11 @@ fn tree_rows(s: &AppState) -> El {
                         icon(&icons::CHEVRON_RIGHT, 14.0)
                             .key("chevron")
                             .color(c.text_muted)
-                            .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                            .rotate(if open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
                             .rotate_motion(crate::motion::ACCORDION),
                     )
                     .child(
@@ -631,12 +608,14 @@ fn tree_rows(s: &AppState) -> El {
                             .truncate(),
                     )
             }
-            TreeRow::File { file, depth } => tree_file_row(file, depth, selected == Some(file.path.as_str())),
+            TreeRow::File { file, depth } => {
+                tree_file_row(file, depth, selected == Some(file.path.as_str()))
+            }
         }))
 }
 
 fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let name = file_name(&file.path).to_owned();
     let deleted = file.status == DiffFileStatus::Deleted;
     let path = file.path.clone();
@@ -663,8 +642,16 @@ fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
         .pr(12.0)
         .gap(6.0)
         .center_y()
-        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
-        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.40) })
+        .fill(if selected {
+            c.row_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            c.row_active
+        } else {
+            c.muted.alpha(0.40)
+        })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.diff_select(&path);
@@ -672,10 +659,7 @@ fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
         .child(status_chip(file.status))
         .child(label)
         .child(if file.binary {
-            text("binary")
-                .font(ty::diff_stat())
-                .color(c.text_muted)
-                .single_line()
+            text("binary").font(ty::diff_stat()).color(c.text_muted).single_line()
         } else {
             diff_stat(file.additions, file.deletions).opacity(0.8)
         })
@@ -685,15 +669,8 @@ fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
 fn files_sheet(s: &AppState) -> El {
     let mut children = vec![tree_rows(s)];
     if let Some(note) = s.diff_review.footnote() {
-        let c = theme::c();
-        children.insert(
-            0,
-            text(note)
-                .w_full()
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        );
+        let c = ds::c();
+        children.insert(0, text(note).w_full().font(ty::caption()).color(c.text_muted).wrap());
     }
     components::bottom_sheet(
         "diff-files",
@@ -727,9 +704,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn open(size: (f32, f32)) -> Runtime<AppState> {
@@ -761,10 +736,17 @@ mod tests {
     fn file_tree_selects_steps_and_collapses_folders() {
         let mut rt = open((1280.0, 800.0));
         let tree = live(&rt, "diff-tree").expect("the desktop tree is open");
-        assert!((tree.target[2] - 320.0).abs() < 1.0, "xl:w-80 tree: {:?}", tree.target);
+        assert!(
+            (tree.target[2] - 320.0).abs() < 1.0,
+            "xl:w-80 tree: {:?}",
+            tree.target
+        );
         assert_eq!(selected(&rt).as_deref(), Some(VUE));
         assert_eq!(rt.state.diff_review.visible().len(), 7);
-        assert!(live(&rt, &format!("diff-file-{THEME}")).is_some(), "deleted files stay listed");
+        assert!(
+            live(&rt, &format!("diff-file-{THEME}")).is_some(),
+            "deleted files stay listed"
+        );
 
         rt.click(&format!("diff-file-{STAT}"));
         settle(&mut rt);
@@ -806,7 +788,11 @@ mod tests {
     fn one_file_header_sits_above_the_diff() {
         let mut rt = open((1280.0, 800.0));
         let toolbar = live(&rt, "diff-toolbar").expect("toolbar");
-        assert!((toolbar.target[3] - 44.0).abs() < 0.5, "h-11 toolbar: {:?}", toolbar.target);
+        assert!(
+            (toolbar.target[3] - 44.0).abs() < 0.5,
+            "h-11 toolbar: {:?}",
+            toolbar.target
+        );
         let bar = live(&rt, "diff-file-bar").expect("file bar");
         assert!((bar.target[3] - 36.0).abs() < 0.5, "h-9 file bar: {:?}", bar.target);
         let clip = live(&rt, "diff-kit-clip").expect("diff body");
@@ -814,11 +800,20 @@ mod tests {
         assert!((clip.target[1] - bar_bottom).abs() < 0.5, "body starts under the bar");
         // The kit's own 44pt header row is laid out in the clipped band above the body.
         let kit = live(&rt, "diff").expect("kit diff view");
-        assert!((clip.target[1] - kit.target[1] - 44.0).abs() < 0.5, "{:?} {:?}", clip.target, kit.target);
+        assert!(
+            (clip.target[1] - kit.target[1] - 44.0).abs() < 0.5,
+            "{:?} {:?}",
+            clip.target,
+            kit.target
+        );
         assert!((kit.target[1] + kit.target[3] - clip.target[1] - clip.target[3]).abs() < 0.5);
 
         let split = live(&rt, "diff-mode-split").expect("split segment");
-        assert!((split.target[2] - 28.0).abs() < 0.5, "w-7 segment: {:?}", split.target);
+        assert!(
+            (split.target[2] - 28.0).abs() < 0.5,
+            "w-7 segment: {:?}",
+            split.target
+        );
 
         // No open file, no file bar.
         rt.update(|s, _| {

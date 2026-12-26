@@ -77,9 +77,9 @@ pub enum GitConfirmStep {
         cli_name: String,
         repo_target: String,
         head_branch: String,
-        base_branch: TextEdit,
-        title: TextEdit,
-        body: TextEdit,
+        base_branch: Box<TextEdit>,
+        title: Box<TextEdit>,
+        body: Box<TextEdit>,
         draft: bool,
         prefilled_from_request: bool,
         request_head_mismatch: bool,
@@ -558,9 +558,9 @@ impl AppState {
                 cli_name,
                 repo_target,
                 head_branch: status.assigned_branch,
-                base_branch: TextEdit::new(default_base),
-                title: TextEdit::new(default_title),
-                body: TextEdit::new(default_body),
+                base_branch: Box::new(TextEdit::new(default_base)),
+                title: Box::new(TextEdit::new(default_title)),
+                body: Box::new(TextEdit::new(default_body)),
                 draft,
                 prefilled_from_request,
                 request_head_mismatch,
@@ -570,11 +570,11 @@ impl AppState {
     }
 
     pub fn sandbox_git_cancel_confirm(&mut self) {
-        if let Some(modal) = self.sandboxes.git_modal.as_mut() {
-            if modal.busy.is_none() {
-                modal.confirm_step = None;
-                modal.error = None;
-            }
+        if let Some(modal) = self.sandboxes.git_modal.as_mut()
+            && modal.busy.is_none()
+        {
+            modal.confirm_step = None;
+            modal.error = None;
         }
     }
 
@@ -582,7 +582,7 @@ impl AppState {
         if let Some(modal) = self.sandboxes.git_modal.as_mut()
             && let Some(GitConfirmStep::OpenPr { base_branch, .. }) = modal.confirm_step.as_mut()
         {
-            *base_branch = TextEdit::new(branch);
+            **base_branch = TextEdit::new(branch);
         }
     }
 

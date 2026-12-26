@@ -503,8 +503,15 @@ impl OAuth {
                     TokenError::OAuth { description, .. } => failed(description),
                     other => failed(other.to_string()),
                 })?;
+        // The browser's part can finish while the settings change.
+        if core.oauth_server(&server.id).await? != server {
+            return Err(failed(
+                "its settings changed. Start the sign-in again.".to_owned(),
+            ));
+        }
         core.save_tokens(&server.id, &flow.redirect_uri, None, response, &issuer)
             .await?;
+        core.bump_identity(&server.id);
         Ok(SignedIn {
             server_id: server.id,
             name: server.name,
@@ -520,6 +527,7 @@ impl OAuth {
     pub async fn sign_out(&self, server_id: &str) -> Result<(), Error> {
         self.cancel(server_id);
         self.core().clear(server_id).await?;
+        self.core().bump_identity(server_id);
         self.core().changed(server_id);
         Ok(())
     }

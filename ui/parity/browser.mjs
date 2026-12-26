@@ -5,8 +5,7 @@ import { api, conversation } from "./fixture.mjs";
 export { closeSharedBrowser as shutdown };
 
 export async function launch(
-  client,
-  { realtimeBrowser, width = 1280, height = 800, thread = true, setup = () => {} } = {},
+  { realtimeBrowser, width = 1280, height = 800, setup = () => {} } = {},
 ) {
   const browser = realtimeBrowser ?? (await sharedBrowser());
   const context = await browser.newContext({
@@ -14,10 +13,7 @@ export async function launch(
     serviceWorkers: "block",
     permissions: [],
   });
-  const dir =
-    client === "vue"
-      ? (process.env.VUE_DIR ?? "../../dist/renderer")
-      : (process.env.RUNE_DIR ?? "../target/web");
+  const dir = process.env.RUNE_DIR ?? "../target/web";
   const site = new StaticSite({ dir: resolve(dir), spa: true });
   const requests = [],
     messages = [],
@@ -36,7 +32,7 @@ export async function launch(
   // Route handlers fulfil all fixture traffic even when Chromium is offline.
   // Never allow a missed route or an unexpected popup to contact a real service.
   await context.setOffline(true);
-  if (client === "rune" && process.env.RUNE_PROFILE === "1") {
+  if (process.env.RUNE_PROFILE === "1") {
     await context.addInitScript(() => {
       const schedule = window.requestAnimationFrame.bind(window);
       window.requestAnimationFrame = (callback) => schedule((timestamp) => {
@@ -53,7 +49,7 @@ export async function launch(
     });
   }
   // WebRTC can bypass request routing. Deny capture before any app script,
-  // and count attempts so the voice error path is observable on both clients.
+  // and count attempts so the voice error path is observable.
   await context.addInitScript(() => {
     window.fixtureMedia = { capture: 0, peers: 0 };
     Object.defineProperty(navigator, "mediaDevices", {
@@ -91,29 +87,14 @@ export async function launch(
       if (response.status === 404) errors.push("unhandled " + call.method + " " + call.path);
       return route.fulfill(response);
     }
-    // The Rust release mounts the WASM bundle beside Vue at /experimental/.
-    const path = client === "rune" ? url.pathname.replace(/^\/experimental\//, "/") : url.pathname;
-    if (client === "rune" && path === url.pathname) {
-      errors.push("Rune asset outside /experimental/ " + url.pathname);
-      return route.abort();
-    }
-    const file = site.lookup(path);
-    if (client === "rune" && file.contentType.startsWith("text/html")) {
+    const file = site.lookup(url.pathname);
+    if (file.contentType.startsWith("text/html")) {
       file.headers = { "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" };
-    }
-    if (client === "vue" && file.contentType.startsWith("text/html")) {
-      file.body = Buffer.from(file.body)
-        .toString()
-        .replaceAll('="./', '="/')
-        .replace(
-          "</head>",
-          `<meta name="patterm-typed-api" content="1"><meta name="patterm-session" content='{"password_set":false,"signed_in":true,"tailnet":false}'></head>`,
-        );
     }
     return route.fulfill({ ...file, body: Buffer.from(file.body) });
   });
   await context.routeWebSocket("**/*", (ws) => {
-    if (ws.url() !== "ws://parity.tear.localhost/api/events") {
+    if (ws.url().split("?")[0] !== "ws://parity.tear.localhost/api/events") {
       errors.push("blocked unexpected socket");
       return ws.close();
     }
@@ -171,7 +152,7 @@ export async function launch(
     });
   });
   const page = await context.newPage();
-  // Tear launches Chromium with frame control. Pump real frames for Rune and Vue animations.
+  // Tear launches Chromium with frame control. Pump real frames for animations.
   const cdp = await context.newCDPSession(page);
   let live = true;
   // Serialise resizes with beginFrame. Resizing mid-frame can stall the
@@ -196,12 +177,8 @@ export async function launch(
   page.on("console", (m) => {
     if (process.env.DEBUG && m.type() === "error") console.error(m.text().slice(0, 320));
   });
-  await page.goto(
-    origin + (client === "rune" ? "/experimental/" : thread ? "/projects/proj_patterm/agents/sess_main" : "/"),
-    { waitUntil: "domcontentloaded" },
-  );
+  await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
   return {
-    client,
     backend,
     page,
     resize,

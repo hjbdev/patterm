@@ -48,13 +48,7 @@ pub(super) async fn start(
         .as_ref()
         .map(|remote| remote.remote_cwd.clone());
     let mut env = launch.env;
-    let (mcp_config, settings, memory_hook) = if launch.remote.is_some() {
-        if launch.memory_hook {
-            return Err(StartRefusal::reasoned(
-                "Host memory hooks are forbidden in Sprites sandboxes",
-                harness_host::REFUSED_SANDBOX_POLICY,
-            ));
-        }
+    let (mcp_config, settings) = if launch.remote.is_some() {
         if launch.settings.is_some() {
             return Err(StartRefusal::reasoned(
                 "Host Claude settings files are forbidden in Sprites sandboxes",
@@ -70,24 +64,9 @@ pub(super) async fn start(
         env.retain(|(key, _)| {
             !patterm_harness::is_stripped_sandbox_env(key) && key != "PATTERM_MCP_IDENTITY_FILE"
         });
-        (context.dir.join("remote-mcp.json"), None, None)
+        (context.dir.join("remote-mcp.json"), None)
     } else {
-        // The memory hook rides in a settings file of the host's own, merged
-        // with any the server sent: Claude takes one --settings file.
-        let memory_hook = launch.memory_hook.then(|| context.dir.join("memory.md"));
-        let settings = match &memory_hook {
-            Some(hook) => {
-                let path = context.dir.join("settings.json");
-                claude::write_memory_settings(&path, launch.settings.as_deref(), hook).map_err(
-                    |error| {
-                        StartRefusal::message(format!("could not write Claude's settings: {error}"))
-                    },
-                )?;
-                Some(path)
-            }
-            None => launch.settings,
-        };
-        (launch.mcp_config, settings, memory_hook)
+        (launch.mcp_config, launch.settings)
     };
     let session = ClaudeSession {
         config_dir: config_dir(&env),
@@ -108,9 +87,9 @@ pub(super) async fn start(
         context: launch.context,
         context_file: context.dir.join("context.md"),
         settings,
-        memory_hook,
         model: launch.model,
         effort: launch.effort,
+        auto_approval_managed: launch.auto_approval_managed,
         capture: None,
         remote: launch.remote,
     })
@@ -139,14 +118,16 @@ pub(super) async fn start(
 /// Where Claude keeps its own files: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
 fn config_dir(env: &[(String, String)]) -> PathBuf {
     env_var(env, "CLAUDE_CONFIG_DIR")
-        .or_else(|| env_var(env, "HOME").map(|home| home.join(".claude")))
+        .or_else(|| {
+            patterm_platform::environment::home(env.iter().map(|(key, value)| (key, value)))
+                .map(|home| home.join(".claude"))
+        })
         .unwrap_or_else(|| PathBuf::from(".claude"))
 }
 
 fn env_var(env: &[(String, String)], name: &str) -> Option<PathBuf> {
-    env.iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| PathBuf::from(value))
+    patterm_platform::environment::find(env.iter().map(|(key, value)| (key, value)), name)
+        .map(PathBuf::from)
 }
 
 impl Claude {
@@ -474,16 +455,6 @@ impl Live for Claude {
                     let title = self.driver.get()?.title(&prompt).await;
                     Ok(json!({ "title": title }))
                 }
-                Command::Memory {
-                    changes,
-                    snapshot,
-                    full: _,
-                } => {
-                    // The whole memory, kept to leave again after Claude
-                    // compacts. It may come alone, as after a reconnect.
-                    let whole = (!snapshot.is_empty()).then_some(snapshot);
-                    done(self.driver.get()?.leave_memory(whole, &changes))
-                }
                 // Claude's goal is a stop condition: replaced or cleared, never
                 // paused.
                 Command::Goal { action, objective } => match (action, objective) {
@@ -506,15 +477,16 @@ impl Live for Claude {
                     Err("Voice is only supported on Codex".into())
                 }
                 Command::UpdateQueued { .. } => Err("Claude Code has no prompt queue".into()),
+                Command::SetAutoApprovalManaged { enabled } => {
+                    done(self.driver.get()?.set_auto_approval_managed(enabled))
+                }
             }
         })
     }
 
     fn stop(&self) -> Boxed<'_, ()> {
         Box::pin(async move {
-            if let Some(driver) = self.driver.take()
-                && let Ok(driver) = Arc::try_unwrap(driver)
-            {
+            if let Some(driver) = self.driver.take() {
                 driver.stop();
             }
         })

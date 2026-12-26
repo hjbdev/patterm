@@ -106,6 +106,9 @@ pub struct CodexSettings {
     /// app-server already has from its config.
     pub service_tier_explicit: bool,
     pub mode: CollaborationMode,
+    /// When true, route approval requests to `user` (Patterm) instead of
+    /// Codex's native `auto_review`.
+    pub auto_approval_managed: bool,
 }
 
 /// Plan mode is where Codex asks questions and proposes a plan before
@@ -182,6 +185,8 @@ impl RequestKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentThread {
     pub thread_id: String,
+    /// The immediate native parent, absent for direct children of this session.
+    pub parent_native_id: Option<String>,
     pub status: Option<CodexStatus>,
     pub active_turn: Option<String>,
     /// How its latest turn ended (`completed`, `interrupted`, `failed`).
@@ -215,6 +220,7 @@ pub enum CodexSetting {
     Effort(String),
     ServiceTier(String),
     Mode(CollaborationMode),
+    AutoApprovalManaged(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,9 +266,6 @@ pub struct CodexSnapshot {
     /// MCP servers that failed to start in the agent's thread, with the
     /// error. Codex retries them on later turns.
     pub mcp_failures: Vec<(String, String)>,
-    /// The thread compacted since memory last reached it in full, so the
-    /// next memory update must be the whole memory.
-    pub memory_stale: bool,
     /// Whether this session is bound to a remote Sprites sandbox.
     pub remote: bool,
 }
@@ -295,7 +298,6 @@ pub enum CodexEvent {
         server: String,
         error: String,
     },
-    MemoryStale,
     Exited {
         message: String,
     },
@@ -491,7 +493,6 @@ struct State {
     // is still in flight. Replayed once the thread is known.
     early_mcp: Vec<Value>,
     reported_mcp: BoundedSet,
-    memory_stale: bool,
     models: Option<Value>,
     realtime_wait: Option<RealtimeWait>,
     realtime_stop_wait: Option<oneshot::Sender<()>>,
@@ -548,8 +549,8 @@ impl CodexDriver {
     }
 
     /// Ends app-server, waiting briefly so a quick restart on the same
-    /// thread cannot meet the exiting one.
-    pub async fn stop(self) {
+    /// thread cannot meet the exiting one, but not for a command under way.
+    pub async fn stop(&self) {
         let exited = {
             let mut state = lock(&self.state);
             let (sender, receiver) = oneshot::channel();
@@ -729,12 +730,11 @@ impl State {
             status_detail,
             active_turn: self.threads.active_turn(&self.thread_id).map(str::to_owned),
             pending: self.pending.clone(),
-            subagents: self.threads.subagents(),
+            subagents: self.threads.subagents(&self.thread_id),
             settings: self.settings.clone(),
             usage: self.usage.clone(),
             goal: self.goal.clone(),
             mcp_failures: self.mcp_failures.clone(),
-            memory_stale: self.memory_stale,
             remote: self.remote.is_some(),
         }
     }

@@ -23,6 +23,8 @@ use crate::Error;
 pub(crate) const RAW_BELOW: usize = 64;
 /// Bytes of trained dictionary, the size M0.9 measured.
 pub(crate) const DICTIONARY_BYTES: usize = 112 * 1024;
+/// The most of one value to train on, a size zstd trains on quickly.
+const SAMPLE_BYTES: usize = 64 << 10;
 const LEVEL: i32 = 3;
 /// SQLite's default SQLITE_MAX_LENGTH; anything larger cannot be a value.
 const MAX_FRAME: u64 = 1_000_000_000;
@@ -90,10 +92,15 @@ impl Encoder {
     }
 }
 
-/// Trains a dictionary, or returns `None` when zstd refuses the samples, as
-/// it does when there are too few. Payloads are then stored as text.
-pub(crate) fn train(samples: &[Vec<u8>]) -> Option<Vec<u8>> {
-    zstd::dict::from_samples(samples, DICTIONARY_BYTES)
+/// Trains a dictionary on the values long enough to compress, or returns
+/// `None` when zstd refuses them, as it does when there are too few. Payloads
+/// are then stored as text.
+pub(crate) fn train(mut samples: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    samples.retain(|sample| sample.len() >= RAW_BELOW);
+    for sample in &mut samples {
+        sample.truncate(SAMPLE_BYTES);
+    }
+    zstd::dict::from_samples(&samples, DICTIONARY_BYTES)
         .inspect_err(|error| tracing::warn!(%error, "no history dictionary trained"))
         .ok()
 }

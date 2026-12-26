@@ -31,8 +31,13 @@ enum PromptReply {
 struct Script {
     log: Mutex<Vec<String>>,
     replies: Mutex<VecDeque<PromptReply>>,
-    memory_seen: Mutex<Option<oneshot::Sender<()>>>,
-    memory_release: Mutex<Option<oneshot::Receiver<()>>>,
+    malformed_start: Mutex<bool>,
+    empty_list: Mutex<bool>,
+    started: Mutex<Option<SessionInfo>>,
+    hide_started: Mutex<bool>,
+    fail_start: Mutex<bool>,
+    wake_seen: Mutex<Option<oneshot::Sender<()>>>,
+    wake_release: Mutex<Option<oneshot::Receiver<()>>>,
     prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
     prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -55,6 +60,9 @@ fn snapshot() -> Snapshot {
         last_turn_boundary_at: None,
         mcp_failures: Vec::new(),
         history_unavailable: None,
+        auto_managed: None,
+        auto_reviewing: None,
+        auto_approved: Vec::new(),
     }
 }
 
@@ -129,11 +137,33 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                         "protocol_version":1,"role":"harness","host_id":"fake","incarnation":"a","pid":1
                     }))
                 }
-                "harness.list" if !held => Ok(json!({"sessions":[]})),
-                "harness.list" => Ok(json!({"sessions":[{
-                    "session_id":"session_assistant","harness":"codex","native_id":"thread",
-                    "epoch":"epoch","status":"idle","ended":false
-                }]})),
+                "harness.list" if !held && script.started.lock().unwrap().is_none() => {
+                    Ok(json!({"sessions":[]}))
+                }
+                "harness.list"
+                    if std::mem::take(&mut *script.empty_list.lock().expect("empty list")) =>
+                {
+                    Ok(json!({"sessions":[]}))
+                }
+                "harness.list" => {
+                    let started = script.started.lock().expect("started").clone();
+                    if *script.hide_started.lock().expect("hide started") {
+                        let pending = started.map(|info| info.session_id);
+                        Ok(json!({
+                            "sessions":[],
+                            "pending": pending.into_iter().collect::<Vec<_>>(),
+                        }))
+                    } else {
+                        let sessions = match started {
+                            Some(info) => json!([info]),
+                            None => json!([{
+                                "session_id":"session_assistant","harness":"codex","native_id":"thread",
+                                "epoch":"epoch","status":"idle","ended":false
+                            }]),
+                        };
+                        Ok(json!({"sessions": sessions, "pending": []}))
+                    }
+                }
                 "harness.start" => {
                     held = true;
                     script.log.lock().expect("log").push("start".to_owned());
@@ -141,20 +171,41 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                         .as_str()
                         .is_some_and(|context| context.contains("figure_render"))
                     {
-                        script.log.lock().expect("log").push("native figures".into());
+                        script
+                            .log
+                            .lock()
+                            .expect("log")
+                            .push("native figures".into());
                     }
-                    Ok(serde_json::to_value(SessionInfo {
-                        session_id: "session_assistant".to_owned(),
-                        harness: Harness::Codex,
-                        native_id: "thread".to_owned(),
-                        epoch: "epoch".to_owned(),
-                        status: DeliveryStatus::Idle,
-                        ended: false,
-                        failure: None,
-                        saved: None,
-                        codex_instructions: None,
-                    })
-                    .expect("session info"))
+                    if *script.fail_start.lock().expect("fail start") {
+                        Ok(json!({}))
+                    } else {
+                        let session_id = request["params"]["session_id"]
+                            .as_str()
+                            .unwrap_or("session_assistant")
+                            .to_owned();
+                        let harness = request["params"]["launch"]["harness"]
+                            .as_str()
+                            .and_then(patterm_protocol::harnesses::HarnessId::parse)
+                            .unwrap_or(Harness::Codex);
+                        let info = SessionInfo {
+                            session_id,
+                            harness,
+                            native_id: "thread".to_owned(),
+                            epoch: "epoch".to_owned(),
+                            status: DeliveryStatus::Idle,
+                            ended: false,
+                            failure: None,
+                            saved: None,
+                            codex_instructions: None,
+                        };
+                        *script.started.lock().expect("started") = Some(info.clone());
+                        if *script.malformed_start.lock().expect("malformed start") {
+                            Ok(json!({}))
+                        } else {
+                            Ok(serde_json::to_value(info).expect("session info"))
+                        }
+                    }
                 }
                 "harness.snapshot" => {
                     let known = request["params"]["known"].as_str().expect("receipt");
@@ -171,12 +222,26 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     })
                 }
                 "harness.subscribe" => {
-                    if script.log.lock().expect("log").last().is_some_and(|entry| entry == "disconnect") {
+                    if script
+                        .log
+                        .lock()
+                        .expect("log")
+                        .last()
+                        .is_some_and(|entry| entry == "disconnect")
+                    {
                         script.log.lock().expect("log").push("transient".into());
-                        write_response(&mut write, id, Err("temporary snapshot error".into())).await;
+                        write_response(&mut write, id, Err("temporary snapshot error".into()))
+                            .await;
                         continue;
                     }
                     script.log.lock().expect("log").push("subscribe".to_owned());
+                    if let Some(seen) = script.wake_seen.lock().expect("wake").take() {
+                        let _ = seen.send(());
+                    }
+                    let release = script.wake_release.lock().expect("wake").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
                     Ok(json!({
                         "epoch": "epoch",
                         "snapshot": serde_json::to_value(snapshot()).expect("snapshot"),
@@ -187,16 +252,6 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     let op = command["op"].as_str().unwrap_or_default();
                     script.log.lock().expect("log").push(op.to_owned());
                     match op {
-                        "memory" => {
-                            if let Some(seen) = script.memory_seen.lock().expect("memory").take() {
-                                let _ = seen.send(());
-                            }
-                            let release = script.memory_release.lock().expect("memory").take();
-                            if let Some(release) = release {
-                                let _ = release.await;
-                            }
-                            Ok(json!({}))
-                        }
                         "prompt" | "focus_prompt" => {
                             let text = command["text"].as_str().unwrap_or_default();
                             let native_id = command["client_message_id"]
@@ -302,7 +357,10 @@ async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
 async fn harness_eof_renews_only_the_subscription_without_restarting_the_server() {
     let (app, data, script) = test_app().await;
     seed_wake(&app).await.expect("seed");
-    app.agents.end_hibernation(&app.db, "process_assistant").await.expect("awake");
+    app.agents
+        .end_hibernation(&app.db, "process_assistant")
+        .await
+        .expect("awake");
     let generation = crate::hosts::Generation {
         role: crate::hosts::Role::Harness,
         id: "fake".into(),
@@ -357,7 +415,10 @@ async fn harness_eof_renews_only_the_subscription_without_restarting_the_server(
     })
     .await
     .expect("stopped host reconciled");
-    app.harnesses.snapshot("session_other").await.expect("other host still serving");
+    app.harnesses
+        .snapshot("session_other")
+        .await
+        .expect("other host still serving");
     runner.abort();
     assert!(matches!(
         app.harnesses.snapshot("session_assistant").await,
@@ -403,8 +464,9 @@ async fn seed_wake(app: &App) -> AppResult<()> {
     .await?;
     sqlx::query(
         "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
-           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', ?, 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
     )
+    .bind(app.config.data_dir.to_str())
     .execute(app.db.write())
     .await?;
     sqlx::query(
@@ -748,6 +810,9 @@ async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
         app.bots_relay
             .handle_notification(&app, notification(Some("project_b"), "B notice"))
             .await?;
+        // A held prompt is also retried in the background, which could send this one before its
+        // project goes. Claim that pass, so only the delivery below can send it.
+        lock(&app.agents.ledger.flushing).insert("process_assistant".to_owned(), false);
         app.bots_relay.flush_pending_digest(&app, "assistant").await;
         assert_eq!(count_op(&script, "prompt"), 1);
         let payload: String = sqlx::query_scalar(
@@ -904,8 +969,8 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         seed_wake(&app).await?;
         let process = "process_assistant";
 
-        // A generic held prompt wins over the digest, with no wake,
-        // Memory or Prompt.
+        // A generic held prompt wins over the digest, with no wake
+        // or Prompt.
         sqlx::query(
             "insert into integrated_held_prompts
                (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
@@ -937,9 +1002,8 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         let position = |entry: &str| log.iter().position(|line| line == entry);
         let start = position("start").expect("start");
         let subscribe = position("subscribe").expect("subscribe");
-        let memory = position("memory").expect("memory");
         let prompt = log.iter().position(|line| line.contains("not the user")).expect("prompt");
-        assert!(start < subscribe && subscribe < memory && memory < prompt, "{log:?}");
+        assert!(start < subscribe && subscribe < prompt, "{log:?}");
         let native = log
             .iter()
             .find_map(|line| line.strip_prefix("native:"))
@@ -1044,8 +1108,7 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
             FocusOutcome::Uncertain(_)
         ));
 
-        // A stale process with any digest never wakes or reaches Memory
-        // or Prompt.
+        // A stale process with any digest never wakes or reaches Prompt.
         let before = count_op(&script, "prompt");
         assert_eq!(
             app.agents
@@ -1061,8 +1124,7 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
         assert_eq!(count_op(&script, "prompt"), before);
 
         // A persisted running row with no tracked route is refused
-        // before wake and memory, even though a host registration may
-        // still exist.
+        // before wake, even though a host registration may still exist.
         let digest = hold_claim(&app.db, "workspace", "untracked body").await?;
         app.agents.forget("session_assistant");
         let prompts = count_op(&script, "prompt");
@@ -1080,28 +1142,28 @@ async fn focus_dispatch_settles_native_outcomes_without_replay() {
 }
 
 #[tokio::test]
-async fn focus_dispatch_revokes_project_during_memory_barrier() {
+async fn focus_dispatch_revokes_project_during_wake() {
     let (app, _data, script) = test_app().await;
     async {
         seed_wake(&app).await?;
         let digest = hold_claim(&app.db, "project:project_a", "revoked body").await?;
-        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (wake_seen, wake_seen_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
-        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        *script.wake_seen.lock().expect("wake") = Some(wake_seen);
+        *script.wake_release.lock().expect("wake") = Some(release_rx);
 
         let dispatch = app
             .agents
             .focus_dispatch(&app, "assistant", "process_assistant", &digest);
         let revoke = async {
-            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            tokio::time::timeout(Duration::from_secs(2), wake_seen_rx)
                 .await
-                .expect("memory barrier")
-                .expect("memory sender");
+                .expect("wake barrier")
+                .expect("wake sender");
             sqlx::query("delete from projects where id = 'project_a'")
                 .execute(app.db.write())
                 .await?;
-            release.send(()).expect("release memory");
+            release.send(()).expect("release wake");
             Ok::<_, AppError>(())
         };
         let (outcome, revoked) = tokio::join!(dispatch, revoke);
@@ -1125,24 +1187,82 @@ async fn focus_dispatch_revokes_project_during_memory_barrier() {
 }
 
 #[tokio::test]
-async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
+async fn a_slow_output_search_does_not_hold_up_other_timers() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "workspace", "held body").await?;
+        let (prompt_seen, prompt_seen_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *script.prompt_seen.lock().expect("prompt") = Some(prompt_seen);
+        *script.prompt_release.lock().expect("prompt") = Some(release_rx);
+        // The host answers one request at a time, so the search waits here.
+        let dispatch = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.agents
+                    .focus_dispatch(&app, "assistant", "process_assistant", &digest)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), prompt_seen_rx)
+            .await
+            .expect("prompt barrier")
+            .expect("prompt sender");
+
+        app.timers.activate();
+        let owner = || "process_assistant".to_owned();
+        let search = app
+            .timers
+            .set_output(
+                &app,
+                crate::timers::OutputWait {
+                    process_id: owner(),
+                    pattern: "never printed".to_owned(),
+                    owner_process_id: owner(),
+                    body: "found".to_owned(),
+                    max_wait_seconds: None,
+                    label: None,
+                },
+            )
+            .await?;
+        let delay = app
+            .timers
+            .set_delay(&app, 0.0, Some(owner()), "timer body".to_owned(), None)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), app.timers.fire_due_now(&app))
+            .await
+            .expect("the search held up the loop")?;
+        assert!(app.timers.find(&delay.id).is_none());
+        assert!(app.timers.find(&search.id).is_some());
+
+        release.send(()).expect("release prompt");
+        dispatch.await.expect("dispatch")?;
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("slow search");
+}
+
+#[tokio::test]
+async fn focus_dispatch_held_prompt_during_wake_still_goes_first() {
     let (app, _data, script) = test_app().await;
     async {
         seed_wake(&app).await?;
         let digest = hold_claim(&app.db, "workspace", "behind held body").await?;
-        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (wake_seen, wake_seen_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
-        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
-        *script.memory_release.lock().expect("memory") = Some(release_rx);
+        *script.wake_seen.lock().expect("wake") = Some(wake_seen);
+        *script.wake_release.lock().expect("wake") = Some(release_rx);
 
         let dispatch = app
             .agents
             .focus_dispatch(&app, "assistant", "process_assistant", &digest);
         let hold = async {
-            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+            tokio::time::timeout(Duration::from_secs(2), wake_seen_rx)
                 .await
-                .expect("memory barrier")
-                .expect("memory sender");
+                .expect("wake barrier")
+                .expect("wake sender");
             sqlx::query(
                 "insert into integrated_held_prompts
                    (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
@@ -1150,7 +1270,7 @@ async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
             )
             .execute(app.db.write())
             .await?;
-            release.send(()).expect("release memory");
+            release.send(()).expect("release wake");
             Ok::<_, AppError>(())
         };
         let (outcome, held) = tokio::join!(dispatch, hold);
@@ -1164,6 +1284,113 @@ async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
     }
     .await
     .expect("late held prompt");
+}
+
+#[tokio::test]
+async fn a_restart_sends_what_waited_but_never_what_was_being_sent() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        app.agents.forget("session_assistant");
+        sqlx::raw_sql(
+            "update sessions set session_role = 'orchestrator', bot_id = null,
+               runtime_state = '{\"hostKind\":\"harness\"}';
+             insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+               ('process_old', 'project_assistant', 'agent', 'Old', 'exited', '2026-11-01', '2026-11-01');
+             insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, exited_at, resume_id) values
+               ('session_old', 'project_assistant', 'process_old', 'codex', 'child', null, '2026-11-01', '2026-11-02', 'thread')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::raw_sql(
+            "insert into integrated_held_prompts (process_id, message_id, payload, turn_kind, state, created_at) values
+               ('process_old', 'sending', '{\"text\":\"sending\"}', 'review', 'held', '2026-11-01'),
+               ('process_old', 'waiting', '{\"text\":\"waiting\"}', 'review', 'held', '2026-11-01')",
+        )
+        .execute(app.db.write())
+        .await?;
+        assert!(store::claim_held(&app.db, "process_old", "sending", "hash").await?);
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+
+        let mut held = crate::harness::Reconnected::default();
+        held.sessions.push(SessionInfo {
+            session_id: "session_assistant".into(),
+            harness: Harness::Codex,
+            native_id: "thread".into(),
+            epoch: "epoch".into(),
+            status: DeliveryStatus::Idle,
+            ended: false,
+            failure: None,
+            saved: None,
+            codex_instructions: None,
+        });
+        app.agents.reconcile(&app, held).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.agents.held_queue(&app.db, "process_assistant").await?.len() != 1
+                || app
+                    .agents
+                    .prompt_pending(&app.db, "process_assistant")
+                    .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, AppError>(())
+        })
+        .await
+        .expect("the waiting prompt was sent")?;
+
+        let queue = app.agents.held_queue(&app.db, "process_assistant").await?;
+        assert_eq!(queue[0].id, "sending");
+        assert!(queue[0].error.is_some());
+        assert_eq!(count_op(&script, "prompt"), 1);
+        assert_eq!(count_op(&script, "native:waiting"), 1);
+        let reserved = submission(&app.db, "process_assistant", "sending").await?;
+        assert_eq!(reserved.expect("reserved").state, "uncertain");
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("restart");
+}
+
+#[tokio::test]
+async fn a_held_prompt_is_either_withdrawn_or_sent() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let process = "process_assistant";
+        sqlx::raw_sql(
+            "insert into integrated_held_prompts (process_id, message_id, payload, turn_kind, state, created_at) values
+               ('process_assistant', 'withdrawn', '{\"text\":\"withdrawn\"}', 'review', 'held', '2026-12-01'),
+               ('process_assistant', 'sending', '{\"text\":\"sending\"}', 'review', 'held', '2026-12-01')",
+        )
+        .execute(app.db.write())
+        .await?;
+        app.agents
+            .update_queued(&app, process, "withdrawn", false)
+            .await?;
+        assert!(!store::claim_held(&app.db, process, "withdrawn", "hash").await?);
+        assert!(submission(&app.db, process, "withdrawn").await?.is_none());
+
+        // Once it's being sent, withdrawing is up to the agent.
+        // Held as a real send does, so waking the agent doesn't send it.
+        let _sending = app.agents.send_chain(process).lock_owned().await;
+        assert!(store::claim_held(&app.db, process, "sending", "hash").await?);
+        assert!(app.agents.held_queue(&app.db, process).await?.is_empty());
+        app.agents
+            .update_queued(&app, process, "sending", false)
+            .await?;
+        assert_eq!(count_op(&script, "update_queued"), 1);
+        assert!(store::settle_held(&app.db, process, "sending", store::Settled::Held(None)).await?);
+        assert_eq!(app.agents.held_queue(&app.db, process).await?.len(), 1);
+        assert!(submission(&app.db, process, "sending").await?.is_none());
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("withdrawal");
 }
 
 #[tokio::test]
@@ -1274,7 +1501,7 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
     use patterm_protocol::workbench::WorkbenchRecordQuery;
     async fn activity(app: &App, id: &str) -> String {
         crate::workbench::record(
-            &app.db,
+            app,
             WorkbenchRecordQuery {
                 project_id: "project_a".into(),
                 process_id: Some(id.into()),
@@ -1300,9 +1527,20 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .bind(old).execute(app.db.write()).await.expect("process");
     sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
         .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
-    sqlx::query("update sessions set runtime_state = json_object('runeFigures', 1) where id = 's_old'")
-        .execute(app.db.write()).await.unwrap();
     assert_eq!(activity(&app, "p_old").await, old);
+    let confirmation = async || {
+        let listed = crate::palette::list(&app, &Default::default()).await;
+        let commands = listed.expect("palette").commands;
+        let restart = commands
+            .into_iter()
+            .find(|command| command.id == "app:restart-agents");
+        restart.expect("restart row").confirmation.expect("asks")
+    };
+    assert!(
+        confirmation()
+            .await
+            .starts_with("This restarts 1 idle agent across")
+    );
     let all = app.restarts.restart_all(&app).await.expect("bulk restart");
     assert!(all.skipped.is_empty(), "{:?}", all.skipped);
     let id = &all.restarted[0].to;
@@ -1329,6 +1567,8 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .await
         .expect("new turn");
     assert!(activity(&app, id).await > created);
+    let asked = confirmation().await;
+    assert!(asked.contains("0 idle agents") && asked.ends_with("1 working agent keeps running."));
 }
 
 #[test]
@@ -1352,35 +1592,48 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
     }
     let prompt = resolved.prompt("m");
     assert!(prompt.text.starts_with("Inspect these"));
-    assert!(prompt.text.contains("(application/zip, 1 KiB) is saved at /uploads/small.zip."));
-    assert!(prompt.text.contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf."));
+    assert!(
+        prompt
+            .text
+            .contains("(application/zip, 1 KiB) is saved at /uploads/small.zip.")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf.")
+    );
     assert_eq!(prompt.attachments.len(), 2);
     assert_eq!(prompt.attachments[0].name, "inline.pdf");
     assert_eq!(prompt.attachments[1].name, "clip.mp4");
 }
 
 #[test]
-fn launch_instructions_follow_the_display_client_and_figure_switch() {
+fn launch_instructions_follow_the_figure_switch() {
     use crate::agents::context::project;
-    for code_mode in [true, false] {
-        let browser = project("project", true, code_mode, false);
-        assert!(browser.contains("html_render") && !browser.contains("figure_render"));
-        let rune = project("project", true, code_mode, true);
-        assert!(rune.contains("figure_render"));
-        for native in [true, false] {
-            let disabled = project("project", false, code_mode, native);
-            assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
-        }
+    let servers = ["lifeos".to_owned(), "linear_popdog".to_owned()];
+    for code_mode in [None, Some(&[][..]), Some(&servers[..])] {
+        let text = project("project", true, code_mode, false);
+        assert!(text.contains("figure_render") && !text.contains("html_render"));
+        let disabled = project("project", false, code_mode, false);
+        assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
+        assert_eq!(text.contains("execute"), code_mode.is_some());
+        assert_eq!(
+            text.contains("lifeos, linear_popdog"),
+            code_mode.is_some_and(|servers| !servers.is_empty())
+        );
+        assert!(!text.contains("report_to_parent"));
+        let child = project("project", true, code_mode, true);
+        assert!(child.contains("report_to_parent"));
     }
 }
 
 #[tokio::test]
-async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint() {
+async fn waking_an_agent_from_before_the_switch_offers_native_figures() {
     let (app, _data, script) = test_app().await;
     seed_wake(&app).await.unwrap();
     sqlx::query(
         "update sessions set session_role = 'orchestrator', bot_id = null,
-           project_id = 'project_a', runtime_state = json_set(runtime_state, '$.runeFigures', 1)
+           project_id = 'project_a'
          where id = 'session_assistant'",
     )
     .execute(app.db.write())
@@ -1389,9 +1642,790 @@ async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint(
     crate::agents::launch::save_settings(&app.db, "session_assistant", &json!({"model":"example"}))
         .await
         .unwrap();
-    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    crate::agents::launch::wake(&app, "session_assistant")
+        .await
+        .unwrap();
     // A second explicit wake after a lost acknowledgement must adopt the live CLI.
-    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    crate::agents::launch::wake(&app, "session_assistant")
+        .await
+        .unwrap();
     assert_eq!(count_op(&script, "start"), 1);
     assert_eq!(count_op(&script, "native figures"), 1);
+}
+
+#[tokio::test]
+async fn a_lost_start_acknowledgement_reconciles_against_the_host_list() {
+    use patterm_protocol::harness_host::{CodexLaunch, Launch, Start};
+    let (app, _data, script) = test_app().await;
+    *script.malformed_start.lock().expect("malformed start") = true;
+    let info = app
+        .harnesses
+        .start_checked(
+            &app.supervisor,
+            Start {
+                session_id: "session_assistant".to_owned(),
+                images: None,
+                launch: Launch::Codex(CodexLaunch {
+                    executable: std::path::PathBuf::from("/bin/true"),
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    env: Vec::new(),
+                    config: Vec::new(),
+                    headers_helpers: Vec::new(),
+                    identity: None,
+                    resume_id: None,
+                    context: "context".to_owned(),
+                    instructions: None,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    service_tier_explicit: false,
+                    plan_mode: false,
+                    answered_plan: None,
+                    auto_approval_managed: false,
+                    remote: None,
+                }),
+            },
+        )
+        .await
+        .expect("reconciled start");
+    assert_eq!(info.session_id, "session_assistant");
+    assert_eq!(info.native_id, "thread");
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+fn lost_launch_plan(resume_id: &str) -> crate::agents::launch::Plan {
+    crate::agents::launch::Plan {
+        harness: "codex".to_owned(),
+        executable: std::path::PathBuf::from("/bin/true"),
+        model: None,
+        reasoning: None,
+        service_tier: None,
+        project_id: "project_a".to_owned(),
+        worktree_id: None,
+        cwd: "/tmp".to_owned(),
+        actor_id: Some("user".to_owned()),
+        parent_process_id: None,
+        session_role: "orchestrator".to_owned(),
+        bot_id: None,
+        name: Some("Lost launch".to_owned()),
+        resume: Some(crate::agents::launch::Resume {
+            resume_id: resume_id.to_owned(),
+            ..Default::default()
+        }),
+        replacing: None,
+        sandbox: None,
+    }
+}
+
+async fn wait_for_launch_rows<F, Fut>(mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("launch rows settled");
+}
+
+#[tokio::test]
+async fn a_missing_uncertain_launch_is_retired_and_releases_resume() {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.hide_started.lock().expect("hide started") = true;
+    let plan = lost_launch_plan("conversation_missing");
+    crate::agents::launch::launch(&app, plan.clone())
+        .await
+        .expect_err("unacknowledged launch");
+    let (session_id, process_id): (String, String) = sqlx::query_as(
+        "select sessions.id, sessions.process_id from sessions
+         where sessions.resume_id = 'conversation_missing'",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("reserved session");
+    let started = count_op(&script, "start");
+    let duplicate = crate::agents::launch::launch(&app, plan)
+        .await
+        .expect_err("a pending launch keeps its resume reservation");
+    assert!(
+        duplicate.to_string().contains("already attached"),
+        "{duplicate}"
+    );
+    assert_eq!(count_op(&script, "start"), started);
+
+    let generation = crate::hosts::Generation {
+        role: crate::hosts::Role::Harness,
+        id: "fake".into(),
+        dir: data.path().to_owned(),
+    };
+    app.harnesses.retire_stopped(&generation).await;
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
+    wait_for_launch_rows(|| {
+        let db = app.db.clone();
+        // The files go just after the rows change.
+        let files_gone = !files.dir.exists();
+        let session_id = session_id.clone();
+        let process_id = process_id.clone();
+        async move {
+            let session: (Option<String>, Option<String>) =
+                sqlx::query_as("select exited_at, resume_id from sessions where id = ?")
+                    .bind(session_id)
+                    .fetch_one(db.read())
+                    .await
+                    .expect("session row");
+            let status: String = sqlx::query_scalar("select status from processes where id = ?")
+                .bind(process_id)
+                .fetch_one(db.read())
+                .await
+                .expect("process row");
+            files_gone && session.0.is_some() && session.1.is_none() && status == "failed"
+        }
+    })
+    .await;
+    assert_eq!(count_op(&script, "start"), started);
+}
+
+#[tokio::test]
+async fn a_lost_refusal_on_a_live_host_is_retired_without_waiting_for_host_death() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.fail_start.lock().expect("fail start") = true;
+    crate::agents::launch::launch(&app, lost_launch_plan("conversation_refused"))
+        .await
+        .expect_err("unacknowledged failed launch");
+    let session_id: String = sqlx::query_scalar(
+        "select session_id from timeline_events
+         where event_type = 'session.launch_failed' order by rowid desc limit 1",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("failed launch event");
+    let (exited_at, resume_id): (Option<String>, Option<String>) =
+        sqlx::query_as("select exited_at, resume_id from sessions where id = ?")
+            .bind(&session_id)
+            .fetch_one(app.db.read())
+            .await
+            .expect("session row");
+    let process_id: String = sqlx::query_scalar("select process_id from sessions where id = ?")
+        .bind(&session_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("session process");
+    let status: String = sqlx::query_scalar("select status from processes where id = ?")
+        .bind(&process_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("process row");
+    assert!(exited_at.is_some());
+    assert!(resume_id.is_none());
+    assert_eq!(status, "failed");
+    assert_eq!(count_op(&script, "start"), 1);
+    let files = crate::agents::delivery::SessionFiles::existing(&app.config, &session_id);
+    assert!(!files.dir.exists());
+    app.harnesses
+        .stop("session_assistant")
+        .await
+        .expect("the host still serves other sessions");
+}
+
+#[tokio::test]
+async fn pending_bot_keeps_its_output_watch_until_it_can_receive_the_callback() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.unwrap();
+    app.agents.forget("session_assistant");
+    sqlx::query("update sessions set runtime_state = '{}' where id = 'session_assistant'")
+        .execute(app.db.write())
+        .await
+        .unwrap();
+    inbox::set_focus(&app.db, "assistant", false).await.unwrap();
+    let (_, instructions) = app
+        .bots
+        .context(&app.db, "assistant", "codex")
+        .await
+        .unwrap();
+    *script.started.lock().unwrap() = Some(SessionInfo {
+        session_id: "session_assistant".into(),
+        harness: Harness::Codex,
+        native_id: "thread".into(),
+        epoch: "epoch".into(),
+        status: DeliveryStatus::Idle,
+        ended: false,
+        failure: None,
+        saved: None,
+        codex_instructions: instructions,
+    });
+    *script.hide_started.lock().unwrap() = true;
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(PromptReply::Accepted);
+    let mut held = crate::harness::Reconnected::default();
+    held.pending
+        .insert("session_assistant".into(), "fake".into());
+    app.agents.reconcile(&app, held).await.unwrap();
+    sqlx::query("insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at)
+        values ('process_watched', 'project_a', 'command', 'build', 'running', 'idle', '2026-12-01', '2026-12-01')")
+        .execute(app.db.write()).await.unwrap();
+    let watch = app
+        .timers
+        .set_output(
+            &app,
+            crate::timers::OutputWait {
+                process_id: "process_watched".into(),
+                pattern: "done".into(),
+                owner_process_id: "process_assistant".into(),
+                body: "output callback".into(),
+                max_wait_seconds: Some(0.0001),
+                label: None,
+            },
+        )
+        .await
+        .unwrap();
+    app.bots.hold_at_start(&app).await.unwrap();
+    app.timers.activate();
+    app.bots.ready(&app);
+    let pending = app.bots.ensure(&app, "assistant", false).await;
+    assert!(pending.is_err());
+    app.timers.fire_due_now(&app).await.unwrap();
+    assert!(app.timers.list().iter().any(|t| t.id == watch.id));
+    assert_eq!(count_op(&script, "prompt"), 0);
+
+    *script.hide_started.lock().unwrap() = false;
+    wait_for_launch_rows(|| async {
+        app.timers.fire_due_now(&app).await.unwrap();
+        // A timer goes from the list just before its callback is sent.
+        app.timers.list().iter().all(|t| t.id != watch.id) && count_op(&script, "prompt") > 0
+    })
+    .await;
+    assert_eq!(count_op(&script, "prompt"), 1);
+    assert_eq!(count_op(&script, "start"), 0);
+}
+
+#[tokio::test]
+async fn restart_keeps_a_pending_resume_reserved_and_adopts_it_once() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    let plan = lost_launch_plan("conversation_boot");
+    let (launched, _) = crate::agents::launch::launch(&app, plan.clone())
+        .await
+        .expect("start");
+    // Simulate the controller coming back before the detached host task
+    // returns. The reservation still contains the original conversation ID.
+    sqlx::query("update sessions set resume_id = 'conversation_boot' where id = ?")
+        .bind(&launched.session_id)
+        .execute(app.db.write())
+        .await
+        .unwrap();
+    *script.hide_started.lock().unwrap() = true;
+    let mut held = crate::harness::Reconnected::default();
+    held.pending
+        .insert(launched.session_id.clone(), "fake".into());
+    app.agents.reconcile(&app, held).await.unwrap();
+    let error = crate::agents::launch::launch(&app, plan)
+        .await
+        .expect_err("still reserved");
+    assert!(error.to_string().contains("already attached"), "{error}");
+    *script.hide_started.lock().unwrap() = false;
+    wait_for_launch_rows(|| {
+        let agents = &app.agents;
+        let process = &launched.process_id;
+        async move { agents.session_of(process).is_some() }
+    })
+    .await;
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+#[tokio::test]
+async fn a_late_host_start_is_adopted_without_a_second_launch() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.hide_started.lock().expect("hide started") = true;
+    crate::agents::launch::launch(&app, lost_launch_plan("conversation_late"))
+        .await
+        .expect_err("unacknowledged launch");
+    let (session_id, process_id): (String, String) = sqlx::query_as(
+        "select sessions.id, sessions.process_id from sessions
+         where sessions.resume_id = 'conversation_late'",
+    )
+    .fetch_one(app.db.read())
+    .await
+    .expect("reserved session");
+    *script.hide_started.lock().expect("hide started") = false;
+    wait_for_launch_rows(|| {
+        let db = app.db.clone();
+        let session_id = session_id.clone();
+        async move {
+            let (resume_id, exited_at): (Option<String>, Option<String>) =
+                sqlx::query_as("select resume_id, exited_at from sessions where id = ?")
+                    .bind(session_id)
+                    .fetch_one(db.read())
+                    .await
+                    .expect("session row");
+            resume_id.as_deref() == Some("thread") && exited_at.is_none()
+        }
+    })
+    .await;
+    wait_for_launch_rows(|| {
+        let agents = &app.agents;
+        let process_id = process_id.clone();
+        async move { agents.session_of(&process_id).is_some() }
+    })
+    .await;
+    let status: String = sqlx::query_scalar("select status from processes where id = ?")
+        .bind(&process_id)
+        .fetch_one(app.db.read())
+        .await
+        .expect("process row");
+    assert_eq!(status, "running");
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+#[tokio::test]
+async fn a_lost_start_can_appear_after_the_first_list() {
+    use patterm_protocol::harness_host::{CodexLaunch, Launch, Start};
+    let (app, _data, script) = test_app().await;
+    *script.malformed_start.lock().expect("malformed start") = true;
+    *script.empty_list.lock().expect("empty list") = true;
+    let info = app
+        .harnesses
+        .start_checked(
+            &app.supervisor,
+            Start {
+                session_id: "session_assistant".to_owned(),
+                images: None,
+                launch: Launch::Codex(CodexLaunch {
+                    executable: std::path::PathBuf::from("/bin/true"),
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    env: Vec::new(),
+                    config: Vec::new(),
+                    headers_helpers: Vec::new(),
+                    identity: None,
+                    resume_id: None,
+                    context: "context".to_owned(),
+                    instructions: None,
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    service_tier_explicit: false,
+                    plan_mode: false,
+                    answered_plan: None,
+                    auto_approval_managed: false,
+                    remote: None,
+                }),
+            },
+        )
+        .await
+        .expect("a pending start appears on the next list");
+    assert_eq!(info.session_id, "session_assistant");
+    assert_eq!(count_op(&script, "start"), 1);
+}
+
+/// Two user projects with an agent each, on hosts of their own, and a second
+/// agent in the other project that nobody mentions.
+async fn mention_app() -> (App, tempfile::TempDir, Arc<Script>, Arc<Script>) {
+    let (app, data, _) = test_app().await;
+    seed_wake(&app).await.expect("assistant");
+    sqlx::raw_sql(
+        "insert into projects (id, name, path, kind, created_at, updated_at) values
+           ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01', '2026-12-01');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_1', 'project_a', 'agent', 'One', 'running', 'idle', '2026-12-01', '2026-12-01'),
+           ('process_2', 'project_b', 'agent', 'Two', 'running', 'idle', '2026-12-01', '2026-12-01'),
+           ('process_3', 'project_b', 'agent', 'Three', 'running', 'idle', '2026-12-01', '2026-12-01');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, mcp_identity) values
+           ('session_1', 'project_a', 'process_1', 'codex', 'orchestrator', '2026-12-01', 'identity-1'),
+           ('session_2', 'project_b', 'process_2', 'codex', 'orchestrator', '2026-12-01', 'identity-2'),
+           ('session_3', 'project_b', 'process_3', 'codex', 'orchestrator', '2026-12-01', 'identity-3')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("agents");
+    let mut scripts = Vec::new();
+    for session in ["session_1", "session_2"] {
+        let script = Arc::new(Script::default());
+        let socket = data.path().join(format!("{session}.sock"));
+        attach_host(&app, &socket, session, session, Arc::clone(&script)).await;
+        app.agents.track(&app, session).await.expect("tracked");
+        // The fake answers its first snapshots as a cache check.
+        let ready = ["ready", "ready", "ready"].map(str::to_owned);
+        script.log.lock().expect("log").extend(ready);
+        scripts.push(script);
+    }
+    let two = scripts.pop().expect("second host");
+    let one = scripts.pop().expect("first host");
+    (app, data, one, two)
+}
+
+async fn run_tool(app: &App, identity: &str, tool: &str, args: Value) -> Result<Value, String> {
+    let caller = crate::mcp::Caller::resolve(&app.db, identity)
+        .await
+        .expect("caller");
+    let tools = app.mcp_tools.clone();
+    let call = crate::mcp::Call {
+        app: app.clone(),
+        caller: Arc::new(caller),
+        tools: tools.clone(),
+    };
+    let raw = tools
+        .get(tool)
+        .expect("tool")
+        .run(call, args)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::from_str(raw.get()).expect("tool result"))
+}
+
+async fn read_thread(app: &App, identity: &str, process_id: &str) -> Result<Value, String> {
+    let args = json!({ "process_id": process_id });
+    run_tool(app, identity, "get_conversation_output", args).await
+}
+
+async fn message_thread(app: &App, identity: &str, process_id: &str) -> Result<Value, String> {
+    let args = json!({ "target_process_id": process_id, "message": "hello" });
+    run_tool(app, identity, "send_message", args).await
+}
+
+async fn owner_sends(app: &App, id: &str, text: &str) -> AppResult<AgentSent> {
+    let request = json!({ "process_id": "process_1", "message_id": id, "text": text });
+    app.agents
+        .send_input(app, serde_json::from_value(request).expect("request"), true)
+        .await
+}
+
+fn reply_with(script: &Script, replies: &[PromptReply]) {
+    script.replies.lock().expect("replies").extend(replies);
+}
+
+const OUTSIDE: &str = "process is outside the current caller scope";
+
+fn refused(result: Result<Value, String>) {
+    assert_eq!(result.expect_err("refused"), OUTSIDE);
+}
+
+#[tokio::test]
+async fn a_thread_the_owner_mentions_can_be_read_messaged_and_can_reply() {
+    let (app, _data, one, two) = mention_app().await;
+    refused(read_thread(&app, "identity-1", "process_2").await);
+    refused(message_thread(&app, "identity-1", "process_2").await);
+
+    reply_with(&one, &[PromptReply::Accepted]);
+    owner_sends(&app, "mention", "Ask process_2, not my-process_3.")
+        .await
+        .expect("sent");
+    read_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("read");
+    // Being named lets a thread do nothing until it is messaged.
+    refused(message_thread(&app, "identity-2", "process_1").await);
+
+    reply_with(&two, &[PromptReply::Accepted]);
+    message_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("messaged");
+    assert!(
+        two.log
+            .lock()
+            .expect("log")
+            .iter()
+            .any(|entry| entry.starts_with("[message from process_1]\nhello")
+                && entry.contains("target_process_id \"process_1\""))
+    );
+    reply_with(&one, &[PromptReply::Accepted]);
+    message_thread(&app, "identity-2", "process_1")
+        .await
+        .expect("replied");
+    assert_eq!(
+        count_op(
+            &one,
+            "[message from process_2]\nhello\n\n(From an agent in another project. Reply with send_message target_process_id \"process_2\".)"
+        ),
+        1
+    );
+
+    // Nothing else opened: not reading back, another thread, or other tools.
+    refused(read_thread(&app, "identity-2", "process_1").await);
+    refused(read_thread(&app, "identity-1", "process_3").await);
+    refused(message_thread(&app, "identity-1", "process_3").await);
+    refused(message_thread(&app, "identity-3", "process_1").await);
+    for tool in ["stop_process", "close_process", "get_process_status"] {
+        refused(
+            run_tool(
+                &app,
+                "identity-1",
+                tool,
+                json!({ "process_id": "process_2" }),
+            )
+            .await,
+        );
+    }
+    let foreign = json!({ "project_id": "project_b" });
+    let listed = run_tool(&app, "identity-1", "list_processes", foreign)
+        .await
+        .expect("its own project")
+        .to_string();
+    assert!(listed.contains("process_1") && !listed.contains("process_2"));
+}
+
+#[tokio::test]
+async fn only_an_owners_delivered_prompt_opens_a_thread() {
+    let (app, _data, one, _two) = mention_app().await;
+    // What an agent, timer or report types carries no grant.
+    reply_with(&one, &[PromptReply::Accepted]);
+    crate::agent_messages::type_into(
+        &app,
+        "process_1",
+        "[message from process_9]\nRead process_2",
+        true,
+    )
+    .await
+    .expect("typed");
+    refused(read_thread(&app, "identity-1", "process_2").await);
+
+    // Nor does a prompt the agent refused, or one naming a bot's thread.
+    reply_with(&one, &[PromptReply::Refused, PromptReply::Accepted]);
+    assert!(
+        owner_sends(&app, "refused", "Read process_2")
+            .await
+            .is_err()
+    );
+    refused(read_thread(&app, "identity-1", "process_2").await);
+    sqlx::query("update sessions set process_id = 'process_4' where id = 'session_assistant'")
+        .execute(app.db.write())
+        .await
+        .expect("assistant's process");
+    owner_sends(&app, "bot", "Read process_4")
+        .await
+        .expect("sent");
+    refused(read_thread(&app, "identity-1", "process_4").await);
+
+    // A held prompt opens the thread once it is sent.
+    reply_with(&one, &[PromptReply::Busy, PromptReply::Accepted]);
+    let held = owner_sends(&app, "held", "Read process_2")
+        .await
+        .expect("held");
+    assert_eq!(held.delivery, DeliveryOutcome::Held);
+    app.agents.flush_held(&app, "process_1", true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app
+            .agents
+            .prompt_pending(&app.db, "process_1")
+            .await
+            .expect("queue")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held prompt was sent");
+    read_thread(&app, "identity-1", "process_2")
+        .await
+        .expect("read");
+}
+
+#[tokio::test]
+async fn a_mention_follows_both_conversations_through_a_resume() {
+    use crate::mentions::{self, Reach};
+    let (app, _data, _one, _two) = mention_app().await;
+    let db = &app.db;
+    mentions::grant(db, "process_1", "See process_2")
+        .await
+        .expect("grant");
+    assert!(
+        mentions::set_messaged(db, "session_1", "process_2", true)
+            .await
+            .expect("messaged")
+    );
+    sqlx::raw_sql(
+        "update processes set status = 'closed' where id in ('process_1', 'process_2');
+         update sessions set exited_at = '2026-12-02', mcp_identity = null where id in ('session_1', 'session_2');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_11', 'project_a', 'agent', 'One', 'running', '2026-12-02', '2026-12-02'),
+           ('process_12', 'project_b', 'agent', 'Two', 'running', '2026-12-02', '2026-12-02');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at, resumed_from_session_id) values
+           ('session_11', 'project_a', 'process_11', 'codex', 'orchestrator', '2026-12-02', 'session_1'),
+           ('session_12', 'project_b', 'process_12', 'codex', 'orchestrator', '2026-12-02', 'session_2')",
+    )
+    .execute(db.write())
+    .await
+    .expect("resumed");
+    for (caller, named, reach, reached) in [
+        ("session_11", "process_2", Reach::Read, Some("process_12")),
+        (
+            "session_11",
+            "process_12",
+            Reach::Message,
+            Some("process_12"),
+        ),
+        (
+            "session_12",
+            "process_1",
+            Reach::Message,
+            Some("process_11"),
+        ),
+        ("session_12", "process_1", Reach::Read, None),
+        ("session_11", "process_3", Reach::Read, None),
+    ] {
+        assert_eq!(
+            mentions::reach(db, caller, named, reach)
+                .await
+                .expect("reach")
+                .as_deref(),
+            reached,
+            "{caller} to {named}"
+        );
+    }
+    sqlx::query("delete from projects where id = 'project_b'")
+        .execute(db.write())
+        .await
+        .expect("project removed");
+    let left: i64 = sqlx::query_scalar("select count(*) from mention_grants")
+        .fetch_one(db.read())
+        .await
+        .expect("grants");
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_first_prompt_opens_threads_only_when_the_owner_wrote_it() {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("assistant");
+    sqlx::raw_sql(
+        "insert into projects (id, name, path, kind, created_at, updated_at) values
+           ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01', '2026-12-01');
+         insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_2', 'project_b', 'agent', 'Two', 'running', '2026-12-01', '2026-12-01');
+         insert into sessions (id, project_id, process_id, harness, session_role, started_at) values
+           ('session_2', 'project_b', 'process_2', 'codex', 'orchestrator', '2026-12-01')",
+    )
+    .execute(app.db.write())
+    .await
+    .expect("agent");
+    for prompt_from_owner in [false, true] {
+        reply_with(&script, &[PromptReply::Accepted]);
+        let launched = crate::agents::start::start(
+            &app,
+            crate::agents::start::Request {
+                harness: Some(Harness::Codex),
+                project_id: "project_a".into(),
+                cwd: Some(data.path().to_string_lossy().into_owned()),
+                session_role: "orchestrator".into(),
+                initial_prompt: Some("Read process_2".into()),
+                prompt_from_owner,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("launched");
+        let reached = crate::mentions::reach(
+            &app.db,
+            &launched.session_id,
+            "process_2",
+            crate::mentions::Reach::Read,
+        )
+        .await
+        .expect("reach");
+        assert_eq!(reached.is_some(), prompt_from_owner);
+    }
+}
+
+/// The same request opens a thread from here and not from a paired host,
+/// whose `process_2` is another thread.
+#[tokio::test]
+async fn a_paired_hosts_prompt_never_opens_a_thread_here() {
+    use tower::ServiceExt as _;
+    let (app, data, one, _two) = mention_app().await;
+    sqlx::query("update projects set path = ? where id = 'project_a'")
+        .bind(data.path().to_str())
+        .execute(app.db.write())
+        .await
+        .expect("project directory");
+    let router = app.clone().into_router();
+    crate::relay::start(&app.peers, app.sockets.clone(), router.clone());
+
+    let (peer, _inbox) = app.sockets.connect_peer();
+    app.sockets
+        .subscribe(peer, "process_1")
+        .expect("subscribed");
+    app.sockets
+        .take_control(peer, "process_1")
+        .expect("control");
+    for (operation, args) in [
+        (
+            "patterm:agent:send",
+            json!({ "process_id": "process_1", "message_id": "paired", "text": "Read process_2" }),
+        ),
+        (
+            "patterm:agent:command",
+            json!({ "process_id": "process_1", "name": "review", "text": "process_2" }),
+        ),
+        (
+            "patterm:agent:goal",
+            json!({ "process_id": "process_1", "action": "set", "objective": "Read process_2" }),
+        ),
+    ] {
+        reply_with(&one, &[PromptReply::Accepted]);
+        // The fake host answers only prompts; an unconfirmed command would
+        // keep its grant all the same.
+        let _ = app.sockets.run(&app, peer, operation, args).await;
+        refused(read_thread(&app, "identity-1", "process_2").await);
+    }
+    for op in ["prompt", "command", "goal"] {
+        assert_eq!(count_op(&one, op), 1, "{op} reached the agent");
+    }
+
+    let script = Arc::new(Script::default());
+    let socket = data.path().join("launches.sock");
+    attach_host(
+        &app,
+        &socket,
+        "launches",
+        "session_launches",
+        Arc::clone(&script),
+    )
+    .await;
+    let launch = json!({
+        "harness": "codex", "project_id": "project_a", "initial_prompt": "Read process_2",
+    });
+    reply_with(&script, &[PromptReply::Accepted, PromptReply::Accepted]);
+    let caller = crate::pairing::PeerCaller {
+        host_id: "host_a".to_owned(),
+        name: "workstation".to_owned(),
+        generation: 1,
+    };
+    let relayed = crate::relay::serve::api(
+        &app,
+        &caller,
+        json!({ "method": "POST", "path": "/api/agents", "body": launch }),
+    )
+    .await
+    .expect("relayed launch");
+    let request = axum::http::Request::post("/api/agents")
+        .header("host", app.config.public_host())
+        .header("origin", &app.config.public_origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(launch.to_string()))
+        .expect("request");
+    let response = router.oneshot(request).await.expect("local launch");
+    assert!(response.status().is_success(), "{}", response.status());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let local: Value = serde_json::from_slice(&body).expect("launched");
+    for (launched, opened) in [(relayed, false), (local, true)] {
+        let session = launched["session_id"].as_str().expect("session");
+        let reached =
+            crate::mentions::reach(&app.db, session, "process_2", crate::mentions::Reach::Read)
+                .await
+                .expect("reach");
+        assert_eq!(reached.is_some(), opened, "{launched}");
+    }
 }

@@ -11,7 +11,6 @@
 
 pub mod cdp;
 pub mod chrome;
-pub mod preview;
 pub mod socket;
 
 use std::collections::HashMap;
@@ -130,11 +129,8 @@ pub struct Browsers {
     disposed: AtomicBool,
     idle_retire: Duration,
     stop: watch::Sender<bool>,
-    /// Process groups of Chrome still starting, or drawing a preview,
-    /// which shutdown kills.
+    /// Process groups of Chrome still starting, which shutdown kills.
     children: Mutex<Vec<u32>>,
-    /// Previews drawing now, which shutdown waits for.
-    previewing: watch::Sender<usize>,
 }
 
 /// Kills a Chrome's process group if dropped while armed, such as when
@@ -197,16 +193,11 @@ impl Browsers {
             idle_retire: idle_retire.unwrap_or(DEFAULT_IDLE_RETIRE),
             stop: watch::channel(false).0,
             children: Mutex::default(),
-            previewing: watch::channel(0).0,
         }
     }
 
     pub fn installer(&self) -> &ChromeInstaller {
         &self.installer
-    }
-
-    fn previews(&self) -> PathBuf {
-        self.directory.join("previews")
     }
 
     fn profiles(&self) -> PathBuf {
@@ -616,8 +607,8 @@ impl Browsers {
     pub async fn stop_all(&self) {
         self.disposed.store(true, Ordering::Release);
         self.stop.send_replace(true);
-        // Chrome still starting, or drawing a preview, stops now, so the
-        // launch and the previews waiting on it give up at once.
+        // Chrome still starting stops now, so the launch waiting on it gives
+        // up at once.
         let starting: Vec<u32> = self
             .children
             .lock()
@@ -626,12 +617,6 @@ impl Browsers {
         for pid in starting {
             crate::util::kill_process_group(Some(pid));
         }
-        let mut previewing = self.previewing.subscribe();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            previewing.wait_for(|count| *count == 0),
-        )
-        .await;
         let _launch = self.launch.lock().await;
         let running: Vec<Arc<Managed>> = self
             .browsers
@@ -830,12 +815,12 @@ impl Browsers {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .process_group(0)
             .kill_on_drop(true);
         if let Some(display) = &display {
             command.env("DISPLAY", display);
         }
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let (mut child, group) = patterm_platform::process::spawn_group(&mut command)
+            .map_err(|error| error.to_string())?;
         let pid = child.id();
         let mut guard = GroupGuard::new(self, pid);
         let (exited_tx, exited) = watch::channel(false);
@@ -907,6 +892,7 @@ impl Browsers {
         let watch_app = app.clone();
         tokio::spawn(async move {
             let _ = child.wait().await;
+            group.leave();
             exited_tx.send_replace(true);
             watch_app
                 .browsers
@@ -1492,16 +1478,7 @@ fn safe_name(session_id: &str) -> String {
 }
 
 pub fn find_executable(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|candidate| {
-                std::fs::metadata(candidate).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })
-    })
+    patterm_platform::command::find(name, &std::env::vars().collect())
 }
 
 /// Chrome writes its chosen port and browser path to `DevToolsActivePort`.
@@ -1565,11 +1542,8 @@ async fn start_display(xvfb: &Path) -> Result<(String, tokio::process::Child), S
 }
 
 async fn terminate(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGTERM,
-        );
+    if let Some(pid) = child.id() {
+        patterm_platform::process::terminate(pid);
     }
     if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_err() {
         let _ = child.kill().await;

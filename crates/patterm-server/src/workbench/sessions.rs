@@ -11,8 +11,10 @@ use patterm_protocol::workbench::{
     CloseRequestDto, SessionDto, SessionStatusLabel, StatusLabelSetter,
 };
 
+use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
+use crate::notifications::activity::working;
 
 /// A session with its process's columns. The process is joined only when it
 /// sits in the session's project, as the TypeScript snapshot read them.
@@ -21,7 +23,10 @@ macro_rules! select_sessions {
         concat!(
             "select sessions.id, sessions.process_id, sessions.worktree_id, sessions.harness,
                 sessions.session_role, sessions.bot_id, owner.bot_id as owner_bot_id,
-                sessions.resume_status, sessions.last_title, sessions.display_name, sessions.title,
+                sessions.resume_status,
+                case when sessions.exited_at is null and processes.status = 'running'
+                     then sessions.resume_id end as resume_id,
+                sessions.last_title, sessions.display_name, sessions.title,
                 sessions.model, sessions.reasoning, sessions.started_at, sessions.exited_at,
                 processes.id as joined_process_id, processes.parent_process_id,
                 processes.status as process_status, processes.activity, processes.background_tasks,
@@ -54,6 +59,7 @@ struct Row {
     bot_id: Option<String>,
     owner_bot_id: Option<String>,
     resume_status: String,
+    resume_id: Option<String>,
     last_title: Option<String>,
     display_name: Option<String>,
     title: Option<String>,
@@ -89,11 +95,12 @@ struct Row {
 /// A project's sessions: running, ended since `since`, assigned to a todo,
 /// or the agent behind a running process, oldest first.
 pub async fn for_workbench(
-    db: &Database,
+    app: &App,
     project_id: &str,
     since: &str,
     cached_labels: &mut Option<HashMap<String, StatusLabel>>,
 ) -> AppResult<Vec<SessionDto>> {
+    let db = &app.db;
     let rows = sqlx::query_as::<_, Row>(concat!(
         "with recursive ancestors(id) as (
            select parent_process_id from processes
@@ -128,17 +135,18 @@ pub async fn for_workbench(
         .filter_map(|row| row.sandbox_id.clone())
         .collect();
     let sandboxes = crate::sandboxes::store::summaries_by_id(db, &sandbox_ids).await?;
-    Ok(map(rows, labels, &sandboxes))
+    Ok(map(rows, labels, &sandboxes, app))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
 /// process ID alone reads its latest session.
 pub async fn record(
-    db: &Database,
+    app: &App,
     project_id: &str,
     session_id: Option<&str>,
     process_id: Option<&str>,
 ) -> AppResult<Option<SessionDto>> {
+    let db = &app.db;
     let row = match (session_id, process_id) {
         (Some(session_id), _) => {
             sqlx::query_as::<_, Row>(select_sessions!(
@@ -172,7 +180,7 @@ pub async fn record(
     };
     let sandbox_ids: Vec<String> = row.sandbox_id.iter().cloned().collect();
     let sandboxes = crate::sandboxes::store::summaries_by_id(db, &sandbox_ids).await?;
-    Ok(map(vec![row], &labels, &sandboxes).pop())
+    Ok(map(vec![row], &labels, &sandboxes, app).pop())
 }
 
 /// Each session's parent session comes through the process tree: session,
@@ -181,6 +189,7 @@ fn map(
     rows: Vec<Row>,
     labels: &HashMap<String, StatusLabel>,
     sandboxes: &HashMap<String, patterm_protocol::sandboxes::SessionSandboxSummary>,
+    app: &App,
 ) -> Vec<SessionDto> {
     let session_by_process: HashMap<String, String> = rows
         .iter()
@@ -194,7 +203,7 @@ fn map(
             let parent_process_id = row.parent_process_id.filter(|_| joined);
             let close_request = match (&row.close_requested_at, row.process_status.as_deref()) {
                 (Some(requested_at), Some("running"))
-                    if !matches!(row.activity.as_deref(), Some("working" | "thinking")) =>
+                    if !row.activity.as_deref().is_some_and(working) =>
                 {
                     Some(CloseRequestDto {
                         summary: row.close_request_summary.clone().unwrap_or_default(),
@@ -225,8 +234,10 @@ fn map(
                 bot_id: row.bot_id,
                 owner_bot_id: row.owner_bot_id,
                 resume_status: row.resume_status,
+                resume_id: row.resume_id,
                 activity: row.activity.unwrap_or_else(|| "idle".to_owned()),
                 background_tasks: row.background_tasks.unwrap_or(0),
+                native_agents: app.agents.native_agents_for_session(&row.id),
                 goal_status: row.goal_status,
                 activity_at: row.activity_at,
                 asking: row.asking,

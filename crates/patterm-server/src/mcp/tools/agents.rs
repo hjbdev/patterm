@@ -17,21 +17,17 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "spawn_agent",
             "cli.process",
-            "Spawn a new Patterm-managed sub-agent, optionally with a configured model preset, or resume an imported conversation by conversation_id.",
+            "Start another agent in Patterm, or resume an imported conversation by conversation_id.",
         )
         .usage(&[
-            "Pass agent (claude, codex, opencode, or agy), a preset, or a conversation_id. harness_list shows which agents are installed.",
-            "Any agent can spawn child agents, including a sub-agent splitting up its own delegated task. The new agent is your child: it reports to you, and closing you closes it.",
-            "Spawn only for work within your current task. A delegated sub-agent must not start unrelated work; ask your parent or the user first.",
-            "Do not use this to replace an unavailable host-native subagent; continue planning directly unless the user explicitly requests Patterm delegation.",
-            "Children join the caller's project, and their worktree must belong to it. Only the assistant passes project_id, to choose a workspace project.",
-            "Before spawning, check list_processes for a running child that already worked on this, such as a reviewer that reported. Send it the follow-up with send_message instead of spawning a replacement; it keeps its earlier context.",
-            "Pass preset to launch with one of the user's configured model presets by name (case-insensitive); call harness_presets to list them. Omit preset to use the harness default.",
-            "A user message token such as [patterm_preset:<name>], [patterm_preset:<harness>/<name>], or [patterm_harness:<agent>] asks you to spawn with that preset or agent.",
-            "Codex only: pass service_tier to override the preset speed, such as priority for Fast or default for Standard. harness_models lists the tiers each model supports.",
-            "To continue prior work, pass a conversation_id returned by search_conversation_history. Provider, worktree, and cwd are inferred; presets cannot be switched while resuming.",
-            "Pass detached: true to open the agent as a regular top-level tab that outlives the calling agent. It also works with conversation_id. A detached agent has no parent: it cannot call report_to_parent, its notify_user requests go straight to the user, and you cannot wait for it with timer_fire_when_reported_any/all.",
-            "Only spawn detached agents when the user has specifically asked for one; never detach on your own initiative.",
+            "Pass agent (claude, codex, opencode, or agy), a preset, or a conversation_id. harness_list, harness_presets and harness_models show what is available.",
+            "Spawn only for work explicitly delegated within your current task, never to replace a host-native subagent. The agent is your child: it reports to you and closes when you do.",
+            "First check list_processes for a running child that already worked on this, such as a reviewer that reported, and send_message it the follow-up instead.",
+            "Children join the caller's project, and their worktree must belong to it. Only the assistant, bots and workspace routines pass project_id.",
+            "A user message token [patterm_preset:<name>], [patterm_preset:<harness>/<name>] or [patterm_harness:<agent>] asks you to spawn with that preset or agent.",
+            "service_tier (Codex only) overrides the preset speed, such as priority for Fast or default for Standard.",
+            "A conversation_id comes from search_conversation_history; its provider, worktree, cwd and model are kept.",
+            "Pass detached: true only when the user asked for it. A detached agent is a top-level tab that outlives you, cannot report to you, and cannot be waited for with report timers.",
         ])
         .handle(spawn);
 }
@@ -196,6 +192,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             bot_id: None,
             name: args.name.clone(),
             initial_prompt: Some(instructions),
+            prompt_from_owner: false,
             initial_attachments: Vec::new(),
             resume: None,
         },

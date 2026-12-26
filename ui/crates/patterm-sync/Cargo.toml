@@ -11,3 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 flate2 = "1.1.11"
 base64 = "0.22.1"
+
+[lints]
+workspace = true

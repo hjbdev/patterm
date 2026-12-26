@@ -1,12 +1,13 @@
-//! `bots.v1`: every bot's settings, read and saved as the TypeScript
-//! `SettingsService.bots` and `updateBots` did (`app/Bots/BotSettings.ts`).
+//! `bots.v1`: every bot's settings, read and saved as the TypeScript server
+//! did.
 //!
 //! Each saved bot reads on its own, so one this version can't read is left
-//! out instead of hiding every bot. The assistant is always there, first,
-//! reaching every project; until its entry is saved it comes from the
-//! assistant's settings from before it was a bot. A saved bot that still
-//! names a profile gets a copy of that profile's settings, and the copy is
-//! saved, so later edits to the profile leave the bot as it is.
+//! out instead of hiding every bot, and nothing is saved over it. The
+//! assistant is always there, first, reaching every project; until its entry
+//! is saved it comes from the assistant's settings from before it was a bot.
+//! A saved bot that still names a profile gets a copy of that profile's
+//! settings, and the copy is saved, so later edits to the profile leave the
+//! bot as it is.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -41,7 +42,6 @@ const LEGACY_KEY: &str = "assistant.settings.v1";
 const MAX_BOTS: usize = 21;
 /// Pictures ride along with every bot, so they stay as small as logos.
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
-const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
 
 static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$")
@@ -77,13 +77,16 @@ impl Invalid {
         self
     }
 
-    pub fn into_error(self) -> AppError {
-        let message = if self.path.is_empty() {
-            self.message
+    fn describe(&self) -> String {
+        if self.path.is_empty() {
+            self.message.clone()
         } else {
             format!("{}: {}", self.path, self.message)
-        };
-        AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+        }
+    }
+
+    pub fn into_error(self) -> AppError {
+        AppError::http(StatusCode::UNPROCESSABLE_ENTITY, self.describe())
     }
 }
 
@@ -179,8 +182,16 @@ pub async fn update(app: &App, input: &Value) -> AppResult<Saved> {
         ));
     }
     let presets = presets::parse(stored.presets.clone());
-    let current = load(&stored).settings;
-    let settings = merged(record, current, &presets).map_err(Invalid::into_error)?;
+    let loaded = load(&stored);
+    if let Some(unread) = loaded.unread {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Bot settings can't be changed because this version of Patterm can't read {unread}. Update Patterm, then try again."
+            ),
+        ));
+    }
+    let settings = merged(record, loaded.settings, &presets).map_err(Invalid::into_error)?;
     let json = serde_json::to_string(&settings)?;
     let changed = settings::write_raw_in(&mut tx, KEY, &json).await?;
     tx.commit().await?;
@@ -230,6 +241,9 @@ struct Loaded {
     settings: BotSettings,
     /// Whether the stored value should be replaced by what was read.
     stale: bool,
+    /// Why some of the stored bots couldn't be read. Nothing replaces them
+    /// until they can be.
+    unread: Option<String>,
 }
 
 fn load(stored: &Stored) -> Loaded {
@@ -250,10 +264,17 @@ fn load(stored: &Stored) -> Loaded {
             .any(|bot| bot.get("id").and_then(Value::as_str) == Some(ASSISTANT_BOT_ID));
     let presets = presets::parse(stored.presets.clone());
     let legacy = (!migrated).then(|| legacy(stored.legacy.as_deref(), &presets));
-    let readable: Vec<Bot> = listed
-        .iter()
-        .filter_map(|bot| checked_bot(&with_own_profile(bot, &presets)).ok())
-        .collect();
+    let mut readable = Vec::new();
+    let mut unread = None;
+    for bot in listed {
+        match checked_bot(&with_own_profile(bot, &presets)) {
+            Ok(read) => readable.push(read),
+            Err(invalid) => {
+                let name = bot.get("name").and_then(Value::as_str).unwrap_or("a bot");
+                unread.get_or_insert_with(|| format!("{name} ({})", invalid.describe()));
+            }
+        }
+    }
     let user_name = match record.get("userName") {
         Some(user_name) => user_name.clone(),
         None => legacy
@@ -261,11 +282,16 @@ fn load(stored: &Stored) -> Loaded {
             .and_then(|legacy| legacy.user_name.clone())
             .map_or(Value::Null, Value::String),
     };
-    let settings = checked_settings(readable, &user_name).unwrap_or_default();
+    let settings = checked_settings(readable, &user_name);
+    if let Err(invalid) = &settings {
+        unread.get_or_insert_with(|| invalid.describe());
+    }
+    let complete = unread.is_none() && (stored.bots.is_none() || saved.is_object());
     let fallback = default_assistant(legacy.as_ref(), &presets);
     Loaded {
-        settings: with_assistant(settings, fallback),
-        stale: !migrated || listed.iter().any(names_profile),
+        settings: with_assistant(settings.unwrap_or_default(), fallback),
+        stale: complete && (!migrated || listed.iter().any(names_profile)),
+        unread,
     }
 }
 
@@ -382,8 +408,6 @@ struct Legacy {
     voice_profile: BotVoiceProfile,
     voice_acknowledgements: BotVoiceAcknowledgements,
     user_name: Option<String>,
-    memory_enabled: bool,
-    memory_budget_tokens: u32,
 }
 
 impl Default for Legacy {
@@ -396,8 +420,6 @@ impl Default for Legacy {
             voice_profile: BotVoiceProfile::Codex,
             voice_acknowledgements: BotVoiceAcknowledgements::Default,
             user_name: None,
-            memory_enabled: true,
-            memory_budget_tokens: 4000,
         }
     }
 }
@@ -440,7 +462,6 @@ fn read_legacy(saved: &Value) -> Option<Legacy> {
     Some(Legacy {
         enabled: switch("enabled")?,
         forward_notifications: switch("forwardNotifications")?,
-        memory_enabled: switch("memoryEnabled")?,
         voice: serde_json::from_value(caught("voice")).unwrap_or(None),
         preset_id: fields
             .get("presetId")
@@ -457,12 +478,6 @@ fn read_legacy(saved: &Value) -> Option<Legacy> {
             .map(js_trim)
             .filter(|name| !name.is_empty() && utf16_len(name) <= 60)
             .map(str::to_owned),
-        memory_budget_tokens: fields
-            .get("memoryBudgetTokens")
-            .and_then(Value::as_u64)
-            .and_then(|budget| u32::try_from(budget).ok())
-            .filter(|budget| MEMORY_BUDGETS.contains(budget))
-            .unwrap_or(4000),
     })
 }
 
@@ -488,8 +503,6 @@ fn default_assistant(legacy: Option<&Legacy>, presets: &HarnessPresetSettings) -
         purview: BotPurview::All,
         instructions: String::new(),
         enabled: legacy.enabled,
-        memory: legacy.memory_enabled,
-        memory_budget_tokens: legacy.memory_budget_tokens,
         voice: BotVoice {
             enabled: true,
             voice: legacy.voice,
@@ -568,12 +581,6 @@ fn checked_bot(saved: &Value) -> Result<Bot, Invalid> {
         return Err(Invalid::at(
             "instructions",
             "must be at most 2000 characters",
-        ));
-    }
-    if !MEMORY_BUDGETS.contains(&bot.memory_budget_tokens) {
-        return Err(Invalid::at(
-            "memoryBudgetTokens",
-            "must be 2000, 4000 or 8000",
         ));
     }
     let ids = &mut bot.discord.allowed_user_ids;

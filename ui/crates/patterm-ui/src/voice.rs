@@ -38,7 +38,7 @@ pub struct Signal {
 }
 
 thread_local! {
-    static SIGNALS: RefCell<VecDeque<Signal>> = RefCell::new(VecDeque::new());
+    static SIGNALS: RefCell<VecDeque<Signal>> = const { RefCell::new(VecDeque::new()) };
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -85,10 +85,7 @@ pub fn start(call_id: String) -> Result<(), String> {
                     push(call_id, SignalKind::Offer(sdp));
                 }
             }
-            Err(_) => push(
-                call_id,
-                SignalKind::Failed("The voice call could not start.".into()),
-            ),
+            Err(_) => push(call_id, SignalKind::Failed("The voice call could not start.".into())),
         }
     });
     Ok(())

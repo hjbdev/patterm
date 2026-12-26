@@ -1,13 +1,12 @@
 //! Drives `claude -p` in stream-json mode, as `ClaudeIntegratedHost.ts` does.
 
-mod memory;
 mod process;
 pub mod projection;
 mod protocol;
 mod reports;
 mod turn;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
@@ -17,7 +16,6 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-pub use memory::{memory_hook_settings, write_memory_settings};
 pub use patterm_protocol::harness_host::ClaudeRemote;
 pub use protocol::*;
 
@@ -72,19 +70,21 @@ use reports::native_mode;
 use crate::ndjson::{Child, Output};
 use crate::{
     BoundedSet, Capture, Delivery, Event, FormAction, LimitReading, PermissionReply, lock,
-    write_private,
 };
 
 const INITIALIZE_REQUEST_ID: &str = "patterm_initialize";
 const SETTINGS_REQUEST_ID: &str = "patterm_settings";
 const TITLE_TIMEOUT: Duration = Duration::from_secs(8);
 const TASK_LIMIT: usize = 20;
+// Native agents have their own, much larger cap: ordinary task churn never
+// evicts them, and synthetic frame-only agents cannot grow without bound.
+const NATIVE_TASK_LIMIT: usize = 4096;
 // Claude never sends a line this long; one would be a runaway tool result.
 const MAX_LINE: usize = 64 * 1024 * 1024;
 
 /// Everything the caller decides about a Claude launch. The caller writes the
 /// MCP config and any settings file; the driver writes only the context file
-/// and the memory hook file, and removes both when stopped.
+/// and removes it when stopped.
 #[derive(Debug, Clone)]
 pub struct ClaudeLaunch {
     pub executable: PathBuf,
@@ -100,12 +100,11 @@ pub struct ClaudeLaunch {
     /// The owner-only file the context goes through, never argv. The
     /// driver writes it at each launch and removes it when stopped.
     pub context_file: PathBuf,
-    /// `--settings`, such as the memory prompt hook for the assistant and bots.
+    /// `--settings`.
     pub settings: Option<PathBuf>,
-    /// The file that hook takes; see [`ClaudeDriver::leave_memory`].
-    pub memory_hook: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub auto_approval_managed: bool,
     pub capture: Option<Capture>,
     /// Remote Sprites sandbox configuration: strict remote-only MCP, no host
     /// built-in tools, normal interactive permissions.
@@ -162,6 +161,23 @@ impl ClaudePending {
     }
 }
 
+/// What Patterm knows about a Claude native subagent's lineage and output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClaudeNativeAgent {
+    /// The immediate native parent's task ID, when verified.
+    pub parent_id: Option<String>,
+    /// Delegation tool rows in the parent transcript.
+    pub tool_ids: Vec<String>,
+    /// Whether the task output route can read this child's transcript.
+    pub readable: bool,
+    /// Depth Claude reported for the spawn, used to keep direct children parentless.
+    spawn_depth: Option<u32>,
+    /// Claude's task type, when a task event supplied it.
+    task_type: Option<String>,
+    /// Built only from transcript frames, with no task lifecycle event yet.
+    synthetic: bool,
+}
+
 /// Background work Claude reports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaudeTask {
@@ -173,6 +189,8 @@ pub struct ClaudeTask {
     pub status: String,
     pub detail: Option<TaskDetail>,
     pub stoppable: bool,
+    /// Native subagent metadata, only for real native agents.
+    pub native_agent: Option<ClaudeNativeAgent>,
     foreground: bool,
     ambient: bool,
 }
@@ -212,6 +230,7 @@ pub struct ClaudeControls {
     pub models: Vec<Value>,
     pub commands: Vec<Value>,
     pub title: Option<String>,
+    pub auto_approval_managed: bool,
 }
 
 /// Everything a reconnecting reader needs, as of `revision`.
@@ -290,8 +309,6 @@ pub enum ClaudeError {
     AnswerCount,
     #[error("Claude background task is no longer known")]
     UnknownTask,
-    #[error("Could not leave memory for Claude's prompt hook")]
-    Memory(#[source] std::io::Error),
     #[error("Sandbox policy violation: {0}")]
     SandboxPolicy(String),
     #[error("Remote sandbox daemon is disconnected: {0}")]
@@ -304,6 +321,42 @@ enum PromptFate {
     Written,
     Queued,
     Started,
+}
+
+/// A bounded ownership map (tool ID -> task ID) with FIFO eviction. Task
+/// pruning removes its entries promptly; the cap is a backstop for a single
+/// long-lived task that keeps claiming tools.
+#[derive(Default)]
+pub(super) struct ToolOwners {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ToolOwners {
+    const CAP: usize = NATIVE_TASK_LIMIT * 2;
+
+    pub(super) fn get(&self, key: &str) -> Option<&String> {
+        self.entries.get(key)
+    }
+
+    pub(super) fn insert(&mut self, key: &str, value: &str) -> bool {
+        if self.entries.contains_key(key) {
+            return false;
+        }
+        self.entries.insert(key.to_owned(), value.to_owned());
+        self.order.push_back(key.to_owned());
+        if self.order.len() > Self::CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        true
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&str, &str) -> bool) {
+        self.entries.retain(|key, value| keep(key, value));
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
 }
 
 pub struct ClaudeDriver {
@@ -348,12 +401,12 @@ struct State {
     controls: ClaudeControls,
     title_requests: HashMap<String, oneshot::Sender<Option<String>>>,
     tasks: Vec<ClaudeTask>,
+    // Native subagent lineage learned from delegation tool calls: the agent
+    // that called a tool use, and the child a delegation tool use started.
+    tool_owner: ToolOwners,
+    spawn_tool_agent: ToolOwners,
     usage: ClaudeUsage,
     unhandled: BTreeMap<String, u64>,
-    // The whole memory as of the last update, left for the hook again after
-    // compaction, which may summarise earlier updates away.
-    memory_snapshot: String,
-    memory_refresh: bool,
     // Set if a remote sandboxed session violated fail-closed policy at runtime.
     sandbox_violation: Option<String>,
     // Remote control requests currently awaiting an async socket liveness check.
@@ -373,7 +426,7 @@ impl ClaudeDriver {
                 process::check_remote_socket_connected(socket)?;
             }
         }
-        let initial_mode = if launch.remote.is_some() {
+        let initial_mode = if launch.remote.is_some() || launch.auto_approval_managed {
             "manual".into()
         } else {
             // Integrated sessions start in auto mode. Claude falls back
@@ -392,6 +445,7 @@ impl ClaudeDriver {
                     models: Vec::new(),
                     commands: Vec::new(),
                     title: None,
+                    auto_approval_managed: launch.auto_approval_managed,
                 },
                 launch,
                 weak: weak.clone(),
@@ -416,10 +470,10 @@ impl ClaudeDriver {
                 last_turn_boundary_at: None,
                 title_requests: HashMap::new(),
                 tasks: Vec::new(),
+                tool_owner: ToolOwners::default(),
+                spawn_tool_agent: ToolOwners::default(),
                 usage: ClaudeUsage::default(),
                 unhandled: BTreeMap::new(),
-                memory_snapshot: String::new(),
-                memory_refresh: false,
                 sandbox_violation: None,
                 checking_remote_requests: HashSet::new(),
             })
@@ -467,6 +521,10 @@ impl ClaudeDriver {
             return Err(ClaudeError::EmptyPrompt);
         }
         let mut state = lock(&self.state);
+        // One that was under way when the agent stopped must not restart it.
+        if state.stopping {
+            return Err(ClaudeError::NotRunning);
+        }
         if let Some(violation) = &state.sandbox_violation {
             return Err(ClaudeError::SandboxPolicy(violation.clone()));
         }
@@ -535,8 +593,47 @@ impl ClaudeDriver {
                         "permission mode '{mode}' is disallowed in Sprites sandboxes"
                     )));
                 }
-                state.control(ControlRequest::SetPermissionMode { mode: mode.clone() })?;
+                if state.controls.auto_approval_managed
+                    && matches!(mode.as_str(), "auto" | "acceptEdits" | "dontAsk")
+                {
+                    return Ok(());
+                }
+                let wire = if mode == "manual" {
+                    "default".to_owned()
+                } else {
+                    mode.clone()
+                };
+                state.control(ControlRequest::SetPermissionMode { mode: wire })?;
                 state.controls.mode = native_mode(&mode);
+            }
+        }
+        state.emit(ClaudeEvent::Controls);
+        Ok(())
+    }
+
+    /// Toggles Patterm Auto mode's forced ask-Patterm state on a live session.
+    /// No-ops when the managed state is unchanged so an unmanaged session in
+    /// `manual` mode is never flipped to native `auto`. Preserves `plan` mode
+    /// and never enables native `auto` on remote Sprites sandboxes.
+    pub fn set_auto_approval_managed(&self, enabled: bool) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        if state.controls.auto_approval_managed == enabled {
+            return Ok(());
+        }
+        state.controls.auto_approval_managed = enabled;
+        if state.launch.remote.is_none() && state.controls.mode != "plan" {
+            let (wire, display) = if enabled {
+                ("default", "manual")
+            } else {
+                ("auto", "auto")
+            };
+            if state.controls.mode != display {
+                if state.child.as_ref().is_some_and(Child::writable) {
+                    state.control(ControlRequest::SetPermissionMode {
+                        mode: wire.to_owned(),
+                    })?;
+                }
+                state.controls.mode = display.to_owned();
             }
         }
         state.emit(ClaudeEvent::Controls);
@@ -570,14 +667,19 @@ impl ClaudeDriver {
             return Err(error);
         }
         // Plan approval mirrors the TUI: approve with manual or auto-accepted
-        // edits (a session mode change), or keep planning with feedback.
-        let plan_mode = request
-            .is_plan()
-            .then_some(if reply == PermissionReply::Always {
+        // edits (a session mode change), or keep planning with feedback. When
+        // Patterm Auto mode manages approvals, suppress switching to
+        // `acceptEdits` so Claude stays in manual (`default`) mode.
+        let plan_mode = request.is_plan().then_some(
+            if reply == PermissionReply::Always
+                && !state.controls.auto_approval_managed
+                && state.launch.remote.is_none()
+            {
                 "acceptEdits"
             } else {
                 "default"
-            });
+            },
+        );
         let decision = match reply {
             PermissionReply::Once | PermissionReply::Always => PermissionDecision::Allow {
                 updated_input: request.input.clone(),
@@ -724,30 +826,9 @@ impl ClaudeDriver {
         lock(&self.state).controls.title.clone()
     }
 
-    /// Leaves memory for the next prompt's hook. `snapshot` is the whole
-    /// memory, kept to leave again after compaction; `changes` are what to
-    /// add now. A refresh that is due goes out whole instead.
-    pub fn leave_memory(&self, snapshot: Option<String>, changes: &str) -> Result<(), ClaudeError> {
-        let mut state = lock(&self.state);
-        if state.launch.remote.is_some() {
-            return Err(ClaudeError::SandboxPolicy(
-                "Memory prompt hooks are disabled in Sprites sandboxes".into(),
-            ));
-        }
-        if let Some(snapshot) = snapshot {
-            state.memory_snapshot = snapshot;
-        }
-        if state.memory_refresh {
-            state.refresh_memory().map_err(ClaudeError::Memory)
-        } else {
-            state
-                .leave_memory(changes, false)
-                .map_err(ClaudeError::Memory)
-        }
-    }
-
     /// Ends the CLI and removes the files the driver wrote.
-    pub fn stop(self) {
+    /// Doesn't wait for a command under way.
+    pub fn stop(&self) {
         lock(&self.state).stop();
     }
 }
@@ -807,7 +888,7 @@ impl State {
             last_turn_boundary_at: self.last_turn_boundary_at,
             controls: self.controls.clone(),
             pending: self.pending.clone(),
-            tasks: self.background_tasks().cloned().collect(),
+            tasks: self.snapshot_tasks().cloned().collect(),
             background_agents: self.background_agent_count(),
             usage: self.usage.clone(),
             unhandled: self.unhandled.clone(),

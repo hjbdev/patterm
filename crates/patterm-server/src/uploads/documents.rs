@@ -5,8 +5,7 @@
 //! structure; this module holds what they share: telling them apart, reading
 //! a package's parts within bounds, and laying the text out. An archive that
 //! isn't a supported document stays refused, and a small file can't expand
-//! without limit. `app/Http/Documents` does the same for the TypeScript
-//! backend.
+//! without limit.
 
 mod docx;
 mod odt;

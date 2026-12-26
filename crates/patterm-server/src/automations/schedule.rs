@@ -162,7 +162,11 @@ pub fn parse_interval_secs(raw: &str) -> AppResult<i64> {
             'h' => 3_600,
             'd' => 86_400,
             'w' => 7 * 86_400,
-            _ => return Err(AppError::refused(format!("invalid interval unit in: {raw}"))),
+            _ => {
+                return Err(AppError::refused(format!(
+                    "invalid interval unit in: {raw}"
+                )));
+            }
         };
         total_secs = total_secs
             .checked_add(qty.saturating_mul(unit))
@@ -261,8 +265,8 @@ fn parse_instant(raw: &str, timezone: &str) -> AppResult<Timestamp> {
     if let Ok(zoned) = raw.parse::<ZonedDateTime>() {
         return Ok(zoned.timestamp());
     }
-    let tz = zone(timezone)
-        .ok_or_else(|| AppError::refused(format!("unknown timezone: {timezone}")))?;
+    let tz =
+        zone(timezone).ok_or_else(|| AppError::refused(format!("unknown timezone: {timezone}")))?;
     if let Ok(dt) = raw.parse::<jiff::civil::DateTime>() {
         return tz
             .to_ambiguous_timestamp(dt)
@@ -287,7 +291,13 @@ struct CronField {
 }
 
 impl CronField {
-    fn parse(raw: &str, min: i8, max: i8, names: &[(&str, i8)], wrap_seven: bool) -> AppResult<Self> {
+    fn parse(
+        raw: &str,
+        min: i8,
+        max: i8,
+        names: &[(&str, i8)],
+        wrap_seven: bool,
+    ) -> AppResult<Self> {
         let trimmed = raw.trim();
         let len = usize::try_from(max - min + 1).unwrap_or(0);
         let mut allowed = vec![false; len];
@@ -321,13 +331,17 @@ impl CronField {
                 let start = parse_cron_atom(a, names, wrap_seven)?;
                 let end = parse_cron_atom(b, names, wrap_seven)?;
                 if start < min || end > max || start > end {
-                    return Err(AppError::refused(format!("out-of-range cron field: {part}")));
+                    return Err(AppError::refused(format!(
+                        "out-of-range cron field: {part}"
+                    )));
                 }
                 (start, end)
             } else {
                 let single = parse_cron_atom(range_part, names, wrap_seven)?;
                 if single < min || single > max {
-                    return Err(AppError::refused(format!("out-of-range cron value: {part}")));
+                    return Err(AppError::refused(format!(
+                        "out-of-range cron value: {part}"
+                    )));
                 }
                 if step > 1 {
                     (single, max)
@@ -446,7 +460,9 @@ impl CronExpr {
         let start = Timestamp::from_millisecond(next_minute_ms).ok()?;
         let mut cur = start;
         // Search up to 4 years of wall-clock progression (~525k minutes; skip days/hours quickly).
-        let max_ts = start.checked_add(SignedDuration::from_hours(4 * 366 * 24)).ok()?;
+        let max_ts = start
+            .checked_add(SignedDuration::from_hours(4 * 366 * 24))
+            .ok()?;
         while cur <= max_ts {
             let local = cur.to_zoned_datetime(tz.clone());
             let month = local.month();
@@ -481,6 +497,7 @@ impl CronExpr {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
 

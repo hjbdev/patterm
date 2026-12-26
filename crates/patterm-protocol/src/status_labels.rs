@@ -2,18 +2,16 @@
 //! such as "Waiting for review". The owner keeps the list in Settings.
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// The face palette's hues and graphite, so labels match profile and bot
 /// faces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "statusLabels.ts")]
 pub enum StatusLabelColor {
     Red,
     Orange,
@@ -75,9 +73,8 @@ impl StatusLabelColor {
 
 /// Who added a label. Labels an agent made at the user's request say so in
 /// Settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "statusLabels.ts")]
 pub enum StatusLabelCreator {
     #[default]
     User,
@@ -86,9 +83,8 @@ pub enum StatusLabelCreator {
 
 /// One configured label. `description` says when agents should use it;
 /// `status_label_list` shows it to them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "statusLabels.ts")]
 pub struct StatusLabel {
     pub id: String,
     pub name: String,
@@ -101,8 +97,7 @@ pub struct StatusLabel {
 
 /// `GET /api/settings/status-labels`, and what saving or deleting a label
 /// returns: the whole list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "statusLabels.ts")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusLabelSettings {
     pub labels: Vec<StatusLabel>,
 }
@@ -110,38 +105,33 @@ pub struct StatusLabelSettings {
 /// `POST /api/settings/status-labels`: an `id` edits that label, none adds
 /// one. Names are trimmed, 1 to 40 characters and unique ignoring case;
 /// descriptions at most 200.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "statusLabels.ts")]
 pub struct SaveStatusLabel {
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
     pub color: StatusLabelColor,
     #[serde(default)]
-    #[ts(optional)]
     pub description: Option<String>,
 }
 
 /// `PUT /api/processes/{id}/status-label`: pins a label, by id or name, on
 /// a running agent, or clears it with `null`.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[ts(export_to = "statusLabels.ts")]
 pub struct SetStatusLabel {
     pub label: Option<String>,
 }
 
 /// The label an agent now has, or `null`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "statusLabels.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedStatusLabel {
     pub label: Option<StatusLabelBadge>,
 }
 
 /// A label as it is shown on an agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "statusLabels.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusLabelBadge {
     pub id: String,
     pub name: String,

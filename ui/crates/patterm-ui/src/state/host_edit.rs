@@ -149,7 +149,8 @@ impl PeerUi {
         let (Some(form), Some(projects)) = (&mut self.link_form, &self.projects) else {
             return;
         };
-        let free = |id: &String, options: Vec<&LinkableProject>| options.iter().any(|p| &p.id == id);
+        let free =
+            |id: &String, options: Vec<&LinkableProject>| options.iter().any(|p| &p.id == id);
         form.local.take_if(|id| !free(id, link_local_options(peer, projects)));
         form.remote.take_if(|id| !free(id, link_remote_options(peer, projects)));
     }
@@ -171,16 +172,16 @@ impl PeerUi {
             let Some(local) = projects.local.iter().find(|p| p.id == suggestion.project_id) else {
                 continue;
             };
-            let Some(remote) = projects
-                .remote
-                .iter()
-                .find(|p| p.id == suggestion.remote_project_id)
+            let Some(remote) =
+                projects.remote.iter().find(|p| p.id == suggestion.remote_project_id)
             else {
                 continue;
             };
-            if peer.projects.iter().any(|link| {
-                link.project_id == local.id || link.remote_project_id == remote.id
-            }) {
+            if peer
+                .projects
+                .iter()
+                .any(|link| link.project_id == local.id || link.remote_project_id == remote.id)
+            {
                 continue;
             }
             if !seen_local.insert(local.id.as_str()) || !seen_remote.insert(remote.id.as_str()) {
@@ -261,10 +262,7 @@ pub(crate) fn link_local_options<'a>(
         .iter()
         .filter(|project| {
             !project.id.is_empty()
-                && !peer
-                    .projects
-                    .iter()
-                    .any(|link| link.project_id == project.id)
+                && !peer.projects.iter().any(|link| link.project_id == project.id)
         })
         .collect()
 }
@@ -278,10 +276,7 @@ pub(crate) fn link_remote_options<'a>(
         .iter()
         .filter(|project| {
             !project.id.is_empty()
-                && !peer
-                    .projects
-                    .iter()
-                    .any(|link| link.remote_project_id == project.id)
+                && !peer.projects.iter().any(|link| link.remote_project_id == project.id)
         })
         .collect()
 }
@@ -292,35 +287,23 @@ fn link_lost_notice(peer: &PeerHost) -> String {
 }
 
 fn first_suggestion(peer: &PeerHost, projects: &HostProjects) -> Option<(String, String)> {
-    let linked_local: HashSet<&str> = peer
-        .projects
-        .iter()
-        .map(|link| link.project_id.as_str())
-        .collect();
-    let linked_remote: HashSet<&str> = peer
-        .projects
-        .iter()
-        .map(|link| link.remote_project_id.as_str())
-        .collect();
+    let linked_local: HashSet<&str> =
+        peer.projects.iter().map(|link| link.project_id.as_str()).collect();
+    let linked_remote: HashSet<&str> =
+        peer.projects.iter().map(|link| link.remote_project_id.as_str()).collect();
     let mut seen_local = HashSet::new();
     let mut seen_remote = HashSet::new();
     projects.suggestions.iter().find_map(|suggestion: &LinkSuggestion| {
         let local_ok = projects.local.iter().any(|p| p.id == suggestion.project_id)
             && !linked_local.contains(suggestion.project_id.as_str());
-        let remote_ok = projects
-            .remote
-            .iter()
-            .any(|p| p.id == suggestion.remote_project_id)
+        let remote_ok = projects.remote.iter().any(|p| p.id == suggestion.remote_project_id)
             && !linked_remote.contains(suggestion.remote_project_id.as_str());
         if local_ok
             && remote_ok
             && seen_local.insert(suggestion.project_id.as_str())
             && seen_remote.insert(suggestion.remote_project_id.as_str())
         {
-            Some((
-                suggestion.project_id.clone(),
-                suggestion.remote_project_id.clone(),
-            ))
+            Some((suggestion.project_id.clone(), suggestion.remote_project_id.clone()))
         } else {
             None
         }
@@ -367,11 +350,7 @@ fn link_command(seq: u64, host_id: &str, project_id: &str, remote_project_id: &s
 fn unlink_command(seq: u64, host_id: &str, project_id: &str) -> NetCommand {
     NetCommand::HttpDelete {
         id: request_id(seq),
-        path: format!(
-            "{}/links/{}",
-            peer_path(host_id),
-            url_encode_component(project_id)
-        ),
+        path: format!("{}/links/{}", peer_path(host_id), url_encode_component(project_id)),
     }
 }
 
@@ -431,11 +410,8 @@ impl AppState {
                 pe.confirm_unlink = None;
             }
             pe.local_host_id = Some(overview.identity.host_id.clone());
-            let present: HashSet<&str> = overview
-                .peers
-                .iter()
-                .map(|peer| peer.host_id.as_str())
-                .collect();
+            let present: HashSet<&str> =
+                overview.peers.iter().map(|peer| peer.host_id.as_str()).collect();
             pe.peers.retain(|host_id, _| present.contains(host_id.as_str()));
             if let Some(confirm) = &pe.confirm_unlink
                 && !overview.peers.iter().any(|peer| {
@@ -454,16 +430,15 @@ impl AppState {
                 let identity = PeerIdentity::of(peer);
                 let snapshot = PeerSnapshotKey::of(peer);
                 let entry = pe.peers.entry(peer.host_id.clone()).or_default();
-                if entry
-                    .identity
-                    .as_ref()
-                    .is_some_and(|old| old != &identity)
-                {
+                if entry.identity.as_ref().is_some_and(|old| old != &identity) {
                     let linking = entry.linking();
                     *entry = PeerUi::default();
                     if linking {
                         entry.expanded = true;
-                        entry.error = Some(format!("The pairing with {} changed. Try linking again.", peer.name));
+                        entry.error = Some(format!(
+                            "The pairing with {} changed. Try linking again.",
+                            peer.name
+                        ));
                     }
                 }
                 entry.identity = Some(identity.clone());
@@ -513,11 +488,7 @@ impl AppState {
     pub(crate) fn host_edit_forget_peer(&mut self, host_id: &str) {
         let pe = &mut self.settings.peer_edit;
         pe.peers.remove(host_id);
-        if pe
-            .confirm_unlink
-            .as_ref()
-            .is_some_and(|confirm| confirm.host_id == host_id)
-        {
+        if pe.confirm_unlink.as_ref().is_some_and(|confirm| confirm.host_id == host_id) {
             pe.confirm_unlink = None;
         }
     }
@@ -558,21 +529,13 @@ impl AppState {
         if !self.host_edit_live() {
             return;
         }
-        let Some(seq) = kind
-            .strip_prefix("host_edit:")
-            .and_then(|rest| rest.parse::<u64>().ok())
+        let Some(seq) = kind.strip_prefix("host_edit:").and_then(|rest| rest.parse::<u64>().ok())
         else {
             return;
         };
         let Some(host_id) = self.settings.peer_edit.peers.iter().find_map(|(id, ui)| {
-            let write = ui
-                .pending_write
-                .as_ref()
-                .is_some_and(|pending| pending.seq == seq);
-            let projects = ui
-                .pending_projects
-                .as_ref()
-                .is_some_and(|pending| pending.seq == seq);
+            let write = ui.pending_write.as_ref().is_some_and(|pending| pending.seq == seq);
+            let projects = ui.pending_projects.as_ref().is_some_and(|pending| pending.seq == seq);
             (write || projects).then(|| id.clone())
         }) else {
             return;
@@ -583,14 +546,9 @@ impl AppState {
         };
         let identity = PeerIdentity::of(&peer);
         let snapshot = PeerSnapshotKey::of(&peer);
-        let is_write = self
-            .settings
-            .peer_edit
-            .peer(&host_id)
-            .is_some_and(|ui| {
-                ui.pending_write
-                    .as_ref()
-                    .is_some_and(|pending| pending.seq == seq)
+        let is_write =
+            self.settings.peer_edit.peer(&host_id).is_some_and(|ui| {
+                ui.pending_write.as_ref().is_some_and(|pending| pending.seq == seq)
             });
 
         if is_write {
@@ -631,24 +589,21 @@ impl AppState {
             }
             match pending.op {
                 WriteOp::ShowAgents => {
-                    let parsed = result
-                        .and_then(|value| serde_json::from_value::<HostOverview>(value).ok());
+                    let parsed =
+                        result.and_then(|value| serde_json::from_value::<HostOverview>(value).ok());
                     let Some(overview) = parsed else {
                         if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
                             ui.error = Some("Unexpected host response.".into());
                         }
                         return;
                     };
-                    let same_server = self
-                        .settings
-                        .hosts
-                        .as_ref()
-                        .is_some_and(|current| {
-                            current.identity.host_id == overview.identity.host_id
-                        });
-                    let same_peer = overview.peers.iter().any(|peer| {
-                        peer.host_id == host_id && PeerIdentity::of(peer) == identity
+                    let same_server = self.settings.hosts.as_ref().is_some_and(|current| {
+                        current.identity.host_id == overview.identity.host_id
                     });
+                    let same_peer = overview
+                        .peers
+                        .iter()
+                        .any(|peer| peer.host_id == host_id && PeerIdentity::of(peer) == identity);
                     if !same_server || !same_peer {
                         if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
                             ui.error = Some("Unexpected host response.".into());
@@ -663,9 +618,9 @@ impl AppState {
                 WriteOp::Link { .. } | WriteOp::Unlink => {
                     let parsed = result
                         .and_then(|value| serde_json::from_value::<Vec<ProjectLink>>(value).ok());
-                    let Some(links) = parsed.filter(|links| {
-                        links.iter().all(|link| link.host_id == host_id)
-                    }) else {
+                    let Some(links) =
+                        parsed.filter(|links| links.iter().all(|link| link.host_id == host_id))
+                    else {
                         let message = "Unexpected host response.".to_owned();
                         if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
                             ui.error = Some(message);
@@ -733,10 +688,7 @@ impl AppState {
             .and_then(|value| serde_json::from_value::<HostProjects>(value).ok())
             .filter(|projects| {
                 projects.host_id == host_id
-                    && projects
-                        .links
-                        .iter()
-                        .all(|link| link.host_id == host_id)
+                    && projects.links.iter().all(|link| link.host_id == host_id)
             });
         let Some(projects) = parsed else {
             if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
@@ -748,12 +700,7 @@ impl AppState {
             return;
         };
         let open_form = {
-            let ui = self
-                .settings
-                .peer_edit
-                .peers
-                .get_mut(&host_id)
-                .expect("peer state");
+            let ui = self.settings.peer_edit.peers.get_mut(&host_id).expect("peer state");
             ui.projects = Some(projects.clone());
             ui.projects_want_form = false;
             ui.prune_link_form(&peer);
@@ -772,10 +719,11 @@ impl AppState {
                 false
             }
         };
-        if want_form && !open_form {
-            if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
-                ui.error = Some(format!("Connect to {} to link projects.", peer.name));
-            }
+        if want_form
+            && !open_form
+            && let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id)
+        {
+            ui.error = Some(format!("Connect to {} to link projects.", peer.name));
         }
     }
 
@@ -913,10 +861,7 @@ impl AppState {
         let Some(projects) = ui.projects.as_ref().filter(|p| p.host_id == peer.host_id) else {
             return;
         };
-        if !link_local_options(&peer, projects)
-            .iter()
-            .any(|project| project.id == value)
-        {
+        if !link_local_options(&peer, projects).iter().any(|project| project.id == value) {
             return;
         }
         if let Some(form) = ui.link_form.as_mut() {
@@ -935,10 +880,7 @@ impl AppState {
         let Some(projects) = ui.projects.as_ref().filter(|p| p.host_id == peer.host_id) else {
             return;
         };
-        if !link_remote_options(&peer, projects)
-            .iter()
-            .any(|project| project.id == value)
-        {
+        if !link_remote_options(&peer, projects).iter().any(|project| project.id == value) {
             return;
         }
         if let Some(form) = ui.link_form.as_mut() {
@@ -946,13 +888,14 @@ impl AppState {
         }
     }
 
-    fn link_pair_is_available(peer: &PeerHost, projects: &HostProjects, local: &str, remote: &str) -> bool {
-        link_local_options(peer, projects)
-            .iter()
-            .any(|project| project.id == local)
-            && link_remote_options(peer, projects)
-                .iter()
-                .any(|project| project.id == remote)
+    fn link_pair_is_available(
+        peer: &PeerHost,
+        projects: &HostProjects,
+        local: &str,
+        remote: &str,
+    ) -> bool {
+        link_local_options(peer, projects).iter().any(|project| project.id == local)
+            && link_remote_options(peer, projects).iter().any(|project| project.id == remote)
     }
 
     pub fn host_edit_submit_link(&mut self, host_id: &str) {
@@ -1059,19 +1002,10 @@ impl AppState {
         let Some(peer) = self.host_edit_peer(host_id) else {
             return;
         };
-        if self
-            .settings
-            .peer_edit
-            .peer(host_id)
-            .is_some_and(PeerUi::busy)
-        {
+        if self.settings.peer_edit.peer(host_id).is_some_and(PeerUi::busy) {
             return;
         }
-        let Some(link) = peer
-            .projects
-            .iter()
-            .find(|link| link.project_id == project_id)
-        else {
+        let Some(link) = peer.projects.iter().find(|link| link.project_id == project_id) else {
             return;
         };
         self.settings.peer_edit.confirm_unlink = Some(UnlinkConfirm {
@@ -1128,8 +1062,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::settings::SettingsSection;
     use crate::state::Tab;
+    use crate::state::settings::SettingsSection;
     use serde_json::json;
 
     #[test]
@@ -1282,7 +1216,12 @@ mod tests {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
         s.open_settings(SettingsSection::Hosts);
-        let project = |id: &str| LinkableProject { id: id.into(), name: id.into(), path: String::new(), git_remote: None };
+        let project = |id: &str| LinkableProject {
+            id: id.into(),
+            name: id.into(),
+            path: String::new(),
+            git_remote: None,
+        };
         let projects = serde_json::to_value(HostProjects {
             host_id: "host_mac".into(),
             local: vec![project("proj_a"), project("proj_b")],
@@ -1291,7 +1230,9 @@ mod tests {
             suggestions: Vec::new(),
         })
         .unwrap();
-        let seq = |s: &AppState| s.settings.peer_edit.peers["host_mac"].pending_projects.as_ref().map(|p| p.seq);
+        let seq = |s: &AppState| {
+            s.settings.peer_edit.peers["host_mac"].pending_projects.as_ref().map(|p| p.seq)
+        };
         let connected = s.settings.hosts.clone().unwrap();
         let mut offline = connected.clone();
         offline.peers[0].link.state = PeerLinkState::Offline;
@@ -1326,30 +1267,50 @@ mod tests {
         s.host_edit_pick_remote("host_mac", "remote_b");
         s.settings.hosts.as_mut().unwrap().peers[0].projects.push(link);
         s.host_edit_sync_overview();
-        let form = s.settings.peer_edit.peers["host_mac"].link_form.as_ref().expect("the form stays open");
-        assert_eq!((form.local.as_deref(), form.remote.as_deref()), (None, Some("remote_b")));
+        let form = s.settings.peer_edit.peers["host_mac"]
+            .link_form
+            .as_ref()
+            .expect("the form stays open");
+        assert_eq!(
+            (form.local.as_deref(), form.remote.as_deref()),
+            (None, Some("remote_b"))
+        );
 
         // Losing the peer, or its pairing, says why the form went away.
         s.settings.hosts = Some(offline);
         s.host_edit_sync_overview();
         let ui = &s.settings.peer_edit.peers["host_mac"];
         assert!(ui.link_form.is_none());
-        assert_eq!(ui.error.as_deref(), Some("mac-studio disconnected. Try linking again once it returns."));
+        assert_eq!(
+            ui.error.as_deref(),
+            Some("mac-studio disconnected. Try linking again once it returns.")
+        );
         s.settings.hosts = Some(connected.clone());
         s.host_edit_sync_overview();
-        assert!(s.settings.peer_edit.peers["host_mac"].error.is_none(), "the peer is back");
+        assert!(
+            s.settings.peer_edit.peers["host_mac"].error.is_none(),
+            "the peer is back"
+        );
         // Any other error outlasts a reconnect.
-        s.settings.peer_edit.peers.get_mut("host_mac").unwrap().error = Some("Other host refused".into());
+        s.settings.peer_edit.peers.get_mut("host_mac").unwrap().error =
+            Some("Other host refused".into());
         s.settings.hosts.as_mut().unwrap().peers[0].link.state = PeerLinkState::Offline;
         s.host_edit_sync_overview();
         s.settings.hosts = Some(connected);
         s.host_edit_sync_overview();
-        assert_eq!(s.settings.peer_edit.peers["host_mac"].error.as_deref(), Some("Other host refused"));
+        assert_eq!(
+            s.settings.peer_edit.peers["host_mac"].error.as_deref(),
+            Some("Other host refused")
+        );
         s.host_edit_start_linking("host_mac");
         s.settings.hosts.as_mut().unwrap().peers[0].created_at = "2026-12-15T00:00:00Z".into();
         s.host_edit_sync_overview();
         let ui = &s.settings.peer_edit.peers["host_mac"];
-        assert!(ui.error.as_deref().is_some_and(|e| e.contains("pairing with mac-studio changed")));
+        assert!(
+            ui.error
+                .as_deref()
+                .is_some_and(|e| e.contains("pairing with mac-studio changed"))
+        );
         assert!(!ui.linking());
     }
 
@@ -1369,10 +1330,7 @@ mod tests {
             .seq;
         let ui = s.settings.peer_edit.peer("host_mac").unwrap();
         assert!(ui.busy());
-        assert!(matches!(
-            ui.pending_write.as_ref().unwrap().op,
-            WriteOp::ShowAgents
-        ));
+        assert!(matches!(ui.pending_write.as_ref().unwrap().op, WriteOp::ShowAgents));
         s.host_edit_toggle_show_agents("host_mac");
         assert_eq!(
             s.settings
@@ -1389,11 +1347,7 @@ mod tests {
 
         // A renamed peer is still the same host: the reply applies by host_id.
         let mut next = s.settings.hosts.clone().unwrap();
-        let renamed = next
-            .peers
-            .iter_mut()
-            .find(|peer| peer.host_id == "host_mac")
-            .unwrap();
+        let renamed = next.peers.iter_mut().find(|peer| peer.host_id == "host_mac").unwrap();
         renamed.name = "studio".into();
         renamed.show_agents = false;
         s.settings_on_net_reply(
@@ -1632,14 +1586,7 @@ mod tests {
         );
 
         s.host_edit_start_linking("host_mac");
-        let form = s
-            .settings
-            .peer_edit
-            .peer("host_mac")
-            .unwrap()
-            .link_form
-            .clone()
-            .unwrap();
+        let form = s.settings.peer_edit.peer("host_mac").unwrap().link_form.clone().unwrap();
         assert_eq!(form.local.as_deref(), Some("proj_alpha"));
         assert_eq!(form.remote.as_deref(), Some("remote_alpha"));
         assert!(form.from_suggestion);
@@ -1711,14 +1658,7 @@ mod tests {
             Some(serde_json::to_value(wrong).unwrap()),
             None,
         );
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .link_form
-                .is_some()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_some());
         assert_eq!(s.settings.hosts.as_ref().unwrap().peers[0].projects.len(), 2);
 
         // A real failure shows inline and keeps the form for another explicit try.
@@ -1790,14 +1730,7 @@ mod tests {
                 .len(),
             2
         );
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .link_form
-                .is_none()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_none());
         let refresh = s
             .settings
             .peer_edit
@@ -1814,12 +1747,7 @@ mod tests {
             None,
         );
         let peer = &s.settings.hosts.as_ref().unwrap().peers[0];
-        let rows = s
-            .settings
-            .peer_edit
-            .peer("host_mac")
-            .unwrap()
-            .suggestions(peer);
+        let rows = s.settings.peer_edit.peer("host_mac").unwrap().suggestions(peer);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].local.id, "proj_alpha");
 
@@ -1848,23 +1776,9 @@ mod tests {
         offline.peers[0].link.state = PeerLinkState::Offline;
         s.settings.hosts = Some(offline);
         s.host_edit_sync_overview();
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .link_form
-                .is_none()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_none());
         s.host_edit_link_suggestion("host_mac", "proj_alpha", "remote_alpha");
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .pending_write
-                .is_none()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().pending_write.is_none());
         assert!(s.settings.peer_edit.peer("host_mac").unwrap().error.is_some());
     }
 
@@ -2056,14 +1970,7 @@ mod tests {
             Some(serde_json::to_value(projects).unwrap()),
             None,
         );
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .projects
-                .is_none()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().projects.is_none());
         s.settings_on_net_reply(
             &format!("settings:host_edit:{show_seq}"),
             true,
@@ -2075,22 +1982,8 @@ mod tests {
         // An offline app records the error locally and sends nothing.
         s.conn = ConnState::Disconnected;
         s.host_edit_toggle_show_agents("host_mac");
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .pending_write
-                .is_none()
-        );
-        assert!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .error
-                .is_some()
-        );
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().pending_write.is_none());
+        assert!(s.settings.peer_edit.peer("host_mac").unwrap().error.is_some());
         s.host_edit_on_connected();
         assert!(s.settings.peer_edit.peers.is_empty());
     }

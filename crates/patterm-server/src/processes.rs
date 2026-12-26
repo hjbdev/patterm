@@ -187,6 +187,7 @@ async fn create_command(app: &App, input: CreateProcess) -> AppResult<CreatedPro
         .filter(|cwd| !cwd.trim().is_empty())
         .or_else(|| worktree.map(|worktree| worktree.worktree_path))
         .unwrap_or(project_path);
+    let _starting = app.terminals.starting.read().await;
     let pty = spawn(&app.terminals, &name, &argv, Some(&cwd)).await?;
     let now = now_iso();
     let inserted: AppResult<String> = async {
@@ -285,6 +286,7 @@ async fn update_command(
     } else {
         None
     };
+    let mut _starting = None;
     if restart {
         if let Some(old) = &row.pty_process_id {
             app.terminals
@@ -292,6 +294,7 @@ async fn update_command(
                 .await
                 .map_err(HostError::into_http)?;
         }
+        _starting = Some(app.terminals.starting.read().await);
         pty = Some(spawn(&app.terminals, name, &argv, cwd.as_deref()).await?);
     }
     let updated: AppResult<()> = async {
@@ -393,6 +396,7 @@ async fn relaunch(app: &App, row: Row, while_running: bool) -> AppResult<Created
         ));
     }
     let _entry = enter(app, &row.project_id)?;
+    let _starting = app.terminals.starting.read().await;
     let pty = spawn(&app.terminals, &row.name, &argv, row.cwd.as_deref()).await?;
     let updated: AppResult<()> = async {
         let mut tx = app.db.begin().await?;
@@ -768,6 +772,7 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
             .await?;
     let now = now_iso();
     let mut ended = 0;
+    let mut tx = db.begin().await?;
     for row in rows {
         let terminal = row
             .pty_process_id
@@ -781,7 +786,7 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
             .bind(&now)
             .bind(&row.id)
             .bind(&terminal.activity)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
             continue;
         }
@@ -795,10 +800,11 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
         .bind(code)
         .bind(&now)
         .bind(&row.id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
         ended += 1;
     }
+    tx.commit().await?;
     Ok(ended)
 }
 
@@ -806,24 +812,26 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
 /// survives.
 pub async fn mark_all_stopped(db: &Database) -> AppResult<()> {
     let now = now_iso();
+    let mut tx = db.begin().await?;
     sqlx::query(
         "update processes set status = 'exited', activity = 'idle',
            exited_at = coalesce(exited_at, ?), updated_at = ? where status = 'running'",
     )
     .bind(&now)
     .bind(&now)
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?;
     sqlx::query("update processes set pty_process_id = null where pty_process_id is not null")
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
     // Hibernated agents ended with the rest, as TS's stopAll had them.
     sqlx::query(
         "update sessions set runtime_state = json_remove(runtime_state, '$.hibernatedAt')
          where json_extract(runtime_state, '$.hibernatedAt') is not null",
     )
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -836,6 +844,7 @@ pub struct ExitHandler {
 
 impl ExitHandler {
     pub async fn exited(&self, app: &App, pty: &str, code: Option<i64>) -> AppResult<()> {
+        drop(app.terminals.starting.write().await);
         let row = sqlx::query_as::<_, Row>(select_rows!(
             "where pty_process_id = ? and kind != 'agent' and status = 'running'"
         ))
@@ -860,10 +869,18 @@ impl ExitHandler {
                     "a process keeps exiting; it no longer restarts"
                 );
                 let mut tx = app.db.begin().await?;
-                sqlx::query("update processes set auto_restart = 0 where id = ?")
-                    .bind(&row.id)
-                    .execute(&mut *tx)
-                    .await?;
+                let gave_up = sqlx::query(
+                    "update processes set auto_restart = 0 where id = ? and pty_process_id = ?",
+                )
+                .bind(&row.id)
+                .bind(pty)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if gave_up == 0 {
+                    // Restarted by hand meanwhile.
+                    return Ok(());
+                }
                 TimelineEvent {
                     event_type: "process.relaunch_giveup",
                     project_id: Some(&row.project_id),
@@ -877,20 +894,24 @@ impl ExitHandler {
                 tx.commit().await?;
             }
         }
-        lock(&self.relaunches).remove(&row.id);
         let now = now_iso();
-        sqlx::query(
+        let ended = sqlx::query(
             "update processes set status = ?, activity = 'idle', exited_at = ?, exit_code = ?,
-               updated_at = ? where id = ? and status = 'running'",
+               updated_at = ? where id = ? and status = 'running' and pty_process_id = ?",
         )
         .bind(exit_status(code).as_str())
         .bind(&now)
         .bind(code)
         .bind(&now)
         .bind(&row.id)
+        .bind(pty)
         .execute(app.db.write())
-        .await?;
-        events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+        .await?
+        .rows_affected();
+        if ended > 0 {
+            lock(&self.relaunches).remove(&row.id);
+            events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+        }
         Ok(())
     }
 
@@ -1080,17 +1101,15 @@ fn valid_name(name: &str) -> AppResult<&str> {
 }
 
 fn shell_argv(command: Option<&str>) -> Vec<String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-    match command {
-        Some(command) => vec![shell, "-lc".to_owned(), command.to_owned()],
-        None => vec![shell],
-    }
+    let shell = patterm_platform::command::default_shell(&std::env::vars().collect());
+    patterm_platform::command::shell_argv(&shell, command)
 }
 
 /// What a `shell_argv` runs, or "" for a plain shell.
 fn command_of(argv: &[String]) -> String {
     match argv {
         [_, flag, rest @ ..] if flag == "-lc" => rest.join(" "),
+        [_, logo, flag, rest @ ..] if logo == "-NoLogo" && flag == "-Command" => rest.join(" "),
         _ => String::new(),
     }
 }

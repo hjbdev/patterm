@@ -11,17 +11,15 @@ use std::fmt;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use ts_rs::TS;
 
 /// An agent CLI Patterm can run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
     schemars(description = "")
 )]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "harnesses.ts")]
 pub enum HarnessId {
     Claude,
     Codex,
@@ -43,6 +41,24 @@ impl HarnessId {
         }
     }
 
+    /// The product's name, as shown to people.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::Agy => "Antigravity",
+        }
+    }
+
+    /// For tight spaces and phrases such as "a new Claude agent".
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            _ => self.label(),
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|id| id.as_str() == value)
     }
@@ -60,9 +76,8 @@ impl fmt::Display for HarnessId {
 }
 
 /// Whether discovery found a harness and it ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "harnesses.ts")]
 pub enum HarnessStatus {
     Available,
     Missing,
@@ -87,9 +102,8 @@ impl HarnessStatus {
 }
 
 /// One harness as the last discovery recorded it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessInstallation {
     pub id: String,
     pub harness: HarnessId,
@@ -101,14 +115,12 @@ pub struct HarnessInstallation {
     pub last_checked_at: String,
     /// What Patterm's adapter for it supports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub capabilities: Option<AgentCapabilities>,
 }
 
 /// How Patterm reaches a harness's agents.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[ts(export_to = "harnesses.ts")]
 pub enum AgentHostKind {
     /// A `patterm-host` process per generation.
     SupervisedSocket,
@@ -118,9 +130,8 @@ pub enum AgentHostKind {
 
 /// What the client may offer for a harness's agents: the client's view of
 /// each adapter's capabilities (`AgentCapabilitiesDto`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct AgentCapabilities {
     pub host_kind: AgentHostKind,
     pub input: InputCapabilities,
@@ -129,30 +140,26 @@ pub struct AgentCapabilities {
     pub selectors: Selectors,
     /// The prefix of the harness's own message IDs, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub message_id_prefix: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct InputCapabilities {
     pub steering: bool,
     pub native_queue: bool,
     pub configure_while_busy: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractionCapabilities {
     pub permissions: bool,
     pub questions: bool,
     pub forms: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct FeatureCapabilities {
     pub goals: bool,
     pub compact: bool,
@@ -165,14 +172,11 @@ pub struct FeatureCapabilities {
 }
 
 /// The native names of the reasoning and speed controls.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selectors {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub speed: Option<String>,
 }
 
@@ -298,16 +302,14 @@ impl AgentCapabilities {
 }
 
 /// `harness_list` and `GET /api/harnesses`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HarnessList {
     pub harnesses: Vec<HarnessInstallation>,
 }
 
 /// One harness as a scan found it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct DiscoveredHarness {
     pub harness: HarnessId,
     pub executable_path: Option<String>,
@@ -316,8 +318,7 @@ pub struct DiscoveredHarness {
 }
 
 /// `harness_discover` and `POST /api/harnesses/discover`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Discovery {
     pub harnesses: Vec<DiscoveredHarness>,
     /// Whether any harness's status, version or path changed.
@@ -326,9 +327,8 @@ pub struct Discovery {
 
 /// What a harness's own sign-in check said. Account details it printed are
 /// never kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[ts(export_to = "harnesses.ts")]
 pub enum HarnessSignIn {
     SignedIn,
     SignedOut,
@@ -341,9 +341,8 @@ pub enum HarnessSignIn {
 macro_rules! face_part {
     ($(#[$meta:meta])* $name:ident { $($variant:ident),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "lowercase")]
-        #[ts(export_to = "harnesses.ts")]
         pub enum $name { $($variant),+ }
     };
 }
@@ -442,8 +441,7 @@ face_part!(FaceIdle {
 
 /// The little character that stands for a preset in the launch menu. Every
 /// part names one the client knows how to draw.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileLook {
     pub color: FaceColor,
     pub shape: FaceShape,
@@ -462,9 +460,8 @@ pub struct ProfileLook {
 
 /// A named model choice for one harness. Null fields keep the CLI's own
 /// configuration, so "no override" is a preset too.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessPreset {
     pub id: String,
     pub harness: HarnessId,
@@ -478,9 +475,8 @@ pub struct HarnessPreset {
 }
 
 /// Each harness's default preset ID, if it has one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "harnesses.ts")]
 pub struct DefaultPresetIds {
     pub claude: Option<String>,
     pub codex: Option<String>,
@@ -514,9 +510,8 @@ impl DefaultPresetIds {
 /// way the TypeScript schema did: strings trimmed and bounded, IDs unique,
 /// names unique per harness, reasoning only with a model, a service tier
 /// only for Codex, and each default naming one of its harness's presets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessPresetSettings {
     pub presets: Vec<HarnessPreset>,
     pub default_preset_id_by_harness: DefaultPresetIds,
@@ -695,9 +690,8 @@ impl<'de> Deserialize<'de> for HarnessPresetSettings {
 // Model catalogue
 
 /// Where a harness's models came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[ts(export_to = "harnesses.ts")]
 pub enum CatalogSource {
     /// Claude Code's aliases, when its CLI isn't installed.
     Builtin,
@@ -706,16 +700,14 @@ pub enum CatalogSource {
 }
 
 /// A Codex service tier beyond Standard, such as `priority` labelled Fast.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceTier {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessModel {
     pub id: String,
     pub label: String,
@@ -725,18 +717,15 @@ pub struct HarnessModel {
     pub default_reasoning: Option<String>,
     /// The provider that serves the model, such as OpenCode's "Zen".
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub service_tiers: Option<Vec<ServiceTier>>,
 }
 
 /// One harness's cached models. A failed refresh keeps the previous list
 /// and records the error.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessProviderCatalog {
     pub harness: HarnessId,
     pub source: CatalogSource,
@@ -748,9 +737,8 @@ pub struct HarnessProviderCatalog {
     pub models: Vec<HarnessModel>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "harnesses.ts")]
 pub struct CatalogProviders {
     pub claude: Option<HarnessProviderCatalog>,
     pub codex: Option<HarnessProviderCatalog>,
@@ -781,17 +769,15 @@ impl CatalogProviders {
 }
 
 /// OpenCode's shared server, restarted with the installed CLI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenCodeServiceRestarted {
     /// The version the server runs now, which matches the CLI's.
     pub version: String,
 }
 
 /// Every harness's cached models (`harness.models.v1`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[ts(export_to = "harnesses.ts")]
 pub struct HarnessModelCatalog {
     pub providers: CatalogProviders,
 }
@@ -800,8 +786,7 @@ pub struct HarnessModelCatalog {
 // Transcript images
 
 /// A stored transcript image: its type and base64 bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export_to = "harnesses.ts")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptImage {
     pub mime: String,
     pub data: String,

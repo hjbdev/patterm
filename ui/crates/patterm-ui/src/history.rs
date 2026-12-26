@@ -12,11 +12,87 @@ mod imp {
         hist.state().ok()?.as_string()
     }
 
-    /// The page's exact current URL, including its base path.
-    ///
-    /// The app can be served from `/` or from a prefix such as
-    /// `/experimental/`. History entries copy this URL so a push or replace
-    /// keeps the prefix instead of resetting to `/`.
+    #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export function pattermInstallApp(open) {
+  navigator.serviceWorker?.addEventListener('message', (event) => {
+    const data = event.data;
+    if (data?.type === 'patterm:navigate' && typeof data.url === 'string') open(data.url);
+  });
+  // An installed app's shortcuts and links reuse its window; the first launch is this page's.
+  let launched = false;
+  window.launchQueue?.setConsumer(({ targetURL }) => {
+    if (launched && targetURL) {
+      const url = new URL(targetURL);
+      if (url.origin === location.origin) open(url.pathname + url.search);
+    }
+    launched = true;
+  });
+  // The offline page, and push notifications once they are turned on.
+  navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' })
+    .catch((error) => console.warn('Patterm offline support is unavailable', error));
+}
+// Windows reports AltGr as Ctrl+Alt, which Rune would turn into a shortcut. Left alone, the
+// browser types the character instead. `pasting` hears a paste that holds files begin.
+export function pattermFollowInput(pasting) {
+  window.addEventListener('keydown', (event) => {
+    if (event.ctrlKey && event.altKey && event.getModifierState('AltGraph') && [...event.key].length === 1) {
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  window.addEventListener('paste', (event) => {
+    if (event.clipboardData?.types.includes('Files')) pasting();
+  }, true);
+}
+let shown = null;
+export function pattermShowUnread(total) {
+  if (shown === total) return;
+  shown = total;
+  // Chrome puts an installed app's name before its title unless the title starts with it.
+  document.title = total ? `Patterm (${total})` : 'Patterm';
+  (total ? navigator.setAppBadge?.(total) : navigator.clearAppBadge?.())?.catch(() => {});
+}
+"#)]
+    extern "C" {
+        #[wasm_bindgen(js_name = pattermInstallApp)]
+        fn install_app(open: &Closure<dyn FnMut(String)>);
+        #[wasm_bindgen(js_name = pattermFollowInput)]
+        fn follow_input(pasting: &Closure<dyn FnMut()>);
+        #[wasm_bindgen(js_name = pattermShowUnread)]
+        pub fn show_unread(total: u32);
+    }
+
+    /// Calls `open` with the page a push notification or an app shortcut names.
+    pub fn on_link(open: impl Fn(String) + 'static) {
+        let open = Closure::<dyn FnMut(String)>::new(open);
+        install_app(&open);
+        open.forget();
+    }
+
+    /// Lets AltGr type, and calls `pasting` as each paste that holds files begins.
+    pub fn on_paste(pasting: impl Fn() + 'static) {
+        let pasting = Closure::<dyn FnMut()>::new(pasting);
+        follow_input(&pasting);
+        pasting.forget();
+    }
+
+    /// The page this one was opened at, once: the address goes back to the app's own, so a
+    /// reload restores what is open by then.
+    pub fn take_link() -> Option<String> {
+        let win = web_sys::window()?;
+        let loc = win.location();
+        let path = loc.pathname().ok()?;
+        let search = loc.search().ok().unwrap_or_default();
+        let hash = loc.hash().ok().unwrap_or_default();
+        if path == "/" {
+            return None;
+        }
+        let history = win.history().ok()?;
+        let state = history.state().unwrap_or_default();
+        let _ = history.replace_state_with_url(&state, "", Some(&format!("/{hash}")));
+        Some(format!("{path}{search}"))
+    }
+
+    /// The page's exact current URL, which history entries copy.
     fn current_url() -> Option<String> {
         let win = web_sys::window()?;
         let loc = win.location();
@@ -47,11 +123,7 @@ mod imp {
         let Some(win) = web_sys::window() else {
             return;
         };
-        let is_mobile = win
-            .inner_width()
-            .ok()
-            .and_then(|v| v.as_f64())
-            .is_some_and(|w| w < 640.0);
+        let is_mobile = win.inner_width().ok().and_then(|v| v.as_f64()).is_some_and(|w| w < 640.0);
         if !is_mobile || history_state().as_deref() == Some("detail") {
             return;
         }
@@ -69,7 +141,7 @@ mod imp {
             return;
         };
         if let Ok(hist) = win.history() {
-            // Returns to the "home" entry, whose URL keeps the same base path.
+            // Returns to the "home" entry.
             let _ = hist.back();
         }
     }
@@ -80,12 +152,17 @@ mod imp {
     pub fn install(_on_popstate: impl Fn() + 'static) {}
     pub fn push_detail() {}
     pub fn sync_home() {}
+    pub fn take_link() -> Option<String> {
+        None
+    }
 }
 
-pub use imp::{install, push_detail, sync_home};
+pub use imp::{install, push_detail, sync_home, take_link};
+#[cfg(target_arch = "wasm32")]
+pub use imp::{on_link, on_paste, show_unread};
 
-/// Keep the server path intact, including deployments under a prefix. Only IDs
-/// and navigation state go in the fragment, never drafts or transcript text.
+/// Where the app is. Only IDs and navigation state go in the fragment, never
+/// drafts or transcript text.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Location {
     pub project: String,
@@ -98,6 +175,12 @@ pub(crate) struct Location {
     pub bot: Option<String>,
     pub pty: Option<String>,
     pub worktree: Option<String>,
+    /// The todo, scratchpad or imported conversation open on the project page.
+    #[serde(default)]
+    pub record: Option<String>,
+    /// `session` is the agent of an automation that belongs to no project.
+    #[serde(default)]
+    pub workspace_run: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -132,6 +215,8 @@ pub(crate) fn sync_location(s: &crate::state::AppState) {
         bot: s.bots.selected_bot_id.clone(),
         pty: s.selected_pty_id.clone(),
         worktree: s.selected_worktree_id.clone(),
+        record: s.open_record().cloned(),
+        workspace_run: s.open_workspace_run().is_some(),
     };
     let Ok(raw) = serde_json::to_string(&location) else {
         return;

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::Method;
+use futures_util::StreamExt as _;
 use patterm_mcp_client::Error as McpClientError;
 use patterm_protocol::mcp_servers::McpToolPolicy;
 use psychoscript::{
@@ -19,13 +20,13 @@ use psychoscript::{
     Resolved, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 use crate::app::App;
 use crate::error::AppResult;
+use crate::harnesses::run::drain;
 use crate::mcp::code_mode::{
-    Deadline, ExternalServer, arguments, external_policy, external_servers, shown, suggestions,
+    Deadline, ExternalServer, MAX_HEAP_BYTES, arguments, external_policy, external_servers, shown,
+    suggestions,
 };
 use crate::mcp::permissions::{PATTERM_SERVER, Policies};
 use crate::mcp::{Call, Caller};
@@ -34,6 +35,7 @@ const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
 const MAX_SHELL_TIMEOUT_MS: u64 = 60_000;
 const SHELL_CAP_BYTES: usize = 64 * 1024;
+const SHELL_KILL_WAIT: Duration = Duration::from_secs(1);
 const DEFAULT_FETCH_TIMEOUT_MS: u64 = 15_000;
 const MAX_FETCH_TIMEOUT_MS: u64 = 30_000;
 const FETCH_CAP_BYTES: usize = 256 * 1024;
@@ -185,6 +187,7 @@ pub async fn run_script(app: &App, input: ExecutionInput<'_>) -> AppResult<TickO
     let runtime = Runtime::make()
         .limits(Limits {
             max_output_bytes: Some(MAX_VM_OUTPUT_BYTES),
+            max_heap_bytes: Some(MAX_HEAP_BYTES),
             ..Limits::default()
         })
         .translate(Translate {
@@ -203,10 +206,7 @@ pub async fn run_script(app: &App, input: ExecutionInput<'_>) -> AppResult<TickO
     let meta = std::mem::take(&mut *crate::util::lock(&run_meta));
     let Some(run_result) = finished else {
         return Ok(TickOutcome::Failed {
-            error: format!(
-                "Automation timed out after {} seconds",
-                timeout.as_secs()
-            ),
+            error: format!("Automation timed out after {} seconds", timeout.as_secs()),
             policy_or_config: false,
             logs: None,
         });
@@ -293,7 +293,11 @@ fn build_wrapped_program(
     ))
 }
 
-fn interpret_output(data: Data, initial_state: &Value, logs: Option<String>) -> AppResult<TickOutcome> {
+fn interpret_output(
+    data: Data,
+    initial_state: &Value,
+    logs: Option<String>,
+) -> AppResult<TickOutcome> {
     let json_val: Value = serde_json::from_str(&data.to_json_string())?;
     let envelope = json_val.as_object();
     let result = envelope
@@ -447,9 +451,11 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
                 .first()
                 .and_then(HostValue::to_json)
                 .and_then(|v| {
-                    v.get("timeoutMs")
-                        .and_then(Value::as_u64)
-                        .or_else(|| v.get("timeoutSeconds").and_then(Value::as_u64).map(|s| s * 1000))
+                    v.get("timeoutMs").and_then(Value::as_u64).or_else(|| {
+                        v.get("timeoutSeconds")
+                            .and_then(Value::as_u64)
+                            .map(|s| s * 1000)
+                    })
                 })
                 .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
                 .clamp(1_000, MAX_SHELL_TIMEOUT_MS);
@@ -457,7 +463,9 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
         }
         [obj @ HostValue::Object(_), ..] => {
             let Some(Value::Object(map)) = obj.to_json() else {
-                return Err(Failure::new("InvalidArguments", "shell expects command string").into());
+                return Err(
+                    Failure::new("InvalidArguments", "shell expects command string").into(),
+                );
             };
             let cmd = map
                 .get("command")
@@ -488,49 +496,52 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
         }
     };
 
-    let mut command = Command::new("sh");
+    let mut command = patterm_platform::command::script(&cmd);
     command
-        .arg("-c")
-        .arg(&cmd)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
+    // Its own process group, so what the shell started ends with it, unless
+    // that moved to another group, as GNU `timeout` does.
+    let (mut child, group) = patterm_platform::process::spawn_group(&mut command)
         .map_err(|err| Failure::new("ShellError", format!("Failed to spawn shell: {err}")))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(pipe) => read_pipe_capped(pipe, SHELL_CAP_BYTES).await,
-            None => String::new(),
-        }
-    });
-    let err_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(pipe) => read_pipe_capped(pipe, SHELL_CAP_BYTES).await,
-            None => String::new(),
-        }
-    });
-
-    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
-    let (exit_code, timed_out) = match waited {
-        Ok(Ok(status)) => (status.code(), false),
-        Ok(Err(err)) => {
-            return Err(Failure::new("ShellError", format!("Shell wait failed: {err}")).into());
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            (None, true)
-        }
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(Failure::new("ShellError", "The shell has no output").into());
     };
 
-    let stdout = out_task.await.unwrap_or_default();
-    let stderr = err_task.await.unwrap_or_default();
+    // Waits for the shell last: until then its PID still names its group.
+    let mut finished = std::pin::pin!(async {
+        let (stdout, stderr) = tokio::join!(
+            drain(stdout, SHELL_CAP_BYTES),
+            drain(stderr, SHELL_CAP_BYTES)
+        );
+        (shell_text(stdout), shell_text(stderr), child.wait().await)
+    });
+    let limit = Duration::from_millis(timeout_ms);
+    let (exit_code, timed_out, stdout, stderr) = match tokio::time::timeout(limit, &mut finished)
+        .await
+    {
+        Ok((stdout, stderr, status)) => {
+            // A command it left in the background on purpose carries on.
+            group.leave();
+            let status = status
+                .map_err(|err| Failure::new("ShellError", format!("Shell wait failed: {err}")))?;
+            (status.code(), false, stdout, stderr)
+        }
+        Err(_) => {
+            drop(group);
+            // What it had printed. A process that left the group may hold
+            // the pipes open, and isn't waited for.
+            let (stdout, stderr) = tokio::time::timeout(SHELL_KILL_WAIT, finished)
+                .await
+                .map(|(stdout, stderr, _)| (stdout, stderr))
+                .unwrap_or_default();
+            (None, true, stdout, stderr)
+        }
+    };
     let ok = exit_code == Some(0) && !timed_out;
 
     Ok(HostValue::from_json(&json!({
@@ -542,30 +553,9 @@ async fn run_shell(workdir: &Path, args: Vec<HostValue>) -> psychoscript::HostRe
     })))
 }
 
-async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, cap: usize) -> String {
-    let mut buf = Vec::with_capacity(cap.min(4096));
-    let mut chunk = [0u8; 4096];
-    let mut truncated = false;
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = cap.saturating_sub(buf.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                let take = n.min(remaining);
-                buf.extend_from_slice(&chunk[..take]);
-                if take < n {
-                    truncated = true;
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+/// What `drain` kept of a pipe, as text.
+fn shell_text((kept, truncated): (Vec<u8>, bool)) -> String {
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
     if truncated {
         text.push_str("\n...[truncated]");
     }
@@ -580,9 +570,11 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
     let parsed = url::Url::parse(&url)
         .map_err(|err| Failure::new("InvalidArguments", format!("Invalid URL: {err}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(
-            Failure::new("InvalidArguments", "fetch only supports http and https URLs").into(),
-        );
+        return Err(Failure::new(
+            "InvalidArguments",
+            "fetch only supports http and https URLs",
+        )
+        .into());
     }
 
     let opts = args
@@ -596,8 +588,12 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
         .and_then(Value::as_str)
         .unwrap_or("GET")
         .to_ascii_uppercase();
-    let method = Method::from_bytes(method_str.as_bytes())
-        .map_err(|_| Failure::new("InvalidArguments", format!("Invalid HTTP method: {method_str}")))?;
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+        Failure::new(
+            "InvalidArguments",
+            format!("Invalid HTTP method: {method_str}"),
+        )
+    })?;
     let timeout_ms = opts
         .get("timeoutMs")
         .and_then(Value::as_u64)
@@ -639,10 +635,8 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
         }
     }
 
-    let response = req
-        .send()
-        .await
-        .map_err(|err| Failure::new("FetchError", format!("HTTP request failed: {err}")))?;
+    let failed = |err| Failure::new("FetchError", format!("HTTP request failed: {err}"));
+    let response = req.stream().await.map_err(failed)?;
 
     let status = response.status().as_u16();
     let ok = response.successful();
@@ -652,18 +646,20 @@ async fn run_fetch(app: &App, args: Vec<HostValue>) -> psychoscript::HostResult 
             headers_map.insert(name.as_str().to_owned(), Value::String(text.to_owned()));
         }
     }
-    let bytes = response.bytes();
-    let capped = if bytes.len() > FETCH_CAP_BYTES {
-        &bytes[..FETCH_CAP_BYTES]
+    let mut body = Vec::new();
+    let mut chunks = response.chunks();
+    while body.len() <= FETCH_CAP_BYTES
+        && let Some(chunk) = chunks.next().await
+    {
+        body.extend_from_slice(&chunk.map_err(failed)?);
+    }
+    let json = if body.len() <= FETCH_CAP_BYTES {
+        serde_json::from_slice::<Value>(&body).ok()
     } else {
-        bytes
-    };
-    let text = String::from_utf8_lossy(capped).into_owned();
-    let json = if bytes.len() <= FETCH_CAP_BYTES {
-        serde_json::from_slice::<Value>(bytes).ok()
-    } else {
+        body.truncate(FETCH_CAP_BYTES);
         None
     };
+    let text = String::from_utf8_lossy(&body).into_owned();
 
     Ok(HostValue::from_json(&json!({
         "status": status,
@@ -696,8 +692,11 @@ fn approved_patterm_namespace(
             let first = segments.first().map_or("", String::as_str);
             if segments.len() != 1 {
                 return Resolved::from(
-                    Failure::missing(format!("{PATTERM_SERVER}.{} is not a tool", segments.join(".")))
-                        .suggestions(suggestions(first, &allowed_tools)),
+                    Failure::missing(format!(
+                        "{PATTERM_SERVER}.{} is not a tool",
+                        segments.join(".")
+                    ))
+                    .suggestions(suggestions(first, &allowed_tools)),
                 );
             }
             if !allowed_tools.iter().any(|name| name == first) {
@@ -773,8 +772,12 @@ fn approved_external_namespace(
             let first = segments.first().map_or("", String::as_str);
             if segments.len() != 1 {
                 return Resolved::from(
-                    Failure::missing(format!("{}.{} is not a tool", entry.namespace, segments.join(".")))
-                        .suggestions(suggestions(first, &allowed_tools)),
+                    Failure::missing(format!(
+                        "{}.{} is not a tool",
+                        entry.namespace,
+                        segments.join(".")
+                    ))
+                    .suggestions(suggestions(first, &allowed_tools)),
                 );
             }
             if !allowed_tools.iter().any(|name| name == first) {
@@ -787,7 +790,8 @@ fn approved_external_namespace(
                 );
             }
             let tool = first.to_owned();
-            let (app, entry, hub, meta) = (app.clone(), entry.clone(), hub.clone(), Arc::clone(&meta));
+            let (app, entry, hub, meta) =
+                (app.clone(), entry.clone(), hub.clone(), Arc::clone(&meta));
             HostFunction::new_async(move |args, _| {
                 let (app, entry, hub, tool, meta) =
                     (app.clone(), entry.clone(), hub.clone(), tool.clone(), Arc::clone(&meta));
@@ -811,7 +815,9 @@ async fn run_approved_external_tool(
     let prepared = match hub.prepare_call(&entry.id, tool).await {
         Ok(prepared) => prepared,
         Err(
-            err @ (McpClientError::Connect(_) | McpClientError::Disabled(_) | McpClientError::UnknownServer(_)),
+            err @ (McpClientError::Connect(_)
+            | McpClientError::Disabled(_)
+            | McpClientError::UnknownServer(_)),
         ) => {
             let reason = format!("MCP server {} is unavailable: {err}", entry.name);
             crate::util::lock(&meta).skip_reason = Some(reason.clone());
@@ -845,6 +851,7 @@ async fn run_approved_external_tool(
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
     use super::*;
     use crate::outbound_http::FakeResponse;
@@ -987,6 +994,66 @@ mod tests {
                 done: true,
                 logs: None,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn scripts_stay_within_their_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = open_test_app(dir.path()).await;
+        let shell = async |command: &str| {
+            let args = json!({ "command": command, "timeoutMs": 1_500 });
+            run_shell(dir.path(), vec![HostValue::from_json(&args)])
+                .await
+                .unwrap()
+                .to_json()
+                .unwrap()
+        };
+
+        // Output past the cap is dropped, and the command still finishes.
+        let long = shell("head -c 300000 /dev/zero; exit 3").await;
+        assert_eq!(long["exitCode"], 3);
+        assert!(long["stdout"].as_str().unwrap().ends_with("[truncated]"));
+
+        // A timeout ends what the shell started too, and keeps what it printed.
+        let slow = shell("(sleep 3; touch survived) & echo started; wait").await;
+        assert_eq!(slow["timedOut"], true);
+        assert_eq!(slow["stdout"], "started\n");
+        // A command left in the background with its output closed isn't waited for.
+        let left = shell("(sleep 2; touch left) >/dev/null 2>&1 &").await;
+        assert_eq!(left["ok"], true);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.path().join("survived").exists());
+        assert!(dir.path().join("left").exists());
+
+        let _http = app
+            .http
+            .fake(|_| FakeResponse::new().body("a".repeat(FETCH_CAP_BYTES + 10)));
+        let url = HostValue::from_json(&json!("https://example.test/long"));
+        let page = run_fetch(&app, vec![url]).await.unwrap().to_json().unwrap();
+        assert_eq!(page["text"].as_str().unwrap().len(), FETCH_CAP_BYTES);
+
+        let greedy = run_script(
+            &app,
+            ExecutionInput {
+                automation_id: "auto_1",
+                name: "Greedy",
+                code: "const all = []; while (true) all.push('x'.repeat(100000) + all.length);",
+                args: None,
+                state: None,
+                approved_capabilities: &[],
+                run_count: 0,
+                last_run_at: None,
+                workdir: dir.path(),
+                caller: owner_caller("project_1"),
+                timeout: Some(Duration::from_secs(20)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&greedy, TickOutcome::Failed { error, .. } if error.to_lowercase().contains("memory")),
+            "{greedy:?}"
         );
     }
 }

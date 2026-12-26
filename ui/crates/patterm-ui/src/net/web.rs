@@ -25,6 +25,7 @@ pub struct WebNet {
 
 struct WebState {
     server_url: String,
+    client: String,
     sink: EventSink,
     ws: Option<WebSocket>,
     next_ws_id: u64,
@@ -44,6 +45,7 @@ impl WebNet {
     pub fn start(server_url: String, sink: EventSink) -> Self {
         let state = Rc::new(RefCell::new(WebState {
             server_url: server_url.trim_end_matches('/').to_owned(),
+            client: crate::state::uuid::new_v4(),
             sink,
             ws: None,
             next_ws_id: 1,
@@ -105,11 +107,7 @@ impl WebNet {
                 let Some((client_id, payload)) = build_ws_payload(ws_id, &other) else {
                     return;
                 };
-                if let Some(ws) = st
-                    .ws
-                    .as_ref()
-                    .filter(|w| w.ready_state() == WebSocket::OPEN)
-                {
+                if let Some(ws) = st.ws.as_ref().filter(|w| w.ready_state() == WebSocket::OPEN) {
                     st.pending.borrow_mut().insert(ws_id, client_id.clone());
                     if let Err(err) = ws.send_with_str(&payload) {
                         st.pending.borrow_mut().remove(&ws_id);
@@ -143,31 +141,35 @@ fn api_url(server_url: &str, path: &str) -> String {
     }
 }
 
-fn ws_url(server_url: &str) -> Option<String> {
+fn ws_url(server_url: &str, client: &str) -> Option<String> {
     if !server_url.is_empty() {
-        return Some(super::ws_url_of(server_url));
+        return Some(super::ws_url_of(server_url, client));
     }
     let window = web_sys::window()?;
     let loc = window.location();
     let proto = loc.protocol().ok()?;
     let host = loc.host().ok()?;
     let ws_proto = if proto == "https:" { "wss:" } else { "ws:" };
-    Some(format!("{ws_proto}//{host}/api/events"))
+    Some(format!("{ws_proto}//{host}{}", super::ws_path(client)))
 }
+
+const SESSION_TIMEOUT_MS: u64 = 20_000;
 
 fn connect_flow(state: Rc<RefCell<WebState>>) {
     spawn_local(async move {
         let server_url = state.borrow().server_url.clone();
-        match fetch_text("GET", &api_url(&server_url, "/api/session"), None).await {
+        let session = api_url(&server_url, "/api/session");
+        match fetch_with_init("GET", &session, None, Some(SESSION_TIMEOUT_MS)).await {
             Ok((status, body)) if (200..300).contains(&status) => {
-                if let Ok(session) = serde_json::from_str::<ServerSession>(&body) {
-                    if session.password_set && !session.signed_in {
-                        let sink = state.borrow().sink.clone();
-                        (sink)(NetEvent::AuthRequired {
-                            detail: "Sign in to connect to Patterm".to_owned(),
-                        });
-                        return;
-                    }
+                if let Ok(session) = serde_json::from_str::<ServerSession>(&body)
+                    && session.password_set
+                    && !session.signed_in
+                {
+                    let sink = state.borrow().sink.clone();
+                    (sink)(NetEvent::AuthRequired {
+                        detail: "Sign in to connect to Patterm".to_owned(),
+                    });
+                    return;
                 }
             }
             Ok((status, _)) => {
@@ -189,12 +191,12 @@ fn connect_flow(state: Rc<RefCell<WebState>>) {
 }
 
 fn open_ws(state: Rc<RefCell<WebState>>) {
-    let (server_url, socket_gen) = {
+    let (server_url, client, socket_gen) = {
         let mut st = state.borrow_mut();
         st.ws_gen = st.ws_gen.wrapping_add(1).max(1);
-        (st.server_url.clone(), st.ws_gen)
+        (st.server_url.clone(), st.client.clone(), st.ws_gen)
     };
-    let Some(url) = ws_url(&server_url) else {
+    let Some(url) = ws_url(&server_url, &client) else {
         let sink = state.borrow().sink.clone();
         (sink)(NetEvent::Disconnected {
             reason: "Unable to resolve WebSocket URL".to_owned(),
@@ -210,10 +212,7 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
         let _ = prev.close();
     }
     state.borrow_mut()._closures = None;
-    super::reject_pending(
-        &mut state.borrow().pending.borrow_mut(),
-        &state.borrow().sink,
-    );
+    super::reject_pending(&mut state.borrow().pending.borrow_mut(), &state.borrow().sink);
 
     let ws = match WebSocket::new(&url) {
         Ok(ws) => ws,
@@ -396,12 +395,7 @@ async fn http_post(
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
-    let body = body.map(|b| {
-        (
-            "application/json",
-            wasm_bindgen::JsValue::from_str(&b.to_string()),
-        )
-    });
+    let body = body.map(|b| ("application/json", wasm_bindgen::JsValue::from_str(&b.to_string())));
     report_post(&sink, id, fetch_with_body(method, &url, body).await);
 }
 
@@ -525,10 +519,8 @@ async fn fetch_with_body(
 fn timeout_signal(ms: u64) -> Option<wasm_bindgen::JsValue> {
     let global = js_sys::global();
     let abort = js_sys::Reflect::get(&global, &"AbortSignal".into()).ok()?;
-    let timeout: js_sys::Function = js_sys::Reflect::get(&abort, &"timeout".into())
-        .ok()?
-        .dyn_into()
-        .ok()?;
+    let timeout: js_sys::Function =
+        js_sys::Reflect::get(&abort, &"timeout".into()).ok()?.dyn_into().ok()?;
     timeout.call1(&abort, &(ms as f64).into()).ok()
 }
 
@@ -545,9 +537,7 @@ async fn fetch_with_init(
     init.set_credentials(RequestCredentials::Include);
     if let Some((content_type, b)) = body {
         let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        headers
-            .set("Content-Type", content_type)
-            .map_err(|e| format!("{e:?}"))?;
+        headers.set("Content-Type", content_type).map_err(|e| format!("{e:?}"))?;
         init.set_headers(&headers);
         init.set_body(&b);
     }
@@ -562,9 +552,7 @@ async fn fetch_with_init(
     let resp: Response = resp_val.dyn_into().map_err(|e| format!("{e:?}"))?;
     let status = resp.status();
     let text_promise = resp.text().map_err(|e| format!("{e:?}"))?;
-    let text_val = JsFuture::from(text_promise)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    let text_val = JsFuture::from(text_promise).await.map_err(|e| format!("{e:?}"))?;
     Ok((status, text_val.as_string().unwrap_or_default()))
 }
 
@@ -627,10 +615,7 @@ impl super::NetClient {
                 }
             };
             let logo = match data {
-                Some(src) => raster_logo(&src, cover)
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_string()),
+                Some(src) => raster_logo(&src, cover).await.ok().and_then(|v| v.as_string()),
                 None => None,
             };
             sink(NetEvent::RpcReply {

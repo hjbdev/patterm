@@ -103,11 +103,7 @@ impl UsageTelemetryState {
     /// Apply the server's local telemetry settings. A new epoch starts counting afresh.
     pub(super) fn apply(&mut self, settings: &TelemetrySettings) {
         let next = if settings.enabled {
-            settings
-                .epoch
-                .as_deref()
-                .filter(|epoch| is_uuid(epoch))
-                .map(str::to_owned)
+            settings.epoch.as_deref().filter(|epoch| is_uuid(epoch)).map(str::to_owned)
         } else {
             None
         };
@@ -160,12 +156,12 @@ impl UsageTelemetryState {
 
     /// Close the current page's time slice at `now` and continue from `now` if visible.
     fn close_page(&mut self, now: f64, visible: bool) {
-        if let Some(page) = &self.page {
-            if let Some(since) = page.since {
-                let elapsed = (now - since).max(0.0);
-                if elapsed > 0.0 {
-                    add_seconds(&mut self.seconds, &page.name, elapsed);
-                }
+        if let Some(page) = &self.page
+            && let Some(since) = page.since
+        {
+            let elapsed = (now - since).max(0.0);
+            if elapsed > 0.0 {
+                add_seconds(&mut self.seconds, &page.name, elapsed);
             }
         }
         if let Some(page) = &mut self.page {
@@ -184,11 +180,7 @@ impl UsageTelemetryState {
         {
             current.since = Some(now);
         }
-        if !self
-            .page
-            .as_ref()
-            .is_some_and(|current| current.name == page)
-        {
+        if !self.page.as_ref().is_some_and(|current| current.name == page) {
             self.close_page(now, visible);
             self.page = Some(PageClock {
                 name: page.to_owned(),
@@ -222,9 +214,7 @@ impl UsageTelemetryState {
         } else {
             None
         };
-        let wake = self
-            .report_at
-            .map(|at| Duration::from_secs_f64((at - now).max(0.05)));
+        let wake = self.report_at.map(|at| Duration::from_secs_f64((at - now).max(0.05)));
         (command, wake)
     }
 
@@ -313,6 +303,7 @@ pub(super) fn page_name(s: &AppState) -> &'static str {
     match s.tab {
         Tab::Settings => "settings",
         Tab::Usage => "usage",
+        Tab::Feed => "feed",
         Tab::Routines => "routines",
         Tab::NewConversation => "newConversation",
         Tab::ProjectPages => match s.context.page {
@@ -364,10 +355,26 @@ pub(crate) fn command_kind(id: &str) -> String {
         }
         "spawn" => action == "process",
         "navigate" => matches!(action, "agent" | "process" | "project" | "project-tab" | "todos"),
-        "process" => matches!(action, "close" | "rename" | "restart" | "run" | "run-restart" | "stop"),
-        "renderer" => matches!(action, "copy" | "new-conversation" | "project-create" | "quit"
-            | "review" | "routines" | "scratchpad-create" | "session-context" | "settings"
-            | "todo-create" | "usage" | "workspace-search"),
+        "process" => matches!(
+            action,
+            "close" | "rename" | "restart" | "run" | "run-restart" | "stop"
+        ),
+        "renderer" => matches!(
+            action,
+            "copy"
+                | "new-conversation"
+                | "project-create"
+                | "quit"
+                | "review"
+                | "routines"
+                | "scratchpad-create"
+                | "session-context"
+                | "settings"
+                | "todo-create"
+                | "usage"
+                | "workspace-search"
+        ),
+        "app" => action == "restart-agents",
         "integrated" => matches!(action, "configure" | "interrupt" | "restart" | "selector"),
         "history" => action == "resume",
         "project" => action == "create",
@@ -375,7 +382,11 @@ pub(crate) fn command_kind(id: &str) -> String {
         "worktree" => matches!(action, "abandon" | "create" | "link"),
         _ => false,
     };
-    if known { format!("{scope}:{action}") } else { "unknown".into() }
+    if known {
+        format!("{scope}:{action}")
+    } else {
+        "unknown".into()
+    }
 }
 
 fn shortcut_combo(ev: &KeyEvent) -> Option<String> {
@@ -393,13 +404,7 @@ fn shortcut_combo(ev: &KeyEvent) -> Option<String> {
         }
         Key::Command(' ') => "Space",
         Key::Command(c) if c.is_ascii_alphanumeric() => {
-            return Some(combo(
-                ctrl,
-                alt,
-                meta,
-                shift,
-                &c.to_ascii_lowercase().to_string(),
-            ));
+            return Some(combo(ctrl, alt, meta, shift, &c.to_ascii_lowercase().to_string()));
         }
         Key::Enter => "Enter",
         Key::Escape => "Escape",
@@ -714,12 +719,7 @@ fn app_version() -> Option<String> {
     valid.then(|| version.to_owned())
 }
 
-/// A state whose pointer presses run through [`observe_press`] (only `AppState`).
-pub trait UsageTelemetryHost: 'static {
-    fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx);
-}
-
-impl UsageTelemetryHost for AppState {
+impl crate::components::UsageTelemetryHost for AppState {
     fn observe_usage_press(&mut self, button: PointerButton, press: PointerEvent, tx: &mut Tx) {
         observe_press(self, button, press, tx);
     }
@@ -742,8 +742,7 @@ pub(crate) fn observe_press(
         Pick::new().interactive(true),
         move |s: &mut AppState, picked, _tx| {
             if let Some(picked) = picked {
-                s.usage_telemetry
-                    .observe_click(picked.path(), picked.key(), page);
+                s.usage_telemetry.observe_click(picked.path(), picked.key(), page);
             }
         },
     );

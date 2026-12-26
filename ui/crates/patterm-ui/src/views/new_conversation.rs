@@ -5,12 +5,12 @@
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::sandboxes::SessionPlacement;
 use rune::{Color, El, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement, TextArea};
+use rune_kit::{ComboboxOption, Kit, Loader, Placement, TextArea};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
-use crate::state::palette::harness_label;
+use crate::views::project_logo;
 
 /// `max-w-[40rem]` hero form.
 pub const HERO_MAX_W: f32 = 640.0;
@@ -23,7 +23,7 @@ const FAN_CURRENT: f32 = 52.0;
 /// a sibling's shows while it is hovered or focused.
 fn fan_name(harness: HarnessId, current: bool, open: bool) -> El {
     let c = ds::c();
-    let label = text(harness_label(harness.as_str()))
+    let label = text(harness.label())
         .font(ty::host_badge())
         .color(if current && open {
             c.primary
@@ -52,16 +52,20 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
         return col()
             .key(format!("hero-fan-{}", harness.as_str()))
             .role("img")
-            .label(harness_label(harness.as_str()))
+            .label(harness.label())
             .w(FAN_CURRENT)
             .h(FAN_CURRENT)
             .radius(r::XL)
             .center()
             .children(open.then(|| fan_name(harness, true, open)))
-            .child(icon(glyph, 40.0).color(c.primary)
-                .key(format!("hero-selected-{}", harness.as_str()))
-                .animated_changes().matched(format!("launch-{}", harness.as_str()))
-                .matched_motion(crate::motion::INDICATOR));
+            .child(
+                icon(glyph, 40.0)
+                    .color(c.primary)
+                    .key(format!("hero-selected-{}", harness.as_str()))
+                    .animated_changes()
+                    .matched(format!("launch-{}", harness.as_str()))
+                    .matched_motion(crate::motion::INDICATOR),
+            );
     }
     col()
         .key(format!("hero-fan-{}", harness.as_str()))
@@ -74,7 +78,7 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
             row()
                 .role("button")
                 .focusable(true)
-                .label(format!("Use {}", harness_label(harness.as_str())))
+                .label(format!("Use {}", harness.label()))
                 .w(36.0)
                 .h(36.0)
                 .radius(r::MD)
@@ -90,7 +94,8 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
                 .child(
                     icon(glyph, 20.0)
                         .key(format!("hero-choice-{}", harness.as_str()))
-                        .animated_changes().matched(format!("launch-{}", harness.as_str()))
+                        .animated_changes()
+                        .matched(format!("launch-{}", harness.as_str()))
                         .matched_motion(crate::motion::INDICATOR)
                         .color(c.text_muted.alpha(0.70))
                         .group_color(c.primary),
@@ -104,9 +109,7 @@ fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
     let index = harnesses.iter().position(|h| *h == current).unwrap_or(0);
     let open = harnesses.len() > 1;
     let before = harnesses[..index].iter().map(|h| fan_item(*h, false, open));
-    let after = harnesses[index + 1..]
-        .iter()
-        .map(|h| fan_item(*h, false, open));
+    let after = harnesses[index + 1..].iter().map(|h| fan_item(*h, false, open));
     // Both wings take the wider side's width so the current tile lands exactly centred.
     let wing = index.max(harnesses.len().saturating_sub(index + 1)) as f32 * FAN_ITEM;
     col().key("hero-fan").w_full().items_center().child(
@@ -119,25 +122,12 @@ fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
     )
 }
 
-fn round_icon_button(
-    key: &str,
-    glyph: &'static rune::Icon,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-) -> El {
+fn round_icon_button(key: &str, content: El, label: &str, primary: bool, enabled: bool) -> El {
     let c = ds::c();
-    let (fill, fg) = if primary {
-        (
-            if enabled {
-                c.primary
-            } else {
-                c.primary.alpha(0.50)
-            },
-            c.primary_fg,
-        )
-    } else {
-        (Color::TRANSPARENT, c.text_muted)
+    let fill = match (primary, enabled) {
+        (true, true) => c.primary,
+        (true, false) => c.primary.alpha(0.50),
+        (false, _) => Color::TRANSPARENT,
     };
     let mut b = row()
         .key(key.to_owned())
@@ -150,7 +140,7 @@ fn round_icon_button(
         .radius(r::FULL)
         .center()
         .fill(fill)
-        .child(icon(glyph, 16.0).color(fg));
+        .child(content);
     if primary {
         b = b.hover_fill(if enabled { c.primary.alpha(0.90) } else { fill });
     } else {
@@ -229,42 +219,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             st.nav.launcher.overrides = None;
             st.shell.launch_preset = v.parse().unwrap_or(0);
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-profile",
-                &s.nav.launcher.preset_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.preset_combo,
-                Some(&current.to_string()),
-                "Profile",
-                "Search profiles…",
-                menu_w,
-                Placement::Bottom,
-                Some(picker_trigger(label, None, None, open)),
-                None,
-                choose,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-profile",
-                &s.nav.launcher.preset_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.preset_combo,
-                Some(&current.to_string()),
-                "Profile",
-                "Search profiles…",
-                menu_w,
-                Placement::Bottom,
-                Some(picker_trigger(label, None, None, open)),
-                None,
-                choose,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-profile",
+            &s.nav.launcher.preset_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.preset_combo,
+            Some(&current.to_string()),
+            "Profile",
+            "Search profiles…",
+            menu_w,
+            Placement::Bottom,
+            Some(picker_trigger(label, None, None, open)),
+            None,
+            choose,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     // Keep the profile's model selectable even if it is a custom ID outside the catalogue.
@@ -288,48 +259,32 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             options.push(ComboboxOption::new(id, id));
         }
     }
-    let label = model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
+    let label =
+        model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
     let choose_model = |st: &mut AppState, id: &str, _: &mut rune::Tx| st.choose_launch_model(id);
-    items.push(if mobile {
-        components::searchable_select_mobile(
-            "hero-model",
-            &launcher.model_combo,
-            &options,
-            |st: &mut AppState| &mut st.nav.launcher.model_combo,
-            Some(model.unwrap_or_default()),
-            "Model",
-            "Search models…",
-            menu_w,
-            Placement::Bottom,
-            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
-            None,
-            choose_model,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "hero-model",
-            &launcher.model_combo,
-            &options,
-            |st: &mut AppState| &mut st.nav.launcher.model_combo,
-            Some(model.unwrap_or_default()),
-            "Model",
-            "Search models…",
-            menu_w,
-            Placement::Bottom,
-            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
-            None,
-            choose_model,
-            k,
-            layer,
-        )
-    });
+    items.push(components::searchable_select(
+        "hero-model",
+        &launcher.model_combo,
+        &options,
+        |st: &mut AppState| &mut st.nav.launcher.model_combo,
+        Some(model.unwrap_or_default()),
+        "Model",
+        "Search models…",
+        menu_w,
+        Placement::Bottom,
+        Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
+        None,
+        choose_model,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    ));
 
     if let Some(id) = model {
         let mut levels = s.launch_reasoning_levels(harness, Some(id));
-        if let Some(level) = &selection.reasoning && !levels.contains(level) {
+        if let Some(level) = &selection.reasoning
+            && !levels.contains(level)
+        {
             levels.push(level.clone());
         }
         if !levels.is_empty() {
@@ -346,44 +301,26 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 }
                 options.push(ComboboxOption::new(level, name));
             }
-            let choose_thinking =
-                |st: &mut AppState, level: &str, _: &mut rune::Tx| st.choose_launch_reasoning(level);
-            items.push(if mobile {
-                components::searchable_select_mobile(
-                    "hero-thinking",
-                    &launcher.reasoning_combo,
-                    &options,
-                    |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
-                    Some(current),
-                    "Thinking",
-                    "Search thinking levels…",
-                    menu_w,
-                    Placement::Bottom,
-                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
-                    None,
-                    choose_thinking,
-                    k,
-                    layer,
-                    s.sheet_bottom_inset(),
-                )
-            } else {
-                components::searchable_select(
-                    "hero-thinking",
-                    &launcher.reasoning_combo,
-                    &options,
-                    |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
-                    Some(current),
-                    "Thinking",
-                    "Search thinking levels…",
-                    menu_w,
-                    Placement::Bottom,
-                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
-                    None,
-                    choose_thinking,
-                    k,
-                    layer,
-                )
-            });
+            let choose_thinking = |st: &mut AppState, level: &str, _: &mut rune::Tx| {
+                st.choose_launch_reasoning(level)
+            };
+            items.push(components::searchable_select(
+                "hero-thinking",
+                &launcher.reasoning_combo,
+                &options,
+                |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
+                Some(current),
+                "Thinking",
+                "Search thinking levels…",
+                menu_w,
+                Placement::Bottom,
+                Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
+                None,
+                choose_thinking,
+                k,
+                layer,
+                mobile.then(|| s.sheet_bottom_inset()),
+            ));
         }
     }
 
@@ -392,24 +329,19 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let targets = s.all_launch_targets();
     let active = s.active_project();
     let show_target = active.is_some()
-        && (s.projects.len() > 1
-            || targets.len() > 1
-            || s.launch_target_host().is_some());
+        && (s.projects.len() > 1 || targets.len() > 1 || s.launch_target_host().is_some());
     if show_target && let Some(project) = active {
         let options: Vec<ComboboxOption> = targets
             .iter()
             .filter_map(|target| {
                 let owner = s.projects.iter().find(|p| p.id == target.project_id)?;
-                let detail = match &target.host {
-                    Some(host) => format!("on {host}"),
-                    None => "This computer".into(),
-                };
+                let machine = target.host.as_deref().unwrap_or(s.this_host_label());
                 Some(
                     ComboboxOption::new(
                         target.target_project_id.clone(),
                         s.display_project_name(owner).to_owned(),
                     )
-                    .detail(detail),
+                    .detail(machine),
                 )
             })
             .collect();
@@ -418,7 +350,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         let open = s.nav.launcher.project_combo.is_open();
         let trigger = picker_trigger(
             s.display_project_name(project).to_owned(),
-            Some(components::project_logo(s, project, 13.0)),
+            Some(project_logo::project_logo(s, project, 13.0)),
             host.as_deref().map(components::host_badge),
             open,
         );
@@ -426,42 +358,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             tx.instant();
             st.choose_launch_target(id);
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-project",
-                &s.nav.launcher.project_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(current_id.as_str()),
-                "Project",
-                "Search launch targets…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_target,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-project",
-                &s.nav.launcher.project_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(current_id.as_str()),
-                "Project",
-                "Search launch targets…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_target,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-project",
+            &s.nav.launcher.project_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.project_combo,
+            Some(current_id.as_str()),
+            "Project",
+            "Search launch targets…",
+            menu_w,
+            Placement::Bottom,
+            Some(trigger),
+            None,
+            choose_target,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     // Worktree — "Project checkout" or one of the target host's worktrees.
@@ -492,42 +405,23 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             st.sandboxes.clear_eligibility();
             st.ensure_launch_sandbox_eligibility();
         };
-        items.push(if mobile {
-            components::searchable_select_mobile(
-                "hero-worktree",
-                &s.nav.launcher.worktree_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
-                Some(current.as_str()),
-                "Worktree",
-                "Search worktrees…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_worktree,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "hero-worktree",
-                &s.nav.launcher.worktree_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
-                Some(current.as_str()),
-                "Worktree",
-                "Search worktrees…",
-                menu_w,
-                Placement::Bottom,
-                Some(trigger),
-                None,
-                choose_worktree,
-                k,
-                layer,
-            )
-        });
+        items.push(components::searchable_select(
+            "hero-worktree",
+            &s.nav.launcher.worktree_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.worktree_combo,
+            Some(current.as_str()),
+            "Worktree",
+            "Search worktrees…",
+            menu_w,
+            Placement::Bottom,
+            Some(trigger),
+            None,
+            choose_worktree,
+            k,
+            layer,
+            mobile.then(|| s.sheet_bottom_inset()),
+        ));
     }
 
     row()
@@ -592,12 +486,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         };
         form = form
             .child(
-                row().w_full().center().child(
-                    text(none)
-                        .font(ty::ui_row())
-                        .color(c.text_muted)
-                        .wrap(),
-                ),
+                row()
+                    .w_full()
+                    .center()
+                    .child(text(none).font(ty::ui_row()).color(c.text_muted).wrap()),
             )
             .child(target_pickers(s, k, mobile, layer));
     } else {
@@ -607,11 +499,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             harnesses[0]
         };
         let sandbox_block = s.launch_sandbox_block_reason();
-        let can_send = !s.shell.launch_prompt.text.trim().is_empty()
+        let can_send = crate::state::conversation::has_words(&s.shell.launch_prompt)
             && !s.shell.launch_pending
             && s.attachments_block_send().is_none()
             && sandbox_block.is_none();
-        let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
+        let placeholder = format!("What should {} work on?", current.label());
         let (mention_bg, mention_fg) = (c.mention_bg, c.mention_fg);
         let pills = s.pill_styles(&s.shell.launch_prompt);
         // Vue `IntegratedComposer.vue:383`: `px-1 py-1 text-[15px] leading-6 min-h-6`.
@@ -623,7 +515,12 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .auto_grow(1, 7)
             .pill_style(move |token| {
                 pills.get(token).copied().unwrap_or_else(|| {
-                    PillStyle::new().bg(mention_bg).fg(mention_fg).radius(r::MD).pad_x(6.0).margin_x(1.0)
+                    PillStyle::new()
+                        .bg(mention_bg)
+                        .fg(mention_fg)
+                        .radius(r::MD)
+                        .pad_x(6.0)
+                        .margin_x(1.0)
                 })
             })
             .on_edit(|st: &mut AppState| &mut st.shell.launch_prompt)
@@ -646,13 +543,36 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .self_center();
 
-        let mut send = round_icon_button(
-            "hero-send",
-            &icons::ARROW_UP,
-            "Send message",
-            true,
-            can_send,
-        );
+        let starting = s.shell.launch_pending
+            && s.shell.launch_origin.as_ref().is_some_and(|(project, sent, _)| {
+                s.selected_project_id.as_ref() == Some(project)
+                    && s.shell.launch_prompt.text == *sent
+            });
+        let mut send = if starting {
+            let spinner = Loader::new()
+                .size(16.0)
+                .color(c.primary_fg)
+                .period(1.1)
+                .build(k)
+                .key("hero-starting")
+                .a11y_hidden();
+            let label = format!("Starting {}…", current.label());
+            round_icon_button("hero-send", spinner, &label, true, false)
+                .role("status")
+                .focusable(false)
+        } else {
+            round_icon_button(
+                "hero-send",
+                icon(&icons::ARROW_UP, 16.0).color(c.primary_fg),
+                if s.shell.launch_pending {
+                    "Waiting for another agent to start"
+                } else {
+                    "Send message"
+                },
+                true,
+                can_send,
+            )
+        };
         if can_send {
             send = send.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
@@ -674,7 +594,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .child(
                 round_icon_button(
                     "hero-attach",
-                    &icons::PAPERCLIP,
+                    icon(&icons::PAPERCLIP, 16.0).color(c.text_muted),
                     "Attach files",
                     false,
                     !s.shell.launch_pending,
@@ -695,10 +615,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .children(
                 (!s.composer_files().is_empty()).then(|| super::composer::attachment_strip(s)),
             )
-            .children(
-                s.attachments_block_send()
-                    .map(|why| text(why).color(c.danger).wrap()),
-            )
+            .children(s.attachments_block_send().map(|why| text(why).color(c.danger).wrap()))
             // The `@` menu anchors here, spanning the card (`inset-x-2 bottom-full mb-2`).
             .child(el().key("hero-composer-anchor").w_full().h(0.0).px(8.0).a11y_hidden())
             .child(card)
@@ -707,20 +624,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
         form = form
             // `pb-3.5` under the fan; the floating name sits in the form's top padding.
-            .child(
-                col()
-                    .w_full()
-                    .pb(14.0)
-                    .child(harness_fan(current, &harnesses)),
-            )
+            .child(col().w_full().pb(14.0).child(harness_fan(current, &harnesses)))
             .child(composer)
             .children(s.launch_shows_run_on().then(|| run_on_bar(s, k, sandbox_block.as_deref())))
-            .children(
-                s.shell
-                    .launch_error
-                    .clone()
-                    .map(|err| text(err).font(ty::caption()).color(c.danger).pt(8.0).wrap()),
-            )
+            .children(s.shell.launch_error.clone().map(|err| components::error_line(err).pt(8.0)))
             .child(target_pickers(s, k, mobile, layer));
         super::composer::mount_mention_popup(
             s,
@@ -789,9 +696,9 @@ fn run_on_bar(s: &AppState, k: &Kit, block_reason: Option<&str>) -> El {
     };
     let selector = forms::segmented(
         &["Local", "New sandbox"],
-        Some(&[None, Some(&icons::CUBE)]),
         Some(idx),
         "Run on",
+        false,
         |st: &mut AppState, i, _| {
             st.choose_launch_placement(if i == 1 {
                 SessionPlacement::Sandbox
@@ -799,7 +706,6 @@ fn run_on_bar(s: &AppState, k: &Kit, block_reason: Option<&str>) -> El {
                 SessionPlacement::Local
             });
         },
-        k,
     )
     .key("hero-run-on");
 

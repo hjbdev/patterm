@@ -12,8 +12,8 @@ export async function until(fn, label, timeout = 8000) {
   throw Error("Timed out waiting for " + label);
 }
 
-export async function open(client, options = {}) {
-  const app = await launch(client, options);
+export async function open(options = {}) {
+  const app = await launch(options);
   const { page, backend } = app;
   page.setDefaultTimeout(4000);
   const button = (name) => page.getByRole("button", { name }).first();
@@ -22,12 +22,12 @@ export async function open(client, options = {}) {
     await locator.waitFor({ state: "visible" });
     // A Rune phone page slides for up to 240 ms while the accessibility
     // mirror already exposes its final target. Measure after that transition.
-    if (client === "rune" && options.width < 640) await page.waitForTimeout(250);
+    if (options.width < 640) await page.waitForTimeout(250);
     // Re-check the hit target as the menu or composer animates into place. Rune's
     // accessibility mirror coalesces updates (250 ms cadence, up to about 1 s while
     // anything animates), so an unchanged box there is only settled after it has
-    // held for longer than one flush. Vue's DOM boxes are current every frame.
-    const hold = client === "rune" ? 600 : 0;
+    // held for longer than one flush.
+    const hold = 600;
     let previous, since;
     const box = await until(
       async () => {
@@ -51,7 +51,7 @@ export async function open(client, options = {}) {
   }
   try {
     if (options.thread !== false) {
-      await until(() => visible(button(/^Background tasks/)), client + " task shelf");
+      await until(() => visible(button(/^Background tasks/)), "task shelf");
     }
     return { ...app, button, visible, click, until };
   } catch (e) {

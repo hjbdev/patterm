@@ -13,16 +13,15 @@
 //! Requests run concurrently; a connection that closes drops its calls.
 
 use std::collections::HashMap;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use patterm_platform::ipc;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
@@ -62,9 +61,7 @@ impl McpSocket {
     /// Listens on `path`, replacing a socket left by an earlier run (the
     /// runtime lock means none is live), readable only by this user.
     pub fn start(path: &Path, app: App) -> std::io::Result<Self> {
-        remove_stale(path)?;
-        let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let listener = ipc::Listener::bind(path)?;
         let (stop, stopped) = watch::channel(false);
         let (catalog, _) = broadcast::channel(4);
         let socket = Self {
@@ -86,7 +83,7 @@ impl McpSocket {
     /// removes the socket file.
     pub fn stop(&self) {
         self.stop.send_replace(true);
-        if let Err(error) = remove_stale(&self.path) {
+        if let Err(error) = ipc::unpublish(&self.path) {
             tracing::warn!(%error, "the MCP socket could not be removed");
         }
     }
@@ -97,20 +94,8 @@ async fn stopping(stopped: &mut watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-fn remove_stale(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path),
-        Ok(_) => Err(std::io::Error::other(format!(
-            "{} exists and is not a socket",
-            path.display()
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 async fn accept(
-    listener: UnixListener,
+    mut listener: ipc::Listener,
     app: App,
     catalog: broadcast::Sender<()>,
     mut stopped: watch::Receiver<bool>,
@@ -118,7 +103,7 @@ async fn accept(
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(stream) => stream,
                 Err(error) => {
                     // Such as running out of file descriptors; don't spin.
                     tracing::warn!(%error, "accepting an MCP connection failed");
@@ -191,12 +176,12 @@ impl Running {
 type Calls = Arc<Mutex<HashMap<String, Running>>>;
 
 async fn serve(
-    stream: UnixStream,
+    stream: ipc::Stream,
     app: App,
     mut catalog: broadcast::Receiver<()>,
     mut stopped: watch::Receiver<bool>,
 ) {
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = ipc::split(stream);
     let (replies, mut queued) = mpsc::channel::<String>(REPLY_QUEUE);
     let writer = tokio::spawn(async move {
         while let Some(reply) = queued.recv().await {
@@ -306,7 +291,13 @@ async fn serve(
                 tokio::spawn(async move {
                     let reply = match helper_op(&app, &op, &request).await {
                         Ok(result) => json!({ "id": id, "result": result }).to_string(),
-                        Err(error) => failed(&id, &shown(error)),
+                        // Tells the bridge a server that was turned off from
+                        // Patterm being unable to answer.
+                        Err(error) => {
+                            let refused = error.status_code().is_client_error();
+                            json!({ "id": id, "error": shown(error), "refused": refused })
+                                .to_string()
+                        }
                     };
                     let _ = replies.send(reply).await;
                 });

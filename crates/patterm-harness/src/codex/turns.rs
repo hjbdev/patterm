@@ -48,10 +48,18 @@ impl CodexDriver {
             self.assert_thread_remote_environment(&thread_id, remote)
                 .await?;
         }
-        let mut params = json!({ "threadId": thread_id, "input": input });
+        let reviewer = if settings.auto_approval_managed {
+            "user"
+        } else {
+            "auto_review"
+        };
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": input,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": reviewer,
+        });
         if let Some(remote) = &remote {
-            params["approvalPolicy"] = json!("on-request");
-            params["approvalsReviewer"] = json!("auto_review");
             params["sandboxPolicy"] = start::workspace_write_policy(&remote.remote_cwd);
             params["environments"] = json!([{
                 "environmentId": remote.environment_id,

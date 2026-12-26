@@ -4,12 +4,14 @@
 //! works only in its own project; the assistant and workspace routines reach
 //! every user project; a bot reaches its own hidden project and the user
 //! projects its settings name. A `project_id` an agent passes never widens
-//! that.
+//! that. The one exception is a single thread the owner mentioned, which
+//! `thread_for` lets two tools reach.
 
 use patterm_protocol::bots::BotPurview;
 
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
+use crate::mentions::{self, Reach};
 
 /// The agent session behind a call.
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -157,6 +159,27 @@ impl Caller {
             _ => Err(AppError::refused(
                 "process is outside the current caller scope",
             )),
+        }
+    }
+
+    /// An agent the caller names to read or message: one `process_for`
+    /// allows, or a thread of another project the owner opened to it
+    /// (`mentions`). Only `get_conversation_output` and `send_message` use
+    /// it; every other tool stays with `process_for`. The flag says the
+    /// thread is a mentioned one.
+    pub async fn thread_for(
+        &self,
+        db: &Database,
+        process_id: &str,
+        reach: Reach,
+    ) -> AppResult<(String, bool)> {
+        let refused = match self.process_for(db, process_id).await {
+            Ok(process_id) => return Ok((process_id, false)),
+            Err(error) => error,
+        };
+        match mentions::reach(db, &self.session_id, process_id, reach).await? {
+            Some(process_id) => Ok((process_id, true)),
+            None => Err(refused),
         }
     }
 

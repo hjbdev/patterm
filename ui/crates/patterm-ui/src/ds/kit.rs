@@ -72,6 +72,33 @@ pub fn hero_composer_kit() -> &'static Kit {
     })
 }
 
+/// Segmented controls: a faint groove holding a filled pill, with each segment as wide as its
+/// label.
+pub fn segmented_kit() -> &'static Kit {
+    static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+    let srgb = rune::theme::blends_srgb();
+    KITS[srgb as usize].get_or_init(|| {
+        rune::theme::with_blend(srgb, || {
+            let mut k = patterm_kit().clone();
+            k.ty.ui = ty::caption();
+            // 2% white over the surface, but solid, so a scrolling edge can cover its labels.
+            k.c.layer_01 = c_hex("#1a1a1a");
+            k.c.bg_base = Color::WHITE.alpha(0.10);
+            k.c.border_base = c().border;
+            k.c.border_strong = Color::TRANSPARENT;
+            k.segments_fit_labels = true;
+            k.metrics.segmented = Some(SegmentedMetrics {
+                height: 32.0,
+                padding_x: 10.0,
+                radius: r::MD,
+                inset: 2.0,
+                gap: 2.0,
+            });
+            k
+        })
+    })
+}
+
 fn build_kit() -> Kit {
     let p = c();
     let mut k = rune_theme_opencode::kit(true).clone();
@@ -283,15 +310,6 @@ fn build_kit() -> Kit {
         padding: 12.0,
     });
 
-    // TabsList.vue: rounded-lg (12.8), inset 4px, gap 2px
-    k.metrics.segmented = Some(SegmentedMetrics {
-        height: 32.0,
-        padding_x: 12.0,
-        radius: r::LG,
-        inset: 4.0,
-        gap: 2.0,
-    });
-
     // DialogContent.vue: rounded-lg (12.8), p=24, 18px semibold title
     k.metrics.dialog = Some(DialogMetrics {
         radius: r::LG,
@@ -367,11 +385,7 @@ pub fn conversation_markdown_style(k: &Kit, em: f32) -> MarkdownStyle {
         .code_block(p.surface, p.border)
         .code_block_radius(r::BASE)
         .code_block_padding(small, 0.85 * small)
-        .code_block_font(
-            TextStyle::new(small, 400.0)
-                .mono()
-                .lh(em * 13.0 / 14.0 * 1.6),
-        )
+        .code_block_font(TextStyle::new(small, 400.0).mono().lh(em * 13.0 / 14.0 * 1.6))
         .code_margin(1.25 * em, 1.25 * em)
         .quote(p.border, 1.0, 0.9 * em, p.text_muted)
         .rule(p.border)

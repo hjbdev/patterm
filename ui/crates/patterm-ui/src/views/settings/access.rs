@@ -5,7 +5,7 @@
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::remote::{RemoteAccessMode, TailscaleView};
 use rune::{El, col, icon, row, text};
-use rune_kit::{ComboboxOption, Kit, Placement, Switch, TextInput};
+use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
@@ -57,14 +57,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
     let mut content = col().w_full().gap(20.0);
 
     if let Some(error) = &a.hosts_error {
-        content = content.child(
-            text(error.clone())
-                .key("settings-hosts-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        content = content.child(components::error_line(error.clone()).key("settings-hosts-error"));
     }
     if let Some(h) = h {
         if let Some(blocked) = &h.pairing_blocked {
@@ -158,40 +151,24 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         .on_submit(|st: &mut AppState, _| st.access_save_name())
         .build(k)
         .key("settings-hosts-name");
-    content = content.child(settings_row(
-        "Name",
-        Some(name_desc),
-        name_input,
-        false,
-        fit,
-    ));
+    content = content.child(settings_row("Name", Some(name_desc), name_input, false, fit));
     if let Some(error) = &a.host_name_error {
-        content = content.child(
-            text(error.clone())
-                .key("settings-hosts-name-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        content =
+            content.child(components::error_line(error.clone()).key("settings-hosts-name-error"));
     }
 
     if let Some(h) = h
         && !h.peers.is_empty()
-        && let Some(assistant) = s
-            .settings
-            .bots
-            .iter()
-            .find(|bot| bot.id == ASSISTANT_BOT_ID)
+        && let Some(assistant) = s.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID)
     {
-        let toggle = Switch::new(assistant.enabled)
-            .flat()
-            .label("Local assistant")
-            .hide_label()
-            .disabled(a.assistant_pending)
-            .on_toggle(|st: &mut AppState| st.access_toggle_local_assistant())
-            .build(k)
-            .key("settings-hosts-local-assistant");
+        let toggle = forms::switch_only(
+            assistant.enabled,
+            "Local assistant",
+            a.assistant_pending,
+            |st: &mut AppState| st.access_toggle_local_assistant(),
+            k,
+        )
+        .key("settings-hosts-local-assistant");
         content = content.child(settings_row(
             "Local assistant",
             Some("Turn off to stop and hide this machine’s built-in assistant when you use another host’s instead.".into()),
@@ -201,12 +178,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         ));
         if let Some(error) = &a.assistant_error {
             content = content.child(
-                text(error.clone())
-                    .key("settings-hosts-local-assistant-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap(),
+                components::error_line(error.clone()).key("settings-hosts-local-assistant-error"),
             );
         }
     }
@@ -221,7 +193,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
         );
         return vec![settings_section(
             "hosts",
-            "This host",
+            s.this_host_label(),
             None,
             None,
             content,
@@ -252,7 +224,7 @@ pub(super) fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>
 
     vec![settings_section(
         "hosts",
-        "This host",
+        s.this_host_label(),
         None,
         None,
         content,
@@ -337,12 +309,8 @@ fn pair_form(s: &AppState, fit: Fit, k: &Kit) -> El {
         )
         .child(fields)
         .children(a.pair_error.as_ref().map(|error| {
-            text(error.clone())
+            components::error_line(error.clone())
                 .key("settings-hosts-pair-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap()
         }))
 }
 
@@ -353,40 +321,23 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
     let draft_mode = a.draft.mode;
     let mode_desc = mode_description(draft_mode);
     let mode_idx = mode_index(draft_mode);
-    let mode_control = if view.is_none() {
-        forms::segmented_disabled(
-            &["This machine", "Tailscale", "Network"],
-            Some(mode_idx),
-            "Where browsers can open Patterm from",
-            k,
-        )
-    } else {
-        forms::segmented(
-            &["This machine", "Tailscale", "Network"],
-            None,
-            Some(mode_idx),
-            "Where browsers can open Patterm from",
-            |st: &mut AppState, index, tx| {
-                if let Some(mode) = mode_from_index(index) {
-                    st.access_set_remote_mode(mode);
-                    tx.instant();
-                }
-            },
-            k,
-        )
-    }
+    let mode_control = forms::segmented(
+        &["This machine", "Tailscale", "Network"],
+        Some(mode_idx),
+        "Where browsers can open Patterm from",
+        view.is_none(),
+        |st: &mut AppState, index, tx| {
+            if let Some(mode) = mode_from_index(index) {
+                st.access_set_remote_mode(mode);
+                tx.instant();
+            }
+        },
+    )
     .key("settings-remote-mode");
 
     let mut reach = col().w_full().gap(20.0);
     if let Some(error) = &a.remote_error {
-        reach = reach.child(
-            text(error.clone())
-                .key("settings-remote-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        reach = reach.child(components::error_line(error.clone()).key("settings-remote-error"));
     }
     reach = reach.child(settings_row(
         "Open from",
@@ -430,14 +381,14 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
                     ),
                     None => "This machine is tagged, so Tailscale cannot say whose it is.".into(),
                 };
-                let toggle = Switch::new(a.draft.owner_login.is_some())
-                    .flat()
-                    .label("Only me")
-                    .hide_label()
-                    .disabled(login.is_none())
-                    .on_toggle(|st: &mut AppState| st.access_toggle_remote_owner())
-                    .build(k)
-                    .key("settings-remote-owner");
+                let toggle = forms::switch_only(
+                    a.draft.owner_login.is_some(),
+                    "Only me",
+                    login.is_none(),
+                    |st: &mut AppState| st.access_toggle_remote_owner(),
+                    k,
+                )
+                .key("settings-remote-owner");
                 reach = reach.child(col().w_full().pl(24.0).child(settings_row(
                     "Only me",
                     Some(desc),
@@ -469,42 +420,23 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
         let choose = |st: &mut AppState, value: &str, _: &mut rune::Tx| {
             st.access_pick_remote_bind(value);
         };
-        let select = if fit.mobile {
-            components::searchable_select_mobile(
-                "settings-remote-bind",
-                &a.bind_combo,
-                &options,
-                |st: &mut AppState| &mut st.settings.access.bind_combo,
-                current,
-                "Address to listen on",
-                "Search addresses…",
-                280.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                k,
-                layer,
-                s.sheet_bottom_inset(),
-            )
-        } else {
-            components::searchable_select(
-                "settings-remote-bind",
-                &a.bind_combo,
-                &options,
-                |st: &mut AppState| &mut st.settings.access.bind_combo,
-                current,
-                "Address to listen on",
-                "Search addresses…",
-                280.0,
-                Placement::BottomStart,
-                Some(trigger),
-                None,
-                choose,
-                k,
-                layer,
-            )
-        };
+        let select = components::searchable_select(
+            "settings-remote-bind",
+            &a.bind_combo,
+            &options,
+            |st: &mut AppState| &mut st.settings.access.bind_combo,
+            current,
+            "Address to listen on",
+            "Search addresses…",
+            280.0,
+            Placement::BottomStart,
+            Some(trigger),
+            None,
+            choose,
+            k,
+            layer,
+            fit.mobile.then(|| s.sheet_bottom_inset()),
+        );
         reach = reach
             .child(
                 col()
@@ -620,14 +552,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
     let session_ready = a.session.is_some();
     let mut password_content = col().w_full().gap(20.0);
     if let Some(error) = &a.session_error {
-        password_content = password_content.child(
-            text(error.clone())
-                .key("settings-remote-session-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        password_content = password_content
+            .child(components::error_line(error.clone()).key("settings-remote-session-error"));
     }
     let password_desc = if password_set {
         "Set. Changing or removing it signs out every browser."
@@ -660,14 +586,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
         row()
     };
     password_content = password_content.child(
-        settings_row(
-            "Password",
-            Some(password_desc.into()),
-            password_controls,
-            false,
-            fit,
-        )
-        .key("settings-remote-password"),
+        settings_row("Password", Some(password_desc.into()), password_controls, false, fit)
+            .key("settings-remote-password"),
     );
     if a.editing_password {
         password_content = password_content.child(password_form(s, fit, k));
@@ -688,14 +608,8 @@ pub(super) fn remote_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<E
             fit,
         ));
         if let Some(error) = &a.sign_out_error {
-            password_content = password_content.child(
-                text(error.clone())
-                    .key("settings-remote-signout-error")
-                    .role("alert")
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .wrap(),
-            );
+            password_content = password_content
+                .child(components::error_line(error.clone()).key("settings-remote-signout-error"));
         }
     }
     if a.session
@@ -782,14 +696,8 @@ fn password_form(s: &AppState, fit: Fit, k: &Kit) -> El {
             );
     }
     if let Some(error) = &a.password_error {
-        fields = fields.child(
-            text(error.clone())
-                .key("settings-remote-password-error")
-                .role("alert")
-                .font(ty::caption())
-                .color(c.danger)
-                .wrap(),
-        );
+        fields = fields
+            .child(components::error_line(error.clone()).key("settings-remote-password-error"));
     }
     let busy = a.password_pending;
     let ready = a.password_ready();
@@ -859,9 +767,5 @@ fn bind_trigger(label: &str, placeholder: bool, width: f32) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(
-            icon(&icons::CHEVRON_DOWN, 14.0)
-                .color(c.text_muted)
-                .a11y_hidden(),
-        )
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted).a11y_hidden())
 }

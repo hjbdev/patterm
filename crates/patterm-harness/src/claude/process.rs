@@ -35,7 +35,25 @@ impl State {
 
     pub(super) fn command(&self, force_resume: bool) -> Result<Command, ClaudeError> {
         let launch = &self.launch;
-        let mut command = Command::new(&launch.executable);
+        let mut command = if launch.remote.is_some() {
+            patterm_platform::command::command(
+                &launch.executable,
+                launch
+                    .env
+                    .iter()
+                    .filter(|(key, _)| {
+                        !crate::is_stripped_sandbox_env(key)
+                            && key != "PATTERM_MCP_IDENTITY_FILE"
+                            && key != "CLAUDE_CODE_ARTIFACT"
+                    })
+                    .map(|(key, value)| (key, value)),
+            )
+        } else {
+            patterm_platform::command::command(
+                &launch.executable,
+                launch.env.iter().map(|(key, value)| (key, value)),
+            )
+        };
         command.args([
             "-p",
             "--verbose",
@@ -64,7 +82,7 @@ impl State {
         // ExitPlanMode only when a permission prompt tool is named.
         command.args(["--permission-prompt-tool", "stdio"]);
         // The context always goes through an owner-only file: it carries
-        // shared memory, private bot instructions and handoffs, which must
+        // private bot instructions and handoffs, which must
         // never appear in process arguments. Each launch rewrites it, so a
         // restart that resumes reads it afresh.
         write_context(&launch.context_file, &launch.context).map_err(ClaudeError::Spawn)?;
@@ -92,19 +110,8 @@ impl State {
             },
             &session,
         ]);
-        command.current_dir(&launch.cwd).env_clear();
+        command.current_dir(&launch.cwd);
         if launch.remote.is_some() {
-            command.envs(
-                launch
-                    .env
-                    .iter()
-                    .filter(|(key, _)| {
-                        !crate::is_stripped_sandbox_env(key)
-                            && key != "PATTERM_MCP_IDENTITY_FILE"
-                            && key != "CLAUDE_CODE_ARTIFACT"
-                    })
-                    .map(|(key, value)| (key, value)),
-            );
             command
                 .env("CLAUDE_CODE_ARTIFACT", "0")
                 .env("CLAUDE_CODE_ARTIFACT_AUTO_OPEN", "0");
@@ -116,7 +123,6 @@ impl State {
                 command.env("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
             }
         } else {
-            command.envs(launch.env.iter().map(|(key, value)| (key, value)));
             // Headless Claude leaves the Artifact tool out unless asked, though
             // terminal sessions have it; publishing must not open a browser on
             // the host. Session state events are the one signal for turns Claude
@@ -177,9 +183,19 @@ impl State {
             });
         }
         let mut changed = false;
-        for task in self.tasks.iter_mut().filter(|task| task.stoppable) {
-            task.status = "stopped".into();
-            task.stoppable = false;
+        for task in &mut self.tasks {
+            if task.stoppable
+                || (task.native_agent.is_some()
+                    && matches!(task.status.as_str(), "running" | "pending" | "paused"))
+            {
+                if task.status != "stopped" {
+                    task.status = "stopped".into();
+                    changed = true;
+                }
+                task.stoppable = false;
+            }
+        }
+        if self.prune_tasks() {
             changed = true;
         }
         if changed {
@@ -196,18 +212,9 @@ impl State {
         if let Some(child) = &self.child {
             child.terminate();
         }
-        for path in [
-            Some(&self.launch.context_file),
-            self.launch.memory_hook.as_ref(),
-            self.launch
-                .remote
-                .is_some()
-                .then_some(&self.launch.mcp_config),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&self.launch.context_file);
+        if self.launch.remote.is_some() {
+            let _ = std::fs::remove_file(&self.launch.mcp_config);
         }
     }
 
@@ -307,11 +314,6 @@ pub(super) fn validate_remote_launch(
     if launch.mcp_config.as_os_str().is_empty() {
         return Err(ClaudeError::SandboxPolicy(
             "strict remote MCP config path must be set".into(),
-        ));
-    }
-    if launch.memory_hook.is_some() {
-        return Err(ClaudeError::SandboxPolicy(
-            "host memory_hook is forbidden in sandboxed Claude launches".into(),
         ));
     }
     if launch.settings.is_some() {

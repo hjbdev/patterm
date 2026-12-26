@@ -50,10 +50,12 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
-use crate::memory::{ASSISTANT_PROJECT_ID, MemoryCaller, Role};
 use crate::timers::Timers;
 use crate::util::lock;
 use handoff::Handoff;
+
+/// The assistant's own hidden project.
+pub const ASSISTANT_PROJECT_ID: &str = "project_assistant";
 
 /// The hidden project a bot's sessions belong to.
 pub fn project_id(bot_id: &str) -> String {
@@ -500,12 +502,12 @@ impl Bots {
         else {
             return Ok(None);
         };
-        if context_has_memory(&bot) {
-            return Ok(None);
-        }
         let Some(running) = current(&app.db, bot_id).await? else {
             return Ok(None);
         };
+        if app.agents.session_of(&running.process_id).as_deref() != Some(&running.session_id) {
+            return Ok(None);
+        }
         let wanted = digest(&base_context(&app.db, &bot).await?);
         let launched_with = match running.instructions {
             Some(instructions) => instructions,
@@ -552,6 +554,32 @@ impl Bots {
         Ok(())
     }
 
+    /// If discovery already ran while this host start was pending, finish
+    /// just this bot's startup now. Otherwise ready() will pick it up.
+    pub(crate) async fn start_settled(&self, app: &App, bot_id: &str) {
+        {
+            let state = lock(&self.state);
+            if !state.ready || state.quitting || state.shutting_down {
+                return;
+            }
+        }
+        let result = self
+            .serial(bot_id, async {
+                if settings::bot(&app.db, bot_id)
+                    .await?
+                    .is_some_and(|bot| bot.enabled)
+                {
+                    self.restart_if_changed(app, bot_id).await?;
+                    self.ensure_now(app, bot_id, false).await?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, bot = bot_id, "could not finish bot startup");
+        }
+    }
+
     /// Runs `task` in `bot_id`'s queue.
     pub(crate) async fn serial<T>(
         &self,
@@ -578,6 +606,11 @@ impl Bots {
         // can still retry once discovery is ready.
         let running = current(&app.db, bot_id).await?;
         if let Some(running) = running {
+            // During boot a reserved row can precede the host route. Keep
+            // the startup holds intact until the agent can receive callbacks.
+            if app.agents.session_of(&running.process_id).as_deref() != Some(&running.session_id) {
+                return Err(refused("This bot is still starting"));
+            }
             // A reattached session may have started before its predecessor
             // was adopted. Its own timers belong to a live session, so only
             // its predecessors' are held.
@@ -587,8 +620,6 @@ impl Bots {
                     hold_previous_timers(&app.db, &app.timers, bot_id, &running.process_id).await?,
                 );
                 adopt_previous(app, bot_id, &running.session_id, &running.process_id).await?;
-                self.adopt_held(app, bot_id, &running.session_id, &running.process_id)
-                    .await?;
                 state(&app.db, bot_id).await
             }
             .await;
@@ -798,6 +829,7 @@ impl Bots {
                 app,
                 request(Some(Resume {
                     resume_id: resume_id.clone(),
+                    resumed_conversation_id: None,
                     source_session_id: Some(previous.session_id.clone()),
                     reconnect_mcp: false,
                     restore_saved_settings: false,
@@ -849,39 +881,9 @@ impl Bots {
         launched: agents::launch::Launched,
     ) -> AppResult<BotState> {
         adopt_previous(app, bot_id, &launched.session_id, &launched.process_id).await?;
-        self.adopt_held(app, bot_id, &launched.session_id, &launched.process_id)
-            .await?;
         emit(app, bot_id).await;
         app.bots_relay.launched(app, bot_id);
         state(&app.db, bot_id).await
-    }
-
-    /// Moves held prompts to a replacement once its host has acknowledged
-    /// the same native thread, then sends them if it is idle. Predecessor
-    /// prompt chains stay held across the writer transaction, so a drain in
-    /// its native gap cannot re-insert a row behind the move.
-    pub(crate) async fn adopt_held(
-        &self,
-        app: &App,
-        bot_id: &str,
-        session_id: &str,
-        process_id: &str,
-    ) -> AppResult<()> {
-        let mut chains = Vec::new();
-        for previous in sessions(&app.db, bot_id, Some(process_id)).await? {
-            chains.push(app.agents.hold_send_chain(&previous).await);
-        }
-        app.agents.adopt_held(app, session_id, process_id).await?;
-        let activity: Option<String> =
-            sqlx::query_scalar("select activity from processes where id = ?")
-                .bind(process_id)
-                .fetch_optional(app.db.read())
-                .await?;
-        if matches!(activity.as_deref(), Some("idle" | "error")) {
-            app.agents.flush_held(app, process_id, false);
-        }
-        drop(chains);
-        Ok(())
     }
 
     /// The bot's hidden project and folder, kept where the TypeScript server
@@ -893,13 +895,7 @@ impl Bots {
         } else {
             self.data_dir.join("bots").join(safe(&bot.id))
         };
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&cwd)?;
-        }
+        patterm_platform::fs::create_private_dir(&cwd)?;
         let cwd = cwd.to_string_lossy().into_owned();
         let now = crate::time::now_iso();
         sqlx::query(
@@ -1014,7 +1010,6 @@ async fn emit(app: &App, bot_id: &str) {
 /// The instructions a bot's session launches with, without a handoff:
 /// what a settings change can alter in a running session.
 async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
-    let memory_push = crate::memory::push::supported(Some(bot.harness.as_str()));
     let brief = BotBrief {
         name: &bot.name,
         instructions: &bot.instructions,
@@ -1023,31 +1018,7 @@ async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
         discord: bot.discord.enabled,
     };
     if bot.id == ASSISTANT_BOT_ID {
-        // Where Patterm keeps memory current, launch instructions carry none;
-        // harnesses that cap them rely on reading memory with tools.
-        let memory = if memory_push {
-            String::new()
-        } else {
-            crate::memory::snapshot(
-                db,
-                &MemoryCaller {
-                    role: Role::Assistant,
-                    bot: None,
-                    project_id: None,
-                    session_id: None,
-                    name: None,
-                    harness: Some(bot.harness.as_str().to_owned()),
-                },
-                None,
-            )
-            .await?
-        };
-        return Ok(context::assistant(
-            &memory,
-            &brief,
-            max_context_bytes(bot.harness),
-            memory_push,
-        ));
+        return Ok(context::assistant(&brief, max_context_bytes(bot.harness)));
     }
     let projects = match &bot.purview {
         BotPurview::All => BotProjects::All,
@@ -1061,11 +1032,7 @@ async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
                 .collect(),
         ),
     };
-    Ok(context::bot(&brief, &projects, memory_push))
-}
-
-fn context_has_memory(bot: &Bot) -> bool {
-    bot.id == ASSISTANT_BOT_ID && !crate::memory::push::supported(Some(bot.harness.as_str()))
+    Ok(context::bot(&brief, &projects))
 }
 
 /// OpenCode caps launch instructions.

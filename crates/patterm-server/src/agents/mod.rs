@@ -33,8 +33,8 @@ use std::sync::Mutex;
 use axum::http::StatusCode;
 use patterm_protocol::agents::ConversationEvents;
 use patterm_protocol::changes::ChangeTopic;
-use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, TaskStatus};
-use patterm_protocol::harness_host::{Command, SessionInfo, Subscribed};
+use patterm_protocol::conversation::{Change, DeliveryStatus, Event, Snapshot, Task, TaskStatus};
+use patterm_protocol::harness_host::{Command, PermissionReply, SessionInfo, Subscribed};
 use patterm_protocol::socket::ServerEvent;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -45,6 +45,7 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, ActivityChanged, PendingChanged};
 use crate::harness::{Incoming, Update};
 use crate::hosts::HostError;
+use crate::mcp::permissions::Approvals;
 use crate::time::now_iso;
 use crate::util::lock;
 /// One live session the server follows.
@@ -57,6 +58,11 @@ struct Followed {
     /// The last revision whose status reached the process row, so an older
     /// snapshot never overwrites it.
     status_revision: u64,
+    /// Sanitised native children last seen in a snapshot.
+    native_agents: Vec<Task>,
+    /// The last task revision applied or invalidated, so a late read never
+    /// puts back an older family.
+    task_revision: u64,
 }
 
 /// The app's Integrated agents. One instance, from the container.
@@ -171,16 +177,18 @@ impl Agents {
     /// Follows the sessions the hosts still hold after a restart, keeps
     /// hibernated agents hibernated, and ends the agents whose sessions are
     /// gone.
-    pub async fn reconcile(&self, app: &App, held: Vec<SessionInfo>) -> AppResult<()> {
+    pub async fn reconcile(&self, app: &App, held: crate::harness::Reconnected) -> AppResult<()> {
         #[derive(sqlx::FromRow)]
         struct Row {
             session_id: String,
             process_id: String,
             harness: String,
+            bot_id: Option<String>,
             hibernated: i64,
         }
+        prompts::expose_interrupted(&app.db).await?;
         let live: Vec<Row> = sqlx::query_as::<_, Row>(
-            "select sessions.id as session_id, sessions.process_id, sessions.harness,
+            "select sessions.id as session_id, sessions.process_id, sessions.harness, sessions.bot_id,
                json_extract(sessions.runtime_state, '$.hibernatedAt') is not null as hibernated
              from sessions
              join processes on processes.id = sessions.process_id
@@ -189,23 +197,79 @@ impl Agents {
         )
         .fetch_all(app.db.read())
         .await?;
+        let pending = held.pending;
         let held: HashMap<String, SessionInfo> = held
+            .sessions
             .into_iter()
             .map(|info| (info.session_id.clone(), info))
             .collect();
         for row in live {
             match held.get(&row.session_id) {
-                Some(info) if !info.ended => {
-                    launch::record_reattached_instructions(&app.db, info).await?;
-                    // A hibernate whose stop never finished: it runs.
-                    if row.hibernated != 0 {
-                        hibernation::clear_hibernated(&app.db, &row.session_id).await?;
-                    }
-                    if let Err(error) = self.track(app, &row.session_id).await {
-                        tracing::warn!(%error, session = %row.session_id, "a live agent could not be followed");
-                    }
+                Some(info) => {
+                    self.adopt_reconnected(app, info, row.hibernated != 0)
+                        .await?
                 }
-                Some(info) => self.session_changed(app, info.clone()).await?,
+                None if pending.contains_key(&row.session_id) => {
+                    // A detached start can survive the controller. Leave its row
+                    // reserved without making other agents wait for CLI startup.
+                    let generation = pending[&row.session_id].clone();
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let Some(harness) =
+                            patterm_protocol::harnesses::HarnessId::parse(&row.harness)
+                        else {
+                            tracing::warn!(session = %row.session_id, "unknown harness for pending start");
+                            return;
+                        };
+                        use crate::harness::StartResolution;
+                        let outcome = app
+                            .harnesses
+                            .watch_start(&app.supervisor, &generation, &row.session_id, harness)
+                            .await;
+                        let result = match outcome {
+                            StartResolution::Stopped => return,
+                            StartResolution::Missing if row.hibernated != 0 => {
+                                app.agents.restore_hibernated(
+                                    &row.session_id,
+                                    &row.process_id,
+                                    &row.harness,
+                                );
+                                Ok(())
+                            }
+                            StartResolution::Missing => {
+                                app.agents
+                                    .exited(
+                                        &app,
+                                        &row.session_id,
+                                        &row.process_id,
+                                        "failed",
+                                        Some("The host did not start the agent"),
+                                    )
+                                    .await
+                            }
+                            StartResolution::Found(info) => {
+                                async {
+                                    if launch::ended_meanwhile(&app.db, &row.session_id).await? {
+                                        return app
+                                            .harnesses
+                                            .stop(&row.session_id)
+                                            .await
+                                            .map_err(host_error);
+                                    }
+                                    app.agents
+                                        .adopt_reconnected(&app, &info, row.hibernated != 0)
+                                        .await
+                                }
+                                .await
+                            }
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(%error, session = %row.session_id, "could not settle a pending start after restart");
+                        } else if let Some(bot_id) = row.bot_id {
+                            app.bots.start_settled(&app, &bot_id).await;
+                        }
+                    });
+                }
                 None if row.hibernated != 0 => {
                     self.restore_hibernated(&row.session_id, &row.process_id, &row.harness);
                 }
@@ -216,6 +280,25 @@ impl Agents {
                         .await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn adopt_reconnected(
+        &self,
+        app: &App,
+        info: &SessionInfo,
+        hibernated: bool,
+    ) -> AppResult<()> {
+        if info.ended || info.failure.is_some() {
+            return self.session_changed(app, info.clone()).await;
+        }
+        launch::record_reattached_instructions(&app.db, info).await?;
+        if hibernated {
+            hibernation::clear_hibernated(&app.db, &info.session_id).await?;
+        }
+        if let Err(error) = self.track(app, &info.session_id).await {
+            tracing::warn!(%error, session = %info.session_id, "a live agent could not be followed");
         }
         Ok(())
     }
@@ -233,8 +316,14 @@ impl Agents {
                 .fetch_optional(app.db.read())
                 .await?
                 .ok_or_else(|| not_found(session_id))?;
-        // A new conversation in the process holds none of its memory yet.
-        app.memory_push.forget(&row.process_id);
+        // Prompts that waited for the agent before it was restarted or
+        // resumed come with it. If that fails, the agent still runs.
+        if let Err(error) = self.adopt_held(app, session_id, &row.process_id).await {
+            tracing::warn!(%error, session = session_id, "held prompts could not be moved");
+        }
+        let stale_native = lock(&self.sessions)
+            .get(session_id)
+            .is_some_and(|followed| !followed.native_agents.is_empty());
         lock(&self.processes).insert(row.process_id.clone(), session_id.to_owned());
         lock(&self.sessions).insert(
             session_id.to_owned(),
@@ -243,8 +332,13 @@ impl Agents {
                 harness: row.harness,
                 epoch: String::new(),
                 status_revision: 0,
+                native_agents: Vec::new(),
+                task_revision: 0,
             },
         );
+        if stale_native {
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
+        }
         self.follow(app, session_id).await
     }
 
@@ -258,8 +352,12 @@ impl Agents {
         let Some(process_id) = self.process_of(session_id) else {
             return Ok(());
         };
-        if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
+        if let Some(followed) = lock(&self.sessions).get_mut(session_id)
+            && followed.epoch != subscribed.epoch
+        {
             followed.epoch = subscribed.epoch.clone();
+            followed.status_revision = 0;
+            followed.task_revision = 0;
         }
         // Browsers drop what they hold and read the conversation again.
         app.sockets.send_to_subscribers(
@@ -273,6 +371,14 @@ impl Agents {
         );
         self.mark_snapshot(app, &process_id, session_id, &subscribed.snapshot)
             .await?;
+        // A turn that ended while nobody followed left no status to send
+        // held prompts on.
+        if matches!(
+            subscribed.snapshot.status,
+            DeliveryStatus::Idle | DeliveryStatus::Error
+        ) {
+            self.flush_held(app, &process_id, false);
+        }
         // Failures from before this subscription, such as at launch. A
         // replay never raises a notice the agent already had, read or not,
         // and a notice that fails never stops the agent being followed.
@@ -304,7 +410,30 @@ impl Agents {
             .get(session_id)
             .map(|followed| followed.epoch.clone())
             .unwrap_or_default();
-        self.forward(app, &process_id, &epoch, &events);
+        let auto_on = self.auto_on_for_session(app, session_id).await;
+        if auto_on {
+            // Suppress raw `Permission` status flicker on the wire until the
+            // central broker decides whether to auto-approve or escalate.
+            let filtered: Vec<Event> = events
+                .iter()
+                .map(|event| match &event.change {
+                    Change::Status {
+                        status: DeliveryStatus::Permission,
+                        ..
+                    } => Event {
+                        revision: event.revision,
+                        change: Change::Status {
+                            status: DeliveryStatus::Working,
+                            detail: None,
+                        },
+                    },
+                    _ => event.clone(),
+                })
+                .collect();
+            self.forward(app, &process_id, &epoch, &filtered);
+        } else {
+            self.forward(app, &process_id, &epoch, &events);
+        }
         self.apply(app, session_id, &process_id, &events).await
     }
 
@@ -333,6 +462,7 @@ impl Agents {
         events: &[Event],
     ) -> AppResult<()> {
         let mut reread = false;
+        let auto_on = self.auto_on_for_session(app, session_id).await;
         for event in events {
             crate::notifications::triage::observe(process_id, &event.change);
             app.bots.observe_change(app, process_id, &event.change);
@@ -341,13 +471,18 @@ impl Agents {
                     if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
                         followed.status_revision = event.revision;
                     }
-                    if *status != DeliveryStatus::Unknown {
+                    if *status == DeliveryStatus::Permission && auto_on {
+                        // Let `mark_snapshot` run the broker first so
+                        // auto-approved requests never fire notifications or
+                        // parent escalation.
+                        reread = true;
+                    } else if *status != DeliveryStatus::Unknown {
                         // A code-mode call waiting on Patterm's approval keeps
                         // the turn open while the harness reports it working.
                         let gated =
                             matches!(status, DeliveryStatus::Working | DeliveryStatus::Idle)
                                 && !app.approvals.pending_for(process_id).is_empty();
-                        let now = if gated {
+                        let now = if gated && !auto_on {
                             "permission"
                         } else {
                             activity(*status)
@@ -371,11 +506,17 @@ impl Agents {
                     compaction::signal(app, process_id, compaction::Signal::Disconnected).await;
                     reread = true;
                 }
-                Change::Tasks {
-                    background_tasks: Some(count),
-                } => self.mark_background_tasks(app, process_id, *count).await?,
-                Change::Tasks { .. } => reread = true,
+                Change::Tasks { background_tasks } => {
+                    if let Some(count) = background_tasks {
+                        self.mark_background_tasks(app, process_id, *count).await?;
+                    }
+                    if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
+                        followed.task_revision = followed.task_revision.max(event.revision);
+                    }
+                    reread = true;
+                }
                 Change::TurnBoundary => {
+                    app.auto_permissions.broker.on_turn_boundary(session_id);
                     crate::notifications::activity::turn_boundary(&app.db, process_id, None)
                         .await?;
                 }
@@ -414,6 +555,8 @@ impl Agents {
         let native = snapshot;
         let mut snapshot = snapshot.clone();
         self.with_approvals(app, process_id, &mut snapshot).await;
+        self.apply_auto_broker(app, process_id, session_id, &mut snapshot)
+            .await;
         let snapshot = &snapshot;
         let newer = lock(&self.sessions)
             .get(session_id)
@@ -429,6 +572,19 @@ impl Agents {
             .count();
         self.mark_background_tasks(app, process_id, u32::try_from(running).unwrap_or(u32::MAX))
             .await?;
+        let native_tasks = native_agent_summaries(native);
+        let native_changed = match lock(&self.sessions).get_mut(session_id) {
+            Some(followed) if snapshot.revision >= followed.task_revision => {
+                let changed = followed.native_agents != native_tasks;
+                followed.native_agents = native_tasks;
+                followed.task_revision = snapshot.revision;
+                changed
+            }
+            _ => false,
+        };
+        if native_changed {
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
+        }
         let goal = snapshot
             .goal
             .as_ref()
@@ -444,7 +600,7 @@ impl Agents {
         self.mark_asking(app, process_id, asking::pending_ask(snapshot).as_deref())
             .await?;
         self.record_snapshot_limits(app, session_id, native).await;
-        self.pending_changed(app, process_id, native).await;
+        self.pending_changed(app, process_id, snapshot).await;
         Ok(())
     }
 
@@ -472,19 +628,16 @@ impl Agents {
         }
     }
 
-    /// What the agent waits on, for a subagent's parent: the harness's own
-    /// requests and Patterm's approvals, as the TypeScript observer routed
-    /// them.
-    async fn pending_changed(&self, app: &App, process_id: &str, native: &Snapshot) {
-        let mut permissions = native.permissions.clone();
-        permissions.extend(app.approvals.pending_for(process_id));
+    /// What the agent waits on, for a subagent's parent: already filtered by
+    /// Patterm Auto mode (which runs before `ParentRequests`).
+    async fn pending_changed(&self, app: &App, process_id: &str, filtered: &Snapshot) {
         events::dispatch(
             app,
             PendingChanged {
                 process_id: process_id.to_owned(),
-                permissions,
-                questions: native.questions.clone(),
-                forms: native.forms.clone(),
+                permissions: filtered.permissions.clone(),
+                questions: filtered.questions.clone(),
+                forms: filtered.forms.clone(),
             },
         )
         .await;
@@ -661,7 +814,6 @@ impl Agents {
     ) -> AppResult<()> {
         self.forget(session_id);
         app.bots.forget_process(app, process_id);
-        app.memory_push.forget(process_id);
         // An ended CLI can't work its todos; reconciliation would drop
         // these leases at the next start anyway.
         if let Err(error) = crate::context::todos::release_process_leases(&app.db, process_id).await
@@ -669,6 +821,9 @@ impl Agents {
             tracing::debug!(%error, "an ended agent's todo leases could not be released");
         }
         app.approvals.cancel_for(app, process_id);
+        app.auto_permissions
+            .broker
+            .cancel_process(process_id, Some(session_id));
         if let Err(error) = app.parent_requests.clear(app, process_id).await {
             tracing::debug!(%error, "an agent's routed requests could not be cleared");
         }
@@ -696,6 +851,10 @@ impl Agents {
         }
     }
 
+    pub fn is_live(&self, process_id: &str) -> bool {
+        lock(&self.processes).contains_key(process_id)
+    }
+
     /// The live session behind an agent process.
     pub fn session_of(&self, process_id: &str) -> Option<String> {
         lock(&self.processes).get(process_id).cloned()
@@ -707,6 +866,14 @@ impl Agents {
         lock(&self.sessions)
             .get(&session_id)
             .map(|followed| followed.epoch.clone())
+    }
+
+    /// A replacement can reuse the process, but its children belong to its own session.
+    pub fn native_agents_for_session(&self, session_id: &str) -> Vec<Task> {
+        lock(&self.sessions)
+            .get(session_id)
+            .map(|followed| followed.native_agents.clone())
+            .unwrap_or_default()
     }
 
     fn process_of(&self, session_id: &str) -> Option<String> {
@@ -914,6 +1081,9 @@ impl Agents {
         let session_id = self.live(process_id)?;
         if matches!(command, Command::Interrupt) {
             app.bots.mark_interrupted(process_id);
+            app.auto_permissions
+                .broker
+                .cancel_process(process_id, Some(&session_id));
         }
         if matches!(
             command,
@@ -953,10 +1123,23 @@ impl Agents {
         snapshot.permissions.extend(approvals);
     }
 
-    /// An approval was asked for or answered. An answered one resumes the
-    /// call, as a native one does: the agent works again, and its next
-    /// approval is a new prompt with its own notice.
+    /// An approval was asked for or answered. Routes through the central
+    /// Auto mode broker first so `patterm_mcp_perm_*` cards share the exact
+    /// same pipeline and flicker suppression as native harness permissions.
     pub async fn approvals_changed(&self, app: &App, process_id: &str) {
+        if let Some(session_id) = self.session_of(process_id)
+            && !self.is_hibernated(process_id)
+            && let Ok(subscribed) = app.harnesses.snapshot(&session_id).await
+        {
+            if let Err(error) = self
+                .mark_snapshot(app, process_id, &session_id, &subscribed.snapshot)
+                .await
+            {
+                tracing::debug!(%error, process = process_id, "an agent's approvals could not be marked");
+            }
+            self.resync(app, process_id).await;
+            return;
+        }
         let approvals = app.approvals.pending_for(process_id);
         let marked = match approvals.first() {
             Some(first) => {
@@ -994,6 +1177,134 @@ impl Agents {
             && let Ok(subscribed) = self.snapshot(app, process_id).await
         {
             self.pending_changed(app, process_id, &subscribed.snapshot)
+                .await;
+        }
+        self.resync(app, process_id).await;
+    }
+
+    /// Runs the central Auto mode permission broker over `snapshot`.
+    pub(crate) async fn apply_auto_broker(
+        &self,
+        app: &App,
+        process_id: &str,
+        session_id: &str,
+        snapshot: &mut Snapshot,
+    ) {
+        let Ok(settings) = app.auto_permissions.settings(&app.db).await else {
+            return;
+        };
+        #[derive(sqlx::FromRow)]
+        struct SessionMeta {
+            harness: String,
+            session_role: String,
+            placement: String,
+            cwd: Option<String>,
+            project_name: Option<String>,
+        }
+        let meta = sqlx::query_as::<_, SessionMeta>(
+            "select s.harness, s.session_role, s.placement, coalesce(s.cwd, p.cwd) as cwd, pr.name as project_name
+             from sessions s
+             left join processes p on p.id = s.process_id
+             left join projects pr on pr.id = s.project_id
+             where s.id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(app.db.read())
+        .await
+        .ok()
+        .flatten();
+        let Some(meta) = meta else {
+            return;
+        };
+        if meta.placement == "sandbox" {
+            return;
+        }
+        let worktrees: Vec<String> = sqlx::query_scalar(
+            "select w.path from session_worktrees sw
+             join worktrees w on w.id = sw.worktree_id
+             where sw.session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_all(app.db.read())
+        .await
+        .unwrap_or_default();
+        app.auto_permissions.broker.process_snapshot(
+            app,
+            process_id,
+            session_id,
+            &meta.harness,
+            &meta.session_role,
+            meta.cwd.as_deref().unwrap_or_default(),
+            meta.project_name.as_deref().unwrap_or_default(),
+            &worktrees,
+            &settings,
+            snapshot,
+        );
+    }
+
+    async fn auto_on_for_session(&self, app: &App, session_id: &str) -> bool {
+        let Ok(settings) = app.auto_permissions.settings(&app.db).await else {
+            return false;
+        };
+        if settings.mode != patterm_protocol::auto_permissions::AutoPermissionMode::On {
+            return false;
+        }
+        let row: Option<(String, String, String)> =
+            sqlx::query_as("select harness, session_role, placement from sessions where id = ?")
+                .bind(session_id)
+                .fetch_optional(app.db.read())
+                .await
+                .ok()
+                .flatten();
+        row.is_some_and(|(harness, role, placement)| {
+            placement != "sandbox" && settings.evaluates_harness(&harness, &role)
+        })
+    }
+
+    /// Sends an automatic one-time (`Once`) approval reply from the central
+    /// broker without recording it as a user click.
+    pub(crate) async fn reply_permission_auto(
+        &self,
+        app: &App,
+        process_id: &str,
+        request_id: &str,
+    ) -> AppResult<()> {
+        if Approvals::handles(request_id) {
+            if !app
+                .approvals
+                .reply(app, process_id, request_id, &PermissionReply::Once)
+                .await?
+            {
+                return Err(AppError::http(
+                    StatusCode::CONFLICT,
+                    "This MCP tool permission request is no longer pending",
+                ));
+            }
+            return Ok(());
+        }
+        self.command(
+            app,
+            process_id,
+            Command::Permission {
+                request_id: request_id.to_owned(),
+                reply: PermissionReply::Once,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Re-runs snapshot marking and notifies subscribers once the broker
+    /// escalates a previously withheld permission to the user.
+    pub(crate) async fn refresh_after_auto_escalation(
+        &self,
+        app: &App,
+        process_id: &str,
+        session_id: &str,
+    ) {
+        if let Ok(subscribed) = app.harnesses.snapshot(session_id).await {
+            let _ = self
+                .mark_snapshot(app, process_id, session_id, &subscribed.snapshot)
                 .await;
         }
         self.resync(app, process_id).await;
@@ -1062,6 +1373,43 @@ impl Agents {
     }
 }
 
+const NATIVE_LABEL_FALLBACK: &str = "Subagent";
+const NATIVE_LABEL_LIMIT: usize = 80;
+
+/// Native children as the workbench lists them: only real agents, with no
+/// task output and a one-line, length-capped label. The adapters own the
+/// label's meaning and use a generic label when they have no safe name.
+fn native_agent_summaries(snapshot: &Snapshot) -> Vec<Task> {
+    snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.native_agent.is_some())
+        .map(|task| {
+            let mut summary = task.clone();
+            summary.label = sanitized_native_label(&task.label);
+            summary.detail = None;
+            summary
+        })
+        .collect()
+}
+
+fn sanitized_native_label(label: &str) -> String {
+    let line = label
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return NATIVE_LABEL_FALLBACK.to_owned();
+    }
+    if collapsed.chars().count() <= NATIVE_LABEL_LIMIT {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(NATIVE_LABEL_LIMIT - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// Process activity, in the TypeScript vocabulary.
 fn activity(status: DeliveryStatus) -> &'static str {
     match status {
@@ -1107,4 +1455,78 @@ fn not_found(session_id: &str) -> AppError {
         StatusCode::NOT_FOUND,
         format!("unknown session: {session_id}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_summaries_keep_only_native_agents_and_cap_labels() {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "revision": 3,
+            "status": "working",
+            "messages": [],
+            "permissions": [],
+            "questions": [],
+            "forms": [],
+            "tasks": [
+                {
+                    "id": "spawn_1",
+                    "label": "Reviewer\nPrivate prompt detail",
+                    "kind": "subagent",
+                    "status": "running",
+                    "detail": "thinking about the prompt",
+                    "nativeAgent": { "toolIds": ["spawn_1"], "readable": true }
+                },
+                {
+                    "id": "shell_1",
+                    "label": "cargo test",
+                    "kind": "shell",
+                    "status": "running"
+                },
+                {
+                    "id": "spawn_2",
+                    "label": "x",
+                    "status": "completed",
+                    "nativeAgent": { "parentNativeId": "spawn_1", "readable": false }
+                }
+            ],
+            "queue": [],
+            "controls": { "selectors": [], "commands": [] }
+        }))
+        .expect("fixture");
+        let summaries = native_agent_summaries(&snapshot);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, "spawn_1");
+        assert_eq!(summaries[0].label, "Reviewer");
+        assert_eq!(summaries[0].detail, None);
+        assert_eq!(summaries[1].id, "spawn_2");
+        assert_eq!(
+            summaries[1]
+                .native_agent
+                .as_ref()
+                .and_then(|agent| agent.parent_native_id.as_deref()),
+            Some("spawn_1")
+        );
+        assert_eq!(sanitized_native_label(&"y".repeat(200)).chars().count(), 80);
+        assert_eq!(sanitized_native_label(" \n "), NATIVE_LABEL_FALLBACK);
+
+        let agents = Agents::default();
+        lock(&agents.processes).insert("reused".into(), "current".into());
+        lock(&agents.sessions).insert(
+            "current".into(),
+            Followed {
+                process_id: "reused".into(),
+                harness: "opencode".into(),
+                epoch: String::new(),
+                status_revision: 0,
+                task_revision: 0,
+                native_agents: summaries.clone(),
+            },
+        );
+        assert_eq!(agents.native_agents_for_session("current"), summaries);
+        assert!(agents.native_agents_for_session("previous").is_empty());
+    }
 }

@@ -2,26 +2,23 @@
 //! a `h-9` tab strip of the project's processes with `+`, pop-out and hide actions, over the
 //! GPU terminal surface.
 
-use rune::{Color, El, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, Drag, El, Orientation, Phase, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::components;
-use crate::ds::{r, ty};
+use crate::ds::{self, icons, r, ty};
 use crate::state::AppState;
+use crate::state::drawer_height;
 use crate::state::palette::command_port;
-use crate::terminal::TERM_SLOT;
-use crate::theme::{self, icons};
+use crate::state::shortcuts::DRAWER_CANVAS;
+use crate::state::tiling::PinKind;
 
-/// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
-pub const DRAWER_H: f32 = 280.0;
-
-pub fn view(s: &AppState) -> El {
-    let c = theme::c();
+/// `card_h` is the height of the workspace card it docks in.
+pub fn view(s: &AppState, touch: bool, card_h: f32) -> El {
+    let c = ds::c();
+    let height = s.shown_drawer_height(card_h);
     let procs = s.project_processes();
-    let active_pty = s.selected_pty_id.as_deref();
-    let active = procs
-        .iter()
-        .find(|p| active_pty == Some(p.pty_process_id.as_str()))
-        .copied();
+    let active_pty = s.drawer_pty();
+    let active = procs.iter().find(|p| active_pty == Some(p.pty_process_id.as_str())).copied();
 
     let tabs = row()
         .key("term-drawer-tabs")
@@ -40,7 +37,8 @@ pub fn view(s: &AppState) -> El {
                 .as_deref()
                 .and_then(|owner| s.sessions.iter().find(|x| x.process_id == owner))
                 .map(|x| x.title.clone());
-            row()
+            let kind = PinKind::Terminal(p.pty_process_id.clone());
+            let tab = row()
                 .key(format!("term-drawer-tab-{}", p.id))
                 .hover_group()
                 .role("tab")
@@ -55,8 +53,16 @@ pub fn view(s: &AppState) -> El {
                 .gap(6.0)
                 .radius(r::TAB)
                 .center_y()
-                .fill(if selected { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
-                .hover_fill(if selected { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .fill(if selected {
+                    c.primary.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if selected {
+                    c.primary.alpha(0.10)
+                } else {
+                    c.muted.alpha(0.50)
+                })
                 .on_secondary_press_local(move |st: &mut AppState, ev, _| {
                     st.open_sidebar_process_menu(&menu_id, ev.window(), ev.touch());
                 })
@@ -64,7 +70,7 @@ pub fn view(s: &AppState) -> El {
                     tx.instant();
                     st.select_drawer_pty(&pty);
                 })
-                .child(theme::status_dot(p.activity.as_str()))
+                .child(components::status_dot(p.activity))
                 .child(
                     text(p.name.clone())
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))
@@ -110,11 +116,18 @@ pub fn view(s: &AppState) -> El {
                             st.ask_close_process(&close_id);
                         })
                         .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
-                )
+                );
+            super::tiling::draggable(s, tab, kind)
         }))
-        .child(drawer_btn("term-drawer-new", &icons::PLUS, "New terminal", 14.0, |st| {
-            st.spawn_drawer_terminal();
-        }));
+        .child(drawer_btn(
+            "term-drawer-new",
+            &icons::PLUS,
+            "New terminal",
+            14.0,
+            |st| {
+                st.spawn_drawer_terminal();
+            },
+        ));
 
     let header = row()
         .key("term-drawer-header")
@@ -126,15 +139,19 @@ pub fn view(s: &AppState) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
         .child(tabs)
         .children(active.map(|_| {
+            drawer_btn("term-drawer-find", &icons::SEARCH, "Find in terminal", 14.0, |st| {
+                let open = !st.terminal.ui.search.open;
+                st.terminal.toggle_search(open);
+            })
+        }))
+        .children(active.filter(|_| s.pins_available()).map(|p| {
+            let kind = PinKind::Terminal(p.pty_process_id.clone());
             drawer_btn(
-                "term-drawer-find",
-                &icons::SEARCH,
-                "Find in terminal",
+                "term-drawer-pin",
+                &icons::PIN,
+                "Pin beside the conversation",
                 14.0,
-                |st| {
-                    let open = !st.terminal_grid.ui.search.open;
-                    st.terminal_grid.toggle_search(open);
-                },
+                move |st| st.pin(kind.clone()),
             )
         }))
         .children(active.map(|_| {
@@ -154,29 +171,9 @@ pub fn view(s: &AppState) -> El {
             |st| st.shell.terminal_drawer_open = false,
         ));
 
-    let body_inner = if active.is_some() {
-        el().key("term-drawer-canvas")
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .focusable(true)
-            .focus_on_press()
-            .role("region")
-            .label("Interactive terminal surface")
-            .effect(TERM_SLOT)
-            .effect_fallback(c.surface)
-            .on_layout(move |st: &mut AppState, rect| {
-                st.fit_terminal(rect[2], rect[3], false);
-            })
-            .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-                super::terminal::handle_terminal_key(st, ev, tx, false)
-            })
-            .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
-                super::terminal::selection_drag(st, drag, tx, false);
-            })
-            .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
-                super::terminal::wheel_scroll(st, &ev, false)
-            })
+    let away = active_pty.and_then(|pty| s.away_terminal_host(pty));
+    let body_inner = if active.is_some() || away.is_some() {
+        super::terminal::canvas(s, DRAWER_CANVAS, None, false, touch)
     } else {
         col()
             .key("term-drawer-empty")
@@ -213,25 +210,26 @@ pub fn view(s: &AppState) -> El {
                     })
                     .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(c.primary))
                     .child(
-                        text("Open a terminal")
-                            .font(ty::compact())
-                            .color(c.primary)
-                            .single_line(),
+                        text("Open a terminal").font(ty::compact()).color(c.primary).single_line(),
                     )
             }))
     };
 
-    let search_open = s.terminal_grid.ui.search.open;
+    let search_open = active.is_some() && s.terminal.ui.search.open;
     let body = col()
         .key("term-drawer-body")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
-        .child(body_inner);
-    #[cfg(target_os = "android")]
-    let body = body.children((s.terminal_controlling && active.is_some() && !search_open)
-        .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())));
+        .children(away.map(super::terminal::away_notice))
+        .children(
+            search_open.then(|| super::terminal::search_bar(s, None, crate::ds::patterm_kit())),
+        )
+        .child(body_inner)
+        .children(
+            (touch && s.terminal_controlling && active.is_some() && !search_open)
+                .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())),
+        );
 
     col()
         .key("terminal-drawer")
@@ -242,13 +240,95 @@ pub fn view(s: &AppState) -> El {
         .role("region")
         .label("Terminals")
         .w_full()
-        .h(DRAWER_H)
-        .min_h(DRAWER_H)
+        .h(height)
+        .min_h(height)
         .fill(c.surface)
         // `TerminalDrawer.vue:4`: `border-t border-white/[0.08]`.
         .border_sides([1.0, 0.0, 0.0, 0.0], Color::WHITE.alpha(0.08))
         .child(header)
         .child(body)
+        .child(resize_handle(s, card_h))
+}
+
+/// `TerminalDrawer.vue`'s resize handle on the drawer's top edge: drag it, step it with the
+/// arrow keys, Home and End, or double-click it to reset. Escape puts the height back.
+fn resize_handle(s: &AppState, card_h: f32) -> El {
+    let line = Color::WHITE.alpha(if s.shell.drawer_refit_at.is_some() {
+        0.25
+    } else {
+        0.0
+    });
+    row()
+        .key("term-drawer-resize")
+        .role("separator")
+        .orientation(Orientation::Horizontal)
+        .label("Resize terminals drawer")
+        .range_value(
+            f64::from(s.shown_drawer_height(card_h)),
+            f64::from(drawer_height::MIN),
+            f64::from(drawer_height::MAX),
+        )
+        .pin(Some(0.0), Some(-4.0), Some(0.0), None)
+        .h(8.0)
+        .center_y()
+        .cursor(Cursor::ResizeRow)
+        .hover_group()
+        .instant_changes()
+        .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            resize_drag(st, d, tx.clock(), card_h);
+        })
+        .on_step(move |st: &mut AppState, steps: i32, tx: &mut Tx| {
+            tx.instant();
+            let from = st.shown_drawer_height(card_h);
+            let to = from + steps as f32 * drawer_height::STEP;
+            st.set_drawer_height(to.min(drawer_height::fit(card_h)));
+        })
+        .on_step_limit(move |st: &mut AppState, to_max: bool, tx: &mut Tx| {
+            tx.instant();
+            let to = if to_max {
+                drawer_height::MAX
+            } else {
+                drawer_height::MIN
+            };
+            st.set_drawer_height(to);
+        })
+        .child(
+            el().w_full()
+                .h(1.0)
+                .fill(line)
+                .group_fill(if s.shell.drawer_refit_at.is_some() {
+                    line
+                } else {
+                    Color::WHITE.alpha(0.15)
+                })
+                .a11y_hidden(),
+        )
+}
+
+fn resize_drag(st: &mut AppState, d: &mut Drag, now: f64, card_h: f32) {
+    match d.phase {
+        Phase::Down => {
+            d.data = st.shell.drawer_height;
+            st.begin_drawer_resize(now);
+        }
+        Phase::Move => {
+            let from = d.data.min(drawer_height::fit(card_h));
+            st.drag_drawer_height(from - d.dy, card_h, now);
+        }
+        Phase::Up => {
+            let dragged = st.shown_drawer_height(card_h);
+            if d.cancelled() {
+                st.set_drawer_height(d.data);
+            } else if d.clicks >= 2 && d.dy.abs() < 4.0 {
+                st.set_drawer_height(drawer_height::DEFAULT);
+            }
+            st.end_drawer_resize();
+            // Otherwise the new height's layout sizes the terminal.
+            if st.shown_drawer_height(card_h) == dragged {
+                st.refit_terminal();
+            }
+        }
+    }
 }
 
 /// A 28×28 `rounded-tab` ghost action in the drawer header.
@@ -259,7 +339,7 @@ fn drawer_btn(
     glyph_size: f32,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")

@@ -10,8 +10,8 @@
 //! - A prompt that may have reached the agent is never sent again: it shows
 //!   as unconfirmed until the transcript proves it arrived.
 //!
-//! One send runs per agent at a time. Memory pushes and bots' scoped
-//! prompts also go through this path.
+//! One send runs per agent at a time. Bots' scoped prompts also go through
+//! this path.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,13 +32,16 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
+use crate::mentions::Granted;
 
 mod focus;
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod focus_tests;
 mod held;
 mod store;
 
+pub(super) use store::expose_interrupted;
 use store::{conflict, held, next_held, record, remove_submission, submission};
 
 /// Outcomes kept in full per agent; older ones keep only the id and hash.
@@ -72,8 +75,8 @@ pub struct Resolved {
     /// starts leaves the agent's open notices alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_attention: bool,
-    /// A bot-bound prompt's immutable source scope, rechecked after wake,
-    /// memory and on held-queue replay. `source_scope` is the older
+    /// A bot-bound prompt's immutable source scope, rechecked after wake
+    /// and on held-queue replay. `source_scope` is the older
     /// single-scope form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_scope: Option<String>,
@@ -93,6 +96,12 @@ pub struct Resolved {
     /// `send_chat_message`, `discord_reply`, or `stay_quiet`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_bot_nudge: bool,
+    /// The owner wrote it to an agent on this host, so the threads of other projects it
+    /// names open to that agent (`crate::mentions`). Kept while the prompt
+    /// is held; never set for text from an agent, bot, timer or routine, or
+    /// relayed from a paired host, whose IDs may name its own threads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_owner: bool,
 }
 
 impl Resolved {
@@ -271,14 +280,13 @@ impl Agents {
         self.ledger.chain(process_id)
     }
 
-    /// Waits for a process's prompts to settle and holds its chain, so a
-    /// replacement can move its held rows without a drain re-inserting one
-    /// behind the move. The guard is released when the caller drops it.
+    /// Acquires the agent's send chain across a readiness transition (such as
+    /// sandbox provisioning -> ready) so concurrent prompts serialize cleanly.
     pub(crate) async fn hold_send_chain(
         &self,
         process_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
-        self.send_chain(process_id).lock_owned().await
+        self.ledger.chain(process_id).lock_owned().await
     }
 
     /// Whether a prompt waits to go to the agent: held, or being flushed.
@@ -625,10 +633,10 @@ impl Agents {
             lock(&self.preserved_attention).remove(process_id);
             return Err(Failed::Rejected(error));
         }
+        let mut granted = Granted::default();
         let result = match self.session_of(process_id) {
             Some(session_id) => {
-                self.push_memory(app, process_id, &session_id).await;
-                // The source scope is checked again after waking and memory,
+                // The source scope is checked again after waking,
                 // immediately before the native handoff.
                 if !resolved.scope_set().is_empty()
                     && !crate::bots::relay::Relay::allow_held_prompt(app, process_id, resolved)
@@ -642,6 +650,9 @@ impl Agents {
                     && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
                 {
                     app.bots.mark_user_turn(app, &bot_id, process_id);
+                }
+                if resolved.from_owner {
+                    granted = open_mentions(&app.db, process_id, &resolved.text).await;
                 }
                 app.harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
@@ -660,34 +671,12 @@ impl Agents {
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
+        close_unsent_mentions(&app.db, &granted, &sent).await;
         // No turn follows a refused prompt.
         if let Err(Failed::Rejected(_)) = &sent {
             lock(&self.preserved_attention).remove(process_id);
         }
         sent
-    }
-
-    /// Brings an assistant's or bot's memory up to date before its prompt.
-    /// A failed update never holds the prompt back; the next one is whole.
-    async fn push_memory(&self, app: &App, process_id: &str, session_id: &str) {
-        if !crate::memory::push::supported(self.harness_of(process_id).as_deref()) {
-            return;
-        }
-        app.memory_push
-            .deliver(&app.db, process_id, async |update| {
-                app.harnesses
-                    .command(
-                        session_id,
-                        Command::Memory {
-                            changes: update.changes.unwrap_or_default(),
-                            snapshot: update.snapshot,
-                            full: update.full,
-                        },
-                    )
-                    .await
-                    .map(drop)
-            })
-            .await;
     }
 
     /// Text typed to an agent by Patterm on someone's behalf: a message,
@@ -825,14 +814,16 @@ impl Agents {
         }
     }
 
-    /// A command that starts a turn: a native slash command, a goal or a
-    /// compaction. It waits its place behind prompts, and a busy agent or
-    /// an uncertain send is reported rather than retried.
+    /// A command that starts a turn: a native slash command or a goal, which
+    /// only the owner sends, or a compaction. It waits its place behind prompts, and a busy agent or
+    /// an uncertain send is reported rather than retried. `opens_mentions`
+    /// is `Resolved::from_owner` for its text.
     pub async fn turn_command(
         &self,
         app: &App,
         process_id: &str,
         command: Command,
+        opens_mentions: bool,
     ) -> AppResult<serde_json::Value> {
         let session_id = self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
@@ -853,11 +844,21 @@ impl Agents {
             compaction::signal(app, process_id, Signal::Compact).await;
         }
         let slash = matches!(&command, Command::Command { .. });
+        let granted = match &command {
+            _ if !opens_mentions => Granted::default(),
+            Command::Command { text, .. } => open_mentions(&app.db, process_id, text).await,
+            Command::Goal {
+                objective: Some(objective),
+                ..
+            } => open_mentions(&app.db, process_id, objective).await,
+            _ => Granted::default(),
+        };
         let result = match app.harnesses.command(&session_id, command).await {
             Ok(value) => outcome(value),
             Err(HostError::Refused(message)) => Err(Failed::Rejected(conflict(message))),
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
+        close_unsent_mentions(&app.db, &granted, &result).await;
         if compacting && result.is_err() {
             compaction::signal(app, process_id, Signal::CompactRejected).await;
         }
@@ -1040,6 +1041,27 @@ impl Agents {
                 return;
             }
         });
+    }
+}
+
+/// Opens the threads the owner's `text` names before the agent reads it. A
+/// failure costs only that access, never the prompt.
+async fn open_mentions(db: &Database, process_id: &str, text: &str) -> Granted {
+    crate::mentions::grant(db, process_id, text)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, process = process_id, "mentioned threads could not be opened");
+            Granted::default()
+        })
+}
+
+/// Takes those grants back when the text definitely didn't reach the agent.
+/// A held prompt makes them again when it is sent.
+async fn close_unsent_mentions<T>(db: &Database, granted: &Granted, sent: &Result<T, Failed>) {
+    if let Err(Failed::Busy(_) | Failed::Rejected(_) | Failed::Dropped) = sent
+        && let Err(error) = crate::mentions::revoke(db, granted).await
+    {
+        tracing::warn!(%error, "an unsent prompt's mentions could not be closed");
     }
 }
 

@@ -45,8 +45,14 @@ pub const PEER_LINK_PATH: &str = "/api/peer/link";
 pub const PEER_PAIR_PATH: &str = "/api/peer/pair";
 
 pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const HEARTBEAT: Duration = Duration::from_secs(15);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(5);
+/// Pings that may go unanswered. A large message can hold a pong up on a slow
+/// network, so this allows 15 seconds.
+pub(super) const MAX_MISSED_PINGS: u32 = 3;
 pub(super) const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+/// The last step for a host that can't be reached, so that it's back soon
+/// after the network is. One that turns this host away goes on to the rest.
+pub(super) const UNREACHABLE_STEP: usize = 3;
 /// How long a closing link waits for the other side's close frame.
 pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -65,6 +71,9 @@ const SERVER_BYTES: usize = 128 * 1024 * 1024;
 /// Egress: calls waiting for an answer, and bytes queued to the socket.
 const EGRESS_REQUESTS: usize = 64;
 const EGRESS_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes the other host may have left to read when more terminal output is
+/// put on the link. Replies and events wait behind what's already there.
+const TERMINAL_AHEAD_BYTES: usize = 64 * 1024;
 
 /// A request's deadline when it names none, and the bounds on one it names.
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -90,10 +99,12 @@ pub struct PeerCaller {
 /// refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerError {
+    /// The call never left this host.
     NotConnected,
     Timeout,
     /// This host's own egress bound.
     Busy,
+    /// The link closed before an answer came: the call may have run there.
     Closed,
     /// The other host's handler refused or failed, with the status it
     /// would give a local client.
@@ -108,7 +119,7 @@ impl PeerError {
     pub fn for_owner(self, name: &str) -> AppError {
         match self {
             Self::NotConnected | Self::Closed => {
-                AppError::http(StatusCode::BAD_GATEWAY, format!("{name} is not connected."))
+                AppError::http(StatusCode::BAD_GATEWAY, self.message(name))
             }
             Self::Timeout => AppError::http(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -137,7 +148,11 @@ impl PeerError {
     pub fn message(&self, name: &str) -> String {
         match self {
             Self::NotConnected => format!("{name} is not connected."),
-            Self::Closed => "The link closed.".to_owned(),
+            // Clients read "Connection lost" as a request that may have worked.
+            Self::Closed => format!(
+                "Connection lost. {name} dropped before it answered. \
+                 Check whether this worked before trying again."
+            ),
             Self::Timeout => format!("{name} did not answer in time."),
             Self::Busy => format!("Too many requests to {name} are waiting; try again."),
             Self::Remote { status, message } if (400..500).contains(status) => message.clone(),
@@ -484,7 +499,7 @@ impl Peers {
             return Err(PeerError::NotConnected);
         };
         if generation.is_some_and(|generation| generation != link.generation) {
-            return Err(PeerError::Closed);
+            return Err(PeerError::NotConnected);
         }
         let id = link.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, receiver) = oneshot::channel();
@@ -507,7 +522,7 @@ impl Peers {
         }
         frame["timeout_ms"] = json!(timeout.as_millis() as u64);
         if !link.send(frame.to_string()) {
-            return Err(PeerError::Closed);
+            return Err(PeerError::NotConnected);
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => reply.map(|reply| (reply, link.generation)),
@@ -556,6 +571,24 @@ impl Peers {
             return false;
         };
         link.generation == generation && link.send_binary(frame)
+    }
+
+    /// Resolves once the other host has nearly caught up on `generation`, or
+    /// at once when that has closed.
+    pub async fn caught_up(&self, host_id: &str, generation: u64) {
+        let link = lock(&self.inner.state)
+            .links
+            .get(host_id)
+            .filter(|link| link.generation == generation)
+            .cloned();
+        if let Some(link) = link {
+            let queued = || link.buffered.load(Ordering::Relaxed);
+            let _ = link
+                .in_flight
+                .clone()
+                .wait_for(|in_flight| in_flight + queued() <= TERMINAL_AHEAD_BYTES)
+                .await;
+        }
     }
 
     /// Closes the host's link if `generation` is still current, as one that
@@ -1052,7 +1085,7 @@ pub async fn pairing_blocked(app: &App) -> AppResult<Option<String>> {
     let host = crate::config::hostname(app.config.public_host());
     let tailnet = !matches!(host, "localhost" | "127.0.0.1" | "::1");
     Ok((tailnet && app.config.owner_login.is_none() && !app.access.password_set()).then(|| {
-        "Pairing is off because this server accepts any tailnet user. Set a password in Settings › Remote access, or install the service with --owner-login (sets PATTERM_OWNER_LOGIN) and restart it.".to_owned()
+        "Pairing is off because this server accepts any tailnet user. In Settings › Remote access, set a password or turn on Only me.".to_owned()
     }))
 }
 

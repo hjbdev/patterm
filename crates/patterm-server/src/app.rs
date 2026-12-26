@@ -1,5 +1,6 @@
 //! Application state, runtime initialization, and logging setup.
 
+use std::io::IsTerminal as _;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -15,6 +16,7 @@ use crate::agents::compaction::IdleCompaction;
 use crate::agents::files::WorktreeFiles;
 use crate::agents::requests::ParentRequests;
 use crate::agents::restart::Restarts;
+use crate::auto_permissions::AutoPermissions;
 use crate::auto_summaries::AutoSummaries;
 use crate::automations::Automations;
 use crate::bots::Bots;
@@ -26,7 +28,6 @@ use crate::database::Database;
 use crate::diffs::Diffs;
 use crate::error::AppError;
 use crate::events::Events;
-use crate::figures::Figures;
 use crate::harness::Harnesses;
 use crate::harnesses::models::ModelCatalog;
 use crate::harnesses::sign_in::SignInChecks;
@@ -37,8 +38,6 @@ use crate::lifecycle::Lifecycle;
 use crate::mcp::Tools;
 use crate::mcp::external::service::External;
 use crate::mcp::permissions::Approvals;
-use crate::memory::push::MemoryPush;
-use crate::memory::review::MemoryReview;
 use crate::outbound_http::OutboundHttp;
 use crate::pairing::Peers;
 use crate::projects::LaunchFence;
@@ -86,6 +85,7 @@ pub struct AppState {
     pub harnesses: Harnesses,
     pub agents: Agents,
     pub approvals: Approvals,
+    pub auto_permissions: AutoPermissions,
     pub parent_requests: ParentRequests,
     pub restarts: Restarts,
     pub compaction: IdleCompaction,
@@ -93,7 +93,6 @@ pub struct AppState {
     pub worktree_files: WorktreeFiles,
     pub model_catalog: ModelCatalog,
     pub sign_in_checks: SignInChecks,
-    pub figures: Figures,
     pub secrets: Secrets,
     pub remote_status: RemoteStatus,
     pub tailscale: Tailscale,
@@ -115,8 +114,6 @@ pub struct AppState {
     pub diffs: Diffs,
     pub timers: Timers,
     pub peers: Peers,
-    pub memory_review: MemoryReview,
-    pub memory_push: MemoryPush,
     pub history: HistoryService,
     pub auto_summaries: AutoSummaries,
     pub usage: Usage,
@@ -159,6 +156,7 @@ impl AppState {
             crate::browser::socket::register(&mut operations);
             crate::push::presence::register(&mut operations);
             crate::bots::socket::register(&mut operations);
+            crate::feed::register(&mut operations);
             Sockets::new(operations)
         });
 
@@ -170,6 +168,7 @@ impl AppState {
             harnesses: Harnesses::default(),
             agents: Agents::default(),
             approvals: Approvals::default(),
+            auto_permissions: AutoPermissions::new(&config.data_dir),
             parent_requests: ParentRequests::default(),
             restarts: Restarts::default(),
             compaction: IdleCompaction::default(),
@@ -177,7 +176,6 @@ impl AppState {
             worktree_files: WorktreeFiles::default(),
             model_catalog: ModelCatalog::default(),
             sign_in_checks: SignInChecks::default(),
-            figures: Figures::new(&config.data_dir),
             secrets: Secrets::new(&config.data_dir),
             remote_status,
             tailscale: overrides.tailscale.unwrap_or_default(),
@@ -201,8 +199,6 @@ impl AppState {
             diffs: Diffs::default(),
             timers: Timers::default(),
             peers: Peers::default(),
-            memory_review: MemoryReview::default(),
-            memory_push: MemoryPush::default(),
             history: HistoryService::default(),
             auto_summaries: AutoSummaries::default(),
             usage: Usage::default(),
@@ -267,7 +263,11 @@ pub fn init_logging() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(std::io::stderr().is_terminal())
+                    .with_writer(std::io::stderr),
+            )
             .try_init()?;
     }
     Ok(())

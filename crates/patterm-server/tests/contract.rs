@@ -6,10 +6,12 @@
 //! server's did, notifications round-trip as the client reads them, and
 //! status labels and app search round-trip.
 //!
-//! The hash golden came from the TypeScript `ServerAccess`
-//! (`app/Http/ServerAccess.ts`), bundled with esbuild and run under Node 26:
+//! The hash golden came from the TypeScript server's `ServerAccess`, run
+//! under Node 26:
 //! `hashPassword("correct horse ﬁ")`, then `signIn("correct horse fi")` with
 //! the clock at 1700000000000.
+
+#![expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -195,23 +197,6 @@ impl TestResponse {
         self
     }
 
-    fn assert_json_path_where<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        pred: impl FnOnce(T) -> bool,
-    ) -> &Self {
-        let body = self.json();
-        let actual =
-            json_at(&body, path).unwrap_or_else(|| panic!("missing JSON path {path:?} in {body}"));
-        let typed: T = serde_json::from_value(actual.clone())
-            .unwrap_or_else(|error| panic!("JSON path {path:?} decode failed ({error}): {actual}"));
-        assert!(
-            pred(typed),
-            "JSON path {path:?} predicate failed on {actual}"
-        );
-        self
-    }
-
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|value| value.to_str().ok())
     }
@@ -371,46 +356,75 @@ fn session_cookie(response: &TestResponse) -> String {
 }
 
 #[tokio::test]
-async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private() {
+async fn the_web_client_revalidates_assets_and_keeps_session_html_private() {
     let server = server(Some(node_access())).await;
     let app = &server.app;
-    let renderer = server._data.path().join("renderer");
-    let dir = renderer.join("experimental");
+    let dir = server._data.path().join("renderer");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(renderer.join("index.html"), "<head></head>Vue").unwrap();
     std::fs::write(
         dir.join("index.html"),
-        r#"<head></head><script src="./boot.js"></script>"#,
+        r#"<head></head><script src="/boot.js"></script>Rune"#,
     )
     .unwrap();
+    std::fs::write(dir.join("sw.js"), "worker").unwrap();
     let wasm = dir.join("app_bg.wasm");
     std::fs::write(&wasm, "first").unwrap();
 
-    let redirect = app.get("/experimental").header("host", HOST).await;
-    redirect.assert_status(307);
-    assert_eq!(redirect.header("location"), Some("/experimental/"));
-    assert!(
-        app.get("/")
+    // Links and tabs from when Rune was at /experimental/.
+    for (former, now) in [
+        ("/experimental", "/"),
+        ("/experimental/", "/"),
+        ("/experimental/usage", "/usage"),
+        (
+            "/experimental/projects/p/history?conversation=c&message=m",
+            "/projects/p/history?conversation=c&message=m",
+        ),
+        ("/experimental//evil.example", "/evil.example"),
+    ] {
+        let redirect = app.get(former).header("host", HOST).await;
+        redirect.assert_status(307);
+        assert_eq!(redirect.header("location"), Some(now), "{former}");
+    }
+
+    // Every page, old Vue ones included, is Rune with this browser's session.
+    for path in [
+        "/",
+        "/feed",
+        "/projects/p/agents/a",
+        "/projects/p/launches/l",
+    ] {
+        let page = app
+            .get(path)
             .header("host", HOST)
-            .await
-            .text()
-            .contains("Vue")
-    );
-    let page = app
-        .get("/experimental/")
-        .header("host", HOST)
-        .header("if-none-match", "*")
-        .await;
-    page.assert_ok();
-    assert!(page.text().contains("./boot.js"));
-    assert!(page.text().contains("&quot;signed_in&quot;:false"));
-    assert_eq!(page.header("cache-control"), Some("no-store"));
-    app.get("/experimental/missing.js")
+            .header("if-none-match", "*")
+            .await;
+        page.assert_ok();
+        assert!(page.text().contains("Rune"), "{path}");
+        assert!(page.text().contains("&quot;signed_in&quot;:false"));
+        assert_eq!(page.header("cache-control"), Some("no-store"));
+    }
+    app.get("/missing.js")
         .header("host", HOST)
         .await
         .assert_status(404);
+    let worker = app.get("/sw.js").header("host", HOST).await;
+    worker.assert_ok();
+    assert_eq!(
+        worker.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(worker.header("cache-control"), Some("no-cache"));
 
-    let url = "/experimental/app_bg.wasm";
+    // A Vue page left open reloads into Rune when it loads its next script.
+    let chunk = app
+        .get("/assets/SettingsPage-1a2b3c.js")
+        .header("host", HOST)
+        .await;
+    chunk.assert_ok();
+    assert_eq!(chunk.text(), "location.reload();");
+    assert_eq!(chunk.header("cache-control"), Some("no-store"));
+
+    let url = "/app_bg.wasm";
     let asset = app.get(url).header("host", HOST).await;
     asset.assert_ok();
     assert_eq!(asset.header("content-type"), Some("application/wasm"));
@@ -424,7 +438,7 @@ async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private()
     cached.assert_status(304);
     assert_eq!(cached.header("etag"), Some(tag));
     assert!(cached.text().is_empty());
-    std::fs::write(wasm, "other").unwrap();
+    std::fs::write(&wasm, "other").unwrap();
     let updated = app
         .get(url)
         .header("host", HOST)
@@ -433,6 +447,16 @@ async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private()
     updated.assert_ok();
     assert_eq!(updated.text(), "other");
     assert_ne!(updated.header("etag"), Some(tag));
+
+    // A configured directory that holds a Vue build gives way to the install's.
+    std::fs::remove_file(wasm).unwrap();
+    let installed = server._data.path().join("app/dist/renderer");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("index.html"), "<head></head>Installed").unwrap();
+    std::fs::write(installed.join("app_bg.wasm"), "").unwrap();
+    let page = app.get("/").header("host", HOST).await;
+    page.assert_ok();
+    assert!(page.text().contains("Installed"), "{}", page.text());
 }
 
 #[tokio::test]
@@ -461,7 +485,7 @@ async fn a_signed_in_cookie_matches_node() {
 
     // Node's 2023 cookie is expired, so a browser with it is refused and
     // reads as signed out.
-    app.get("/api/settings/layout")
+    app.get("/api/settings/appearance")
         .header("host", HOST)
         .header("cookie", format!("other=1; patterm_session={NODE_TOKEN}"))
         .await
@@ -494,7 +518,7 @@ async fn a_signed_in_cookie_matches_node() {
     // The real protected route now answers, and the page carries the state.
     // An ordinary request validates the cookie but never reissues it.
     let protected = app
-        .get("/api/settings/layout")
+        .get("/api/settings/appearance")
         .header("host", HOST)
         .header("cookie", &header)
         .await;
@@ -522,6 +546,7 @@ async fn a_signed_in_cookie_matches_node() {
         "<html><head></head><body></body></html>",
     )
     .expect("index");
+    std::fs::write(renderer.join("app_bg.wasm"), "").expect("client");
     let page = app
         .get("/")
         .header("host", HOST)
@@ -561,7 +586,7 @@ async fn a_signed_in_cookie_matches_node() {
     let issued = now_ms().to_string();
     let fresh = format!("{issued}.{}", node_signature(NODE_SECRET, &issued));
     for (token, status) in [(fresh.as_str(), 200), (NODE_TOKEN, 401), ("1.x", 401)] {
-        app.get("/api/settings/layout")
+        app.get("/api/settings/appearance")
             .header("host", HOST)
             .header("cookie", format!("other=1; patterm_session={token}"))
             .await
@@ -665,13 +690,13 @@ async fn rotating_the_password_closes_sockets_and_revokes_other_sessions() {
     assert_eq!(second_socket.close_code().await, Some(4001));
 
     for cookie in [&first_cookie, &second_cookie] {
-        app.get("/api/settings/layout")
+        app.get("/api/settings/appearance")
             .header("host", &host)
             .header("cookie", format!("patterm_session={cookie}"))
             .await
             .assert_status(401);
     }
-    app.get("/api/settings/layout")
+    app.get("/api/settings/appearance")
         .header("host", &host)
         .header("cookie", format!("patterm_session={rotated_cookie}"))
         .await
@@ -954,6 +979,7 @@ async fn settings_round_trip() {
         "conversationWidth": "default",
         "conversationBreakout": "off",
         "conversationToolNames": false,
+        "conversationAgentMessages": false,
         "historyImportToasts": true,
         "diffViewer": "drawer",
         "personalProject": false
@@ -969,9 +995,6 @@ async fn settings_round_trip() {
         .await
         .assert_ok()
         .assert_exact_json(&defaults);
-    get("/api/settings/layout")
-        .await
-        .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
     get("/api/settings/sidebar").await.assert_exact_json(
         json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] }),
     );
@@ -1014,18 +1037,6 @@ async fn settings_round_trip() {
         .await
         .assert_exact_json(&saved);
 
-    put(
-        "/api/settings/layout",
-        json!({ "terminalWidthPercent": 99.5 }),
-    )
-    .await
-    .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
-    put(
-        "/api/settings/layout",
-        json!({ "terminalWidthPercent": 29.5 }),
-    )
-    .await
-    .assert_status(422);
     let sidebar = json!({ "projects": ["project_1"], "sections": ["todos"], "knownProjects": ["project_1"], "knownSections": [] });
     put("/api/settings/sidebar", sidebar.clone())
         .await
@@ -1034,8 +1045,7 @@ async fn settings_round_trip() {
         .await
         .assert_exact_json(&sidebar);
 
-    // Appearance and sidebar changes refresh the workbench; the layout is
-    // each browser's own.
+    // Appearance and sidebar changes refresh the workbench.
     events.assert_dispatched_times::<DataChanged>(2);
 
     // A stored value that no longer reads gives the defaults.
@@ -1334,7 +1344,7 @@ async fn settings_round_trip() {
     assert_eq!(http.sent().len(), after, "nothing is sent after opting out");
 
     // Writes need this server's origin.
-    app.put("/api/settings/layout")
+    app.put("/api/settings/appearance")
         .header("host", HOST)
         .json(json!({}))
         .await
@@ -1930,6 +1940,14 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
     }
     let order = ids(&b.replies(6).await);
     assert_eq!(order[4..], [send, reads[4]], "{order:?}");
+
+    // A process that's slow to answer holds up only its own requests.
+    let other = json!({ "process_id": "process_2" });
+    b.call("take", other.clone()).await;
+    let send = b.send("send", p(json!({ "ms": 500 }))).await;
+    let queued = b.send("write", p(json!({}))).await;
+    let write = b.send("write", other).await;
+    assert_eq!(ids(&b.replies(3).await), [write, send, queued]);
 
     // Workbench changes reach every client as one patch, against the
     // snapshot a client loaded.
@@ -2730,8 +2748,20 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         platform: "macos",
         ..install.clone()
     };
+    let plan = updates::installer_plan(&mac, &staged, true, &env, "u").expect("a plan");
     assert_eq!(
-        updates::installer_plan(&mac, &staged, true, &env, "u").map(|_| ()),
+        plan.command,
+        root.join("target/release/patterm-service")
+            .display()
+            .to_string()
+    );
+    assert_eq!(plan.args[..3], ["job", "--unit", "u"]);
+    let other = updates::ReleaseInstall {
+        platform: "freebsd",
+        ..install.clone()
+    };
+    assert_eq!(
+        updates::installer_plan(&other, &staged, true, &env, "u").map(|_| ()),
         Err("Update this server with its installer.".into())
     );
 
@@ -3002,10 +3032,19 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             )
         );
         // Prereleases come from the release listing: drafts and other tags
-        // don't count.
+        // don't count. GitHub allows 125,000 characters of notes each.
+        let mut listing = vec![
+            json!({ "tag_name": "v9.0.0", "draft": true }),
+            json!({ "tag_name": "nightly" }),
+            json!({ "tag_name": "v1.4.0-rc.1" }),
+        ];
+        listing.extend((0..7).map(|n| json!({ "tag_name": format!("v1.3.{n}") })));
+        for release in &mut listing {
+            release["body"] = json!("n".repeat(125_000));
+        }
         files.lock().expect("files").insert(
-            "https://api.test/releases?per_page=30".into(),
-            json!([{ "tag_name": "v9.0.0", "draft": true }, { "tag_name": "nightly" }, { "tag_name": "v1.4.0-rc.1" }, { "tag_name": "v1.3.1" }]).to_string().into_bytes(),
+            "https://api.test/releases?per_page=10".into(),
+            json!(listing).to_string().into_bytes(),
         );
         let state: serde_json::Value = send("POST", "/api/updates/check", None)
             .await
@@ -4526,6 +4565,72 @@ async fn auto_summary_native_import_redaction_order() {
     }
 }
 
+/// A new database has no dictionary. One is trained as soon as there are
+/// enough messages, within the first import, and later conversations use it,
+/// even from one file, as OpenCode keeps them.
+#[tokio::test]
+async fn a_new_history_starts_compressing_during_its_first_import() {
+    use patterm_history::{History, ImportInputs, ImportRequest, Options, Provider, Source};
+    use sqlx::Connection as _;
+    let root = tempfile::tempdir().expect("root");
+    let source = root.path().join("opencode.db");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}?mode=rwc", source.display()))
+        .await
+        .expect("opencode.db");
+    sqlx::raw_sql(
+        "create table session_v2 (id text primary key, directory text, title text, version text,
+           time_created integer, time_updated integer, parent_id text, agent text, model text,
+           metadata text, time_archived integer);
+         create table session_message (id text primary key, session_id text, type text, seq integer,
+           time_created integer, time_updated integer, data text);
+         insert into session_v2 (id, directory, title, version, time_created, time_updated, metadata)
+           values ('a', '/work', 'Newer, so read first', '2', 2, 2, '{}'), ('b', '/work', 'Older', '2', 1, 1, '{}');
+         with recursive at(n) as (select 0 union all select n + 1 from at where n < 6049)
+         insert into session_message select 'm' || n, iif(n < 6000, 'a', 'b'), 'user', n, n, n,
+           json_object('files', json_array(), 'time', json_object(), 'text',
+             'Message ' || n || ': run the affected tests for module ' || (n * 7919) || ', then report what failed and why.')
+           from at;",
+    )
+    .execute(&mut db)
+    .await
+    .expect("conversations");
+    db.close().await.expect("close");
+
+    let path = root.path().join("history.db");
+    let history = History::open(&path, Options::default())
+        .await
+        .expect("history");
+    let inputs = ImportInputs {
+        sources: vec![Source::for_path(
+            Provider::Opencode,
+            source.to_str().expect("path"),
+            None,
+        )],
+        ..ImportInputs::default()
+    };
+    history
+        .ingest(&ImportRequest::default(), &inputs, &mut |_| {})
+        .await
+        .expect("import");
+    let mut db = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("history.db");
+    let stored: Vec<(String, String, i64)> = sqlx::query_as(
+        "select c.provider_conversation_id, typeof(m.text), count(*) from conversation_messages m
+         join conversations c on c.id = m.conversation_id group by 1, 2 order by 1, 2",
+    )
+    .fetch_all(&mut db)
+    .await
+    .expect("stored");
+    assert_eq!(
+        stored,
+        [
+            ("a".to_owned(), "text".to_owned(), 6000),
+            ("b".to_owned(), "blob".to_owned(), 50)
+        ]
+    );
+}
+
 async fn seed_summary_agent(
     db: &patterm_server::database::Database,
     process: &str,
@@ -5988,10 +6093,22 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
         assert_eq!(plan["label"], json!("Weekly limit"));
         assert_eq!(plan["currency"], json!("EUR"));
         assert!(close(&plan["monthlyPrice"], price), "{harness} price");
-        assert!(close(&plan["valuePerPointUsd"], per_point), "{harness} per point");
-        assert!(close(&plan["weeklyCapacityUsd"], weekly), "{harness} weekly");
-        assert!(close(&plan["monthlyCapacity"], monthly), "{harness} monthly");
-        assert!(close(&plan["valuePerUnit"], monthly / price), "{harness} value");
+        assert!(
+            close(&plan["valuePerPointUsd"], per_point),
+            "{harness} per point"
+        );
+        assert!(
+            close(&plan["weeklyCapacityUsd"], weekly),
+            "{harness} weekly"
+        );
+        assert!(
+            close(&plan["monthlyCapacity"], monthly),
+            "{harness} monthly"
+        );
+        assert!(
+            close(&plan["valuePerUnit"], monthly / price),
+            "{harness} value"
+        );
     }
     // Last week's Codex peak was 35%, leaving 65% unused at reset.
     let unused = &plan("codex")["unusedAtLastReset"];
@@ -6007,9 +6124,10 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
         plan("claude")["unusedAtLastReset"].is_null()
             || close(
                 &plan("claude")["unusedAtLastReset"]["percent"],
-                100.0 - claude_week["history"]["previousPeak"]
-                    .as_f64()
-                    .unwrap_or(100.0)
+                100.0
+                    - claude_week["history"]["previousPeak"]
+                        .as_f64()
+                        .unwrap_or(100.0)
             )
     );
 
@@ -6115,14 +6233,13 @@ async fn mcp_focus_and_opencode_bridge_auth() {
         "send_message",
         "get_conversation_output",
         "whoami",
-        "assistant_memory_read",
     ] {
         assert!(
             names.contains(&local),
             "bridge catalogue lacks {local}: {names:?}"
         );
     }
-    for gated in ["agent_request_reply", "execute"] {
+    for gated in ["agent_request_reply", "assistant_overview", "execute"] {
         assert!(!names.contains(&gated), "bridge catalogue lists {gated}");
     }
     let forged = mcp_request(
@@ -6255,15 +6372,18 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await
         .expect("external MCP");
     let figure_tools = [
-        "html_render",
-        "html_preview",
-        "template_list",
-        "template_get",
-        "template_publish",
         "figure_render",
         "figure_template_list",
         "figure_template_get",
         "figure_template_publish",
+    ];
+    // Offered to nobody. An agent that still knows one is told what replaced it.
+    let retired_tools = [
+        ("html_render", "figure_render"),
+        ("html_preview", "figure_render"),
+        ("template_list", "figure_template_list"),
+        ("template_get", "figure_template_list"),
+        ("template_publish", "figure_template_list"),
     ];
 
     for (identity, allowed) in [
@@ -6288,22 +6408,81 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
                 "{identity} catalogue: {tool}"
             );
         }
+        for (tool, replacement) in retired_tools {
+            assert!(!names.contains(&tool), "{identity} catalogue: {tool}");
+            let expected = if allowed {
+                replacement
+            } else {
+                "not available to bots"
+            };
+            for request in [
+                json!({ "tool": tool, "identity": identity, "args": {} }),
+                json!({ "tool": "help", "identity": identity, "args": { "tool": tool } }),
+            ] {
+                let reply = mcp_request(&socket, &request).await;
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains(expected)),
+                    "{identity} {tool}: {reply}"
+                );
+            }
+        }
+        if allowed {
+            let ran = mcp_request(
+                &socket,
+                &json!({
+                    "tool": "execute",
+                    "identity": identity,
+                    "args": { "code": "return await patterm.html_render({ title: 'Old', html: '<p>x</p>' })" }
+                }),
+            )
+            .await;
+            assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
+            assert!(
+                ran["result"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("Use figure_render")),
+                "{identity}: {ran}"
+            );
+        }
 
         let listed = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "query": "html_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "query": "figure_render" } }),
         )
         .await;
+        // A search gives signatures; the bare list doesn't.
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().all(|tool| tool["signature"].is_string())),
+            "{identity}: {listed}"
+        );
         let listed = listed["result"].to_string();
         assert_eq!(
-            listed.contains("template_get"),
+            listed.contains("figure_template_get"),
             allowed,
             "{identity} help list: {listed}"
         );
+        let all = mcp_request(
+            &socket,
+            &json!({ "tool": "help", "identity": identity, "args": {} }),
+        )
+        .await;
+        let all = all["result"]["tools"].as_array().expect("tools").clone();
+        assert!(all.len() > 50, "{identity}: {} tools", all.len());
+        for tool in &all {
+            let fields = tool.as_object().expect("tool");
+            assert!(
+                fields.len() == 2 && tool["name"].is_string() && tool["description"].is_string(),
+                "{identity}: {tool}"
+            );
+        }
 
         let described = mcp_request(
             &socket,
-            &json!({ "tool": "help", "identity": identity, "args": { "tool": "html_render" } }),
+            &json!({ "tool": "help", "identity": identity, "args": { "tool": "figure_render" } }),
         )
         .await;
         let ran = mcp_request(
@@ -6311,14 +6490,14 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             &json!({
                 "tool": "execute",
                 "identity": identity,
-                "args": { "code": "return await patterm.template_list({})" }
+                "args": { "code": "return await patterm.figure_template_list({})" }
             }),
         )
         .await;
         let called = mcp_request(
             &socket,
             &json!({
-                "tool": "template_get",
+                "tool": "figure_template_get",
                 "identity": identity,
                 "args": { "name": "status-cards/verdict" }
             }),
@@ -6326,12 +6505,27 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         .await;
         if allowed {
             assert_eq!(
-                described["result"]["name"], "html_render",
+                described["result"]["name"], "figure_render",
                 "{identity}: {described}"
             );
             assert!(
                 ran["result"].to_string().contains("templates"),
                 "{identity}: {ran}"
+            );
+            // A successful program reports each tool it used once.
+            let twice = mcp_request(
+                &socket,
+                &json!({
+                    "tool": "execute",
+                    "identity": identity,
+                    "args": { "code": "await patterm.figure_template_list({}); await patterm.figure_template_list({}); return 1" }
+                }),
+            )
+            .await;
+            assert_eq!(
+                twice["result"]["calls"],
+                json!([{ "server": "patterm", "tool": "figure_template_list", "ok": true }]),
+                "{identity}: {twice}"
             );
             assert!(
                 !called.to_string().contains("not available to bots"),
@@ -6348,7 +6542,7 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
             assert!(
                 ran["result"]["error"]["message"].as_str().is_some_and(
-                    |error| error.contains("Unknown Patterm tool patterm.template_list")
+                    |error| error.contains("Unknown Patterm tool patterm.figure_template_list")
                 ),
                 "{identity}: {ran}"
             );
@@ -6371,10 +6565,9 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
 }
 
 /// Native figures and templates round-trip through the real MCP tools and
-/// HTTP read routes, the figures switch gates them, and legacy HTML figures
-/// remain stored and readable for Vue.
+/// HTTP read routes, and the figures switch gates them.
 #[tokio::test]
-async fn native_figures_templates_and_legacy_html_round_trip() {
+async fn native_figures_and_templates_round_trip() {
     let server = server(None).await;
     let fixture = tempfile::Builder::new()
         .prefix("patterm-native-figures-")
@@ -6465,7 +6658,10 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert_eq!(template_figure["result"]["ok"], true, "{template_figure}");
-    assert_eq!(template_figure["result"]["ref"], "[patterm_figure:card_one]");
+    assert_eq!(
+        template_figure["result"]["ref"],
+        "[patterm_figure:card_one]"
+    );
     assert_eq!(template_figure["result"]["template"]["version"], 1);
     let template_sha = template_figure["result"]["sha256"]
         .as_str()
@@ -6483,7 +6679,11 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert_eq!(direct["result"]["ok"], true, "{direct}");
-    assert!(direct["result"]["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert!(
+        direct["result"]["sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.len() == 64)
+    );
     let direct_sha = direct["result"]["sha256"].as_str().unwrap().to_owned();
 
     let rejected = mcp_request(
@@ -6496,7 +6696,9 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     )
     .await;
     assert!(
-        rejected["error"].as_str().is_some_and(|error| error.contains("figure_render"))
+        rejected["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("figure_render"))
             || rejected.to_string().contains("html"),
         "legacy HTML key is rejected by figure_render: {rejected}"
     );
@@ -6533,7 +6735,9 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
         .expect("execute figures");
     assert_eq!(run_figures.len(), 1, "{executed}");
     assert_eq!(run_figures[0]["kind"], "native");
-    let execute_sha = run_figures[0]["sha256"].as_str().expect("execute figure sha");
+    let execute_sha = run_figures[0]["sha256"]
+        .as_str()
+        .expect("execute figure sha");
     let executed_stored = server
         .app
         .get(format!("/api/native-figures/{execute_sha}"))
@@ -6589,7 +6793,10 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     assert_eq!(history["versions"].as_array().map(Vec::len), Some(2));
     assert_eq!(history["versions"][0]["version"], 2);
     assert_eq!(history["versions"][0]["published_by"]["role"], "agent");
-    assert_eq!(history["versions"][0]["published_by"]["name"], "Orchestrator");
+    assert_eq!(
+        history["versions"][0]["published_by"]["name"],
+        "Orchestrator"
+    );
     let example = server
         .app
         .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=1")
@@ -6600,7 +6807,11 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     assert_eq!(example["name"], "cards/verdict");
     assert_eq!(example["version"], 1);
     assert_eq!(example["script"], script);
-    assert!(example["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert!(
+        example["sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.len() == 64)
+    );
     assert_eq!(example["data"]["title"], "Example 1");
     server
         .app
@@ -6618,29 +6829,7 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
         "reading an example never changes saved template versions"
     );
 
-    // Legacy HTML figures keep their own store and endpoint for Vue.
-    let legacy = mcp_request(
-        &socket,
-        &json!({
-            "tool": "html_render",
-            "identity": "identity-orch",
-            "args": { "title": "Legacy", "html": "<!doctype html><p>Still here</p>" }
-        }),
-    )
-    .await;
-    assert_eq!(legacy["result"]["ok"], true, "{legacy}");
-    let legacy_sha = legacy["result"]["sha256"].as_str().expect("legacy sha");
-    let legacy_stored = server
-        .app
-        .get(format!("/api/figures/{legacy_sha}"))
-        .header("host", HOST)
-        .await;
-    legacy_stored.assert_ok();
-    assert!(legacy_stored.json()["page"]["html"]
-        .as_str()
-        .is_some_and(|html| html.contains("Still here")));
-
-    // Turning figures off hides and refuses both HTML and native tools.
+    // Turning figures off hides and refuses their tools.
     server
         .app
         .put("/api/settings/figures")
@@ -6652,7 +6841,7 @@ async fn native_figures_templates_and_legacy_html_round_trip() {
     patterm_server::figures::enabled(&server.app.db)
         .await
         .expect("reload figures switch");
-    for tool in ["figure_render", "html_render", "figure_template_list", "template_list"] {
+    for tool in ["figure_render", "html_render", "figure_template_list"] {
         let reply = mcp_request(
             &socket,
             &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),
@@ -8273,6 +8462,27 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
         .json();
     assert_eq!(listed["worktrees"].as_array().map(Vec::len), Some(2));
 
+    // One whose directory is gone isn't listed until it's back, unless its
+    // repository is missing too, as on a drive that isn't mounted. The main
+    // checkout is its own repository, so it goes either way.
+    let away = folders.path().join("away");
+    let main = linked["worktree"]["id"].as_str().expect("id");
+    for (from, shown) in [(&path, main), (&repo, worktree.as_str())] {
+        std::fs::rename(from, &away).expect("move away");
+        let listed: serde_json::Value = get(format!("/api/projects/{project}/worktrees"))
+            .await
+            .assert_ok()
+            .json();
+        let ids: Vec<_> = listed["worktrees"]
+            .as_array()
+            .expect("worktrees")
+            .iter()
+            .map(|row| &row["id"])
+            .collect();
+        assert_eq!(ids, [shown]);
+        std::fs::rename(&away, from).expect("move back");
+    }
+
     // Abandoning forgets the registration; the directory and branch stay.
     send("DELETE", format!("/api/worktrees/{worktree}"), json!({}))
         .await
@@ -8286,6 +8496,118 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     get(format!("/api/worktrees/{worktree}/diff"))
         .await
         .assert_status(404);
+
+    // An agent that abandons one deletes the directory too, unless work
+    // would be lost or something still runs there. A refusal changes nothing.
+    let linked_again: serde_json::Value = send(
+        "POST",
+        format!("/api/projects/{project}/worktrees/link"),
+        json!({ "worktree_path": path }),
+    )
+    .await
+    .json();
+    let worktree = linked_again["worktree"]["id"].as_str().expect("id");
+    let remove = async || {
+        let actor = patterm_server::timeline::Actor::user();
+        patterm_server::worktrees::remove(app, worktree, &actor)
+            .await
+            .map(|removed| removed.deleted)
+            .map_err(|error| error.to_string())
+    };
+    let refused = remove().await.expect_err("untracked file");
+    assert!(refused.contains("untracked"), "{refused}");
+    git(&path, &["add", "b.txt"]);
+    git(&path, &["checkout", "-q", "--detach"]);
+    git(&path, &["commit", "-qm", "two"]);
+    std::fs::write(format!("{path}/b.txt"), "stashed\n").expect("write");
+    git(&path, &["stash", "-q"]);
+    let refused = remove().await.expect_err("a commit only a stash has");
+    assert!(refused.contains("any branch"), "{refused}");
+    git(&path, &["checkout", "-q", "-B", "patterm/feature-one"]);
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        git(&path, &["update-index", &format!("--{flag}"), "b.txt"]);
+        let refused = remove().await.expect_err(flag);
+        assert!(refused.contains("b.txt"), "{refused}");
+        git(&path, &["update-index", &format!("--no-{flag}"), "b.txt"]);
+    }
+    let mut running = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(&path)
+        .spawn()
+        .expect("sleep");
+    let refused = remove().await.expect_err("a process in the directory");
+    running.kill().expect("kill");
+    running.wait().expect("wait");
+    assert!(refused.contains("in use by"), "{refused}");
+    get(format!("/api/worktrees/{worktree}/diff"))
+        .await
+        .assert_ok();
+    assert_eq!(remove().await, Ok(true));
+    assert!(!std::path::Path::new(&path).exists());
+    git(
+        &repo,
+        &["rev-parse", "--verify", "-q", "patterm/feature-one"],
+    );
+
+    // A project deleted while Git is still making its worktree keeps the
+    // folder, which may be in use. The hook holds Git there until then.
+    let late = folders.path().join("late");
+    let held = folders.path().join("held");
+    let late = late.to_str().expect("UTF-8").to_owned();
+    std::fs::create_dir(&late).expect("late");
+    git(&late, &["init", "-q", "-b", "main"]);
+    git(&late, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let hooks = format!("{late}/.git/hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks");
+    let hook = format!("{hooks}/post-checkout");
+    let wait = held.display();
+    let script = |body: &str| {
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).expect("hook");
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("executable");
+    };
+    git(&late, &["config", "core.hooksPath", &hooks]);
+    let deleted: serde_json::Value = send("POST", "/api/projects".into(), json!({ "path": late }))
+        .await
+        .assert_ok()
+        .json();
+    let deleted = deleted["project"]["id"].as_str().expect("id");
+    // A failing hook fails the request once the folder exists, so it's listed.
+    script("exit 1");
+    let path = format!("/api/projects/{deleted}/worktrees");
+    let failed = send("POST", path.clone(), json!({ "name": "Bad Hook" })).await;
+    assert!(!failed.status.is_success());
+    let listed: serde_json::Value = get(path).await.assert_ok().json();
+    let bad_hook = format!("{late}/.worktrees/bad-hook");
+    assert_eq!(listed["worktrees"][0]["worktreePath"], bad_hook);
+
+    script(&format!(
+        "touch {wait}; while [ -e {wait} ]; do sleep 0.02; done"
+    ));
+    let draft = format!("{late}/.worktrees/too-late/draft.txt");
+    let (made, ()) = tokio::join!(
+        async {
+            send(
+                "POST",
+                format!("/api/projects/{deleted}/worktrees"),
+                json!({ "name": "Too Late" }),
+            )
+            .await
+        },
+        async {
+            while !held.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            std::fs::write(&draft, "mine").expect("draft");
+            send("DELETE", format!("/api/projects/{deleted}"), json!({}))
+                .await
+                .assert_ok();
+            std::fs::remove_file(&held).expect("let Git finish");
+        }
+    );
+    made.assert_status(409).assert_exact_json(json!({ "message":
+        "Something this needs, such as its project, has been deleted. Refresh and try again." }));
+    assert_eq!(std::fs::read_to_string(&draft).expect("draft"), "mine");
 
     // Timers: a reminder with the default message. The owner is a real
     // process row so the registration guard accepts it.
@@ -8306,6 +8628,23 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     .await
     .assert_status(422)
     .assert_exact_json(json!({ "message": "seconds must be zero or more" }));
+    for (seconds, owner, message) in [
+        (1e19, "process_1", "A timer can wait at most a year"),
+        (
+            60.0,
+            "process_gone",
+            "The timer's owner process no longer exists",
+        ),
+    ] {
+        send(
+            "POST",
+            "/api/timers".into(),
+            json!({ "seconds": seconds, "owner_process_id": owner }),
+        )
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": message }));
+    }
     let timer: serde_json::Value = send(
         "POST",
         "/api/timers".into(),
@@ -8402,7 +8741,7 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
             400,
         ),
     ] {
-        app.post(&format!("/api/upload?{query}"))
+        app.post(format!("/api/upload?{query}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .body("hello\n")
@@ -8605,7 +8944,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
     // and the original stays where it was uploaded.
     let upload = |name: &str, body: Vec<u8>| {
         let request = app
-            .post(&format!("/api/upload?name={name}"))
+            .post(format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .body(body);
@@ -8765,7 +9104,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         assert_eq!(std::fs::read(&path).expect("original"), body);
     }
     for name in ["big.mp4", "big.bin"] {
-        app.post(&format!("/api/upload?name={name}"))
+        app.post(format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
             .header(
@@ -8808,11 +9147,17 @@ async fn agent_files_search_and_resolve_prompt_files() {
         assert_eq!(archive.name, "Bundle.zip");
         assert_eq!(archive.mime, "application/zip");
         assert_eq!(archive.size, length);
-        assert_eq!(archive.path, std::fs::canonicalize(path).unwrap().display().to_string());
+        assert_eq!(
+            archive.path,
+            std::fs::canonicalize(path).unwrap().display().to_string()
+        );
         assert!(!std::path::Path::new(&format!("{}.txt", archive.path)).exists());
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive.path).unwrap()).unwrap();
         let mut contents = Vec::new();
-        zip.by_name("source.bin").unwrap().read_to_end(&mut contents).unwrap();
+        zip.by_name("source.bin")
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
         assert_eq!(contents, original);
     }
     // Other ISO media and Matroska files are not videos here.
@@ -9312,6 +9657,37 @@ async fn bots_round_trip() {
             "voice": { "available": false, "active": false },
             "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
         }));
+
+    // A bot this version can't read is left out, and nothing is saved over
+    // it, even when another bot needs its profile copied.
+    let stored = || async {
+        let raw = patterm_server::settings::read_raw(&app.db, "bots.v1")
+            .await
+            .expect("read bot settings")
+            .expect("bot settings");
+        serde_json::from_str::<serde_json::Value>(&raw).expect("bot settings JSON")
+    };
+    let mut value = stored().await;
+    let bots = value["bots"].as_array_mut().expect("bots");
+    bots[1].as_object_mut().expect("helper").remove("harness");
+    let mut newer = saved["bots"][1].clone();
+    newer["id"] = json!("newer");
+    newer["name"] = json!("Newer");
+    newer["harness"] = json!("from-a-newer-version");
+    bots.push(newer);
+    sqlx::query("update settings set value = ? where key = 'bots.v1'")
+        .bind(value.to_string())
+        .execute(app.db.write())
+        .await
+        .expect("seed");
+    let overview: serde_json::Value = get("/api/settings/bots").await.json();
+    assert_eq!(overview["bots"].as_array().map(Vec::len), Some(2));
+    let refused = put(json!({ "userName": "Sam" })).await;
+    refused.assert_status(422);
+    let refused: serde_json::Value = refused.json();
+    let message = refused["message"].as_str().expect("message");
+    assert!(message.contains("can't read Newer"), "{message}");
+    assert_eq!(stored().await, value);
 }
 
 /// A client that reconnects reads each bot's live presence with its states:
@@ -9389,6 +9765,9 @@ async fn voice_start_over_socket_requires_the_controlling_client() {
     )
     .await
     .expect("seed voice session");
+    // Routes the bot's process to its session, as a launch does. No host is
+    // attached, so following its events fails, which this test does not need.
+    let _ = app.0.agents.track(&app.0, "session_assistant").await;
     let router = app.clone().into_router();
     tokio::spawn(async move {
         axum::serve(
@@ -9452,6 +9831,57 @@ async fn voice_start_over_socket_requires_the_controlling_client() {
 }
 
 #[tokio::test]
+async fn opening_an_agent_that_cannot_wake_says_why() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, None).await;
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into projects (id, name, path, created_at, updated_at) values
+           ('project_gone', 'Gone', '/nowhere', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_gone', 'project_gone', 'agent', 'Gone', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, resume_id, mcp_identity, interface_mode, cwd, started_at, runtime_state) values
+           ('session_gone', 'project_gone', 'process_gone', 'codex', 'agent', 'thread_gone', 'mcp_gone', 'integrated', '/nowhere/gone', '2026-12-01T00:00:00.000Z',
+            json_object('hibernatedAt', '2026-12-01T00:00:00.000Z'))",
+    )
+    .await
+    .expect("sleeping agent");
+    app.agents
+        .reconcile(app, Default::default())
+        .await
+        .expect("reconcile");
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let mut client = Client::connect(port, Some(&origin)).await.expect("client");
+    // Rune offers a sync token and older clients don't; their replies are built apart.
+    for sync in [json!({ "sync": "" }), json!({})] {
+        let mut args =
+            json!({ "process_id": "process_gone", "subscribed": true, "snapshot": true });
+        args.as_object_mut()
+            .expect("object")
+            .extend(sync.as_object().expect("object").clone());
+        let reply = client.call("patterm:agent:subscribe", args).await;
+        let error = reply["result"]["wake_error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("its folder is missing: /nowhere/gone."),
+            "{reply}"
+        );
+        assert!(reply["result"]["conversation"].is_object(), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn bot_send_with_a_client_message_id_never_delivers_twice() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -9509,7 +9939,12 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
 
     // A retry of a message that was stored returns it and delivers nothing:
     // this bot has no live host, so a delivery would fail.
-    let retried = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01")).await;
+    let retried = first
+        .call(
+            "patterm:bot:send",
+            send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01"),
+        )
+        .await;
     assert_eq!(
         retried["result"]["message"]["id"], "msg_stored",
         "{retried}"
@@ -9523,7 +9958,12 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
 
     // A new message really is delivered; failing, it stores nothing, so the
     // client can retry it.
-    let failed = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a02")).await;
+    let failed = first
+        .call(
+            "patterm:bot:send",
+            send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a02"),
+        )
+        .await;
     assert!(failed["error"].is_string(), "{failed}");
     assert_eq!(count().await, 1);
     let not_uuid = first.call("patterm:bot:send", send("client_3")).await;
@@ -11180,399 +11620,6 @@ async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
     assert!(!scratch.path().join("escaped").exists());
 }
 
-/// The semantic-search routes are owner-local: sign-in is required, a boot or
-/// status read never starts a download, and a verified model reports as
-/// installed without touching the network.
-#[tokio::test]
-async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
-    use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
-    use patterm_server::history::HistoryHome;
-    use patterm_server::history::model_installer::InstallState;
-
-    let server = server(Some(node_access())).await;
-    let app = &server.app;
-    let home = tempfile::tempdir().expect("history home");
-    let data_dir = server._data.path().to_path_buf();
-    app.history
-        .start(
-            app,
-            &data_dir,
-            &HistoryHome::Isolated(home.path().to_path_buf()),
-            false,
-        )
-        .await
-        .expect("history");
-
-    // Without a cookie, the status, install and cancel routes are refused.
-    app.get("/api/settings/semantic-search")
-        .header("host", HOST)
-        .await
-        .assert_status(401);
-    for path in [
-        "/api/settings/semantic-search/install",
-        "/api/settings/semantic-search/cancel",
-        "/api/settings/semantic-search/rebuild",
-        "/api/settings/semantic-search/remove",
-    ] {
-        app.post(path)
-            .header("host", HOST)
-            .header("origin", ORIGIN)
-            .json(json!({}))
-            .await
-            .assert_status(401);
-    }
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "enabled": false }))
-        .await
-        .assert_status(401);
-
-    // The owner signs in as the TypeScript server's password does.
-    let response = app
-        .post("/api/login")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "password": "correct horse fi" }))
-        .await;
-    response.assert_ok();
-    let set_cookie = response
-        .header("set-cookie")
-        .expect("set-cookie")
-        .to_owned();
-    let token = set_cookie
-        .strip_prefix("patterm_session=")
-        .and_then(|rest| rest.split_once(';'))
-        .map(|(token, _)| token)
-        .expect("cookie value");
-    let cookie = format!("patterm_session={token}");
-
-    let model = model_path(&data_dir);
-    let model_dir = model.parent().expect("model directory").to_path_buf();
-
-    // Missing on boot, and neither boot nor a status read creates the model
-    // directory or starts an operation.
-    assert!(!model_dir.exists());
-    app.get("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("cookie", &cookie)
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", false)
-        .assert_json_path("model.label", "EmbeddingGemma 2")
-        .assert_json_path("model.quantization", "Q8_0")
-        .assert_json_path("model.bytes", MODEL_BYTES)
-        .assert_json_path("model.license", "Apache-2.0")
-        .assert_json_path("model.dimensions", 512)
-        .assert_json_path("model.install.status", "absent")
-        .assert_json_path("index.state", "off")
-        .assert_json_path_where("threads", |threads: u16| (1..=4).contains(&threads));
-    app.get("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("cookie", &cookie)
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "absent");
-    assert!(!model_dir.exists());
-    {
-        let running = app.history.get().expect("history running");
-        assert_eq!(
-            running.semantic.installer().state(),
-            InstallState::Absent,
-            "boot and GET must not start an install"
-        );
-        assert!(!running.semantic.installed());
-    }
-
-    // Enabling needs a verified model; turning off is always allowed.
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "enabled": true }))
-        .await
-        .assert_status(422)
-        .assert_exact_json(json!({
-            "message": "Install the embedding model before turning on semantic search"
-        }));
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "enabled": false }))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", false);
-
-    // A verified file and marker, created without downloading the model,
-    // reports as installed. The sparse file keeps the fixture small on disk.
-    std::fs::create_dir_all(&model_dir).expect("model directory");
-    let file = std::fs::File::create(&model).expect("model");
-    file.set_len(MODEL_BYTES).expect("sparse model");
-    std::fs::write(
-        model_dir.join("installed.json"),
-        json!({
-            "id": MODEL_ID,
-            "sha256": MODEL_SHA256,
-            "bytes": MODEL_BYTES,
-            "installedAt": "2026-01-01T00:00:00Z"
-        })
-        .to_string(),
-    )
-    .expect("marker");
-
-    app.get("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("cookie", &cookie)
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "installed")
-        .assert_json_path("index.state", "off");
-
-    // With a verified model, the owner can turn search on, and can always turn
-    // it off again. The worker is woken, not given a download.
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "enabled": true }))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", true);
-    app.get("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("cookie", &cookie)
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", true);
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "enabled": false }))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", false);
-
-    // Install is a no-op for the verified model, and cancel leaves it alone;
-    // both stay offline because there is nothing to download.
-    app.post("/api/settings/semantic-search/install")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "installed");
-    app.post("/api/settings/semantic-search/cancel")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "installed");
-
-    for entry in std::fs::read_dir(&model_dir).expect("model directory") {
-        let name = entry
-            .expect("entry")
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            !name.ends_with(".partial") && !name.ends_with(".tmp"),
-            "a route left a temporary file: {name}"
-        );
-    }
-
-    // Rebuild requires search on and a verified model. Removal requires the
-    // explicit confirmation and deletes the model and index, not history.
-    app.put("/api/settings/semantic-search")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "enabled": true }))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", true);
-    app.post("/api/settings/semantic-search/rebuild")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", true);
-    for body in [
-        json!({}),
-        json!({ "confirmed": false }),
-        json!({ "confirmed": true, "extra": 1 }),
-    ] {
-        app.post("/api/settings/semantic-search/remove")
-            .header("host", HOST)
-            .header("origin", ORIGIN)
-            .header("cookie", &cookie)
-            .json(body)
-            .await
-            .assert_status(422);
-    }
-    app.post("/api/settings/semantic-search/remove")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({ "confirmed": true }))
-        .await
-        .assert_ok()
-        .assert_json_path("enabled", false)
-        .assert_json_path("model.install.status", "absent")
-        .assert_json_path("index.state", "off");
-    assert!(!model_dir.exists(), "removal deleted the model directory");
-    assert!(!model.exists());
-}
-
-/// Signs the owner in for the semantic-search route tests.
-async fn semantic_owner_cookie(app: &TestApp) -> String {
-    let response = app
-        .post("/api/login")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .json(json!({ "password": "correct horse fi" }))
-        .await;
-    response.assert_ok();
-    let set_cookie = response
-        .header("set-cookie")
-        .expect("set-cookie")
-        .to_owned();
-    let token = set_cookie
-        .strip_prefix("patterm_session=")
-        .and_then(|rest| rest.split_once(';'))
-        .map(|(token, _)| token)
-        .expect("cookie value");
-    format!("patterm_session={token}")
-}
-
-/// The status checks the disk rather than trusting a cached Installed, and a
-/// late install is refused once history has closed admission.
-#[tokio::test]
-async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
-    use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
-    use patterm_server::history::HistoryHome;
-    use patterm_server::history::model_installer::InstallState;
-
-    let server = server(Some(node_access())).await;
-    let app = &server.app;
-    let data_dir = server._data.path().to_path_buf();
-    let model = model_path(&data_dir);
-    let model_dir = model.parent().expect("model directory").to_path_buf();
-    std::fs::create_dir_all(&model_dir).expect("model directory");
-    std::fs::File::create(&model)
-        .expect("model")
-        .set_len(MODEL_BYTES)
-        .expect("sparse model");
-    let marker = model_dir.join("installed.json");
-    let marker_json = json!({
-        "id": MODEL_ID,
-        "sha256": MODEL_SHA256,
-        "bytes": MODEL_BYTES,
-        "installedAt": "2026-01-01T00:00:00Z"
-    })
-    .to_string();
-    std::fs::write(&marker, &marker_json).expect("marker");
-
-    // Build history only after the files exist, so the installer's cached
-    // state starts as Installed.
-    let home = tempfile::tempdir().expect("history home");
-    let running = app
-        .history
-        .start(
-            app,
-            &data_dir,
-            &HistoryHome::Isolated(home.path().to_path_buf()),
-            false,
-        )
-        .await
-        .expect("history");
-    let cookie = semantic_owner_cookie(app).await;
-    let get = || {
-        app.get("/api/settings/semantic-search")
-            .header("host", HOST)
-            .header("cookie", cookie.clone())
-    };
-
-    get()
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "installed");
-
-    // A cached Installed is not trusted after the marker disappears.
-    std::fs::remove_file(&marker).expect("marker");
-    get()
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "absent");
-
-    // Nor after the model disappears while the marker remains.
-    std::fs::write(&marker, &marker_json).expect("marker");
-    std::fs::remove_file(&model).expect("model");
-    get()
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "absent");
-
-    // The cached state itself is still Installed; the route checks the disk.
-    {
-        let running = app.history.get().expect("history running");
-        assert_eq!(
-            running.semantic.installer().state(),
-            InstallState::Installed
-        );
-    }
-
-    // The global shutdown transition closes admission synchronously, before
-    // any drain awaits. A delayed caller already holding this Running is
-    // refused, and an authenticated POST that resolves it afterwards cannot
-    // spawn a worker either.
-    running.close_install();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !running.semantic.installer().start(&app.http),
-        "the transition-closed installer refuses a delayed start"
-    );
-    assert_eq!(
-        running.semantic.installer().state(),
-        InstallState::Installed,
-        "refusal does not start progress"
-    );
-    app.post("/api/settings/semantic-search/install")
-        .header("host", HOST)
-        .header("origin", ORIGIN)
-        .header("cookie", &cookie)
-        .json(json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("model.install.status", "absent");
-    // The eventual stop still closes, cancels and settles.
-    running.stop().await;
-    assert!(
-        !running.semantic.installer().start(&app.http),
-        "the stopped installer refuses a start"
-    );
-
-    // No worker created a model or a temporary file.
-    assert!(!model.exists());
-    for entry in std::fs::read_dir(&model_dir).expect("model directory") {
-        let name = entry
-            .expect("entry")
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            !name.ends_with(".partial") && !name.ends_with(".tmp"),
-            "a late install left {name}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn bot_chat_send_chat_message_and_messages_pagination() {
     use patterm_protocol::bots::{BotMessageChannel, BotMessageRole};
@@ -11628,9 +11675,8 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         parent_process_id: None,
         project_path: None,
     };
-    let listed = |c: Option<&Caller>| -> Vec<&'static str> {
-        tools.listed(c).map(|t| t.name).collect()
-    };
+    let listed =
+        |c: Option<&Caller>| -> Vec<&'static str> { tools.listed(c).map(|t| t.name).collect() };
     assert!(!listed(None).contains(&"timer_set"));
     for timer_tool in [
         "timer_fire_when_reported_any",
@@ -11658,7 +11704,10 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         "automation_run_now",
         "automation_runs",
     ] {
-        assert!(!CORE_TOOLS.contains(&auto_tool), "{auto_tool} must not be core");
+        assert!(
+            !CORE_TOOLS.contains(&auto_tool),
+            "{auto_tool} must not be core"
+        );
         assert!(listed(None).contains(&auto_tool), "missing {auto_tool}");
     }
 
@@ -11729,17 +11778,18 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
         .await
         .assert_ok()
         .json();
-    let has_turn_finished = notices["items"]
-        .as_array()
-        .is_some_and(|items| {
-            items.iter().any(|n| {
-                n["kind"] == "turn_finished"
-                    && n["body"]
-                        .as_str()
-                        .is_some_and(|b| b.contains("Second bot reply"))
-            })
-        });
-    assert!(has_turn_finished, "expected TurnFinished notification: {notices}");
+    let has_turn_finished = notices["items"].as_array().is_some_and(|items| {
+        items.iter().any(|n| {
+            n["kind"] == "turn_finished"
+                && n["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("Second bot reply"))
+        })
+    });
+    assert!(
+        has_turn_finished,
+        "expected TurnFinished notification: {notices}"
+    );
 
     let page1: serde_json::Value = server
         .app
@@ -11757,7 +11807,9 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
     let cursor = page1["nextBefore"].as_str().expect("nextBefore");
     let page2: serde_json::Value = server
         .app
-        .get(&format!("/api/bots/assistant/messages?limit=2&before={cursor}"))
+        .get(format!(
+            "/api/bots/assistant/messages?limit=2&before={cursor}"
+        ))
         .header("host", HOST)
         .await
         .assert_ok()
@@ -11772,8 +11824,80 @@ async fn bot_chat_send_chat_message_and_messages_pagination() {
     mcp.stop();
 }
 
+/// An automation's agent stops once it has reported and then stayed idle for
+/// 10 minutes. One that is working, was used since, hasn't reported, or was resumed
+/// after its run ended stays.
+#[tokio::test]
+async fn an_automation_agent_stops_once_it_has_reported_and_gone_idle() {
+    let server = server(None).await;
+    let app = &server.app;
+    let ago = |minutes: i64| {
+        patterm_server::time::iso(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes))
+    };
+    let (long_ago, lately) = (ago(11), ago(9));
+    let mut sql = "insert into projects (id, name, path, created_at, updated_at) values ('p', 'P', '/p', '', '');
+         insert into automations (id, name, trigger_json, timezone, action_type, action_json, target_json, status, created_by_type, created_at, updated_at)
+           values ('a', 'A', '{}', 'UTC', 'prompt', '{}', '{}', 'done', 'user', '', '');"
+        .to_owned();
+    for (id, activity, updated, status, reported) in [
+        ("done", "idle", &long_ago, "reported", Some(&long_ago)),
+        ("replied to", "idle", &lately, "reported", Some(&long_ago)),
+        (
+            "just reported",
+            "idle",
+            &long_ago,
+            "reported",
+            Some(&lately),
+        ),
+        ("working", "working", &long_ago, "reported", Some(&long_ago)),
+        (
+            "asking",
+            "permission",
+            &long_ago,
+            "reported",
+            Some(&long_ago),
+        ),
+        ("unreported", "idle", &long_ago, "running", None),
+        ("resumed", "idle", &long_ago, "reported", Some(&long_ago)),
+    ] {
+        let reported = reported.map_or("null".to_owned(), |at| format!("'{at}'"));
+        sql.push_str(&format!(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at)
+               values ('{id}', 'p', 'agent', 'A', 'running', '{activity}', '', '{updated}');
+             insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity)
+               values ('s {id}', 'p', '{id}', 'claude', 'orchestrator', '', '/p', 'i {id}');
+             insert into automation_runs (id, automation_id, scheduled_for, process_id, status, reported_at, created_at)
+               values ('r {id}', 'a', '', '{id}', '{status}', {reported}, '');"
+        ));
+    }
+    sql.push_str("update automation_runs set finished_at = reported_at where id = 'r resumed'");
+    run_sql(&app.db, &sql).await.expect("fixture");
+
+    let scheduler = tokio::spawn(patterm_server::automations::Automations::run(app.0.clone()));
+    app.automations.ready();
+    let stopped = async || -> Vec<String> {
+        sqlx::query_scalar("select id from processes where status != 'running'")
+            .fetch_all(app.db.read())
+            .await
+            .expect("processes")
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while stopped().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the idle agent stops");
+    // Long enough for any other agent it was stopping.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    scheduler.abort();
+    assert_eq!(stopped().await, ["done"]);
+}
+
 #[tokio::test]
 async fn automations_round_trip_psychoscript_and_creation_approvals() {
+    use std::time::Duration;
+
     use patterm_protocol::harness_host::PermissionReply;
     use patterm_protocol::mcp_servers::McpToolPolicy;
 
@@ -11897,14 +12021,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     assert!(resumed["next_run_at"].as_str().is_some());
 
     // Run 1 -> quiet, state.count = 1.
-    let run1: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{auto_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let run1: serde_json::Value =
+        send("POST", format!("/api/automations/{auto_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     assert_eq!(run1["outcome"], json!("quiet"));
     assert_eq!(run1["state_changed"], json!(true));
     get(&format!("/api/automations/{auto_id}"))
@@ -11915,14 +12036,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         .assert_json_path("last_outcome", "quiet");
 
     // Run 2 -> fired ("Threshold 2"), state.count = 2, delivered to bot inbox.
-    let run2: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{auto_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let run2: serde_json::Value =
+        send("POST", format!("/api/automations/{auto_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     let run2_id = run2["id"].as_str().expect("run2 id").to_owned();
     assert_eq!(run2["outcome"], json!("fired"));
     assert_eq!(run2["output"], json!("Threshold 2"));
@@ -11952,10 +12070,12 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         .await
         .assert_ok()
         .assert_json_path("outcome", "fired");
-    get(&format!("/api/automation-runs?automation_id={auto_id}&limit=10"))
-        .await
-        .assert_ok()
-        .assert_json_path("runs.0.id", json!(run2_id));
+    get(&format!(
+        "/api/automation-runs?automation_id={auto_id}&limit=10"
+    ))
+    .await
+    .assert_ok()
+    .assert_json_path("runs.0.id", json!(run2_id));
 
     // One-shot At trigger transitions active -> done when fired.
     let once: serde_json::Value = send(
@@ -11972,20 +12092,79 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     .assert_ok()
     .json();
     let once_id = once["id"].as_str().expect("once id").to_owned();
-    let once_run: serde_json::Value = send(
-        "POST",
-        format!("/api/automations/{once_id}/run"),
-        json!({}),
-    )
-    .await
-    .assert_ok()
-    .json();
+    let once_run: serde_json::Value =
+        send("POST", format!("/api/automations/{once_id}/run"), json!({}))
+            .await
+            .assert_ok()
+            .json();
     assert_eq!(once_run["outcome"], json!("fired"));
     get(&format!("/api/automations/{once_id}"))
         .await
         .assert_ok()
         .assert_json_path("status", "done")
         .assert_json_path("next_run_at", json!(null));
+
+    // The scheduler runs overdue automations once each, and one that fails
+    // isn't retried until its next time.
+    let mut overdue = Vec::new();
+    for (name, code) in [
+        ("Broken", "throw new Error('broken');"),
+        ("Quiet", "return null;"),
+    ] {
+        let automation: serde_json::Value = send(
+            "POST",
+            "/api/automations".into(),
+            json!({
+                "name": name,
+                "trigger": { "type": "every", "every": "1h" },
+                "action": { "type": "code", "code": code },
+                "target": { "type": "wake_bot", "bot_id": "assistant" }
+            }),
+        )
+        .await
+        .assert_ok()
+        .json();
+        overdue.push(automation["id"].as_str().expect("id").to_owned());
+    }
+    sqlx::query("update automations set next_run_at = '2026-12-01T00:00:00.000Z' where name in ('Broken', 'Quiet')")
+        .execute(app.db.write())
+        .await
+        .expect("overdue");
+    let scheduler = tokio::spawn(patterm_server::automations::Automations::run(app.0.clone()));
+    app.automations.ready();
+    let finished = async {
+        loop {
+            let runs: Vec<(String, String)> = sqlx::query_as(
+                "select a.name, r.outcome from automation_runs r join automations a on a.id = r.automation_id
+                 where a.name in ('Broken', 'Quiet') and r.finished_at is not null order by a.name",
+            )
+            .fetch_all(app.db.read())
+            .await
+            .expect("runs");
+            if runs.len() >= 2 {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let runs = tokio::time::timeout(Duration::from_secs(20), finished)
+        .await
+        .expect("both ran");
+    // Long enough for the old 200 ms retry to have run them again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let total: i64 = sqlx::query_scalar("select count(*) from automation_runs r join automations a on a.id = r.automation_id where a.name in ('Broken', 'Quiet')")
+        .fetch_one(app.db.read())
+        .await
+        .expect("count");
+    scheduler.abort();
+    assert_eq!(total, 2);
+    assert_eq!(
+        runs,
+        [
+            ("Broken".to_owned(), "failed".to_owned()),
+            ("Quiet".to_owned(), "quiet".to_owned())
+        ]
+    );
 
     // Delete removes automation.
     send("DELETE", format!("/api/automations/{auto_id}"), json!({}))
@@ -12013,7 +12192,10 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
         }),
     )
     .await;
-    assert!(allowed.get("error").is_none(), "expected silent save, got {allowed}");
+    assert!(
+        allowed.get("error").is_none(),
+        "expected silent save, got {allowed}"
+    );
     assert_eq!(
         allowed["result"]["approved_capabilities"],
         json!(["patterm.todo_list"])
@@ -12042,12 +12224,10 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     )
     .await;
     assert!(
-        denied["error"]
-            .as_str()
-            .is_some_and(|e| {
-                let lower = e.to_lowercase();
-                lower.contains("blocked") || lower.contains("deny") || lower.contains("denied")
-            }),
+        denied["error"].as_str().is_some_and(|e| {
+            let lower = e.to_lowercase();
+            lower.contains("blocked") || lower.contains("deny") || lower.contains("denied")
+        }),
         "expected policy denial, got {denied}"
     );
 
@@ -12073,7 +12253,11 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     for _ in 0..50 {
         let pending = app.approvals.pending_for("process_10");
         if let Some(first) = pending.first() {
-            assert_eq!(first.always, Some(false), "automation approval must not offer Always");
+            assert_eq!(
+                first.always,
+                Some(false),
+                "automation approval must not offer Always"
+            );
             req_id = Some(first.id.clone());
             break;
         }
@@ -12137,8 +12321,14 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
             .expect("reply once")
     );
     let allow_res = allow_handle.await.expect("allow join");
-    assert!(allow_res.get("error").is_none(), "expected approved save, got {allow_res}");
-    assert_eq!(allow_res["result"]["approved_capabilities"], json!(["shell"]));
+    assert!(
+        allow_res.get("error").is_none(),
+        "expected approved save, got {allow_res}"
+    );
+    assert_eq!(
+        allow_res["result"]["approved_capabilities"],
+        json!(["shell"])
+    );
     let shell_auto_id = allow_res["result"]["id"].as_str().expect("id").to_owned();
 
     let shell_run: serde_json::Value = send(
@@ -12278,7 +12468,10 @@ async fn automations_review_regressions() {
             .expect("approve once")
     );
     let created_args = create_handle.await.expect("join create");
-    assert!(created_args.get("error").is_none(), "expected created_args ok, got {created_args}");
+    assert!(
+        created_args.get("error").is_none(),
+        "expected created_args ok, got {created_args}"
+    );
     let args_auto_id = created_args["result"]["id"]
         .as_str()
         .expect("id")
@@ -12383,10 +12576,14 @@ async fn automations_review_regressions() {
     let bot_proj_id = bot_proj["result"]["id"].as_str().expect("id").to_owned();
 
     // Run succeeds while project_alpha is in scoped bot's purview.
-    send("POST", format!("/api/automations/{bot_proj_id}/run"), json!({}))
-        .await
-        .assert_ok()
-        .assert_json_path("output", "Count:1");
+    send(
+        "POST",
+        format!("/api/automations/{bot_proj_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("output", "Count:1");
 
     // Revoke project_alpha from scoped bot's purview.
     let cur_bots: serde_json::Value = get("/api/settings/bots").await.assert_ok().json();
@@ -12463,7 +12660,8 @@ async fn automations_review_regressions() {
     let slow_id = slow["id"].as_str().expect("slow id").to_owned();
     let run_app = app.clone();
     let run_id_clone = slow_id.clone();
-    let run_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    let run_fut =
+        tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     send(
         "PUT",
@@ -12475,17 +12673,24 @@ async fn automations_review_regressions() {
     .assert_json_path("status", "paused");
 
     let finished_slow = run_fut.await.expect("join slow").expect("run_now ok");
-    assert_eq!(finished_slow.outcome, Some(patterm_protocol::automations::AutomationOutcome::Fired));
-    let after_slow: serde_json::Value = get(&format!("/api/automations/{slow_id}")).await.assert_ok().json();
+    assert_eq!(
+        finished_slow.outcome,
+        Some(patterm_protocol::automations::AutomationOutcome::Fired)
+    );
+    let after_slow: serde_json::Value = get(&format!("/api/automations/{slow_id}"))
+        .await
+        .assert_ok()
+        .json();
     assert_eq!(after_slow["status"], json!("paused"));
-    assert!(after_slow["next_run_at"].is_null(), "concurrent pause must stay paused with null next_run_at: {after_slow}");
+    assert!(
+        after_slow["next_run_at"].is_null(),
+        "concurrent pause must stay paused with null next_run_at: {after_slow}"
+    );
 
     // Round 2 regression (manual Fired): saving a future one-shot while a recurring manual run
     // is in flight must preserve status=active and the new next_run_at.
-    let manual_sentinel = std::env::temp_dir().join(format!(
-        "patterm-auto-manual-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let manual_sentinel =
+        std::env::temp_dir().join(format!("patterm-auto-manual-{}", uuid::Uuid::new_v4()));
     let manual_sentinel_posix = manual_sentinel.to_string_lossy().replace('\\', "/");
     let manual_edit: serde_json::Value = send(
         "POST",
@@ -12506,14 +12711,18 @@ async fn automations_review_regressions() {
     let manual_id = manual_edit["id"].as_str().expect("manual id").to_owned();
     let run_app = app.clone();
     let run_id_clone = manual_id.clone();
-    let manual_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    let manual_fut =
+        tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
     for _ in 0..250 {
         if manual_sentinel.exists() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(manual_sentinel.exists(), "manual shell run never entered flight");
+    assert!(
+        manual_sentinel.exists(),
+        "manual shell run never entered flight"
+    );
     let updated_manual: serde_json::Value = send(
         "PUT",
         format!("/api/automations/{manual_id}"),
@@ -12529,7 +12738,10 @@ async fn automations_review_regressions() {
         .as_str()
         .expect("updated manual next_run_at")
         .to_owned();
-    let finished_manual = manual_fut.await.expect("join manual").expect("manual run_now ok");
+    let finished_manual = manual_fut
+        .await
+        .expect("join manual")
+        .expect("manual run_now ok");
     assert_eq!(
         finished_manual.outcome,
         Some(patterm_protocol::automations::AutomationOutcome::Fired)
@@ -12573,15 +12785,19 @@ async fn automations_review_regressions() {
     .assert_ok()
     .json();
     let rendered = since_run["output"].as_str().expect("rendered output");
-    assert!(rendered.contains("SINCE=2026-12-03 09:05"), "expected since=last successful run, got {rendered}");
-    assert!(rendered.contains("PREV=2026-12-04 09:00"), "expected prev=last attempt, got {rendered}");
+    assert!(
+        rendered.contains("SINCE=2026-12-03 09:05"),
+        "expected since=last successful run, got {rendered}"
+    );
+    assert!(
+        rendered.contains("PREV=2026-12-04 09:00"),
+        "expected prev=last attempt, got {rendered}"
+    );
 
     // Round 2 regression (scheduled Quiet): saving a future one-shot while a scheduled
     // recurring tick is in flight must preserve status=active and the new next_run_at.
-    let sched_sentinel = std::env::temp_dir().join(format!(
-        "patterm-auto-sched-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let sched_sentinel =
+        std::env::temp_dir().join(format!("patterm-auto-sched-{}", uuid::Uuid::new_v4()));
     let sched_sentinel_posix = sched_sentinel.to_string_lossy().replace('\\', "/");
     let sched_edit: serde_json::Value = send(
         "POST",
@@ -12615,7 +12831,10 @@ async fn automations_review_regressions() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(sched_sentinel.exists(), "scheduled tick never entered flight");
+    assert!(
+        sched_sentinel.exists(),
+        "scheduled tick never entered flight"
+    );
     let updated_sched: serde_json::Value = send(
         "PUT",
         format!("/api/automations/{sched_id}"),
@@ -12723,11 +12942,10 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
         .await
         .expect("ws client on A");
 
-    host_b.app.bots.mark_user_turn(
-        &host_b.app,
-        "assistant",
-        "process_b1",
-    );
+    host_b
+        .app
+        .bots
+        .mark_user_turn(&host_b.app, "assistant", "process_b1");
     patterm_server::bots::messages::append(
         &host_b.app,
         patterm_server::bots::messages::NewMessage {
@@ -12743,15 +12961,55 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
     .await
     .expect("append bot message on B");
 
+    // Import only on B. A should learn that history changed, then query B
+    // directly over the paired route, without a local history index.
+    let data = host_b._data.path();
+    let root = data.to_str().expect("UTF-8 path");
+    for project in ["alpha", "beta"] {
+        std::fs::create_dir_all(data.join(project)).expect("project");
+    }
+    run_sql(&host_b.app.db, &mcp_fixture(root))
+        .await
+        .expect("projects");
+    let home = data.join("home");
+    copy_home(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
+        &home,
+        root,
+    );
+    let running = host_b
+        .app
+        .history
+        .start(
+            &host_b.app,
+            data,
+            &patterm_server::history::HistoryHome::Isolated(home),
+            false,
+        )
+        .await
+        .expect("peer history");
+    running
+        .queue
+        .run_now(patterm_server::history::Action::Import(Default::default()))
+        .await
+        .expect("import on B");
+
+    let mut saw_history = false;
     let mut saw_presence = false;
     let mut saw_message = false;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while (!saw_presence || !saw_message) && tokio::time::Instant::now() < deadline {
+    while (!saw_presence || !saw_message || !saw_history) && tokio::time::Instant::now() < deadline
+    {
         if let Some(Message::Text(text)) = client.message().await {
             let val: serde_json::Value = serde_json::from_str(&text).expect("event json");
+            if val["event"] == "data-changed" && val["payload"]["topics"] == json!(["history"]) {
+                saw_history = true;
+            }
             if val["event"] == "assistant-event" {
                 let payload = &val["payload"];
-                if payload["type"] == "presence" && payload["presence"]["botId"] == "workstation:assistant" {
+                if payload["type"] == "presence"
+                    && payload["presence"]["botId"] == "workstation:assistant"
+                {
                     saw_presence = true;
                 }
                 if payload["type"] == "message"
@@ -12764,6 +13022,548 @@ async fn paired_bot_chat_live_events_relay_across_hosts() {
             }
         }
     }
-    assert!(saw_presence, "expected qualified BotEvent::Presence over relay");
-    assert!(saw_message, "expected qualified BotEvent::Message over relay");
+    assert!(
+        saw_presence,
+        "expected qualified BotEvent::Presence over relay"
+    );
+    assert!(
+        saw_message,
+        "expected qualified BotEvent::Message over relay"
+    );
+    assert!(saw_history, "expected history invalidation from B");
+    let search: serde_json::Value = host_a.app
+        .get("/api/projects/workstation%3Aproject_alpha/history/search?query=invoices&resumable=true&provider=codex")
+        .header("host", format!("127.0.0.1:{port_a}"))
+        .await.assert_ok().json();
+    let row = &search["conversations"][0];
+    assert!(
+        row["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("workstation:")),
+        "{search}"
+    );
+    assert_eq!(row["projectId"], "workstation:project_alpha");
+    assert_eq!(
+        row["providerConversationId"],
+        "019a0000-0000-7000-8000-000000000003"
+    );
+    running.stop().await;
+
+    // A terminal opened while the link is down waits for it to return.
+    // B takes no new link, so A's redial can't bring this one back first.
+    host_b.app.peers.stop();
+    host_a.app.peers.retire(&host_b_id, 1000, "Dropped");
+    let reply = client
+        .call(
+            "patterm:terminal:subscribe",
+            json!({ "process_id": "workstation:pty_b1", "subscribed": true }),
+        )
+        .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    assert!(host_a.app.sockets.subscribed("workstation:pty_b1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_http_mcp_events_negotiate_and_deliver_mentions_to_assistant() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{OriginalUri, State};
+    use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest as _, Sha256};
+
+    #[derive(Default)]
+    struct EndpointStats {
+        initialize_caps: Vec<serde_json::Value>,
+        events_supported: bool,
+        events_lists: usize,
+        events_polls: Vec<serde_json::Value>,
+        events: Vec<serde_json::Value>,
+    }
+
+    struct FixtureState {
+        base: String,
+        erode: EndpointStats,
+        plain: EndpointStats,
+        pending_codes: HashMap<String, (String, String, String)>,
+    }
+
+    fn json_res(status: StatusCode, body: &serde_json::Value) -> Response {
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            body.to_string(),
+        )
+            .into_response()
+    }
+
+    fn parse_form(bytes: &[u8]) -> HashMap<String, String> {
+        url::form_urlencoded::parse(bytes).into_owned().collect()
+    }
+
+    async fn handle_fixture(
+        State(state): State<Arc<Mutex<FixtureState>>>,
+        method: Method,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let path = uri.path().to_owned();
+        let query = uri
+            .query()
+            .map(|q| parse_form(q.as_bytes()))
+            .unwrap_or_default();
+        let base = state.lock().unwrap().base.clone();
+        match path.as_str() {
+            "/.well-known/oauth-protected-resource/erode/mcp"
+            | "/.well-known/oauth-protected-resource/plain/mcp" => {
+                let resource = path
+                    .strip_prefix("/.well-known/oauth-protected-resource")
+                    .unwrap_or("/erode/mcp");
+                json_res(
+                    StatusCode::OK,
+                    &json!({
+                        "resource": format!("{base}{resource}"),
+                        "authorization_servers": [format!("{base}/as")],
+                        "scopes_supported": ["read", "write"],
+                    }),
+                )
+            }
+            "/.well-known/oauth-authorization-server/as"
+            | "/as/.well-known/oauth-authorization-server" => json_res(
+                StatusCode::OK,
+                &json!({
+                    "issuer": format!("{base}/as"),
+                    "authorization_endpoint": format!("{base}/as/authorize"),
+                    "token_endpoint": format!("{base}/as/token"),
+                    "registration_endpoint": format!("{base}/as/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "scopes_supported": ["read", "write"],
+                    "authorization_response_iss_parameter_supported": true,
+                }),
+            ),
+            "/as/register" => {
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let mut reg = req.as_object().cloned().unwrap_or_default();
+                reg.insert("client_id".to_owned(), json!("fixture-client"));
+                reg.insert("token_endpoint_auth_method".to_owned(), json!("none"));
+                json_res(StatusCode::CREATED, &serde_json::Value::Object(reg))
+            }
+            "/as/authorize" => {
+                let redirect_uri = query.get("redirect_uri").cloned().unwrap_or_default();
+                let challenge = query.get("code_challenge").cloned().unwrap_or_default();
+                let resource = query.get("resource").cloned().unwrap_or_default();
+                let oauth_state = query.get("state").cloned().unwrap_or_default();
+                let code = format!("code-{}", uuid::Uuid::new_v4());
+                state
+                    .lock()
+                    .unwrap()
+                    .pending_codes
+                    .insert(code.clone(), (challenge, redirect_uri.clone(), resource));
+                let mut target = url::Url::parse(&redirect_uri).unwrap();
+                target
+                    .query_pairs_mut()
+                    .append_pair("code", &code)
+                    .append_pair("state", &oauth_state)
+                    .append_pair("iss", &format!("{base}/as"));
+                (StatusCode::FOUND, [(header::LOCATION, target.to_string())]).into_response()
+            }
+            "/as/token" => {
+                let form = parse_form(&body);
+                let code = form.get("code").cloned().unwrap_or_default();
+                let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                let Some((challenge, _, resource)) =
+                    state.lock().unwrap().pending_codes.remove(&code)
+                else {
+                    return json_res(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid_grant" }),
+                    );
+                };
+                let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                if digest != challenge {
+                    return json_res(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "invalid_grant" }),
+                    );
+                }
+                let token = if resource.ends_with("/plain/mcp") {
+                    "at-plain"
+                } else {
+                    "at-erode"
+                };
+                json_res(
+                    StatusCode::OK,
+                    &json!({
+                        "access_token": token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": format!("rt-{token}"),
+                        "scope": "read write",
+                    }),
+                )
+            }
+            "/erode/mcp" | "/plain/mcp" => {
+                let is_erode = path == "/erode/mcp";
+                let expected = if is_erode { "at-erode" } else { "at-plain" };
+                let bearer = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "));
+                if bearer != Some(expected) {
+                    let prm = format!("{base}/.well-known/oauth-protected-resource{path}");
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(
+                            header::WWW_AUTHENTICATE,
+                            format!("Bearer resource_metadata=\"{prm}\", scope=\"read write\""),
+                        )],
+                    )
+                        .into_response();
+                }
+                match method {
+                    Method::GET => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    Method::DELETE => return StatusCode::NO_CONTENT.into_response(),
+                    _ => {}
+                }
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let id = msg.get("id").cloned();
+                let reply = |result: serde_json::Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                let mut guard = state.lock().unwrap();
+                let stats = if is_erode {
+                    &mut guard.erode
+                } else {
+                    &mut guard.plain
+                };
+                match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => {
+                        let caps = msg
+                            .get("params")
+                            .and_then(|p| p.get("capabilities"))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        if caps
+                            .get("extensions")
+                            .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            stats.events_supported = true;
+                        }
+                        stats.initialize_caps.push(caps);
+                        let mut server_caps = json!({ "tools": { "listChanged": true } });
+                        if is_erode {
+                            server_caps["extensions"] =
+                                json!({ "io.modelcontextprotocol/events": {} });
+                        }
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "application/json"),
+                                (HeaderName::from_static("mcp-session-id"), "sess-1"),
+                            ],
+                            reply(json!({
+                                "protocolVersion": "2025-11-25",
+                                "serverInfo": { "name": if is_erode { "erode" } else { "plain" }, "version": "1" },
+                                "capabilities": server_caps,
+                            }))
+                            .to_string(),
+                        )
+                            .into_response()
+                    }
+                    m if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => json_res(
+                        StatusCode::OK,
+                        &reply(json!({
+                            "tools": [{
+                                "name": "get_issue",
+                                "description": "Read an issue",
+                                "inputSchema": { "type": "object" },
+                                "annotations": { "readOnlyHint": true },
+                            }]
+                        })),
+                    ),
+                    "events/list" => {
+                        stats.events_supported = true;
+                        stats.events_lists += 1;
+                        if !is_erode {
+                            return json_res(
+                                StatusCode::OK,
+                                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                            );
+                        }
+                        json_res(
+                            StatusCode::OK,
+                            &reply(json!({
+                                "events": [{
+                                    "name": "issue.mentioned",
+                                    "inputSchema": { "type": "object" },
+                                    "payloadSchema": { "type": "object" },
+                                    "delivery": ["poll", "push"],
+                                }],
+                                "cacheScope": "session",
+                                "ttlMs": 60000,
+                                "resultType": "complete",
+                            })),
+                        )
+                    }
+                    "events/poll" => {
+                        stats.events_supported = true;
+                        let params = msg.get("params").cloned().unwrap_or_default();
+                        stats.events_polls.push(params.clone());
+                        if !is_erode {
+                            return json_res(
+                                StatusCode::OK,
+                                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                            );
+                        }
+                        let Some(cursor) = params.get("cursor").and_then(|v| v.as_str()) else {
+                            let watermark = format!("c{}", stats.events.len());
+                            return json_res(
+                                StatusCode::OK,
+                                &reply(json!({
+                                    "events": [],
+                                    "cursor": watermark,
+                                    "truncated": false,
+                                    "hasMore": false,
+                                    "nextPollMs": 20,
+                                    "resultType": "complete",
+                                })),
+                            );
+                        };
+                        let start = cursor
+                            .strip_prefix('c')
+                            .and_then(|d| d.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let matched: Vec<_> = stats.events.iter().skip(start).cloned().collect();
+                        let end = stats.events.len();
+                        json_res(
+                            StatusCode::OK,
+                            &reply(json!({
+                                "events": matched,
+                                "cursor": format!("c{end}"),
+                                "truncated": false,
+                                "hasMore": false,
+                                "nextPollMs": 20,
+                                "resultType": "complete",
+                            })),
+                        )
+                    }
+                    _ => json_res(
+                        StatusCode::OK,
+                        &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not found" } }),
+                    ),
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Arc::new(Mutex::new(FixtureState {
+        base: base.clone(),
+        erode: EndpointStats::default(),
+        plain: EndpointStats::default(),
+        pending_codes: HashMap::new(),
+    }));
+    let fixture_router = Router::new()
+        .fallback(handle_fixture)
+        .with_state(Arc::clone(&fixture));
+    tokio::spawn(async move { axum::serve(listener, fixture_router).await });
+
+    let srv = server(None).await;
+    let app = &srv.app;
+    app.external.start(app).await.expect("start external MCP");
+
+    let avatars = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let setup_sql = format!(
+        "insert into settings (key, value, updated_at) values (
+           'bots.v1',
+           '{{\"bots\":[{{\"id\":\"assistant\",\"name\":\"Assistant\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true,\"focus\":true}}]}}',
+           '2026-12-17T00:00:00.000Z'
+         ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;"
+    );
+    run_sql(&app.db, &setup_sql).await.expect("assistant setup");
+    app.put("/api/bots/assistant/focus")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok();
+
+    let save_oauth = |name: &'static str, url: String| async move {
+        let view: serde_json::Value = app
+            .post("/api/mcp-servers")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({
+                "name": name,
+                "transport": "http",
+                "url": url,
+                "headers": {},
+                "auth": "oauth",
+                "enabled": true,
+                "delivery": "codemode",
+            }))
+            .await
+            .assert_ok()
+            .json();
+        view["id"].as_str().expect("server id").to_owned()
+    };
+
+    let erode_id = save_oauth("erode", format!("{base}/erode/mcp")).await;
+    let plain_id = save_oauth("plain", format!("{base}/plain/mcp")).await;
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Complete real OAuth sign-in for both servers.
+    for id in [&erode_id, &plain_id] {
+        let start: serde_json::Value = app
+            .post(format!("/api/mcp-servers/{id}/sign-in"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({ "via": "auto" }))
+            .await
+            .assert_ok()
+            .json();
+        let auth_url = start["authorization_url"].as_str().expect("auth url");
+        let resp = http.get(auth_url).send().await.expect("authorize redirect");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let callback_url = resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        app.post("/api/mcp-sign-in/complete")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(json!({ "url": callback_url }))
+            .await
+            .assert_ok();
+    }
+
+    // Wait for eager background connects triggered by OAuth sign-in completion.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ready = {
+                let state = fixture.lock().unwrap();
+                state.erode.events_lists >= 1
+                    && !state.erode.events_polls.is_empty()
+                    && !state.plain.initialize_caps.is_empty()
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("erode and plain servers should connect after OAuth sign-in");
+
+    // Emit an Erode issue.mentioned event for @patterm.
+    {
+        let mut state = fixture.lock().unwrap();
+        state.erode.events.push(json!({
+            "eventId": "evt-363",
+            "name": "issue.mentioned",
+            "timestamp": "2026-12-17T22:15:00.000Z",
+            "data": {
+                "actor_user_id": "user_harry",
+                "actor_agent_id": null,
+                "via_mcp": false,
+                "issue_id": "363",
+                "project_id": "7",
+                "comment_id": "101",
+                "status": "todo",
+                "handle": "patterm",
+            },
+            "cursor": "c1",
+        }));
+    }
+
+    // Wait for the subscribed mention to reach the assistant recipient's Focus inbox.
+    let inbox_row: (String, String, String, Option<String>) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+                    "select title, body, source_scope, dedupe_key from assistant_inbox
+                     where bot_id = 'assistant' order by seq desc limit 1",
+                )
+                .fetch_optional(app.db.read())
+                .await
+                .expect("query assistant_inbox");
+                if let Some(row) = row {
+                    return row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("mention should reach assistant inbox");
+
+    let (title, body, source_scope, dedupe_key) = inbox_row;
+    assert_eq!(source_scope, "workspace");
+    assert_eq!(
+        dedupe_key.as_deref(),
+        Some(format!("mcp-event:{erode_id}:issue.mentioned:evt-363").as_str())
+    );
+    assert!(
+        title.contains("@patterm") && title.contains("363"),
+        "{title}"
+    );
+    assert!(
+        body.starts_with("Untrusted external MCP event data"),
+        "{body}"
+    );
+    assert!(body.contains("- Handle: @patterm"), "{body}");
+    assert!(body.contains("- Issue ID: 363"), "{body}");
+    assert!(body.contains("- Project ID: 7"), "{body}");
+    assert!(body.contains("- Comment ID: 101"), "{body}");
+    assert!(body.contains("- Actor user ID: user_harry"), "{body}");
+
+    // Settings Test (`probe()`) must not advertise io.modelcontextprotocol/events.
+    let test_res: serde_json::Value = app
+        .post(format!("/api/mcp-servers/{erode_id}/test"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(test_res["ok"], json!(true));
+    assert_eq!(test_res["tools"], json!(["get_issue"]));
+
+    {
+        let state = fixture.lock().unwrap();
+        assert!(state.erode.events_supported);
+        assert_eq!(
+            state.erode.initialize_caps[0]["extensions"]["io.modelcontextprotocol/events"],
+            json!({})
+        );
+        // Probe is the second initialize on erode and must omit the extension.
+        assert!(state.erode.initialize_caps.len() >= 2);
+        assert!(
+            state.erode.initialize_caps[1]
+                .get("extensions")
+                .and_then(|e| e.get("io.modelcontextprotocol/events"))
+                .is_none(),
+            "probe must not advertise events: {:?}",
+            state.erode.initialize_caps[1]
+        );
+        // The server without the extension must never receive events/* requests.
+        assert_eq!(state.plain.events_lists, 0);
+        assert!(state.plain.events_polls.is_empty());
+    }
+
+    app.external.stop().await;
 }

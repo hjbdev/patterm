@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use patterm_platform::process::{Terminator, spawn_terminable};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -27,12 +28,10 @@ pub(crate) enum Output {
 }
 
 pub(crate) struct Child {
-    pid: Option<u32>,
+    terminator: Terminator,
     writer: mpsc::UnboundedSender<String>,
     exited: Arc<AtomicBool>,
     capture: Option<Arc<Mutex<File>>>,
-    #[cfg(not(unix))]
-    kill: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Child {
@@ -49,8 +48,7 @@ impl Child {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let capture = capture.map(open_capture).transpose()?;
-        let mut child = command.spawn()?;
-        let pid = child.id();
+        let (mut child, terminator) = spawn_terminable(&mut command)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -90,28 +88,20 @@ impl Child {
             }
         });
 
-        #[cfg(not(unix))]
-        let (kill, mut killed) = tokio::sync::oneshot::channel::<()>();
         let done = exited.clone();
+        let ended = terminator.clone();
         tokio::spawn(async move {
-            #[cfg(not(unix))]
-            let status = tokio::select! {
-                status = child.wait() => status,
-                _ = &mut killed => { let _ = child.start_kill(); child.wait().await }
-            };
-            #[cfg(unix)]
             let status = child.wait().await;
+            ended.exited();
             done.store(true, Ordering::SeqCst);
             sink(Output::Exited(status.ok().and_then(|status| status.code())));
         });
 
         Ok(Self {
-            pid,
+            terminator,
             writer,
             exited,
             capture,
-            #[cfg(not(unix))]
-            kill: Mutex::new(Some(kill)),
         })
     }
 
@@ -134,34 +124,17 @@ impl Child {
         !self.writer.is_closed() && !self.exited.load(Ordering::SeqCst)
     }
 
-    /// Asks the CLI to exit. Its own children are its to end: on POSIX only
-    /// the CLI process is signalled, as today. Windows ends only the CLI too,
-    /// where today's host ends its whole tree: a known gap.
+    /// Asks the CLI to exit. Its own children are its to end.
     pub fn terminate(&self) {
-        if self.exited.load(Ordering::SeqCst) {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: kill(2) touches no memory. The pid is our child's; it is
-            // reaped just before `exited` is set, a window too short for reuse.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        #[cfg(not(unix))]
-        if let Some(kill) = crate::lock(&self.kill).take() {
-            let _ = kill.send(());
-        }
+        self.terminator.terminate();
     }
 }
 
 fn open_capture(capture: &Capture) -> std::io::Result<Arc<Mutex<File>>> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    Ok(Arc::new(Mutex::new(options.open(&capture.0)?)))
+    let file = patterm_platform::fs::private(&mut options).open(&capture.0)?;
+    Ok(Arc::new(Mutex::new(file)))
 }
 
 fn record(file: &Mutex<File>, direction: char, line: &str) {

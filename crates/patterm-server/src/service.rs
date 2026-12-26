@@ -10,8 +10,12 @@
 //! names `current`, so an update only swaps the symlink. The data directory
 //! is always separate from the release tree.
 //!
+//! On macOS and Windows it renders only the environment file, which
+//! `patterm-service` reads. Windows gives the service the user's own HOME and
+//! PATH.
+//!
 //! Hosts are not units here. The server starts each `patterm-host` role as
-//! its own transient systemd unit from `<data>/hosts`, so restarting the
+//! its own unit from `<data>/hosts`, so restarting the
 //! server leaves them running.
 
 use std::collections::{HashSet, VecDeque};
@@ -19,10 +23,17 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use patterm_platform::supervision::SYSTEMD;
 use url::Url;
 
 const USAGE: &str = "usage: patterm-server install-service --output-dir DIR [--app-root DIR] [--data-dir DIR] [--port PORT] [--public-origin ORIGIN]\n\
      \x20      Renders a systemd user unit and its environment file into DIR; it does not install, enable or start them.";
+
+const DEFAULT_SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/bin/bash"
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -74,7 +85,7 @@ impl Environment {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|shell| !shell.is_empty())
-            .unwrap_or_else(|| "/bin/bash".to_owned());
+            .unwrap_or_else(|| DEFAULT_SHELL.to_owned());
         let path = std::env::var("PATH").unwrap_or_default();
         let mut seen = HashSet::new();
         let mut paths: Vec<String> = path
@@ -168,9 +179,11 @@ pub fn install(args: Vec<String>) -> Result<(), ServiceError> {
         public_origin: origin,
     };
     let written = write(&options, &Environment::from_process()?)?;
+    if SYSTEMD {
+        println!("Rendered: {}", written.unit.display());
+    }
     println!(
-        "Rendered: {}\nConfiguration: {}\nNo live configuration, service, or Tailscale settings were changed. Review the files, then install them when live installation is ported.",
-        written.unit.display(),
+        "Configuration: {}\nNo live configuration, service, or Tailscale settings were changed. Review the files, then install them when live installation is ported.",
         written.config.display()
     );
     Ok(())
@@ -223,7 +236,10 @@ fn stable_root(root: &Path) -> PathBuf {
         return root.to_path_buf();
     };
     let current = home.join("current");
-    match (std::fs::canonicalize(&current), std::fs::canonicalize(root)) {
+    match (
+        patterm_platform::fs::canonicalize(&current),
+        patterm_platform::fs::canonicalize(root),
+    ) {
         (Ok(named), Ok(root)) if named == root => current,
         _ => root.to_path_buf(),
     }
@@ -264,6 +280,10 @@ pub fn render(options: &Options, environment: &Environment) -> Result<Rendered, 
     ];
     let mut config = String::new();
     for (name, value) in pairs {
+        if cfg!(windows) && !name.starts_with("PATTERM_") {
+            // Sign-in gives the Windows service the rest.
+            continue;
+        }
         config.push_str(name);
         config.push('=');
         config.push_str(&environment_value(value, name)?);
@@ -298,7 +318,9 @@ pub fn write(options: &Options, environment: &Environment) -> Result<Written, Se
     let unit = options.output_dir.join("patterm.service");
     let config = options.output_dir.join("patterm.env");
     write_private(&config, rendered.config.as_bytes())?;
-    write_private(&unit, rendered.unit.as_bytes())?;
+    if SYSTEMD {
+        write_private(&unit, rendered.unit.as_bytes())?;
+    }
     Ok(Written { unit, config })
 }
 
@@ -418,7 +440,7 @@ fn resolve_path(path: &Path) -> PathBuf {
         target_parts.extend(parts);
         parts = target_parts;
     }
-    std::fs::canonicalize(&current).unwrap_or(current)
+    patterm_platform::fs::canonicalize(&current).unwrap_or(current)
 }
 
 fn directive_path(path: &Path, name: &str, glob: bool) -> Result<String, ServiceError> {
@@ -755,17 +777,17 @@ mod tests {
         .expect("the files are written");
         assert_eq!(written.unit, output.join("patterm.service"));
         assert_eq!(written.config, output.join("patterm.env"));
-        for path in [&written.unit, &written.config] {
-            assert_eq!(
-                std::fs::metadata(path).expect("the file").mode() & 0o777,
-                0o600
+        let mode = |path: &Path| std::fs::metadata(path).expect("the file").mode() & 0o777;
+        assert_eq!(mode(&written.config), 0o600);
+        assert_eq!(written.unit.exists(), SYSTEMD);
+        if SYSTEMD {
+            assert_eq!(mode(&written.unit), 0o600);
+            assert!(
+                std::fs::read_to_string(&written.unit)
+                    .expect("the unit")
+                    .contains("Restart=on-failure")
             );
         }
-        assert!(
-            std::fs::read_to_string(&written.unit)
-                .expect("the unit")
-                .contains("Restart=on-failure")
-        );
     }
 
     #[test]

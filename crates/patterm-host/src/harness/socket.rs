@@ -2,24 +2,23 @@
 //! in, length-prefixed frames out through a bounded outbox.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
-use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail};
+use patterm_platform::ipc;
 use patterm_protocol::harness_host::{
     self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_REALTIME,
     FRAME_SESSION, Handshake, OlderRequest, RealtimeEvent, SessionInfo, SessionRef, Sessions,
+    Start,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 
 use super::StartRefusal;
@@ -31,8 +30,8 @@ const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
-    let (listener, _lock) = bind(path)?;
-    let incarnation = incarnation()?;
+    let (mut listener, _lock) = bind(path)?;
+    let incarnation = uuid::Uuid::new_v4().simple().to_string();
     let root = path
         .parent()
         .context("socket path needs a parent directory")?
@@ -53,12 +52,12 @@ pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
         pid: std::process::id(),
     });
     let controlling = Arc::new(AtomicBool::new(false));
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let stopped = patterm_platform::supervision::stop_requested();
+    tokio::pin!(stopped);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok(stream) = accepted else { continue };
                 if controlling.swap(true, Ordering::SeqCst) {
                     // One controller: the server. Another is refused.
                     drop(stream);
@@ -76,19 +75,20 @@ pub(super) async fn serve(path: &Path, host_id: &str) -> Result<()> {
                 registry.flushed().await;
                 break;
             }
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            result = &mut stopped => {
+                result?;
+                break;
+            }
         }
     }
     registry.stop_all().await;
     drop(listener);
-    let _ = fs::remove_file(path);
     Ok(())
 }
 
 /// Serves one controller until it disconnects or falls too far behind.
-async fn control(stream: UnixStream, registry: &Arc<Registry>, handshake: &Arc<Handshake>) {
-    let (read, mut write) = stream.into_split();
+async fn control(stream: ipc::Stream, registry: &Arc<Registry>, handshake: &Arc<Handshake>) {
+    let (read, mut write) = ipc::split(stream);
     let (outbox, mut frames) = Outbox::new();
     registry.attach(outbox.clone());
     let writer = {
@@ -143,12 +143,21 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
     let reply = |outbox: &Outbox, result: Result<Value, String>| outbox.respond(Some(id), result);
     match request.method.as_str() {
         "host.handshake" => reply(outbox, to_value(handshake)),
-        "harness.list" => reply(
-            outbox,
-            to_value(&Sessions {
-                sessions: registry.list(),
-            }),
-        ),
+        "harness.list" => {
+            // Snapshot pending first: a start that finishes before the live
+            // list is then in both, and the reader prefers the live session.
+            // A start that was pending before this list but finishes after it
+            // is in neither only if it fails, which is genuinely missing.
+            let pending = registry.pending_starts();
+            let sessions = registry.list();
+            reply(
+                outbox,
+                to_value(&Sessions {
+                    sessions,
+                    pending: Some(pending),
+                }),
+            )
+        }
         "harness.unsubscribe" => reply(
             outbox,
             params::<SessionRef>(request.params)
@@ -161,10 +170,34 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
             registry.retire_if_empty();
         }
         "harness.start" => {
+            let start_request = match serde_json::from_value::<Start>(request.params) {
+                Ok(start) => start,
+                Err(error) => {
+                    outbox.start(
+                        Some(id),
+                        Err(StartRefusal::message(format!("invalid params: {error}"))),
+                    );
+                    return;
+                }
+            };
+            if let Err(refusal) = registry.reserve_start(&start_request.session_id) {
+                outbox.start(Some(id), Err(refusal));
+                return;
+            }
             let (registry, outbox) = (registry.clone(), outbox.clone());
+            let session_id = start_request.session_id.clone();
+            // The guard is captured by the task, so even an aborted or
+            // panicking task drops it and releases the pending start.
+            let pending = PendingStart {
+                registry: registry.clone(),
+                session_id,
+            };
             tokio::spawn(async move {
-                let result = start(&registry, request.params).await;
+                let pending = pending;
+                let result = start(&registry, start_request).await;
+                drop(pending);
                 outbox.start(Some(id), result);
+                registry.retire_if_empty();
             });
         }
         "harness.command" => {
@@ -206,9 +239,18 @@ fn dispatch(line: &[u8], registry: &Arc<Registry>, handshake: &Handshake, outbox
     }
 }
 
-async fn start(registry: &Arc<Registry>, params_value: Value) -> Result<Value, StartRefusal> {
-    let start = serde_json::from_value(params_value)
-        .map_err(|error| StartRefusal::message(format!("invalid params: {error}")))?;
+struct PendingStart {
+    registry: Arc<Registry>,
+    session_id: String,
+}
+
+impl Drop for PendingStart {
+    fn drop(&mut self) {
+        self.registry.finish_start(&self.session_id);
+    }
+}
+
+async fn start(registry: &Arc<Registry>, start: Start) -> Result<Value, StartRefusal> {
     to_value(&registry.start(start).await?).map_err(StartRefusal::message)
 }
 
@@ -260,7 +302,6 @@ fn ordered(command: &Command) -> bool {
             | Command::FocusPrompt(_)
             | Command::UpdateQueued { .. }
             | Command::Configure { .. }
-            | Command::Memory { .. }
             | Command::Goal { .. }
             | Command::Compact
             | Command::Command { .. }
@@ -450,49 +491,25 @@ impl Outbox {
 
 /// Listens on `path` in a private directory, holding `path.lock` so two
 /// hosts never share a socket.
-fn bind(path: &Path) -> Result<(UnixListener, File)> {
+fn bind(path: &Path) -> Result<(ipc::Listener, File)> {
     let parent = path
         .parent()
         .context("socket path needs a parent directory")?;
-    let metadata = fs::symlink_metadata(parent)
-        .context("create a private harness host directory before starting the host")?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+    if !patterm_platform::fs::is_private_dir(parent)
+        .context("create a private harness host directory before starting the host")?
+    {
         bail!("harness host socket directory must be a real directory with mode 0700");
     }
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(PathBuf::from(lock_path))?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let lock = patterm_platform::fs::private(&mut options).open(PathBuf::from(lock_path))?;
     lock.try_lock()
         .context("another harness host owns this socket")?;
-    // Never unlink a live socket or an unrelated file.
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            match std::os::unix::net::UnixStream::connect(path) {
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                    fs::remove_file(path)?;
-                }
-                _ => bail!("harness host socket is already in use"),
-            }
-        }
-        Ok(_) => bail!("harness host socket path already contains a non-socket file"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    // Never unlinks a live socket or an unrelated file.
+    let listener = ipc::Listener::bind(path).context("listening on the harness host socket")?;
     Ok((listener, lock))
-}
-
-fn incarnation() -> Result<String> {
-    let mut random = [0_u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    Ok(hex::encode(random))
 }
 
 #[cfg(test)]
@@ -518,6 +535,31 @@ mod tests {
         out.push(FRAME_CONTROL, &snapshot);
         assert!(out.0.closed.load(Ordering::SeqCst));
         assert_eq!(frames.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_starts_are_visible_until_their_task_finishes() {
+        let registry = Registry::new(PathBuf::from("/tmp/unused"), "inc".to_owned());
+        registry.reserve_start("session_pending").expect("reserve");
+        assert!(
+            registry.reserve_start("session_pending").is_err(),
+            "a second start cannot share a pending session"
+        );
+        let guard = PendingStart {
+            registry: registry.clone(),
+            session_id: "session_pending".to_owned(),
+        };
+        let listed = Sessions {
+            sessions: registry.list(),
+            pending: Some(registry.pending_starts()),
+        };
+        let value = serde_json::to_value(&listed).expect("list JSON");
+        assert_eq!(value["pending"], json!(["session_pending"]));
+        assert_eq!(value["sessions"], json!([]));
+        drop(guard);
+        assert!(registry.pending_starts().is_empty());
+        let old: Sessions = serde_json::from_value(json!({"sessions":[]})).expect("old host");
+        assert!(old.pending.is_none());
     }
 
     #[test]

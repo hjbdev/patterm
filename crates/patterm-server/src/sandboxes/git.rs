@@ -254,6 +254,13 @@ fn resolve_cli_binary(provider: SandboxGitProvider) -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
     }
     None
 }
@@ -626,21 +633,17 @@ struct BundleInspection {
     base_is_ancestor: bool,
 }
 
-/// Private `0700` temporary directory removed on drop for read-only bundle
+/// Private temporary directory removed on drop for read-only bundle
 /// inspection without requiring `tempfile` in non-test dependencies.
 struct TempBareDir(PathBuf);
 
 impl TempBareDir {
     fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
         let path = std::env::temp_dir().join(format!(
             "patterm-git-inspect-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&path)?;
+        patterm_platform::fs::create_private_dir(&path)?;
         Ok(Self(path))
     }
 

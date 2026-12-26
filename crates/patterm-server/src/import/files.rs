@@ -4,7 +4,6 @@
 //! file is read back and checked against the source's SHA-256.
 
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
@@ -18,7 +17,8 @@ const CHUNK: usize = 1 << 20;
 const FILE_HEADROOM: u64 = 64 << 20;
 
 /// Every entry of `source` with its plan, by relative path. Fails on an
-/// entry the manifest doesn't know.
+/// entry the manifest doesn't know, unless the old desktop app made the
+/// directory: Chromium keeps its profile there too, which nothing reads now.
 pub fn plan(source: &Path) -> anyhow::Result<Vec<(String, File)>> {
     let mut planned = Vec::new();
     let mut unknown = Vec::new();
@@ -32,6 +32,9 @@ pub fn plan(source: &Path) -> anyhow::Result<Vec<(String, File)>> {
                 *plan = File::Skip;
             }
         }
+    }
+    if source.join("Local State").is_file() {
+        planned.extend(unknown.drain(..).map(|path| (path, File::Skip)));
     }
     if !unknown.is_empty() {
         bail!(
@@ -146,11 +149,7 @@ pub fn replace_secret_key(staging: &Path, key: &[u8]) -> anyhow::Result<()> {
     let path = staging.join("secrets.key");
     let tmp = patterm_history::staging::sidecar(&path, ".tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut output = patterm_platform::fs::create_new_private(&tmp)?;
     let write = (|| -> std::io::Result<()> {
         output.write_all(key)?;
         output.sync_all()?;
@@ -167,12 +166,8 @@ pub fn replace_secret_key(staging: &Path, key: &[u8]) -> anyhow::Result<()> {
 
 /// Creates `directory` and its parents below `staging`, private.
 fn create_dirs(staging: &Path, directory: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
     if directory.starts_with(staging) {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
+        patterm_platform::fs::create_private_dir(directory)?;
     }
     Ok(())
 }
@@ -181,7 +176,7 @@ fn copy_entry(from: &Path, to: &Path, reserve: u64, report: &mut Report) -> anyh
     let meta = std::fs::symlink_metadata(from)?;
     let kind = meta.file_type();
     if kind.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+        patterm_platform::fs::copy_symlink(from, to)?;
         report.files.symlinks += 1;
     } else if kind.is_dir() {
         std::fs::create_dir(to)?;
@@ -192,10 +187,7 @@ fn copy_entry(from: &Path, to: &Path, reserve: u64, report: &mut Report) -> anyh
         for name in names {
             copy_entry(&from.join(&name), &to.join(&name), reserve, report)?;
         }
-        std::fs::set_permissions(
-            to,
-            std::fs::Permissions::from_mode(meta.permissions().mode()),
-        )?;
+        std::fs::set_permissions(to, meta.permissions())?;
     } else if kind.is_file() {
         patterm_history::staging::check_free(
             to,
@@ -217,11 +209,7 @@ fn copy_entry(from: &Path, to: &Path, reserve: u64, report: &mut Report) -> anyh
 /// Copies one file, returning the source's SHA-256 as it was read.
 fn copy_file(from: &Path, to: &Path, meta: &std::fs::Metadata) -> anyhow::Result<[u8; 32]> {
     let mut input = std::fs::File::open(from)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(meta.permissions().mode() & 0o7777)
-        .open(to)?;
+    let mut output = patterm_platform::fs::create_new_private(to)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
     loop {
@@ -232,9 +220,9 @@ fn copy_file(from: &Path, to: &Path, meta: &std::fs::Metadata) -> anyhow::Result
         digest.update(&buffer[..read]);
         output.write_all(&buffer[..read])?;
     }
-    // The mode a umask may have narrowed, and the source's mtime.
-    output.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+    // The source's mode and mtime. Windows' read-only flag goes last.
     output.set_modified(meta.modified()?)?;
+    output.set_permissions(meta.permissions())?;
     output.sync_all()?;
     Ok(digest.finalize().into())
 }

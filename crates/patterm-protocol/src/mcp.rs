@@ -2,11 +2,10 @@
 
 /// The tools a harness without its own code mode (Antigravity, Codex,
 /// Claude) declares directly, beside `help` and `execute`, which reach the
-/// rest. The TypeScript helper, `mcp/shim.ts`, keeps its own copy in step.
+/// rest.
 pub const CORE_TOOLS: &[&str] = &[
     "help",
     "execute",
-    "whoami",
     "get_project_status",
     "session_context",
     "list_processes",
@@ -15,6 +14,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "send_message",
     "report_to_parent",
     "notify_user",
+    "feed_post",
     "request_close",
     "close_process",
     "get_conversation_output",
@@ -24,15 +24,12 @@ pub const CORE_TOOLS: &[&str] = &[
     "status_set",
     "reference_attach",
     "worktree_create",
-    "assistant_memory_search",
     "stay_quiet",
     "send_chat_message",
     "parent_request_reply",
     "agent_request_reply",
     "discord_reply",
     "assistant_overview",
-    "assistant_memory_read",
-    "assistant_memory_write",
 ];
 
 /// One request's bearer, for the 401 retry the MCP proxy and the OpenCode

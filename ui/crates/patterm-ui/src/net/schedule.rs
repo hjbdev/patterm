@@ -137,10 +137,7 @@ impl<H> GetScheduler<H> {
     /// aborted or forgotten, and any reply that still arrives is dropped.
     pub fn disconnect(&mut self) -> Vec<H> {
         self.queued.clear();
-        self.running
-            .drain()
-            .filter_map(|(_, running)| running.handle)
-            .collect()
+        self.running.drain().filter_map(|(_, running)| running.handle).collect()
     }
 
     fn supersede_previews(&mut self, out: &mut Submitted<H>) {
@@ -177,10 +174,7 @@ impl<H> GetScheduler<H> {
                     index += 1;
                     continue;
                 }
-                let blocked = self
-                    .running
-                    .values()
-                    .any(|r| r.id == q.id && r.path == q.path);
+                let blocked = self.running.values().any(|r| r.id == q.id && r.path == q.path);
                 if blocked || (!active && !self.background_slot_free()) {
                     index += 1;
                     continue;

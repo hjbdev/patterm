@@ -1,12 +1,13 @@
-//! Native Linux desktop notifications, scheduled by the app after the same delay
-//! as the server's Web Push delivery: high urgency at once, everything else
-//! (including the Settings test notice) after five seconds. A notice is dropped
-//! when the window is focused at delivery time, and pending notices are cleared
-//! on disconnect, sign-in and host changes.
+//! Native desktop notifications and the unread badge on Linux, macOS and Windows.
 //!
-//! Only what the notification shows leaves the process: title, body and
-//! urgency. It is sent over the session D-Bus `org.freedesktop.Notifications`
-//! service. Nothing is logged or passed on a command line.
+//! Notices are scheduled by the app after the same delay as the server's Web Push
+//! delivery: high urgency at once, everything else (including the Settings test notice)
+//! after five seconds. A notice is dropped when the window is focused at delivery time,
+//! and pending notices are cleared on disconnect, sign-in and host changes.
+//!
+//! Only the title, body, urgency, ID and Patterm page of a notice leave the process, for the
+//! system's notification service. Nothing is logged. Only a click on Windows puts anything on a
+//! command line: the ID and page, in the link that opens Patterm.
 
 use patterm_protocol::notifications::{
     NotificationAudience, NotificationDelivery, NotificationRecord, NotificationSource,
@@ -24,6 +25,8 @@ pub struct NativeNotification {
     pub id: String,
     pub title: String,
     pub body: String,
+    /// The Patterm page a click opens.
+    pub url: String,
     pub urgency: NotificationUrgency,
 }
 
@@ -73,6 +76,7 @@ impl DesktopDelivery {
                 id: record.id.clone(),
                 title,
                 body: record.body.clone(),
+                url: record.url.clone(),
                 urgency: record.urgency,
             },
         });
@@ -82,8 +86,7 @@ impl DesktopDelivery {
         if ids.is_empty() {
             return;
         }
-        self.pending
-            .retain(|pending| !ids.iter().any(|id| id == &pending.note.id));
+        self.pending.retain(|pending| !ids.iter().any(|id| id == &pending.note.id));
     }
 
     pub fn advance_clock(&mut self, now: f64) {
@@ -128,120 +131,178 @@ pub fn deliverable(record: &NotificationRecord) -> bool {
 
 /// Whether this build's desktop app shows native notifications itself.
 pub(crate) fn supported() -> bool {
-    cfg!(all(target_os = "linux", not(target_arch = "wasm32")))
+    cfg!(not(any(target_arch = "wasm32", target_os = "android")))
 }
 
-/// Hands one due notice to the background D-Bus sender. Tests never call the
-/// real sender: `take_due` is verified directly, and `deliver` is a no-op there.
-pub fn deliver(note: NativeNotification) {
-    #[cfg(all(target_os = "linux", not(target_arch = "wasm32"), not(test)))]
-    native::send(note);
-    #[cfg(not(all(target_os = "linux", not(target_arch = "wasm32"), not(test))))]
-    {
-        let _ = note;
-    }
-}
+#[cfg(windows)]
+pub(crate) use native::open_url;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(crate) use native::{check, deliver, listen, register, show_unread, window_opened};
 
-#[cfg(all(target_os = "linux", not(target_arch = "wasm32"), not(test)))]
+/// Browsers and Android have their own push notifications, so nothing is ever due here.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+pub(crate) fn deliver(_: NativeNotification) {}
+
+/// What the desktop app asks of the system. Rune talks to each one: D-Bus on Linux,
+/// `UNUserNotificationCenter` on macOS and toasts on Windows.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod native {
-    use std::collections::HashMap;
-    use std::sync::mpsc::{self, SyncSender};
-    use std::sync::OnceLock;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-    use patterm_protocol::notifications::NotificationUrgency;
+    use rune_notify::{Click, Identity, Notification, Permission, Urgency};
 
-    use super::NativeNotification;
+    use super::{NativeNotification, NotificationUrgency};
+    use crate::state::AppState;
 
-    fn sender() -> &'static SyncSender<NativeNotification> {
-        static SENDER: OnceLock<SyncSender<NativeNotification>> = OnceLock::new();
-        SENDER.get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel(32);
-            let _ = std::thread::Builder::new()
-                .name("patterm-notifications".into())
-                .spawn(move || {
-                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    else {
-                        return;
-                    };
-                    let mut connection = None;
-                    while let Ok(note) = receiver.recv() {
-                        // A stalled notification service must not stall the UI or
-                        // retain an unbounded queue of private notification text.
-                        let sent = runtime.block_on(async {
-                            tokio::time::timeout(std::time::Duration::from_secs(5),
-                                show(&mut connection, &note)).await
-                        });
-                        if !matches!(sent, Ok(Ok(()))) {
-                            eprintln!("patterm-ui: desktop notification failed");
-                            connection = None;
-                        }
-                    }
-                });
-            sender
-        })
+    /// The desktop entry's name on Linux. On Windows, the `AppUserModelID` the installer gives
+    /// the Start menu entry, so the taskbar sees one app. macOS takes it from the app bundle.
+    const IDENTITY: &str = if cfg!(windows) {
+        "Patterm.Desktop"
+    } else {
+        "patterm"
+    };
+    const URL: &str = "url";
+    /// The links a click on Windows opens, so one can start Patterm after it quit.
+    const SCHEME: &str = "patterm";
+
+    /// Names this process to the system. Windows needs it before a window opens. With
+    /// `takes_links`, Windows starts this executable for clicks from now on, so each start
+    /// follows an update.
+    pub(crate) fn register(takes_links: bool) {
+        let mut identity = Identity::new(IDENTITY, "Patterm");
+        if cfg!(windows)
+            && let Some(icon) = installed_icon()
+        {
+            identity = identity.icon(icon);
+        }
+        if cfg!(windows) && takes_links {
+            identity = identity.activation(SCHEME);
+        }
+        if let Err(why) = rune_notify::register(&identity) {
+            eprintln!("patterm-ui: notifications are unavailable: {why}");
+        }
+        // Linux connects in the background, so the first notification finds it ready.
+        rune_notify::prepare();
     }
 
-    pub(super) fn send(note: NativeNotification) {
-        let _ = sender().try_send(note);
+    /// An installed binary sits three levels below its release's browser client.
+    fn installed_icon() -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let icon = exe.ancestors().nth(3)?.join("dist/renderer/icons/icon-192.png");
+        icon.exists().then_some(icon)
     }
 
-    fn urgency(urgency: NotificationUrgency) -> u8 {
-        match urgency {
-            NotificationUrgency::Low => 0,
-            NotificationUrgency::Normal => 1,
-            NotificationUrgency::High => 2,
+    /// Opens what a clicked notification is about, with the window in front.
+    pub(crate) fn listen(handle: rune::AppHandle<AppState>) {
+        rune_notify::on_click(move |click| {
+            // A Wayland window needs the server's token to take the focus.
+            handle.activate(click.activation_token().unwrap_or_default());
+            handle.update(move |st, tx| open(&click, st, tx));
+        });
+    }
+
+    /// A click that Windows delivers as a link. Any website can open one, so it does no more
+    /// than a click: its page goes through `notification_target`, and other links do nothing.
+    #[cfg(windows)]
+    pub(crate) fn open_url(st: &mut AppState, url: &str, tx: &mut rune::Tx) {
+        if let Some(click) = rune_notify::click_from_url(url) {
+            open(&click, st, tx);
         }
     }
 
-    async fn show(
-        connection: &mut Option<zbus::Connection>,
-        note: &NativeNotification,
-    ) -> Result<(), String> {
-        if connection.is_none() {
-            *connection = Some(
-                zbus::Connection::session()
-                    .await
-                    .map_err(|error| error.to_string())?,
-            );
+    fn open(click: &Click, st: &mut AppState, tx: &mut rune::Tx) {
+        // Windows refuses `AppHandle::activate` to an app that isn't in front already.
+        rune_notify::bring_to_front();
+        tx.instant();
+        st.open_desktop_notification(&click.id, click.get(URL).unwrap_or_default());
+    }
+
+    fn notification(note: &NativeNotification) -> Notification {
+        Notification::new(&note.id, &note.title)
+            .body(&note.body)
+            .info(URL, &note.url)
+            .sound(note.urgency != NotificationUrgency::Low)
+            .urgency(match note.urgency {
+                NotificationUrgency::Low => Urgency::Low,
+                // Windows would ask whether Patterm may interrupt Do Not Disturb.
+                NotificationUrgency::High if cfg!(target_os = "linux") => Urgency::TimeSensitive,
+                NotificationUrgency::Normal | NotificationUrgency::High => Urgency::Normal,
+            })
+    }
+
+    /// Shows one due notice. Windows answers only once it has the notice, so this never
+    /// waits on the UI thread. Tests show nothing.
+    pub(crate) fn deliver(note: NativeNotification) {
+        if cfg!(test) {
+            return;
         }
-        let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-        hints.insert("urgency", zbus::zvariant::Value::U8(urgency(note.urgency)));
-        hints.insert(
-            "desktop-entry",
-            zbus::zvariant::Value::Str("patterm".into()),
-        );
-        if note.urgency == NotificationUrgency::Low {
-            hints.insert("suppress-sound", zbus::zvariant::Value::Bool(true));
+        let _ = rune::task::spawn("patterm-notification", move || {
+            if !rune_notify::post(&notification(&note)) {
+                eprintln!("patterm-ui: desktop notification failed");
+            }
+        });
+    }
+
+    thread_local! {
+        static WINDOW: RefCell<Option<rune::WindowHandle>> = const { RefCell::new(None) };
+        static SHOWN: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The window whose taskbar button or Dock icon carries the unread count.
+    pub(crate) fn window_opened(window: &rune::WindowHandle) {
+        WINDOW.set(Some(window.clone()));
+        SHOWN.set(0);
+    }
+
+    /// The unread count on the Dock icon, taskbar button or launcher entry; 0 clears it.
+    pub(crate) fn show_unread(total: u32) {
+        WINDOW.with_borrow(|window| {
+            if let Some(window) = window
+                && SHOWN.replace(total) != total
+            {
+                let label = format!("{total} unread notifications");
+                window.set_taskbar(rune::Taskbar::new().badge(total, label));
+            }
+        });
+    }
+
+    /// `--check-notifications`: shows one through the same calls, and says whether the system
+    /// lists it.
+    pub(crate) fn check() -> Result<(), String> {
+        const ID: &str = "patterm-check";
+        register(false);
+        let (answer, answered) = mpsc::channel();
+        rune_notify::request_permission(move |permission| {
+            let _ = answer.send(permission);
+        });
+        match answered.recv_timeout(Duration::from_secs(60)) {
+            Ok(Permission::Allowed | Permission::Provisional) => {}
+            Ok(other) => return Err(format!("the system answered {other:?}")),
+            Err(_) => return Err("nobody answered the system's permission request".into()),
         }
-        // Notification daemons may interpret body markup, including image tags.
-        let body = note.body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let result = {
-            let connection = connection.as_ref().ok_or("no session bus connection")?;
-            connection
-                .call_method(
-                    Some("org.freedesktop.Notifications"),
-                    "/org/freedesktop/Notifications",
-                    Some("org.freedesktop.Notifications"),
-                    "Notify",
-                    &(
-                        "Patterm",
-                        0u32,
-                        "",
-                        note.title.as_str(),
-                        body.as_str(),
-                        Vec::<&str>::new(),
-                        hints,
-                        -1i32,
-                    ),
-                )
-                .await
-        };
-        if let Err(error) = result {
-            *connection = None;
-            return Err(error.to_string());
+        let posted = rune_notify::post(&notification(&NativeNotification {
+            id: ID.into(),
+            title: "Patterm".into(),
+            body: "Notifications work.".into(),
+            url: String::new(),
+            urgency: NotificationUrgency::Normal,
+        }));
+        if !posted {
+            return Err("the system refused the notification".into());
         }
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let (list, listed) = mpsc::channel();
+            rune_notify::delivered(move |notes| {
+                let _ = list.send(notes.iter().any(|note| note.id == ID));
+            });
+            if listed.recv_timeout(Duration::from_secs(5)) == Ok(true) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err("the system took the notification but doesn't list it".into())
     }
 }

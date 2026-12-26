@@ -58,6 +58,9 @@ pub struct Tool {
     pub effect: Effect,
     /// Owner tools: neither listed to agents nor callable by them.
     pub hidden: bool,
+    /// What replaced a tool Patterm no longer offers. Agents that learnt of it
+    /// before an update may still call it, and are told this instead.
+    retired: Option<&'static str>,
     hints: Hints,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
@@ -88,6 +91,11 @@ impl Tool {
     ) -> Option<String> {
         self.unavailable
             .and_then(|unavailable| unavailable(caller, availability))
+    }
+
+    /// Whether agents may be told of the tool at all.
+    fn is_offered(&self) -> bool {
+        !self.hidden && self.retired.is_none()
     }
 
     /// The catalogue entry, described for `caller`.
@@ -199,19 +207,31 @@ impl Tools {
             .get(name)
             .filter(|tool| !tool.hidden)
             .ok_or_else(|| AppError::refused(format!("unknown MCP tool {name}")))?;
-        match tool.unavailable(Some(caller), &self.availability()) {
+        match tool
+            .unavailable(Some(caller), &self.availability())
+            .or_else(|| tool.retired.map(str::to_owned))
+        {
             Some(reason) => Err(AppError::refused(reason)),
             None => Ok(tool),
         }
+    }
+
+    /// What replaced a tool this caller could use before it was retired.
+    pub fn replacement(&self, name: &str, caller: &Caller) -> Option<&'static str> {
+        let tool = self.tools.get(name)?;
+        tool.retired.filter(|_| {
+            tool.unavailable(Some(caller), &self.availability())
+                .is_none()
+        })
     }
 
     /// The tools listed to `caller`, by name. Without one, as for
     /// OpenCode's shared helper, the tools on for no caller.
     pub fn listed<'a>(&'a self, caller: Option<&'a Caller>) -> impl Iterator<Item = &'a Tool> + 'a {
         let availability = self.availability();
-        self.tools
-            .values()
-            .filter(move |tool| !tool.hidden && tool.unavailable(caller, &availability).is_none())
+        self.tools.values().filter(move |tool| {
+            tool.is_offered() && tool.unavailable(caller, &availability).is_none()
+        })
     }
 
     /// Every tool, hidden ones included, by name.
@@ -219,12 +239,12 @@ impl Tools {
         self.tools.keys().copied()
     }
 
-    /// Every tool some agent may be offered, by name: those not hidden,
-    /// whoever they are on for.
+    /// Every tool some agent may be offered, by name: those neither hidden nor
+    /// retired, whoever they are on for.
     pub fn offered(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.tools
             .values()
-            .filter(|tool| !tool.hidden)
+            .filter(|tool| tool.is_offered())
             .map(|tool| tool.name)
     }
 
@@ -284,6 +304,7 @@ impl Registry {
             usage_notes: &[],
             effect: Effect::Write,
             hidden: false,
+            retired: None,
             hints: Hints::default(),
             changes: None,
             unavailable: None,
@@ -302,6 +323,7 @@ pub struct ToolBuilder<'a> {
     usage_notes: &'static [&'static str],
     effect: Effect,
     hidden: bool,
+    retired: Option<&'static str>,
     hints: Hints,
     changes: Option<&'static [ChangeTopic]>,
     unavailable: Option<Unavailable>,
@@ -339,6 +361,13 @@ impl ToolBuilder<'_> {
 
     pub fn hidden(mut self) -> Self {
         self.hidden = true;
+        self
+    }
+
+    /// Takes the tool out of the catalogue. Calls get `replacement`, which
+    /// says what to use instead.
+    pub fn retired(mut self, replacement: &'static str) -> Self {
+        self.retired = Some(replacement);
         self
     }
 
@@ -395,6 +424,7 @@ impl ToolBuilder<'_> {
             usage_notes: self.usage_notes,
             effect: self.effect,
             hidden: self.hidden,
+            retired: self.retired,
             hints: self.hints,
             changes: self.changes,
             unavailable: self.unavailable,

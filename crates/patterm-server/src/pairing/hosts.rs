@@ -162,13 +162,13 @@ pub async fn identity(db: &Database) -> AppResult<HostIdentity> {
         return Ok(identity);
     }
     let stamp = now_iso();
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let hostname = patterm_platform::environment::host_name();
     sqlx::query(
         "insert or ignore into host_identity (singleton, host_id, name, created_at, updated_at)
          values (1, ?, ?, ?, ?)",
     )
     .bind(format!("host_{}", Uuid::new_v4()))
-    .bind(default_host_name(hostname.trim()))
+    .bind(default_host_name(&hostname))
     .bind(&stamp)
     .bind(&stamp)
     .execute(db.write())
@@ -469,10 +469,11 @@ pub async fn update_peer_name(db: &Database, host_id: &str, value: &str) -> AppR
 
 pub async fn set_show_agents(db: &Database, host_id: &str, show: bool) -> AppResult<bool> {
     let value = i64::from(show);
+    let mut tx = db.begin().await?;
     let dialled = sqlx::query("update paired_hosts set show_agents = ? where host_id = ?")
         .bind(value)
         .bind(host_id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     let granted = sqlx::query(
@@ -480,9 +481,10 @@ pub async fn set_show_agents(db: &Database, host_id: &str, show: bool) -> AppRes
     )
     .bind(value)
     .bind(host_id)
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     Ok(dialled + granted > 0)
 }
 
@@ -492,28 +494,33 @@ pub async fn record_connection(db: &Database, host_id: &str, error: Option<&str>
     match error {
         None => {
             let stamp = now_iso();
+            let mut tx = db.begin().await?;
             sqlx::query(
                 "update paired_hosts set last_connected_at = ?, last_error = null where host_id = ?",
             )
             .bind(&stamp)
             .bind(host_id)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
             sqlx::query(
                 "update peer_grants set last_used_at = ? where host_id = ? and revoked_at is null",
             )
             .bind(&stamp)
             .bind(host_id)
-            .execute(db.write())
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
         }
         Some(error) => {
             let error: String = error.chars().take(500).collect();
-            sqlx::query("update paired_hosts set last_error = ? where host_id = ?")
-                .bind(error)
-                .bind(host_id)
-                .execute(db.write())
-                .await?;
+            // Often the same error as last time, which isn't written again.
+            sqlx::query(
+                "update paired_hosts set last_error = ?1 where host_id = ?2 and last_error is not ?1",
+            )
+            .bind(error)
+            .bind(host_id)
+            .execute(db.write())
+            .await?;
         }
     }
     Ok(())

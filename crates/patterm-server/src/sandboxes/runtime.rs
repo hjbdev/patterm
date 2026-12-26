@@ -5,6 +5,7 @@
 //! through this module so credentials are never logged or leaked.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use patterm_protocol::harness_host::{ClaudeRemote, CodexRemote};
@@ -17,11 +18,12 @@ use patterm_sandbox::codex::{
 use patterm_sandbox::daemon::{
     UnixIpcServer, WorkspaceDaemonClient, resolve_sandbox_mcp_binary, resolve_ws_daemon_binary,
 };
+use patterm_sandbox::driver::SandboxDriver;
 use patterm_sandbox::source::{
     PublishRequestAction, RetrievedWorkspace, WorkspacePrepareOptions, WorkspaceSource,
     resolve_host_git_identity,
 };
-use patterm_sandbox::sprites::SpritesClient;
+use patterm_sandbox::sprites::SpritesDriver;
 
 use crate::error::{AppError, AppResult};
 
@@ -131,13 +133,15 @@ pub fn sanitize_error(message: impl Into<String>, token: Option<&str>) -> String
     text
 }
 
-fn client(api_url: &str, owned_prefix: &str, token: &str) -> AppResult<SpritesClient> {
-    SpritesClient::with_owned_prefix(api_url, token, owned_prefix).map_err(|error| {
-        AppError::http(
-            StatusCode::BAD_GATEWAY,
-            sanitize_error(error.to_string(), Some(token)),
-        )
-    })
+fn driver(api_url: &str, owned_prefix: &str, token: &str) -> AppResult<Arc<dyn SandboxDriver>> {
+    let sprites =
+        SpritesDriver::with_owned_prefix(api_url, token, owned_prefix).map_err(|error| {
+            AppError::http(
+                StatusCode::BAD_GATEWAY,
+                sanitize_error(error.to_string(), Some(token)),
+            )
+        })?;
+    Ok(Arc::new(sprites))
 }
 
 pub async fn create_sprite(
@@ -148,14 +152,14 @@ pub async fn create_sprite(
     sandbox_id: &str,
     project_id: &str,
 ) -> AppResult<CreatedSprite> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let labels = vec![
         "patterm-managed".to_owned(),
         format!("patterm-sandbox:{sandbox_id}"),
         format!("patterm-project:{project_id}"),
     ];
-    let record = client
-        .create_sprite(sprite_name, &labels, None)
+    let record = driver
+        .create_instance(sprite_name, &labels, None)
         .await
         .map_err(|error| {
             AppError::http(
@@ -175,8 +179,8 @@ pub async fn get_sprite_exists(
     token: &str,
     sprite_name: &str,
 ) -> AppResult<bool> {
-    let client = client(api_url, owned_prefix, token)?;
-    let record = client.get_sprite(sprite_name).await.map_err(|error| {
+    let driver = driver(api_url, owned_prefix, token)?;
+    let record = driver.get_instance(sprite_name).await.map_err(|error| {
         AppError::http(
             StatusCode::BAD_GATEWAY,
             sanitize_error(error.to_string(), Some(token)),
@@ -191,8 +195,8 @@ pub async fn delete_sprite_verified(
     token: &str,
     sprite_name: &str,
 ) -> AppResult<()> {
-    let client = client(api_url, owned_prefix, token)?;
-    client.delete_sprite(sprite_name).await.map_err(|error| {
+    let driver = driver(api_url, owned_prefix, token)?;
+    driver.delete_instance(sprite_name).await.map_err(|error| {
         AppError::http(
             StatusCode::BAD_GATEWAY,
             sanitize_error(error.to_string(), Some(token)),
@@ -207,20 +211,21 @@ pub async fn ensure_remote_codex(
     sprite_name: &str,
     existing_bin: Option<&str>,
 ) -> AppResult<String> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let pinned = std::env::var("PATTERM_REMOTE_CODEX_VERSION")
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_PINNED_CODEX_VERSION.to_owned());
-    let info = patterm_sandbox::ensure_remote_codex(&client, sprite_name, &pinned, existing_bin)
-        .await
-        .map_err(|error| {
-            AppError::http(
-                StatusCode::BAD_GATEWAY,
-                sanitize_error(error.to_string(), Some(token)),
-            )
-        })?;
+    let info =
+        patterm_sandbox::ensure_remote_codex(driver.as_ref(), sprite_name, &pinned, existing_bin)
+            .await
+            .map_err(|error| {
+                AppError::http(
+                    StatusCode::BAD_GATEWAY,
+                    sanitize_error(error.to_string(), Some(token)),
+                )
+            })?;
     Ok(info.binary_path)
 }
 
@@ -231,10 +236,10 @@ pub async fn bootstrap_remote_daemon(
     sprite_name: &str,
     sandbox_id: &str,
 ) -> AppResult<String> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let local_bin = resolve_ws_daemon_binary();
     let info = patterm_sandbox::bootstrap_remote_daemon(
-        &client,
+        driver.as_ref(),
         sprite_name,
         sandbox_id,
         local_bin.as_deref(),
@@ -261,7 +266,7 @@ pub async fn prepare_workspace(
     assigned_branch: Option<&str>,
     remote_dir: &str,
 ) -> AppResult<()> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let (source, options) = match source_kind {
         SandboxSourceKind::Empty => (
             WorkspaceSource::Empty,
@@ -295,7 +300,7 @@ pub async fn prepare_workspace(
         }
     };
     patterm_sandbox::prepare_workspace_with_options(
-        &client,
+        driver.as_ref(),
         sprite_name,
         &source,
         remote_dir,
@@ -321,13 +326,13 @@ pub async fn start_codex_bridge(
     remote_dir: &str,
     environment_id: &str,
 ) -> AppResult<PreparedBridge> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let info = RemoteCodexInfo {
         binary_path: remote_codex_bin.to_owned(),
         version: String::new(),
         bootstrapped: false,
     };
-    let bridge = CodexSandboxBridge::start(&client, sprite_name, &info, remote_dir, environment_id)
+    let bridge = CodexSandboxBridge::start(driver, sprite_name, &info, remote_dir, environment_id)
         .await
         .map_err(|error| {
             AppError::http(
@@ -364,9 +369,9 @@ pub async fn start_claude_bridge(
             "patterm-sandbox-mcp helper binary was not found alongside patterm-server",
         )
     })?;
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let daemon =
-        WorkspaceDaemonClient::connect(&client, sprite_name, remote_daemon_bin, remote_dir)
+        WorkspaceDaemonClient::connect(driver.as_ref(), sprite_name, remote_daemon_bin, remote_dir)
             .await
             .map_err(|error| {
                 AppError::http(
@@ -377,7 +382,7 @@ pub async fn start_claude_bridge(
     let ipc = UnixIpcServer::start(&runtime_dir, daemon.clone()).map_err(|error| {
         AppError::http(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not start sandbox Unix IPC server: {error}"),
+            format!("could not start sandbox IPC server: {error}"),
         )
     })?;
     let socket_path = ipc.socket_path().to_path_buf();
@@ -411,13 +416,13 @@ pub async fn retrieve_workspace(
     retrieval_id: &str,
     output_dir: &Path,
 ) -> AppResult<RetrievedOutcome> {
-    let client = client(api_url, owned_prefix, token)?;
+    let driver = driver(api_url, owned_prefix, token)?;
     let (base, verify_repo) = match source_kind {
         SandboxSourceKind::GitBundle => (base_commit, Some(source_path)),
         SandboxSourceKind::Empty => (None, None),
     };
     let outcome = patterm_sandbox::retrieve_workspace(
-        &client,
+        driver.as_ref(),
         sprite_name,
         remote_dir,
         base,

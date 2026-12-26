@@ -61,6 +61,7 @@ pub async fn start(app: &App, launch: Launch) -> AppResult<Started> {
             bot_id: None,
             name: Some(launch.name),
             initial_prompt: Some(launch.initial_prompt),
+            prompt_from_owner: false,
             initial_attachments: Vec::new(),
             resume: None,
         },

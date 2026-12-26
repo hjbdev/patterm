@@ -10,20 +10,26 @@
 //! - History: `HistoryTree.vue` day groups beside `HistoryTranscriptPane.vue`.
 
 use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority, TodoStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::worktrees::Worktree;
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption,
+    TextArea, TextInput,
 };
 
 use crate::components;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
-use crate::ds::{r, sz, ty};
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::context::{
-    HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days, todo_status_label,
+    HISTORY_ROW_PREFIX, HistoryEntry, ProjectPageKind, ScratchTab, WorktreeForm, today_days,
+    todo_status_label,
 };
+use crate::state::harness_names::harness_label;
+use crate::state::record_actions::RecordKind;
+use crate::state::shell::Feedback;
 use crate::state::{AppState, ConnState};
-use crate::theme::{self, icons};
+use crate::views::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::views::{message_text, todo_relations};
 
 /// `max-w-[960px]` Todos column.
 pub const TODOS_MAX_W: f32 = 960.0;
@@ -37,46 +43,12 @@ pub const WORKTREES_MAX_W: f32 = 1152.0;
 pub const HISTORY_LIST_W: f32 = 320.0;
 /// `sm:max-w-2xl` todo dialog.
 const TODO_DIALOG_W: f32 = 672.0;
+const COPY_KEY: &str = "scratch-doc-copy";
 /// `FieldMetrics::padding_x` in the Patterm kit: a plain field's text starts this far in, so
 /// plain fields pull left by it to line their text up with the labels around them.
 const FIELD_PAD_X: f32 = 12.0;
 /// `sm:max-w-lg` worktree dialog.
 const WORKTREE_DIALOG_W: f32 = 512.0;
-
-mod glyphs {
-    use rune::Icon;
-
-    macro_rules! lucide {
-        ($name:ident, $id:literal, $body:literal) => {
-            pub static $name: Icon = Icon {
-                name: $id,
-                view: 24.0,
-                body: concat!(
-                    r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
-                    $body,
-                    "</g>"
-                ),
-            };
-        };
-    }
-
-    lucide!(
-        ARCHIVE,
-        "archive",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#
-    );
-    lucide!(
-        ARCHIVE_RESTORE,
-        "archive-restore",
-        r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>"#
-    );
-    lucide!(
-        NOTEBOOK_TEXT,
-        "notebook-text",
-        r#"<path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/>"#
-    );
-    lucide!(PLAY, "play", r#"<polygon points="6 3 20 12 6 21 6 3"/>"#);
-}
 
 /// The page, with its dialogs mounted inside it. Prefer [`view_layered`], which mounts them
 /// at the window root like every other dialog.
@@ -95,13 +67,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 
 /// The page, pushing its dialogs (todo detail, Create / Link worktree) into `layer`.
 pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let body = match s.context.page {
         ProjectPageKind::Todos => todos_page(s, k, mobile, layer),
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
         ProjectPageKind::Worktrees => worktrees_page(s, k, mobile, layer),
-        ProjectPageKind::History => history_page(s, k, mobile),
-        ProjectPageKind::Media => super::gallery::view(s, k, mobile),
+        ProjectPageKind::History => history_page(s, k, mobile, layer),
+        ProjectPageKind::Media => super::gallery::view(s, mobile),
     };
     col()
         .key("project-pages")
@@ -117,7 +89,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
 
 /// Phones: `h-11` back + page title; the page itself follows.
 fn phone_header(s: &AppState) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("project-phone-header")
         .w_full()
@@ -166,17 +138,11 @@ fn centred_page(key: &str, max_w: f32, mobile: bool, content: El) -> El {
 }
 
 fn error_line(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    s.context.error.clone().map(|error| {
-        text(error)
-            .key("project-error")
-            .role("alert")
-            .mt(8.0)
-            .px(8.0)
-            .font(ty::caption())
-            .color(c.danger)
-            .wrap()
-    })
+    s.context.error.clone().map(|error| alert_line("project-error", error))
+}
+
+fn alert_line(key: &'static str, message: String) -> El {
+    components::error_line(message).key(key).mt(8.0).px(8.0)
 }
 
 /// `SearchField.vue`: a search icon, `h-8`/`h-9`, filling `width` (or the parent).
@@ -200,8 +166,7 @@ fn search_field(
         .min_w(0.0)
 }
 
-/// The history search field runs the server's hybrid keyword + semantic
-/// search after a short debounce, as Vue's `HistorySearchField` does.
+/// The history search field runs the server's search after a short debounce, as Vue's `HistorySearchField` does.
 fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
     TextInput::new(value)
         .placeholder("Search history")
@@ -223,7 +188,7 @@ fn history_search_field(value: &rune::TextEdit, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 
 fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     // `TodoQuickAdd.vue`: `h-9 rounded-md px-2`, Plus + bare input, `hover:bg-muted/30`.
     let quick_add = row()
         .key("todo-quick-add")
@@ -251,12 +216,10 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .ml(-FIELD_PAD_X),
         )
-        .children((!s.context.todo_draft.text.is_empty()).then(|| {
-            text("Enter")
-                .font(ty::meta_11())
-                .color(c.text_muted)
-                .single_line()
-        }));
+        .children(
+            (!s.context.todo_draft.text.is_empty())
+                .then(|| text("Enter").font(ty::meta_11()).color(c.text_muted).single_line()),
+        );
 
     let top = row()
         .key("todos-top")
@@ -264,6 +227,7 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(quick_add)
+        .child(todo_relations::assignee_filter(s, k, mobile, layer))
         .children((!mobile).then(|| {
             search_field(
                 &s.context.todo_query,
@@ -278,7 +242,8 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let groups = s.context.todo_groups();
     let mut column = col().w_full().child(top);
     if groups.is_empty() {
-        let filtered = !s.context.todo_query.text.trim().is_empty();
+        let filtered =
+            !s.context.todo_query.text.trim().is_empty() || s.context.todo_assignee.is_some();
         column = column.child(
             text(if filtered {
                 "No matching todos."
@@ -347,12 +312,7 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .key(format!("todo-group-{key}-rows"))
                     .role("list")
                     .w_full()
-                    .children(
-                        group
-                            .items
-                            .into_iter()
-                            .map(|todo| todo_row(s, todo, mobile)),
-                    ),
+                    .children(group.items.into_iter().map(|todo| todo_row(s, todo, mobile))),
             );
         }
     }
@@ -371,11 +331,15 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
 /// `TODO_STATUSES` / `TODO_BLOCKED` icon and colour.
 fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
-    let c = theme::c();
     if todo.blocked && todo.status != TodoStatus::Completed {
-        return (&icons::CIRCLE_SLASH, c.warning);
+        return (&icons::CIRCLE_SLASH, ds::c().warning);
     }
-    match todo.status {
+    todo_status_icon(todo.status)
+}
+
+pub(super) fn todo_status_icon(status: TodoStatus) -> (&'static Icon, Color) {
+    let c = ds::c();
+    match status {
         TodoStatus::Backlog => (&icons::CIRCLE_DASHED, c.text_muted),
         TodoStatus::Open => (&icons::CIRCLE, c.text_muted),
         TodoStatus::InProgress => (&icons::CIRCLE_DOT, c.primary),
@@ -383,7 +347,7 @@ fn todo_status_glyph(todo: &Todo) -> (&'static Icon, Color) {
     }
 }
 
-fn assignee_name(s: &AppState, id: &str) -> String {
+pub(super) fn assignee_name(s: &AppState, id: &str) -> String {
     if id == "user" {
         return "You".into();
     }
@@ -391,6 +355,10 @@ fn assignee_name(s: &AppState, id: &str) -> String {
         .iter()
         .find(|sess| sess.id == id)
         .map(|sess| sess.title.clone())
+        .or_else(|| {
+            let mut closed = s.closed_todo_assignees().into_iter();
+            closed.find(|(closed, _)| *closed == id).map(|(_, title)| title)
+        })
         .unwrap_or_else(|| id.to_owned())
 }
 
@@ -427,7 +395,7 @@ fn priority_bars(priority: TodoPriority, color: Color) -> El {
 /// `TodosPage.vue` row: `h-9`-tall grid of status, title (+ waiting on), assignees (`10rem`),
 /// priority (`4.5rem`) and time (`5rem`); `hover:bg-muted/40`, open `bg-muted/60`.
 fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let status_id = todo.id.clone();
     let open = s.context.selected_todo.as_deref() == Some(todo.id.as_str());
@@ -560,7 +528,7 @@ fn todo_row(s: &AppState, todo: &Todo, mobile: bool) -> El {
 /// `TodoDetail.vue` in a `sm:max-w-2xl` dialog: title, Status / Priority / Assignees
 /// properties, notes, what it waits on, and Save.
 fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let c = theme::c();
+    let c = ds::c();
     let Some(todo) = s.context.selected_todo_record() else {
         return;
     };
@@ -580,10 +548,10 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                     .color(c.text_muted)
                     .single_line(),
             )
-            .child(value)
+            .child(value.grow(1.0).min_w(0.0))
     };
 
-    let status = row().gap(2.0).flex_wrap().children(
+    let status = components::forms::radio_group(row(), "Status").gap(2.0).flex_wrap().children(
         [
             TodoStatus::Backlog,
             TodoStatus::Open,
@@ -607,7 +575,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let priority = row().gap(2.0).children(
+    let priority = components::forms::radio_group(row(), "Priority").gap(2.0).flex_wrap().children(
         [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low].map(|value| {
             let target = id.clone();
             property_option(
@@ -619,44 +587,13 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             )
         }),
     );
-    let assignees = if todo.assignments.is_empty() {
-        text("Unassigned")
-            .font(ty::ui_row())
-            .color(c.text_muted)
-            .single_line()
-    } else {
-        text(
-            todo.assignments
-                .iter()
-                .map(|a| assignee_name(s, a))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-        .font(ty::ui_row())
-        .color(c.primary)
-        .grow(1.0)
-        .min_w(0.0)
-        .truncate()
-    };
+    // The pickers open above the dialog.
+    let mut pickers = Vec::new();
+    let assignees = todo_relations::assignees(s, todo, k, mobile, &mut pickers);
+    let blockers = todo_relations::blockers(s, todo, k, mobile, &mut pickers);
 
-    let waiting: Vec<El> = todo
-        .blockers
-        .iter()
-        .filter(|b| b.status != TodoStatus::Completed)
-        .map(|b| {
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::CIRCLE_SLASH, 14.0).color(c.warning))
-                .child(
-                    text(b.title.clone())
-                        .font(ty::ui_row())
-                        .color(c.primary)
-                        .truncate(),
-                )
-        })
-        .collect();
-
+    let loaded = s.context.todo_edit.opened().is_some();
+    let title_style = TextStyle::new(20.0, 600.0).lh(27.5);
     let mut body = col()
         .key(format!("todo-detail-{}", todo.id))
         .w_full()
@@ -667,20 +604,27 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(8.0)
                 .items_start()
-                .child(
-                    TextInput::new(&s.context.todo_edit_title)
+                .child(if loaded {
+                    TextInput::new(&s.context.todo_edit.title)
                         .plain()
                         .placeholder("Untitled todo")
                         .label("Title")
                         .width(None)
-                        .text_style(TextStyle::new(20.0, 600.0).lh(27.5))
-                        .on_edit(|st: &mut AppState| &mut st.context.todo_edit_title)
+                        .text_style(title_style)
+                        .on_edit(|st: &mut AppState| &mut st.context.todo_edit.title)
                         .on_submit(|st: &mut AppState, _| st.save_todo_edits())
                         .build(k)
                         .grow(1.0)
                         .min_w(0.0)
-                        .ml(-FIELD_PAD_X),
-                )
+                        .ml(-FIELD_PAD_X)
+                } else {
+                    text(todo.title.clone())
+                        .font(title_style)
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                })
                 .child(components::icon_button(
                     "todo-detail-close",
                     &icons::CLOSE,
@@ -695,43 +639,43 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .gap(4.0)
                 .child(property("Status", status))
                 .child(property("Priority", priority))
-                .child(property("Assignees", assignees)),
+                .child(property("Assignees", assignees))
+                .child(property("Waiting on", blockers)),
         )
-        .child(
-            TextArea::new(&s.context.todo_edit_notes)
+        .child(if loaded {
+            TextArea::new(&s.context.todo_edit.body)
                 .label("Notes")
                 .placeholder("Add notes…")
                 .width(None)
                 .auto_grow(4, 14)
-                .on_edit(|st: &mut AppState| &mut st.context.todo_edit_notes)
-                .build(k),
-        );
-    if !waiting.is_empty() {
-        body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("Waiting on")
-                        .font(ty::caption_medium())
-                        .color(c.text_muted),
-                )
-                .children(waiting),
-        );
-    }
-    body = body.children(error_line(s));
+                .on_edit(|st: &mut AppState| &mut st.context.todo_edit.body)
+                .build(k)
+        } else {
+            text("Loading…").font(ty::ui_row()).color(c.text_muted)
+        });
+    let edit = &s.context.todo_edit;
+    body = body
+        .children(error_line(s))
+        .children(edit.error.clone().map(|error| alert_line("todo-edit-error", error)));
 
     let footer = row()
         .gap(8.0)
         .center_y()
+        .children(edit.can_discard().then(|| {
+            components::forms::ghost_button(
+                "Discard edits",
+                |st: &mut AppState| st.discard_todo_edits(),
+                k,
+            )
+        }))
         .child(components::forms::ghost_button(
             "Close",
             |st: &mut AppState| st.close_todo(),
             k,
         ))
         .child(components::forms::compact_primary_button(
-            "Save",
-            false,
+            if edit.saving() { "Saving…" } else { "Save" },
+            !edit.dirty() || edit.saving(),
             |st: &mut AppState| st.save_todo_edits(),
             k,
         ));
@@ -753,10 +697,24 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .scroll(ScrollSpec::default())
                 .on_any_press(crate::state::telemetry::observe_press)
                 .child(body)
-                .child(row().w_full().child(spacer()).child(footer)),
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(components::icon_button(
+                            "todo-detail-delete",
+                            &icons::TRASH_2,
+                            "Delete todo",
+                            sz::BTN_SM,
+                            |st: &mut AppState| st.ask_delete_record(RecordKind::Todo),
+                        ))
+                        .child(spacer())
+                        .child(footer),
+                ),
         );
     dlg = dlg.description("Edit this todo.");
     dlg.build(k, layer);
+    layer.append(&mut pickers);
 }
 
 /// `.property-value`: a quiet `h-7` option chip, `bg-muted/60` when chosen.
@@ -767,13 +725,14 @@ fn property_option(
     glyph: El,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("radio")
         .focusable(true)
         .label(label.to_owned())
         .checked(active)
+        .focus_selected(active)
         .h(sz::BTN_XS)
         .px(8.0)
         .gap(6.0)
@@ -807,7 +766,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
     if s.context.scratch_open {
         return scratchpad_document(s, k, mobile);
     }
-    let c = theme::c();
+    let c = ds::c();
     let active_n = s
         .context
         .scratchpads
@@ -879,9 +838,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         .icon(&icons::PLUS)
         .on_press(|st: &mut AppState| {
             if st.context.scratchpad_draft.text.trim().is_empty() {
-                st.context
-                    .scratchpad_draft
-                    .replace_text("Untitled scratchpad");
+                st.context.scratchpad_draft.replace_text("Untitled scratchpad");
             }
             st.create_scratchpad(false);
         })
@@ -900,14 +857,7 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
             .key("scratch-top")
             .w_full()
             .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(tabs)
-                    .child(spacer())
-                    .child(new_btn),
-            )
+            .child(row().w_full().center_y().child(tabs).child(spacer()).child(new_btn))
             .child(search)
     } else {
         row()
@@ -957,18 +907,14 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         "scratchpads-page",
         SCRATCH_LIST_MAX_W,
         mobile,
-        col()
-            .w_full()
-            .child(top)
-            .child(list)
-            .children(error_line(s)),
+        col().w_full().child(top).child(list).children(error_line(s)),
     )
 }
 
 /// `h-10` row (`py-2.5`): NotebookText, title, relative time, and the Archive / Restore
 /// action revealed on hover.
 fn scratchpad_row(pad: &Scratchpad) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = pad.id.clone();
     let archive_id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
@@ -989,7 +935,7 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .on_press(move |st: &mut AppState| st.select_scratchpad(&id))
-        .child(icon(&glyphs::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
+        .child(icon(&icons::NOTEBOOK_TEXT, 16.0).color(c.text_muted))
         .child(
             text(pad.title.clone())
                 .font(ty::ui_row())
@@ -1025,9 +971,9 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
                 .child(
                     icon(
                         if archived {
-                            &glyphs::ARCHIVE_RESTORE
+                            &icons::ARCHIVE_RESTORE
                         } else {
-                            &glyphs::ARCHIVE
+                            &icons::ARCHIVE
                         },
                         14.0,
                     )
@@ -1036,10 +982,23 @@ fn scratchpad_row(pad: &Scratchpad) -> El {
         )
 }
 
+fn back_to_scratchpads(st: &mut AppState) {
+    let archived = st
+        .context
+        .selected_scratchpad_record()
+        .is_some_and(|p| p.status == ScratchpadStatus::Archived);
+    st.context.scratch_tab = if archived {
+        ScratchTab::Archived
+    } else {
+        ScratchTab::Active
+    };
+    st.close_scratchpad();
+}
+
 /// The scratchpad as a `max-w-[72ch]` document: back, title, meta, then the Markdown body,
 /// which turns into an editor on Edit.
 fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let Some(pad) = s.context.selected_scratchpad_record() else {
         return components::empty_state(
             "scratchpad-detail-empty",
@@ -1050,7 +1009,9 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
     };
     let id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
-    let body_text = s.context.scratch_edit_body.text.clone();
+    let body_text = s.context.scratch_edit.body.text.clone();
+    let edit = &s.context.scratch_edit;
+    let loaded = edit.opened().is_some();
     let editing = s.context.scratch_editing || body_text.trim().is_empty();
     let lines = if body_text.trim().is_empty() {
         0
@@ -1064,29 +1025,35 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
         .h(sz::BTN_SM)
         .gap(4.0)
         .center_y()
-        .child(
+        .child(if mobile {
+            // Room for what unsaved changes add.
+            components::icon_button(
+                "scratch-back",
+                &icons::CHEVRON_LEFT,
+                "Scratchpads",
+                sz::BTN_SM,
+                back_to_scratchpads,
+            )
+            .ml(-8.0)
+        } else {
             Button::new("Scratchpads")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::CHEVRON_LEFT)
-                .on_press(|st: &mut AppState| {
-                    let archived = st
-                        .context
-                        .selected_scratchpad_record()
-                        .is_some_and(|p| p.status == ScratchpadStatus::Archived);
-                    st.context.scratch_tab = if archived {
-                        ScratchTab::Archived
-                    } else {
-                        ScratchTab::Active
-                    };
-                    st.close_scratchpad();
-                })
+                .on_press(back_to_scratchpads)
                 .build(k)
                 .key("scratch-back")
-                .ml(-8.0),
-        )
+                .ml(-8.0)
+        })
         .child(spacer())
-        .children(s.context.scratch_editing.then(|| {
+        .children(edit.can_discard().then(|| {
+            components::forms::xs_ghost_button(
+                if mobile { "Discard" } else { "Discard edits" },
+                |st: &mut AppState| st.discard_scratchpad_edits(),
+                k,
+            )
+        }))
+        .children((s.context.scratch_editing && !edit.dirty()).then(|| {
             text("Editing")
                 .font(ty::caption())
                 .color(c.text_muted.alpha(0.80))
@@ -1105,49 +1072,70 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 k,
             )
         })
+        .children(loaded.then(|| {
+            // Unsaved text too, so a refused save can be kept elsewhere.
+            let markdown = format!("# {}\n\n{body_text}", edit.title.text);
+            let copied =
+                matches!(&s.shell.feedback, Some((Feedback::Copied(key), _)) if key == COPY_KEY);
+            transcript::copy_icon(copied, COPY_KEY.into(), markdown, "Copy as Markdown")
+        }))
         .child(components::icon_button(
             "scratch-doc-archive",
             if archived {
-                &glyphs::ARCHIVE_RESTORE
+                &icons::ARCHIVE_RESTORE
             } else {
-                &glyphs::ARCHIVE
+                &icons::ARCHIVE
             },
             if archived { "Restore" } else { "Archive" },
             sz::BTN_XS,
             move |st: &mut AppState| st.set_scratchpad_archived(&id, !archived),
         ))
+        .child(components::icon_button(
+            "scratch-doc-delete",
+            &icons::TRASH_2,
+            "Delete scratchpad",
+            sz::BTN_XS,
+            |st: &mut AppState| st.ask_delete_record(RecordKind::Scratchpad),
+        ))
         .child(components::forms::xs_secondary_button(
-            "Save",
-            false,
+            if edit.saving() { "Saving…" } else { "Save" },
+            !edit.dirty() || edit.saving(),
             |st: &mut AppState| st.save_scratchpad(),
             k,
         ));
 
-    let title = TextInput::new(&s.context.scratch_edit_title)
-        .plain()
-        .placeholder("Untitled")
-        .label("Title")
-        .width(None)
-        .text_style(TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4))
-        .on_edit(|st: &mut AppState| &mut st.context.scratch_edit_title)
-        .build(k)
-        .key("scratch-doc-title")
-        .ml(-FIELD_PAD_X);
+    let title_style = TextStyle::new(30.0, 600.0).lh(37.5).tracking(-0.4);
+    let title = if loaded {
+        TextInput::new(&s.context.scratch_edit.title)
+            .plain()
+            .placeholder("Untitled")
+            .label("Title")
+            .width(None)
+            .text_style(title_style)
+            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.title)
+            .build(k)
+            .ml(-FIELD_PAD_X)
+    } else {
+        text(pad.title.clone()).font(title_style).color(c.primary).truncate()
+    }
+    .key("scratch-doc-title");
 
-    let body = if editing {
-        TextArea::new(&s.context.scratch_edit_body)
+    let body = if !loaded {
+        text("Loading…").font(ty::ui_row()).color(c.text_muted)
+    } else if editing {
+        TextArea::new(&s.context.scratch_edit.body)
             .label("Content")
             .placeholder("Click to start writing…")
             .width(None)
             .auto_grow(12, 60)
-            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit_body)
+            .on_edit(|st: &mut AppState| &mut st.context.scratch_edit.body)
             .build(k)
     } else {
-        crate::components::overlay::markdown(&body_text, mobile)
+        message_text::markdown(&body_text, mobile)
             .selectable(true)
             .scroll_wide(true)
             .wrap_anywhere(true)
-            .render(&theme::patterm_markdown_style(k))
+            .render(&ds::patterm_markdown_style(k))
     };
 
     let mut doc = col()
@@ -1163,13 +1151,8 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .mt(24.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&glyphs::ARCHIVE, 14.0).color(c.text_muted))
-                .child(
-                    text("Archived ·")
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
+                .child(icon(&icons::ARCHIVE, 14.0).color(c.text_muted))
+                .child(text("Archived ·").font(ty::caption()).color(c.text_muted).single_line())
                 .child(
                     row()
                         .key("scratch-doc-restore")
@@ -1190,7 +1173,10 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
                 ),
         );
     }
+    // Beside the Save button, not below text that can fill many screens.
     doc = doc
+        .children(error_line(s))
+        .children(edit.error.clone().map(|error| alert_line("scratch-edit-error", error)))
         .child(title.mt(if archived { 12.0 } else { 24.0 }))
         .child(
             text(format!(
@@ -1207,8 +1193,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .font(ty::caption())
             .color(c.text_muted),
         )
-        .child(col().key("scratch-doc-body").w_full().mt(32.0).child(body))
-        .children(error_line(s));
+        .child(col().key("scratch-doc-body").w_full().mt(32.0).child(body));
 
     centred_page("scratchpad-doc", SCRATCH_DOC_MAX_W, mobile, doc)
 }
@@ -1218,7 +1203,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
 // ---------------------------------------------------------------------------
 
 fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let actions = row()
         .gap(4.0)
         .child(components::icon_button(
@@ -1265,7 +1250,7 @@ fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
 /// `rounded-xl border border-border/70 bg-card/40 p-4`: branch, mono path, diff stats,
 /// badges and actions.
 fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = wt.id.clone();
     let shell_id = wt.id.clone();
     let unlink_id = wt.id.clone();
@@ -1293,12 +1278,7 @@ fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
                 .label(format!("{add} additions, {del} deletions"))
                 .gap(6.0)
                 .center_y()
-                .child(
-                    text(format!("+{add}"))
-                        .font(ty::diff_stat())
-                        .color(c.success)
-                        .single_line(),
-                )
+                .child(text(format!("+{add}")).font(ty::diff_stat()).color(c.success).single_line())
                 .child(
                     text(format!("\u{2212}{del}"))
                         .font(ty::diff_stat())
@@ -1393,41 +1373,33 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let mut body = col().w_full().gap(16.0);
     if create {
         body = body.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(components::forms::field_label("Name"))
-                .child(
-                    TextInput::new(&s.context.worktree_draft)
-                        .placeholder("feature-name")
-                        .label("Name")
-                        .width(None)
-                        .height(sz::BTN_DEFAULT)
-                        .on_edit(|st: &mut AppState| &mut st.context.worktree_draft)
-                        .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
-                        .build(k)
-                        .key("worktree-name"),
-                ),
+            col().w_full().gap(6.0).child(components::forms::field_label("Name")).child(
+                TextInput::new(&s.context.worktree_draft)
+                    .placeholder("feature-name")
+                    .label("Name")
+                    .width(None)
+                    .height(sz::BTN_DEFAULT)
+                    .on_edit(|st: &mut AppState| &mut st.context.worktree_draft)
+                    .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
+                    .build(k)
+                    .key("worktree-name"),
+            ),
         );
     }
     body = body
         .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(components::forms::field_label(path_label))
-                .child(
-                    TextInput::new(&s.context.worktree_path_draft)
-                        .placeholder("/path/to/worktree")
-                        .label("Path")
-                        .width(None)
-                        .height(sz::BTN_DEFAULT)
-                        .text_style(ty::mono_sm())
-                        .on_edit(|st: &mut AppState| &mut st.context.worktree_path_draft)
-                        .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
-                        .build(k)
-                        .key("worktree-path"),
-                ),
+            col().w_full().gap(6.0).child(components::forms::field_label(path_label)).child(
+                TextInput::new(&s.context.worktree_path_draft)
+                    .placeholder("/path/to/worktree")
+                    .label("Path")
+                    .width(None)
+                    .height(sz::BTN_DEFAULT)
+                    .text_style(ty::mono_sm())
+                    .on_edit(|st: &mut AppState| &mut st.context.worktree_path_draft)
+                    .on_submit(|st: &mut AppState, _| st.submit_worktree_form())
+                    .build(k)
+                    .key("worktree-path"),
+            ),
         )
         .children(error_line(s));
     let ready = if create {
@@ -1449,7 +1421,6 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Link worktree"
         },
         Some(description),
-        true,
         if mobile { 356.0 } else { WORKTREE_DIALOG_W },
         body,
         Some(footer),
@@ -1463,23 +1434,22 @@ fn worktree_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 // History
 // ---------------------------------------------------------------------------
 
-fn harness_name(provider: &str) -> &'static str {
-    match provider {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "opencode" => "OpenCode",
-        "agy" | "antigravity" => "Antigravity",
-        _ => "Agent",
-    }
+fn history_provider_access(st: &mut AppState) -> &mut rune_kit::SelectState {
+    &mut st.context.history_provider_select
 }
 
-fn history_page(s: &AppState, k: &Kit, mobile: bool) -> El {
+fn history_choose_provider(st: &mut AppState, value: &str, _: &mut rune::Tx) {
+    let provider = (value != "all").then(|| value.to_owned());
+    st.set_history_provider(provider);
+}
+
+fn history_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let reading = s.context.history_open.is_some();
     if mobile {
         return if reading {
             history_reader(s, k, true)
         } else {
-            history_list(s, k, true)
+            history_list(s, k, true, layer)
         };
     }
     row()
@@ -1488,14 +1458,14 @@ fn history_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(history_list(s, k, false))
+        .child(history_list(s, k, false, layer))
         .child(history_reader(s, k, false))
 }
 
 /// `HistoryTree.vue`: day headings (`h-7 text-[12.5px] font-medium` + count) over `34px`
 /// rows of harness icon, title and corner time.
-fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
+fn history_list(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
+    let c = ds::c();
     let today = today_days();
     let groups = s.context.history_groups(today);
     let mut rows = col().key("history-groups").w_full().px(6.0).pb(16.0);
@@ -1503,10 +1473,20 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
         if s.context.history_search_pending() {
             rows = rows.child(text("Searching…").font(ty::caption()));
         } else if s.context.showing_search() {
-            rows = rows.child(text("Project search · up to 50 results").font(ty::caption()));
+            rows = rows.child(text("Search · up to 50 results per host").font(ty::caption()));
         }
     }
     rows = rows.children(error_line(s));
+    if s.context.history_open.is_none()
+        && let Some(error) = s.history_resume_error()
+    {
+        rows = rows.child(
+            components::error_line(error.to_owned())
+                .key("history-resume-error")
+                .px(10.0)
+                .py(6.0),
+        );
+    }
     if groups.is_empty() && !s.context.pending_lists.contains("search") {
         let searching = !s.context.history_query.text.trim().is_empty();
         rows = rows.child(
@@ -1561,12 +1541,10 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
                     ),
             )
             .child(
-                col().w_full().gap(2.0).children(
-                    group
-                        .items
-                        .into_iter()
-                        .map(|entry| history_row(s, entry, today)),
-                ),
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .children(group.items.into_iter().map(|entry| history_row(s, entry, today))),
             );
     }
 
@@ -1580,6 +1558,42 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
             k,
         ));
     }
+    let mut provider_options = vec![SelectOption::new("all", "All harnesses")];
+    provider_options.extend(HarnessId::ALL.map(|id| SelectOption::new(id.as_str(), id.label())));
+    let current_provider = s.context.history_provider.as_deref().unwrap_or("all");
+    let provider_select = components::inline_select(
+        "history-provider-filter",
+        &s.context.history_provider_select,
+        &provider_options,
+        history_provider_access,
+        Some(current_provider),
+        "Filter history",
+        Placement::BottomStart,
+        history_choose_provider,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    );
+    let filters = row()
+        .key("history-filters")
+        .w_full()
+        .min_w(0.0)
+        .px(if mobile { 4.0 } else { 8.0 })
+        .pb(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(provider_select)
+        .child(spacer())
+        .child(components::forms::checkbox(
+            s.context.history_search_reviews,
+            "Approval reviews",
+            None,
+            |st: &mut AppState| {
+                let enabled = !st.context.history_search_reviews;
+                st.set_history_search_reviews(enabled);
+            },
+            k,
+        ));
     let list = col()
         .key("history-list")
         .h_full()
@@ -1594,6 +1608,7 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .pb(6.0)
                 .child(history_search_field(&s.context.history_query, k)),
         )
+        .child(filters)
         .child(
             col()
                 .key("history-scroll")
@@ -1606,13 +1621,12 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
     if mobile {
         list.grow(1.0).w_full()
     } else {
-        list.w(HISTORY_LIST_W)
-            .border_sides([0.0, 1.0, 0.0, 0.0], theme::c().border_60)
+        list.w(HISTORY_LIST_W).border_sides([0.0, 1.0, 0.0, 0.0], ds::c().border_60)
     }
 }
 
 fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = entry.id.clone();
     let resume_id = entry.id.clone();
     let active = s.context.history_open.as_deref() == Some(entry.id.as_str());
@@ -1622,18 +1636,30 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         entry.provider.as_str()
     };
     let title = entry.display_title();
-    let preview = entry.preview().map(|preview| {
-        if entry.is_semantic() {
-            format!("Related · {preview}")
-        } else {
-            preview.to_owned()
+    let can_resume = s.history_entry_resumable(entry);
+    let resume_busy = s.history_resume_busy(&entry.id);
+    let mut preview_text = String::new();
+    let mut preview_spans = Vec::new();
+    if let Some(raw) = entry.preview() {
+        // Search previews mark matches with control characters; only spans carry the mark.
+        for (index, part) in raw.split(['\u{2}', '\u{3}']).enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            let start = preview_text.len();
+            preview_text.push_str(part);
+            let end = preview_text.len();
+            if index % 2 == 1 {
+                preview_spans.push(Span::new(start, end).bg(c.warning.alpha(0.22), 1.0));
+            }
         }
-    });
-    let has_preview = preview.is_some();
-    let mut body = col()
-        .grow(1.0)
+    }
+    let has_preview = !preview_text.is_empty();
+    let title_line = row()
+        .w_full()
         .min_w(0.0)
-        .gap(2.0)
+        .gap(6.0)
+        .center_y()
         .child(
             text(title.clone())
                 .font(ty::ui_row())
@@ -1642,20 +1668,30 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
                 } else {
                     c.primary.alpha(0.85)
                 })
-                .w_full()
+                .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
-        );
-    if let Some(preview) = preview {
-        body = body.child(
-            text(preview)
-                .key(format!("history-preview-{}", entry.id))
-                .font(ty::caption())
+        )
+        .children(entry.host_label().map(|host| {
+            text(host.to_owned())
+                .key(format!("history-host-{}", entry.id))
+                .font(ty::meta_11())
                 .color(c.text_muted)
-                .w_full()
-                .min_w(0.0)
-                .truncate(),
-        );
+                .single_line()
+        }));
+    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(title_line);
+    if has_preview {
+        let mut preview = text(preview_text)
+            .key(format!("history-preview-{}", entry.id))
+            .font(ty::caption())
+            .color(c.text_muted)
+            .w_full()
+            .min_w(0.0)
+            .truncate();
+        if !preview_spans.is_empty() {
+            preview = preview.spans(preview_spans);
+        }
+        body = body.child(preview);
     }
     let base = row()
         .key(format!("history-{}", entry.id))
@@ -1674,6 +1710,37 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
     } else {
         base.h(34.0)
     };
+    let mut time_text = text(entry.corner_time(today))
+        .font(TextStyle::new(12.0, 400.0).lh(20.0))
+        .color(c.text_muted.alpha(0.80))
+        .align(rune::Align::End)
+        .w_full()
+        .single_line();
+    if can_resume {
+        time_text = time_text.group_opacity(1.0, 0.0);
+    }
+    let mut corner = el().key("corner").min_w(38.0).h(20.0).child(time_text);
+    if can_resume {
+        let mut resume = row()
+            .key(format!("history-resume-{}", entry.id))
+            .role("button")
+            .label(format!("Resume {}", entry.display_title()))
+            .help(format!("Resume in a new {} agent", harness_label(provider)))
+            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+            .w(24.0)
+            .radius(r::BASE)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.chip_hover)
+            .group_opacity(0.0, 1.0)
+            .child(icon(&icons::PLAY, 12.0).color(c.text_muted));
+        if resume_busy {
+            resume = resume.opacity(0.5);
+        } else {
+            resume = resume.on_press(move |st: &mut AppState| st.resume_from_history(&resume_id));
+        }
+        corner = corner.child(resume);
+    }
     base.radius(r::TAB)
         .center_y()
         .hover_group()
@@ -1690,66 +1757,35 @@ fn history_row(s: &AppState, entry: &HistoryEntry, today: i64) -> El {
         .on_press(move |st: &mut AppState| st.open_history(&id))
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
         .child(body)
-        .child(
-            el().key("corner")
-                .min_w(38.0)
-                .h(20.0)
-                .child(
-                    text(entry.corner_time(today))
-                        .font(TextStyle::new(12.0, 400.0).lh(20.0))
-                        .color(c.text_muted.alpha(0.80))
-                        .group_opacity(1.0, 0.0)
-                        .align(rune::Align::End)
-                        .w_full()
-                        .single_line(),
-                )
-                .child(
-                    row()
-                        .key(format!("history-resume-{}", entry.id))
-                        .role("button")
-                        .label(format!("Resume {}", entry.display_title()))
-                        .help(format!("Resume in a new {} agent", harness_name(provider)))
-                        .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                        .w(24.0)
-                        .radius(r::BASE)
-                        .center()
-                        .fill(Color::TRANSPARENT)
-                        .hover_fill(c.chip_hover)
-                        .group_opacity(0.0, 1.0)
-                        .on_press(move |st: &mut AppState| st.resume_history(&resume_id))
-                        .child(icon(&glyphs::PLAY, 12.0).color(c.text_muted)),
-                ),
-        )
+        .child(corner)
 }
 
 /// `HistoryTranscriptPane.vue`: title and Resume, a meta line, then the read-only transcript.
 fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = theme::c();
-    let entry = s
-        .context
-        .history_open
-        .as_deref()
-        .and_then(|id| s.context.history_entry(id));
-    let Some(entry) = entry else {
-        return col()
-            .key("history-reader")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .center()
-            .child(
-                text("Choose a conversation to read it.")
-                    .font(ty::body())
-                    .color(c.text_muted)
-                    .single_line(),
-            );
+    let c = ds::c();
+    let Some(open) = s.context.history_open.as_deref() else {
+        return col().key("history-reader").grow(1.0).min_w(0.0).h_full().center().child(
+            text("Choose a conversation to read it.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .single_line(),
+        );
     };
+    // Search can open a conversation the list doesn't hold. Until it loads, only its ID is known.
+    let unknown = HistoryEntry {
+        id: open.to_owned(),
+        ..HistoryEntry::default()
+    };
+    let entry = s.context.history_entry(open).unwrap_or(&unknown);
     let provider = if entry.provider.is_empty() {
         "agent"
     } else {
         entry.provider.as_str()
     };
     let resume_id = entry.id.clone();
+    let can_resume = s.history_entry_resumable(entry);
+    let resume_busy = s.history_resume_busy(&entry.id);
+    let resume_error = s.history_resume_error().map(str::to_owned);
 
     let mut title_row = row().w_full().h(41.0).gap(12.0).center_y();
     if mobile {
@@ -1761,24 +1797,26 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
             |st: &mut AppState| st.context.close_history(),
         ));
     }
-    title_row = title_row
-        .child(
-            text(entry.display_title())
-                .font(ty::context_header())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            Button::new("Resume")
+    title_row = title_row.child(
+        text(entry.display_title())
+            .font(ty::context_header())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if can_resume {
+        title_row = title_row.child(
+            Button::new(if resume_busy { "Resuming…" } else { "Resume" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .icon(&glyphs::PLAY)
-                .on_press(move |st: &mut AppState| st.resume_history(&resume_id))
+                .icon(&icons::PLAY)
+                .disabled(resume_busy)
+                .on_press(move |st: &mut AppState| st.resume_from_history(&resume_id))
                 .build(k)
                 .key("history-reader-resume"),
         );
+    }
 
     let mut meta = row()
         .key("history-reader-meta")
@@ -1789,30 +1827,39 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .center_y()
         .child(icon(icons::harness_icon(provider), 14.0).color(c.text_muted))
         .child(
-            text(harness_name(provider))
+            text(harness_label(provider))
                 .font(ty::tool_row())
                 .color(c.text_muted)
                 .single_line(),
         );
+    if let Some(host) = entry.host_label() {
+        meta = meta
+            .child(text("·").font(ty::tool_row()).color(c.text_muted).single_line())
+            .child(
+                text(host.to_owned())
+                    .key("history-reader-host")
+                    .font(ty::tool_row())
+                    .color(c.text_muted)
+                    .single_line(),
+            );
+    }
     let started = crate::state::context::short_time(entry.started_at.as_deref().unwrap_or(""));
     let mut first = !started.is_empty();
     for part in [
         started,
-        format!("{} messages", entry.message_count),
+        if entry.message_count > 0 {
+            format!("{} messages", entry.message_count)
+        } else {
+            String::new()
+        },
         entry.cwd.clone().unwrap_or_default(),
     ] {
         if part.is_empty() {
             continue;
         }
-        meta = meta.child(
-            text("·")
-                .font(ty::tool_row())
-                .color(c.text_muted)
-                .single_line(),
-        );
+        meta = meta.child(text("·").font(ty::tool_row()).color(c.text_muted).single_line());
         if first {
-            meta =
-                meta.child(icon(&super::context_sidebar::icons::CLOCK, 12.0).color(c.text_muted));
+            meta = meta.child(icon(&icons::CONTEXT_CLOCK, 12.0).color(c.text_muted));
             first = false;
         }
         meta = meta.child(
@@ -1834,16 +1881,18 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(title_row)
         .child(meta)
         .children(
+            resume_error.map(|error| components::error_line(error).key("history-resume-error")),
+        )
+        .children(
             s.context
                 .notice
                 .clone()
                 .map(|notice| text(notice).font(ty::caption()).color(c.text_muted).wrap()),
         );
 
-    let md_style = theme::patterm_markdown_style(k);
-    let items: Vec<TranscriptItem<'_>> = s
-        .context
-        .history_rows
+    let md_style = ds::patterm_markdown_style(k);
+    let history_rows = crate::views::figures::with_figure_notes(&s.context.history_rows);
+    let items: Vec<TranscriptItem<'_>> = history_rows
         .iter()
         .map(|row| TranscriptItem {
             row,
@@ -1856,13 +1905,15 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            native_owner: None,
             copied_key: s.shell.copied_key(),
             media: None,
             cx: None,
-            key_prefix: "history-",
+            key_prefix: HISTORY_ROW_PREFIX,
             show_working_dot: false,
             bot_bubbles: false,
             tool_names: s.settings.appearance.conversation_tool_names,
+            agent_messages: true,
             breakout: patterm_protocol::settings::ConversationBreakout::Off,
             prose_width: None,
             on_toggle_expand: AppState::toggle_history_row,
@@ -1875,6 +1926,30 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         Some((true, err.clone()))
     } else if s.context.history_rows.is_empty() {
         Some((false, "Nothing to show in this conversation.".to_owned()))
+    } else {
+        None
+    };
+
+    let older = if s.context.history_older_loading {
+        Some(
+            text("Loading older messages…")
+                .key("history-older-loading")
+                .py(16.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+    } else if let Some(error) = &s.context.history_older_error {
+        Some(components::error_line(error.clone()).key("history-older-error").py(16.0))
+    } else if s.context.history_window_offset > 0 {
+        Some(
+            components::forms::xs_ghost_button(
+                "Load older messages",
+                |st: &mut AppState| st.load_older_history(),
+                k,
+            )
+            .key("history-load-older"),
+        )
     } else {
         None
     };
@@ -1910,6 +1985,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
                                 .color(if danger { c.danger } else { c.text_muted })
                                 .wrap()
                         }))
+                        .children(older)
                         .children(rows),
                 ),
         )
@@ -1929,9 +2005,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn open(page: ProjectPageKind, size: (f32, f32)) -> Runtime<AppState> {
@@ -1944,6 +2018,60 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, size, Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn an_unlisted_conversation_opens_at_its_matched_message() {
+        use crate::net::{NetClient, NetEvent};
+        for size in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = open(ProjectPageKind::History, size);
+            rt.state.conn = crate::state::ConnState::Live;
+            let net = NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {}));
+            rt.state.net = Some(net);
+            rt.state.open_history_at("conv_old", Some("msg_151"));
+            settle(&mut rt);
+            assert!(
+                live(&rt, "history-transcript-status").is_some(),
+                "it says it's loading"
+            );
+
+            // The match is a folded step, so the message before it is shown.
+            let messages: Vec<_> = (50..250)
+                .map(|i| {
+                    let (role, kind) = if i == 151 {
+                        ("assistant", "tool")
+                    } else {
+                        ("user", "text")
+                    };
+                    serde_json::json!({
+                        "id": format!("msg_{i}"), "role": role, "kind": kind,
+                        "text": format!("Message {i}"),
+                    })
+                })
+                .collect();
+            let page = serde_json::json!({
+                "conversation": { "id": "conv_old", "title": "Old work", "messageCount": 300 },
+                "offset": 50, "messages": messages,
+            });
+            let id = format!("ctxh:{}:conv_old", rt.state.context.history_read_seq);
+            rt.update(|st, tx| {
+                let reply = NetEvent::RpcReply {
+                    id,
+                    ok: true,
+                    result: Some(page),
+                    error: None,
+                };
+                st.on_net_event(reply, tx);
+            });
+            settle(&mut rt);
+            let view = live(&rt, "history-transcript").expect("the reader").rect;
+            let row = live(&rt, "history-row-msg_150").expect("the message").rect;
+            assert!(
+                row[1] >= view[1] && row[1] + row[3] <= view[1] + view[3],
+                "{row:?} in {view:?}"
+            );
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Old work")));
+        }
     }
 
     #[test]
@@ -1960,19 +2088,11 @@ mod tests {
     fn todos_group_by_status_and_open_in_a_dialog() {
         let mut rt = open(ProjectPageKind::Todos, (1280.0, 800.0));
         let column = live(&rt, "todos-page-column").expect("todos column");
-        assert!(
-            column.target[2] <= 960.5,
-            "max-w-[960px]: {:?}",
-            column.target
-        );
+        assert!(column.target[2] <= 960.5, "max-w-[960px]: {:?}", column.target);
         assert!(live(&rt, "todo-group-in_progress").is_some());
         let first = rt.state.context.todo_groups()[0].items[0].id.clone();
         let row = live(&rt, &format!("todo-{first}")).expect("todo row");
-        assert!(
-            (row.target[3] - 36.0).abs() < 4.5,
-            "h-9 row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 36.0).abs() < 4.5, "h-9 row: {:?}", row.target);
 
         // Completed starts folded; its heading toggles it.
         let done = rt
@@ -1990,10 +2110,7 @@ mod tests {
 
         rt.click(&format!("todo-{first}"));
         settle(&mut rt);
-        assert_eq!(
-            rt.state.context.selected_todo.as_deref(),
-            Some(first.as_str())
-        );
+        assert_eq!(rt.state.context.selected_todo.as_deref(), Some(first.as_str()));
         assert!(
             live(&rt, &format!("todo-detail-{first}")).is_some(),
             "dialog shows the todo"
@@ -2015,10 +2132,7 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.shell.terminal_drawer_open, "opens the drawer");
         assert!(
-            rt.state
-                .processes
-                .iter()
-                .any(|p| p.worktree_id.as_deref() == Some("wt_ctx")),
+            rt.state.processes.iter().any(|p| p.worktree_id.as_deref() == Some("wt_ctx")),
             "a shell for the worktree"
         );
         rt.click("worktree-create-open");
@@ -2042,10 +2156,7 @@ mod tests {
         rt.click("worktree-link-open");
         settle(&mut rt);
         assert_eq!(rt.state.context.worktree_form, Some(WorktreeForm::Link));
-        assert!(
-            live(&rt, "worktree-name").is_none(),
-            "Link asks only for a path"
-        );
+        assert!(live(&rt, "worktree-name").is_none(), "Link asks only for a path");
         assert!(live(&rt, "worktree-path").is_some());
     }
 
@@ -2056,11 +2167,7 @@ mod tests {
         assert!(live(&rt, "scratch-tab-archived").is_some());
         let pad = rt.state.context.visible_scratchpads()[0].id.clone();
         let row = live(&rt, &format!("pad-{pad}")).expect("pad row");
-        assert!(
-            (row.target[3] - 40.0).abs() < 0.5,
-            "h-10 row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 40.0).abs() < 0.5, "h-10 row: {:?}", row.target);
         rt.click(&format!("pad-{pad}"));
         settle(&mut rt);
         let doc = live(&rt, "scratchpad-doc-column").expect("document");
@@ -2073,12 +2180,9 @@ mod tests {
     #[test]
     fn history_rows_open_a_transcript() {
         let mut rt = open(ProjectPageKind::History, (1280.0, 800.0));
+        assert!(live(&rt, "history-filters").is_some());
         let row = live(&rt, "history-conv_ctx").expect("history row");
-        assert!(
-            (row.target[3] - 34.0).abs() < 0.5,
-            "34px row: {:?}",
-            row.target
-        );
+        assert!((row.target[3] - 34.0).abs() < 0.5, "34px row: {:?}", row.target);
         rt.click("history-conv_ctx");
         settle(&mut rt);
         assert_eq!(rt.state.context.history_open.as_deref(), Some("conv_ctx"));
@@ -2088,6 +2192,34 @@ mod tests {
             live(&rt, "history-transcript-status").is_none(),
             "transcript rows render"
         );
+
+        // Imported replies don't know their figures, so any figure gets the note.
+        let reply =
+            serde_json::from_value::<crate::state::context::HistoryMessage>(serde_json::json!({
+                "id": "msg_figure", "role": "assistant", "kind": "message",
+                "text": "Here it is:\n\n[patterm_figure:builds]\n\nDone.",
+            }))
+            .ok()
+            .and_then(|message| message.to_row())
+            .expect("a reply row");
+        let shown = crate::views::figures::with_figure_notes(std::slice::from_ref(&reply));
+        assert!(shown[0].text.contains("There was a figure here."));
+        assert!(!shown[0].text.contains("patterm_figure"));
+
+        // Remote rows are host-labelled and rows without a native ID cannot resume.
+        rt.update(|s, _| {
+            s.context.history[0].host = Some("desk".into());
+            if let Some(entry) =
+                s.context.history.iter_mut().find(|entry| entry.id == "conv_protocol")
+            {
+                entry.provider_conversation_id = None;
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "history-host-conv_ctx").is_some());
+        assert!(live(&rt, "history-resume-conv_ctx").is_some());
+        assert!(live(&rt, "history-resume-conv_protocol").is_none());
+        assert!(live(&rt, "history-reader-host").is_some());
     }
 
     #[test]

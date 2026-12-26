@@ -234,8 +234,8 @@ pub(crate) fn map_clean_range(runs: &[CleanRun], start: usize, end: usize) -> Op
     })
 }
 
-/// Rewrites a conversation's prose rows and bumps its revision when they
-/// changed.
+/// Brings a conversation's prose rows up to date and bumps its revision when
+/// they changed.
 pub(crate) async fn publish(
     writer: &Writer,
     redactor: &Redactor,
@@ -273,11 +273,29 @@ pub(crate) async fn publish(
         bytes += prose.len() as i64;
         rows.push((id, label, hash, prefix.clone(), prose.len() as i64));
     }
-    sqlx::query("delete from summary_prose where conversation_id = ?")
-        .bind(conversation_id)
-        .execute(&mut *tx)
-        .await?;
-    for (position, (id, label, hash, prefix, size)) in rows.iter().enumerate() {
+    // A growing conversation only adds rows, so those already right stay.
+    let stored: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "select position, message_id, message_hash, prefix_hash from summary_prose
+        where conversation_id = ? order by position",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let kept = stored
+        .iter()
+        .zip(rows.iter().enumerate())
+        .take_while(|(old, (position, (id, _, hash, prefix, _)))| {
+            old.0 == *position as i64 && old.1 == *id && old.2 == *hash && old.3 == *prefix
+        })
+        .count();
+    if kept < stored.len() {
+        sqlx::query("delete from summary_prose where conversation_id = ? and position >= ?")
+            .bind(conversation_id)
+            .bind(kept as i64)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (position, (id, label, hash, prefix, size)) in rows.iter().enumerate().skip(kept) {
         sqlx::query("insert into summary_prose values (?, ?, ?, ?, ?, ?, ?)")
             .bind(conversation_id)
             .bind(position as i64)

@@ -34,8 +34,9 @@ use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::sandboxes::{git, lifecycle, settings, source, store};
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct LaunchQuery {
+    #[allow(dead_code)]
     figures: Option<String>,
 }
 
@@ -137,12 +138,10 @@ async fn project_eligibility(
 
 async fn launch(
     State(app): State<App>,
-    ApiQuery(query): ApiQuery<LaunchQuery>,
+    ApiQuery(_query): ApiQuery<LaunchQuery>,
     ApiJson(input): ApiJson<LaunchSandboxAgent>,
 ) -> AppResult<Json<LaunchedSandboxAgent>> {
-    Ok(Json(
-        lifecycle::launch(&app, input, query.figures.as_deref() == Some("rune")).await?,
-    ))
+    Ok(Json(lifecycle::launch(&app, input).await?))
 }
 
 async fn list(

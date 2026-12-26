@@ -13,8 +13,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
 use patterm_mcp_client::hub::normalise;
 use patterm_mcp_client::{
-    Auth, ConnectOptions, Delivery, Hub, HubOptions, ServerConfig, Tokens, TokensOptions,
-    Transport, probe,
+    Auth, ConnectOptions, Delivery, EVENTS_EXTENSION_ID, ExternalEvent, Hub, HubOptions,
+    ISSUE_MENTIONED_EVENT, ServerConfig, Tokens, TokensOptions, Transport, probe,
 };
 use serde_json::{Map, json};
 use support::*;
@@ -404,11 +404,12 @@ async fn test_errors_never_quote_a_configured_secret() {
         enabled: false,
         delivery: Delivery::Codemode,
     };
-    // Replies to `initialize` with a JSON-RPC error and exits.
+    // Replies to `initialize` with a JSON-RPC error and exits. The client may
+    // kill it on reading the reply, so that comes last.
     let script = r#"read -r line
 id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
-printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
 echo "auth failed for $KEY with pin $PIN" >&2
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"invalid key %s"}}\n' "$id" "$KEY"
 sleep 1"#;
     let stdio = ServerConfig {
         id: "stdio".to_owned(),
@@ -518,4 +519,367 @@ fn results_normalise_as_typescript_did() {
         error(json!({ "isError": true, "content": [{ "type": "text", "text": " boom " }] })),
         "boom"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_extension_is_advertised_only_when_handler_is_configured() {
+    let mock = Mock::start(Config {
+        events_extension: true,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let server = oauth_server(&mock, None);
+    let servers = servers(server.clone());
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: None,
+            clock: Some(clock.clock()),
+        },
+    );
+
+    // Settings Test (`probe`) disconnects immediately and must not advertise events.
+    let probed = probe(&server, &tokens, &ConnectOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(probed, vec!["echo".to_owned()]);
+
+    // A default Hub with no event handler must not advertise events either.
+    let hub = Hub::new(servers, tokens, HubOptions::default());
+    assert!(!hub.connect_server(SERVER_ID).await.unwrap());
+    hub.list_tools(SERVER_ID, false).await.unwrap();
+
+    mock.with(|state| {
+        assert_eq!(state.evidence.initialises, 2);
+        assert!(!state.evidence.events_supported);
+        assert_eq!(state.evidence.events_lists, 0);
+        assert!(state.evidence.events_polls.is_empty());
+        for caps in &state.evidence.initialize_capabilities {
+            assert!(
+                caps.get("extensions")
+                    .and_then(|ext| ext.get(EVENTS_EXTENSION_ID))
+                    .is_none(),
+                "unexpected events capability advertised: {caps}"
+            );
+        }
+    });
+    hub.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_without_events_extension_is_never_polled() {
+    let mock = Mock::start(Config {
+        events_extension: false,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let servers = servers(oauth_server(&mock, None));
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: None,
+            clock: Some(clock.clock()),
+        },
+    );
+    let received = Arc::new(std::sync::Mutex::new(Vec::<ExternalEvent>::new()));
+    let sink = Arc::clone(&received);
+    let hub = Hub::new(
+        servers,
+        tokens,
+        HubOptions {
+            on_event: Some(Arc::new(move |event| {
+                let sink = Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock().unwrap().push(event);
+                    Ok(())
+                })
+            })),
+            event_names: vec![ISSUE_MENTIONED_EVENT.to_owned()],
+            min_poll_interval: Duration::from_millis(10),
+            ..HubOptions::default()
+        },
+    );
+
+    assert!(!hub.connect_server(SERVER_ID).await.unwrap());
+    hub.list_tools(SERVER_ID, false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    mock.with(|state| {
+        assert_eq!(state.evidence.initialises, 1);
+        assert_eq!(
+            state.evidence.initialize_capabilities[0]["extensions"][EVENTS_EXTENSION_ID],
+            json!({})
+        );
+        assert_eq!(state.evidence.events_lists, 0);
+        assert!(state.evidence.events_polls.is_empty());
+    });
+    assert!(received.lock().unwrap().is_empty());
+    hub.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_http_events_negotiate_poll_retry_and_refresh_bearer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mock = Mock::start(Config {
+        events_extension: true,
+        next_poll_ms: 15,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let servers = servers(oauth_server(&mock, None));
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: None,
+            clock: Some(clock.clock()),
+        },
+    );
+
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let received = Arc::new(std::sync::Mutex::new(Vec::<ExternalEvent>::new()));
+    let sink = Arc::clone(&received);
+    let fail = Arc::clone(&fail_once);
+    let hub = Hub::new(
+        servers,
+        tokens,
+        HubOptions {
+            on_event: Some(Arc::new(move |event| {
+                let sink = Arc::clone(&sink);
+                let fail = Arc::clone(&fail);
+                Box::pin(async move {
+                    if fail.swap(false, Ordering::SeqCst) {
+                        return Err("temporary delivery failure".to_owned());
+                    }
+                    sink.lock().unwrap().push(event);
+                    Ok(())
+                })
+            })),
+            event_names: vec![ISSUE_MENTIONED_EVENT.to_owned()],
+            min_poll_interval: Duration::from_millis(10),
+            ..HubOptions::default()
+        },
+    );
+
+    assert!(hub.connect_server(SERVER_ID).await.unwrap());
+
+    // Wait for `events/list` and the initial watermark poll (`cursor: null`).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock.with(|state| {
+                state.evidence.events_lists == 1 && !state.evidence.events_polls.is_empty()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    mock.with(|state| {
+        assert!(state.evidence.events_supported);
+        assert_eq!(
+            state.evidence.initialize_capabilities[0]["extensions"][EVENTS_EXTENSION_ID],
+            json!({})
+        );
+        assert_eq!(
+            state.evidence.events_polls[0]["name"],
+            json!("issue.mentioned")
+        );
+        assert!(state.evidence.events_polls[0]["cursor"].is_null());
+    });
+
+    // Push first mention: first delivery attempt fails, so cursor must not advance
+    // and the next poll retries and succeeds.
+    mock.push_event(
+        "evt-1",
+        ISSUE_MENTIONED_EVENT,
+        json!({
+            "actor_user_id": "user_1",
+            "actor_agent_id": null,
+            "via_mcp": false,
+            "issue_id": "363",
+            "project_id": "7",
+            "comment_id": "101",
+            "status": "todo",
+            "handle": "patterm",
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if received.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Revoke access token mid-polling and push a second mention: OAuth refresh
+    // must recover seamlessly and deliver the second mention using the saved cursor.
+    mock.with(|state| state.access = "at-revoked".to_owned());
+    mock.push_event(
+        "evt-2",
+        ISSUE_MENTIONED_EVENT,
+        json!({
+            "actor_user_id": "user_1",
+            "actor_agent_id": null,
+            "via_mcp": false,
+            "issue_id": "364",
+            "project_id": "7",
+            "comment_id": null,
+            "status": "in_progress",
+            "handle": "patterm",
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if received.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let events = received.lock().unwrap().clone();
+    assert_eq!(events[0].event_id, "evt-1");
+    assert_eq!(events[0].data["issue_id"], json!("363"));
+    assert_eq!(events[1].event_id, "evt-2");
+    assert_eq!(events[1].data["issue_id"], json!("364"));
+    assert_eq!(mock.with(|state| state.evidence.refreshes), 1);
+    mock.with(|state| {
+        assert!(!state.evidence.events_poll_mcp_names.is_empty());
+        assert!(
+            state
+                .evidence
+                .events_poll_mcp_names
+                .iter()
+                .all(|name| name.as_deref() == Some(ISSUE_MENTIONED_EVENT)),
+            "expected Mcp-Name header on every events/poll: {:?}",
+            state.evidence.events_poll_mcp_names
+        );
+    });
+    hub.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_oauth_refresh_error_preserves_event_cursor_and_events_list_recovers() {
+    let mock = Mock::start(Config {
+        events_extension: true,
+        next_poll_ms: 15,
+        fail_events_list_times: 1,
+        refresh: RefreshMode::ServerError,
+        ..Config::default()
+    })
+    .await;
+    let clock = TestClock::new();
+    let store = Arc::new(MemoryStore::default());
+    store.put(mock.ts_row(clock.now()));
+    let server = oauth_server(&mock, None);
+    let servers = servers(server.clone());
+    let hub_slot: Arc<std::sync::OnceLock<Hub>> = Arc::default();
+    let changed_hub = Arc::clone(&hub_slot);
+    let tokens = Tokens::with_options(
+        store,
+        servers.clone(),
+        TokensOptions {
+            on_changed: Some(Arc::new(move |server_id| {
+                if let Some(hub) = changed_hub.get() {
+                    hub.invalidate(server_id);
+                }
+            })),
+            clock: Some(clock.clock()),
+        },
+    );
+    let received = Arc::new(std::sync::Mutex::new(Vec::<ExternalEvent>::new()));
+    let sink = Arc::clone(&received);
+    let hub = Hub::new(
+        servers,
+        tokens.clone(),
+        HubOptions {
+            on_event: Some(Arc::new(move |event| {
+                let sink = Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock().unwrap().push(event);
+                    Ok(())
+                })
+            })),
+            event_names: vec![ISSUE_MENTIONED_EVENT.to_owned()],
+            min_poll_interval: Duration::from_millis(10),
+            ..HubOptions::default()
+        },
+    );
+    let _ = hub_slot.set(hub.clone());
+
+    assert!(hub.connect_server(SERVER_ID).await.unwrap());
+
+    // First `events/list` fails transiently; poller must retry and succeed.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock.with(|state| {
+                state.evidence.events_lists >= 2 && !state.evidence.events_polls.is_empty()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Simulate a transient OAuth token endpoint 5xx: `tokens.headers` fires
+    // `on_changed` (which invalidates the hub) without changing identity.
+    clock.advance(3_600_000);
+    let _ = tokens.headers(&server, None).await.unwrap();
+    assert_eq!(tokens.identity_generation(SERVER_ID), 0);
+
+    // Queue a mention while disconnected, then restore token validity and reconnect.
+    mock.push_event(
+        "evt-during-5xx",
+        ISSUE_MENTIONED_EVENT,
+        json!({
+            "actor_user_id": "user_1",
+            "actor_agent_id": null,
+            "via_mcp": false,
+            "issue_id": "365",
+            "project_id": "7",
+            "comment_id": null,
+            "status": "todo",
+            "handle": "patterm",
+        }),
+    );
+    mock.with(|state| state.config.refresh = RefreshMode::Rotate);
+    assert!(hub.connect_server(SERVER_ID).await.unwrap());
+
+    // The reconnected poller must resume from its saved cursor ("c0"), NOT null,
+    // so it delivers the mention queued during the transient refresh error.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if received.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(received.lock().unwrap()[0].event_id, "evt-during-5xx");
+    hub.dispose();
 }

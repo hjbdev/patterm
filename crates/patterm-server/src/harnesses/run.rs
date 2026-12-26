@@ -3,12 +3,11 @@
 //! never carry secrets; output stays out of logs.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::process::Command;
 
 pub struct Run<'a> {
     pub executable: &'a Path,
@@ -61,25 +60,22 @@ pub async fn capture_in_group(run: Run<'_>) -> Option<Output> {
 }
 
 async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
-    let mut command = Command::new(run.executable);
+    let mut command = patterm_platform::command::command(run.executable, run.environment);
     if let Some(cwd) = run.cwd {
         command.current_dir(cwd);
     }
-    #[cfg(unix)]
-    if process_group {
-        command.process_group(0);
-    }
-    let mut child = command
+    command
         .args(run.args)
-        .env_clear()
-        .envs(run.environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let group = process_group.then(|| child.id()).flatten();
+        .kill_on_drop(true);
+    let (mut child, group) = if process_group {
+        patterm_platform::process::spawn_group(&mut command)
+    } else {
+        patterm_platform::process::spawn_attached(&mut command)
+    }
+    .ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let finished = tokio::time::timeout(run.timeout, async {
@@ -91,6 +87,11 @@ async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
         (stdout, stderr, status)
     })
     .await;
+    if finished.is_ok() {
+        group.leave();
+    } else {
+        group.kill();
+    }
     match finished {
         Ok(((stdout, out_over), (stderr, err_over), Ok(status))) => Some(Output {
             code: status.code(),
@@ -101,7 +102,6 @@ async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
         Ok((_, _, Err(_))) => None,
         Err(_) => {
             let _ = child.start_kill();
-            crate::util::kill_process_group(group);
             let _ = child.wait().await;
             None
         }
@@ -109,7 +109,7 @@ async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
 }
 
 /// Reads a pipe to its end, keeping at most `limit` bytes.
-async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {
+pub(crate) async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut overflowed = false;
     let mut chunk = [0_u8; 8192];
@@ -126,22 +126,4 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool
     (kept, overflowed)
 }
 
-/// `name` on the environment's PATH, or itself when it names a path: the
-/// first regular file this user may run.
-pub fn find_executable(name: &str, environment: &HashMap<String, String>) -> Option<PathBuf> {
-    if name.contains('/') {
-        let path = std::path::absolute(name).ok()?;
-        return is_executable_file(&path).then_some(path);
-    }
-    environment
-        .get("PATH")?
-        .split(':')
-        .filter(|directory| !directory.is_empty())
-        .map(|directory| Path::new(directory).join(name))
-        .find(|candidate| is_executable_file(candidate))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
-}
+pub use patterm_platform::command::find as find_executable;

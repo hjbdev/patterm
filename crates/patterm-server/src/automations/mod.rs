@@ -11,4 +11,4 @@ pub mod runner;
 pub mod scan;
 pub mod schedule;
 
-pub use runner::{Automations, Creator, migrate_legacy_routines};
+pub use runner::{Automations, Creator, fail_unfinished_runs, migrate_legacy_routines};

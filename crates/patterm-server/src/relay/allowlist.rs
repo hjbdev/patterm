@@ -2,16 +2,9 @@
 //! tables for `client.api` and `client.socket` on peer protocol v3's owner UI
 //! plane.
 //!
-//! They are ported from the TypeScript server, each entry naming where it
-//! came from:
-//! - `RELAY_CHANNELS` (`app/Services/RemoteClientService.ts`): the UI
-//!   requests that may name a paired host's records;
-//! - the peer `allowedTools` (`app/App.ts`): `BROWSER_TOOLS` minus `hosts_*`,
-//!   plus `timer_cancel`, `timer_pause`, `timer_resume`,
-//!   `integrated_restart`, `bot_restart`, `secret_save` and
-//!   `secret_remove`.
+//! They began as the TypeScript server's tables, and each entry names the
+//! channel or tool there that it replaced.
 //!
-//! Each maps to the Rust route or socket operation that replaced it.
 //! A route or operation missing from these tables is refused with 403,
 //! on both hosts: the originating host doesn't send it and the executing
 //! host doesn't run it.
@@ -265,6 +258,10 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/api/automation-runs", "automation_log"),
     route("GET", "/api/automation-runs/{run}", "automation_run"),
+    // The feed, reached by `?host=`. It has no TypeScript counterpart.
+    route("GET", "/api/feed", "feed"),
+    route("POST", "/api/feed/seen", "feed"),
+    route("POST", "/api/feed/{post}/dismiss", "feed"),
     // BROWSER_TOOLS: status labels.
     route(
         "GET",
@@ -473,6 +470,8 @@ pub const OPERATIONS: &[Operation] = &[
         "patterm:terminal:take-control",
     ),
     operation("patterm:terminal:input", "patterm:terminal:input"),
+    // It has no TypeScript counterpart.
+    operation("patterm:feed:reply", "feed"),
     operation("patterm:terminal:resize", "patterm:terminal:resize"),
     operation("patterm:terminal:configure", "patterm:terminal:configure"),
     operation("patterm:terminal:refresh", "patterm:terminal:refresh"),

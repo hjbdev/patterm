@@ -96,6 +96,9 @@ impl Daemon {
             );
         }
         if let Some(name) = path.strip_prefix("/api/experimental/mcp/") {
+            if let Some(reply) = self.stubs.get(&format!("{method} {path}")) {
+                return reply.clone();
+            }
             if let Some(name) = name.strip_suffix("/connect") {
                 let failed = self.failing.contains(name);
                 let status = if failed { "failed" } else { "connected" };
@@ -105,6 +108,9 @@ impl Daemon {
                     let refusal = json!({ "_tag": "McpError", "message": "Could not connect" });
                     return Reply::Json(500, refusal);
                 }
+            } else if let Some(name) = name.strip_suffix("/disconnect") {
+                self.mcp.retain(|(held, _)| held != name);
+                self.mcp.push((name.to_owned(), "disabled".to_owned()));
             } else if !self.mcp.iter().any(|(held, _)| held == name) {
                 self.mcp.push((name.to_owned(), "disabled".to_owned()));
             }
@@ -296,6 +302,7 @@ impl Fake {
             model: Some("anthropic/claude".into()),
             reasoning: Some("high".into()),
             reconnect_mcp: false,
+            auto_approval_managed: false,
         }
     }
 

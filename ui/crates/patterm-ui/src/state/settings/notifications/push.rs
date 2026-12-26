@@ -63,10 +63,10 @@ mod imp {
     use std::collections::VecDeque;
 
     use wasm_bindgen::prelude::*;
-    use wasm_bindgen_futures::spawn_local;
     use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_futures::spawn_local;
 
-    use super::{Capabilities, PushEvent, PushSnapshot, PushPermission};
+    use super::{Capabilities, PushEvent, PushPermission, PushSnapshot};
 
     thread_local! {
         static RESULTS: RefCell<VecDeque<PushEvent>> = const { RefCell::new(VecDeque::new()) };
@@ -227,11 +227,9 @@ export function pattermPushRemove(id) { return pattermRemovePush(id); }
         let raw = js_capabilities().as_string()?;
         let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
         Some(Capabilities {
-            supported: value
-                .get("supported")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            permission: parse_permission(value.get("permission")).unwrap_or(PushPermission::Default),
+            supported: value.get("supported").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            permission: parse_permission(value.get("permission"))
+                .unwrap_or(PushPermission::Default),
             standalone: value
                 .get("standalone")
                 .and_then(serde_json::Value::as_bool)
@@ -268,9 +266,7 @@ export function pattermPushRemove(id) { return pattermRemovePush(id); }
     }
 
     fn parse_permission(value: Option<&serde_json::Value>) -> Option<PushPermission> {
-        value
-            .and_then(serde_json::Value::as_str)
-            .and_then(PushPermission::from_wire)
+        value.and_then(serde_json::Value::as_str).and_then(PushPermission::from_wire)
     }
 
     fn parse_snapshot(raw: &str, fallback: &str) -> Result<PushSnapshot, String> {
@@ -305,11 +301,7 @@ export function pattermPushRemove(id) { return pattermRemovePush(id); }
         });
     }
 
-    fn start_promise(
-        seq: u64,
-        promise: Result<js_sys::Promise, JsValue>,
-        fallback: &'static str,
-    ) {
+    fn start_promise(seq: u64, promise: Result<js_sys::Promise, JsValue>, fallback: &'static str) {
         match promise {
             Ok(promise) => await_snapshot(seq, promise, fallback),
             Err(error) => queue(seq, Err(error_message(error, fallback))),

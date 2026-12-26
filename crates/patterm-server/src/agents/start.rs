@@ -30,6 +30,8 @@ pub struct Request {
     pub bot_id: Option<String>,
     pub name: Option<String>,
     pub initial_prompt: Option<String>,
+    /// Whether the owner wrote the first prompt (`Resolved::from_owner`).
+    pub prompt_from_owner: bool,
     /// Uploads sent with the first prompt.
     pub initial_attachments: Vec<patterm_protocol::agents::AgentAttachment>,
     pub resume: Option<Resume>,
@@ -38,21 +40,13 @@ pub struct Request {
 /// Launches the agent and sends its first prompt. Closing a parent can drop
 /// the MCP call that started its child, so the launch owns its cleanup.
 pub async fn start(app: &App, request: Request) -> AppResult<Launched> {
-    start_with_display(app, request, false).await
-}
-
-pub(crate) async fn start_with_display(
-    app: &App,
-    request: Request,
-    rune_figures: bool,
-) -> AppResult<Launched> {
     let app = app.clone();
-    tokio::spawn(async move { start_agent(&app, request, rune_figures).await })
+    tokio::spawn(async move { start_agent(&app, request).await })
         .await
         .map_err(AppError::internal)?
 }
 
-async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResult<Launched> {
+async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
     let role = request.session_role.as_str();
     if role == "bot" && request.bot_id.is_none() {
         return Err(AppError::refused(
@@ -69,7 +63,7 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
     if selection.service_tier.is_some() && !AgentCapabilities::of(harness).features.service_tier {
         return Err(AppError::refused(format!(
             "{} does not support service tier overrides",
-            launch::display_name(harness.as_str())
+            harness.label()
         )));
     }
     let executable = crate::harnesses::executable(&app.db, harness)
@@ -104,7 +98,6 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
             actor_id: request.actor_id.clone(),
             parent_process_id: request.parent_process_id.clone(),
             session_role: request.session_role.clone(),
-            rune_figures,
             bot_id: request.bot_id.clone(),
             name: request.name.clone(),
             resume: request.resume.clone(),
@@ -154,6 +147,7 @@ async fn start_agent(app: &App, request: Request, rune_figures: bool) -> AppResu
                 Resolved {
                     text: prompt.to_owned(),
                     attachments,
+                    from_owner: request.prompt_from_owner,
                     ..Resolved::default()
                 },
             )

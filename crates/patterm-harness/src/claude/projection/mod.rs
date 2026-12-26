@@ -21,9 +21,8 @@ use crate::projection::{
     Change, ImageStore, Limits, Message, MessageKind, NoticeLevel, Role, Snapshot, Transcript, iso,
 };
 
-#[cfg(unix)]
-pub use task_output::task_root;
-pub use task_output::{ClaudeTaskLocation, read_task_output};
+pub(crate) use task_output::is_task_id;
+pub use task_output::{ClaudeTaskLocation, read_task_output, task_root};
 pub use workflow::{LiveWorkflow, LiveWorkflowAgent, LiveWorkflowPhase};
 
 const TEXT_LIMIT: usize = 200_000;
@@ -223,6 +222,9 @@ impl ClaudeProjection {
             last_turn_boundary_at: driver.last_turn_boundary_at.map(iso),
             mcp_failures: Vec::new(),
             history_unavailable: None,
+            auto_managed: None,
+            auto_reviewing: None,
+            auto_approved: Vec::new(),
         }
     }
 
@@ -338,7 +340,7 @@ fn parent(id: Option<&str>) -> Option<&str> {
     id.filter(|id| !id.is_empty())
 }
 
-// Running background work, so idle hibernation sees it without a snapshot.
+// Running work, so idle hibernation sees it without a snapshot.
 fn running_tasks(driver: &ClaudeSnapshot) -> u32 {
     let running = driver
         .tasks

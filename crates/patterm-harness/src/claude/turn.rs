@@ -31,6 +31,7 @@ impl State {
         match frame {
             Frame::Assistant(assistant) => {
                 self.acknowledge(assistant.user_message_uuid.as_deref());
+                self.observe_assistant_native(assistant);
                 if assistant.parent_tool_use_id.is_none() {
                     let calls_tool =
                         assistant.message.content.iter().any(|block| {
@@ -49,6 +50,7 @@ impl State {
                 // echo shows Claude read the prompt; a duplicate it drops gets
                 // no lifecycle frame, only the echo and an idle report.
                 self.acknowledge(user.uuid.as_deref());
+                self.observe_user_native(user);
                 if let Some(fate) = user
                     .uuid
                     .as_ref()
@@ -251,6 +253,13 @@ impl State {
             }
         };
         self.pending.push(pending.clone());
+        if let ClaudePending::Permission { request, .. } | ClaudePending::Question { request, .. } =
+            &pending
+            && let Some(agent) = request.agent_id.as_deref()
+            && self.ensure_native_task(agent, None, None, None)
+        {
+            self.emit(ClaudeEvent::Tasks);
+        }
         self.emit(ClaudeEvent::Opened(Box::new(pending)));
         self.update_status();
     }
@@ -366,6 +375,25 @@ impl State {
             interrupted,
             error,
         });
+        let mut tasks_changed = false;
+        for task in &mut self.tasks {
+            if task
+                .native_agent
+                .as_ref()
+                .is_some_and(|native| native.synthetic)
+                && matches!(task.status.as_str(), "running" | "pending" | "paused")
+            {
+                task.status = if interrupted { "stopped" } else { "completed" }.into();
+                task.stoppable = false;
+                tasks_changed = true;
+            }
+        }
+        if self.prune_tasks() {
+            tasks_changed = true;
+        }
+        if tasks_changed {
+            self.emit(ClaudeEvent::Tasks);
+        }
         // A background agent still running keeps the agent working; there is
         // no idle in between.
         self.update_status();

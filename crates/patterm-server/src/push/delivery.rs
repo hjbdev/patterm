@@ -8,8 +8,8 @@
 //! for every channel, as a repeat may have changed that meanwhile.
 //!
 //! Desktop notifications are the client's: each client shows its own after
-//! the same delay. A bot's notice reads like a text from the bot in
-//! TypeScript (its name and face, one thread per bot).
+//! the same delay. A bot's push names the bot, so the device can show its
+//! face; TypeScript also titled it with the bot's name.
 
 use std::time::Duration;
 

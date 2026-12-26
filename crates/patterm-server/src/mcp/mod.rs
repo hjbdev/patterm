@@ -52,9 +52,9 @@ pub fn register(registry: &mut Registry) {
     tools::agents::register(registry);
     tools::coordination::register(registry);
     tools::discord::register(registry);
-    tools::memory::register(registry);
     tools::session::register(registry);
     tools::search::register(registry);
+    tools::feed::register(registry);
     tools::figures::register(registry);
     tools::secrets::register(registry);
     tools::browser::register(registry);

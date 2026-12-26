@@ -17,7 +17,12 @@ pub enum NetCommand {
     SavePreview(u64, String),
     #[cfg(target_os = "android")]
     /// `seq` names a checkpoint write the worker answers with `CacheSaved`; 0 for none.
-    Cache { generation: u64, key: String, write: Option<String>, seq: u64 },
+    Cache {
+        generation: u64,
+        key: String,
+        write: Option<String>,
+        seq: u64,
+    },
     SignIn {
         password: String,
     },
@@ -87,10 +92,17 @@ pub enum NetEvent {
     #[cfg(target_os = "android")]
     CacheReady(u64),
     #[cfg(target_os = "android")]
-    Cached { generation: u64, key: String, json: String },
+    Cached {
+        generation: u64,
+        key: String,
+        json: String,
+    },
     /// Whether the store wrote checkpoint `seq`. Dropped and refused writes answer false.
     #[cfg(target_os = "android")]
-    CacheSaved { seq: u64, ok: bool },
+    CacheSaved {
+        seq: u64,
+        ok: bool,
+    },
     AuthRequired {
         detail: String,
     },
@@ -119,6 +131,47 @@ pub type EventSink = Arc<dyn Fn(NetEvent) + Send + Sync>;
 pub enum UploadFile {
     Handle(rune::FileHandle),
     Web(rune::WebFile),
+}
+
+impl UploadFile {
+    /// The files on a clipboard, if any. A browser lists a pasted image both as a file and as
+    /// an image, so files win.
+    pub fn from_clipboard(content: &rune::ClipboardContent) -> Vec<Self> {
+        if !content.web_files().is_empty() {
+            return content.web_files().iter().cloned().map(Self::Web).collect();
+        }
+        if !content.files().is_empty() {
+            return content
+                .files()
+                .iter()
+                .map(|path| Self::Handle(rune::FileHandle::from_path(path.clone())))
+                .collect();
+        }
+        content
+            .image()
+            .map(|image| {
+                Self::Handle(
+                    rune::FileHandle::from_bytes("image.png", image.png().to_vec())
+                        .with_mime("image/png"),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Handle(file) => file.name(),
+            Self::Web(file) => file.name(),
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        match self {
+            Self::Handle(file) => file.size(),
+            Self::Web(file) => Some(file.size()),
+        }
+    }
 }
 
 // Never carry input or commands across a socket boundary. Requests with
@@ -167,12 +220,22 @@ impl NetClient {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let inner = native::NativeNet::start(server_url.clone(), sink.clone());
-            Self { server_url, inner, sink, blocked: Arc::default() }
+            Self {
+                server_url,
+                inner,
+                sink,
+                blocked: Arc::default(),
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let inner = web::WebNet::start(server_url.clone(), sink.clone());
-            Self { server_url, inner, sink, blocked: Arc::default() }
+            Self {
+                server_url,
+                inner,
+                sink,
+                blocked: Arc::default(),
+            }
         }
     }
 
@@ -224,15 +287,22 @@ pub(crate) fn origin_of(server_url: &str) -> String {
     }
 }
 
-pub(crate) fn ws_url_of(server_url: &str) -> String {
+pub(crate) fn ws_url_of(server_url: &str, client: &str) -> String {
     let origin = origin_of(server_url);
-    if let Some(rest) = origin.strip_prefix("https://") {
-        format!("wss://{rest}/api/events")
+    let base = if let Some(rest) = origin.strip_prefix("https://") {
+        format!("wss://{rest}")
     } else if let Some(rest) = origin.strip_prefix("http://") {
-        format!("ws://{rest}/api/events")
+        format!("ws://{rest}")
     } else {
-        format!("{origin}/api/events")
-    }
+        origin
+    };
+    format!("{base}{}", ws_path(client))
+}
+
+/// `client` names this running app, so the server lets a new connection replace one it
+/// hasn't noticed is dead, with what that one controlled.
+pub(crate) fn ws_path(client: &str) -> String {
+    format!("/api/events?client={client}")
 }
 
 pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, String)> {
@@ -330,15 +400,15 @@ pub(crate) fn parse_ws_text(text: &str, pending: &mut HashMap<u64, String>) -> O
         });
     }
 
-    if let Some(result) = val.get("result") {
-        if let Some(id) = client_id {
-            return Some(NetEvent::RpcReply {
-                id,
-                ok: true,
-                result: Some(result.clone()),
-                error: None,
-            });
-        }
+    if let Some(result) = val.get("result")
+        && let Some(id) = client_id
+    {
+        return Some(NetEvent::RpcReply {
+            id,
+            ok: true,
+            result: Some(result.clone()),
+            error: None,
+        });
     }
 
     None

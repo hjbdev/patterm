@@ -10,7 +10,6 @@ pub mod report;
 mod swap;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -48,11 +47,11 @@ pub struct Options {
 
 pub async fn run(options: Options) -> anyhow::Result<Report> {
     let started = Instant::now();
-    let source = fs::canonicalize(&options.source)?;
+    let source = patterm_platform::fs::canonicalize(&options.source)?;
     ensure!(source.is_dir(), "SOURCE must be a directory");
     let target = resolve(&options.target)?;
     let live_path = resolve(&options.live).or_else(|_| std::path::absolute(&options.live))?;
-    let live = fs::canonicalize(&live_path).unwrap_or_else(|_| live_path.clone());
+    let live = patterm_platform::fs::canonicalize(&live_path).unwrap_or_else(|_| live_path.clone());
     check_flags(&options, &source, &target, &live)?;
     ensure!(
         !options.swap || live_path == live,
@@ -141,8 +140,8 @@ fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
     let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
         bail!("{} has no parent directory", path.display());
     };
-    let parent =
-        fs::canonicalize(parent).with_context(|| format!("reading {}", parent.display()))?;
+    let parent = patterm_platform::fs::canonicalize(parent)
+        .with_context(|| format!("reading {}", parent.display()))?;
     Ok(parent.join(name))
 }
 
@@ -194,7 +193,9 @@ fn read_key_override(path: Option<&Path>, source: &Path) -> anyhow::Result<Optio
         .with_context(|| format!("reading the exported key {}", path.display()))?;
     ensure!(meta.is_file(), "the exported key must be a regular file");
     ensure!(
-        meta.permissions().mode() & 0o077 == 0,
+        fs::File::open(&path)
+            .and_then(|file| patterm_platform::fs::is_private(&file))
+            .with_context(|| format!("reading the exported key {}", path.display()))?,
         "the exported key must not be group- or other-accessible"
     );
     ensure!(
@@ -347,6 +348,8 @@ async fn staged_known_values(partial: &Path, vault: &Vault) -> anyhow::Result<Ve
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test fixtures must succeed")]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -388,6 +391,20 @@ mod tests {
                 .unwrap(),
             "carried secret"
         );
+    }
+
+    #[test]
+    fn unknown_entries_are_refused_unless_the_desktop_app_left_them() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("app.db"), "").unwrap();
+        fs::create_dir(source.path().join("GPUCache")).unwrap();
+        let error = files::plan(source.path()).expect_err("an unknown entry");
+        assert!(error.to_string().contains("GPUCache"));
+
+        fs::write(source.path().join("Local State"), "{}").unwrap();
+        let planned = files::plan(source.path()).unwrap();
+        assert!(planned.contains(&("GPUCache".to_owned(), manifest::File::Skip)));
+        assert!(planned.contains(&("app.db".to_owned(), manifest::File::Database)));
     }
 
     #[test]

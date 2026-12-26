@@ -94,9 +94,12 @@ pub async fn view(app: &App) -> AppResult<SandboxSettingsView> {
     let current = read(&app.db).await?;
     let vault = app.secrets.vault();
     let token = token_status(&app.db, &vault).await?;
+    let supported = patterm_sandbox::SANDBOX_HOST_SUPPORTED;
+    let unsupported_reason = (!supported)
+        .then(|| format!("{PROVIDER_LABEL} sandboxes are not supported on this platform yet."));
     let active_count = store::active_count(&app.db).await?;
     let existing_sandboxes_count = store::existing_unverified_count(&app.db).await?;
-    let can_launch_new = current.enabled && token.configured && token.readable;
+    let can_launch_new = supported && current.enabled && token.configured && token.readable;
     let effective_default_placement =
         if can_launch_new && current.default_placement == SessionPlacement::Sandbox {
             SessionPlacement::Sandbox
@@ -104,7 +107,8 @@ pub async fn view(app: &App) -> AppResult<SandboxSettingsView> {
             SessionPlacement::Local
         };
     Ok(SandboxSettingsView {
-        supported: true,
+        supported,
+        unsupported_reason,
         settings: current,
         provider_label: SandboxProvider::Sprites.label().to_owned(),
         token_configured: token.configured,

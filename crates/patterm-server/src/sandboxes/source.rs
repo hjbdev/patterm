@@ -18,6 +18,14 @@ pub async fn check_project_eligibility(
     worktree_id: Option<&str>,
 ) -> AppResult<(String, SandboxEligibility)> {
     let dir = resolve_source_dir(db, project_id, worktree_id).await?;
+    if !patterm_sandbox::SANDBOX_HOST_SUPPORTED {
+        return Ok((
+            dir,
+            ineligible(format!(
+                "{PROVIDER_LABEL} sandboxes are not supported on this platform yet."
+            )),
+        ));
+    }
     let dir_clone = dir.clone();
     let eligibility = tokio::task::spawn_blocking(move || inspect_directory(Path::new(&dir_clone)))
         .await

@@ -173,11 +173,14 @@ async fn run_cli(args: Vec<String>) -> Result<String, String> {
     let failed = |detail: String| format!("tailscale {} failed: {}", args.join(" "), detail.trim());
     let output = tokio::time::timeout(
         TAILSCALE_TIMEOUT,
-        tokio::process::Command::new("tailscale")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        tokio::process::Command::new(patterm_platform::command::installed(
+            "tailscale",
+            "Tailscale",
+        ))
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output(),
     )
     .await
     .map_err(|_| failed("timed out".into()))?
@@ -410,17 +413,8 @@ pub async fn apply_route(plan: &Plan, port: u16, tailscale: &Tailscale) -> Optio
 /// Addresses another machine could reach this one on, for network mode:
 /// neither loopback nor IPv6 link-local.
 pub fn machine_addresses() -> Vec<IpAddr> {
-    let Ok(interfaces) = nix::ifaddrs::getifaddrs() else {
-        return Vec::new();
-    };
-    let mut addresses: Vec<IpAddr> = interfaces
-        .filter_map(|interface| {
-            let address = interface.address?;
-            address
-                .as_sockaddr_in()
-                .map(|v4| IpAddr::V4(v4.ip()))
-                .or_else(|| address.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
-        })
+    let mut addresses: Vec<IpAddr> = patterm_platform::net::machine_addresses()
+        .into_iter()
         .filter(|address| match address {
             IpAddr::V4(v4) => !v4.is_loopback(),
             IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),

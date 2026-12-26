@@ -34,12 +34,12 @@ impl AppState {
         self.diff_scope = scope;
         self.diff_loaded_for = None;
         self.diff_error = None;
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), scope));
-                fetch_diff(net, wt, scope);
-                self.diff_loading = true;
-            }
+        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id)
+            && self.conn == ConnState::Live
+        {
+            self.diff_loaded_for = Some((wt.clone(), scope));
+            fetch_diff(net, wt, scope);
+            self.diff_loading = true;
         }
     }
 
@@ -50,13 +50,19 @@ impl AppState {
 
     pub fn refresh_diff(&mut self) {
         self.diff_error = None;
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
-                fetch_diff(net, wt, self.diff_scope);
-                self.diff_loading = true;
-            }
+        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id)
+            && self.conn == ConnState::Live
+        {
+            self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
+            fetch_diff(net, wt, self.diff_scope);
+            self.diff_loading = true;
         }
+    }
+
+    pub(super) fn expects_diff(&self, rest: &str) -> bool {
+        self.diff_loaded_for.as_ref().is_some_and(|(worktree, scope)| {
+            rest.rsplit_once(':') == Some((worktree.as_str(), scope_name(*scope)))
+        })
     }
 
     pub(crate) fn apply_diff_summary(&mut self, rest: &str, summary: DiffSummary) {
@@ -67,12 +73,18 @@ impl AppState {
             summary.totals.files,
             summary.totals.additions,
             summary.totals.deletions,
-            if summary.truncated { " (truncated)" } else { "" }
+            if summary.truncated {
+                " (truncated)"
+            } else {
+                ""
+            }
         );
         self.diff_file_diffs.clear();
         self.diff_review.notes.clear();
         self.diff_review.truncated = summary.truncated;
-        let (wt_id, scope_str) = rest.split_once(':').unwrap_or((rest, "branch"));
+        self.diff_review.base =
+            summary.base.reference.filter(|_| summary.scope == DiffScope::Branch);
+        let (wt_id, scope_str) = rest.rsplit_once(':').unwrap_or((rest, "branch"));
         self.diff_review.source = Some((wt_id.to_owned(), scope_str.to_owned()));
         self.diff_review.files = summary.files;
         let keep = self
@@ -86,14 +98,12 @@ impl AppState {
     }
 
     fn diff_file_reply_matches<'a>(&self, rest: &'a str) -> Option<&'a str> {
-        let (wt_id, after_wt) = rest.split_once(':')?;
-        let (scope, path) = after_wt.split_once(':')?;
-        let (cur_wt, cur_scope) = self.diff_review.source.as_ref()?;
-        if cur_wt == wt_id && cur_scope == scope {
-            Some(path)
-        } else {
-            None
-        }
+        let (worktree, scope) = self.diff_review.source.as_ref()?;
+        // Both a paired worktree ID and a file path can contain colons.
+        rest.strip_prefix(worktree)?
+            .strip_prefix(':')?
+            .strip_prefix(scope)?
+            .strip_prefix(':')
     }
 
     pub(crate) fn on_diff_file_failed(&mut self, rest: &str, error: String) {
@@ -111,9 +121,7 @@ impl AppState {
             return;
         }
         if file.binary {
-            self.diff_review
-                .notes
-                .insert(file.path.clone(), "Binary file not shown".into());
+            self.diff_review.notes.insert(file.path.clone(), "Binary file not shown".into());
         } else if file.too_large {
             self.diff_review
                 .notes
@@ -153,15 +161,9 @@ impl AppState {
         if self.diff_review.notes.contains_key(&path) {
             return;
         }
-        let binary = self
-            .diff_review
-            .files
-            .iter()
-            .any(|f| f.path == path && f.binary);
+        let binary = self.diff_review.files.iter().any(|f| f.path == path && f.binary);
         if binary {
-            self.diff_review
-                .notes
-                .insert(path, "Binary file not shown".into());
+            self.diff_review.notes.insert(path, "Binary file not shown".into());
             return;
         }
         let (Some(net), Some((wt_id, scope))) = (&self.net, &self.diff_review.source) else {
@@ -192,12 +194,8 @@ impl AppState {
 
     /// Previous (`-1`) or next (`1`) visible file.
     pub fn diff_step(&mut self, delta: i32) {
-        let visible: Vec<String> = self
-            .diff_review
-            .visible()
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
+        let visible: Vec<String> =
+            self.diff_review.visible().iter().map(|f| f.path.clone()).collect();
         if visible.is_empty() {
             return;
         }
@@ -229,7 +227,11 @@ impl AppState {
     /// Records where the diff pane sits, to size the file tree for the window (`xl:w-80`).
     /// The pane ends 8pt before the window edge, or before the 304pt context sidebar.
     pub fn diff_note_pane_rect(&mut self, [x, _, w, _]: [f32; 4]) {
-        let sidebar = if self.context.sidebar_open { 304.0 } else { 0.0 };
+        let sidebar = if self.context.sidebar_open {
+            304.0
+        } else {
+            0.0
+        };
         let viewport = x + w + 8.0 + sidebar;
         if (viewport - self.diff_review.viewport_w).abs() > 0.5 {
             self.diff_review.viewport_w = viewport;
@@ -245,6 +247,7 @@ impl AppState {
     /// Clears every loaded diff, as on a worktree switch or live hydration.
     pub(crate) fn reset_diff(&mut self) {
         self.diff_loaded_for = None;
+        self.diff_loading = false;
         self.diff_file_diffs.clear();
         self.diff_summary_label = "No changes".into();
         self.diff_error = None;
@@ -282,6 +285,8 @@ pub struct DiffReview {
     pub notes: HashMap<String, String>,
     /// Some untracked files were not listed.
     pub truncated: bool,
+    /// The branch a Branch diff starts from, when the server found one.
+    pub base: Option<String>,
     /// The worktree and scope the files came from, for per-file fetches.
     source: Option<(String, String)>,
 }
@@ -441,6 +446,7 @@ impl DiffReview {
         let review = DiffReview {
             files,
             selected: Some("resources/js/Components/WorktreeFileDiff.vue".into()),
+            base: Some("main".into()),
             ..DiffReview::default()
         };
         (review, diffs)
@@ -479,11 +485,15 @@ const TESTS_NEW: &str = "import { filterDiffFiles } from '../resources/js/lib/wo
 const COMPOSITOR_OLD: &str = "impl Compositor<AppState> for TerminalCompositor {\n    fn animating(&self) -> bool {\n        true\n    }\n}\n";
 const COMPOSITOR_NEW: &str = "impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {\n    fn animating(&self) -> bool {\n        false // 0% idle GPU & CPU when terminal is at rest\n    }\n    fn draws_own(&self) -> bool {\n        self.drew_terminal\n    }\n}\n";
 
-fn fetch_diff(net: &NetClient, worktree_id: &str, scope: DiffScope) {
-    let scope_str = match scope {
+fn scope_name(scope: DiffScope) -> &'static str {
+    match scope {
         DiffScope::Branch => "branch",
         DiffScope::Uncommitted => "uncommitted",
-    };
+    }
+}
+
+fn fetch_diff(net: &NetClient, worktree_id: &str, scope: DiffScope) {
+    let scope_str = scope_name(scope);
     net.send(NetCommand::HttpGet {
         id: format!("diff:{worktree_id}:{scope_str}"),
         path: format!(

@@ -283,6 +283,7 @@ pub fn demo_settings_view(
     };
     SandboxSettingsView {
         supported: true,
+        unsupported_reason: None,
         settings,
         provider_label: PROVIDER_LABEL.into(),
         token_configured,
@@ -582,10 +583,13 @@ impl AppState {
             );
         };
         if !view.supported {
-            return Some(
-                "This host does not support Sprites sandboxes. Switch Run on to Local to launch locally."
+            return Some(match view.unsupported_reason.as_deref() {
+                Some(reason) if !reason.trim().is_empty() => {
+                    format!("{reason} Switch Run on to Local to launch locally.")
+                }
+                _ => "This host does not support Sprites sandboxes. Switch Run on to Local to launch locally."
                     .into(),
-            );
+            });
         }
         if !view.settings.enabled {
             return Some(
@@ -1456,6 +1460,7 @@ impl AppState {
                     close_request: None,
                     snooze: None,
                     parent_id: None,
+                    native_agents: Vec::new(),
                     activity_at: Some(ws.updated_at.clone()),
                     goal: ws.status_message.clone(),
                     placement: SessionPlacement::Sandbox,
@@ -1655,6 +1660,7 @@ impl AppState {
                             close_request: None,
                             snooze: None,
                             parent_id: None,
+                            native_agents: Vec::new(),
                             activity_at: Some(ws.updated_at.clone()),
                             goal: ws.status_message.clone(),
                             placement: SessionPlacement::Sandbox,
@@ -1846,6 +1852,7 @@ impl AppState {
                     close_request: None,
                     snooze: None,
                     parent_id: None,
+                    native_agents: Vec::new(),
                     activity_at: Some(ws.updated_at.clone()),
                     goal: ws.status_message.clone(),
                     placement: SessionPlacement::Sandbox,

@@ -1,65 +1,35 @@
-# Sprites Sandbox Git Workflow
+# Working with Git in a Sprites sandbox
 
-Patterm keeps all Git credentials, `origin` remotes, and provider CLI logins (`gh` / `tea`) strictly on the host. A remote Sprites sandbox receives only a clean, committed-only Git bundle checked out on an immutable per-sandbox branch (`patterm/sb-<id>`) with zero remotes and zero host secrets.
+In Rune, open **Settings › Experimental › Sandboxes** on the host that owns your project. Configure Sprites and enable sandboxes. Start Codex or Claude Code with **Run on › New sandbox**. You can send a prompt straight away. Patterm queues it until the workspace is ready.
 
-Nothing is imported, pushed, or turned into a pull request automatically. Every host Git action requires explicit owner review and confirmation in Rune.
+The host is the machine running the Patterm server for this project. If you connect to your VPS from your phone or desktop, imports go to the repository on that VPS.
 
-## How Changes Move From a Sandbox to Your Repository
+## What goes into the Sprite
 
-1. **Agent works inside the Sprite**
-   - The checkout starts at your repository's base commit on `patterm/sb-<id>`, with your host repository's effective `user.name` and `user.email` (or `Patterm Sandbox <sandbox@patterm.local>` if unset).
-   - For edit-only tasks, uncommitted changes are captured separately in `changes.patch` without requiring any commits. When asked to commit (or prepare changes for branch import/push), the agent uses normal `git add` / `git commit` locally inside the sandbox on `patterm/sb-<id>`.
-   - Optionally, when asked to prepare a push or pull request, the agent can run `patterm-publish push` or `patterm-publish pr --title "..."` inside the Sprite. This writes a review-only request file outside the checkout so it never dirties `git status` and never publishes anything on its own.
+Patterm sends the committed history reachable from the selected revision. Check the history for sensitive files before uploading it. Uncommitted edits, your Git remotes, credential helpers and provider CLI logins stay on the host.
 
-2. **Retrieve**
-   - Trigger **Retrieve changes** from Rune (or `POST /api/sandboxes/{sandbox}/retrieve`).
-   - Patterm captures two separate artifacts on the host without modifying your working tree:
-     - **Commits (`commits.bundle`)**: every commit created beyond the sandbox's base commit.
-     - **Uncommitted edits (`changes.patch`)**: dirty working-tree, staged, and untracked changes kept separate from commits.
-   - If the agent ran `patterm-publish`, its suggested title, body, base branch, and draft flag appear as review-only defaults that you can edit or dismiss.
+The checkout starts on `patterm/sb-<id>`. Commits use the host repository’s effective Git name and email, falling back to `Patterm Sandbox <sandbox@patterm.local>`. Signing is disabled in this checkout.
 
-3. **Review and Import to Local Branch**
-   - Review the commit list and the committed-only diff (`GET /api/sandboxes/{sandbox}/retrievals/{retrieval}/commits-patch`), separate from any dirty patch.
-   - Confirm **Import** to write the reviewed commits directly into local `refs/heads/patterm/sb-<id>` via an atomic ref update.
-   - Your current checkout, `HEAD`, staging area, and working tree are **never touched**. If you want to test or inspect the imported commits in a checkout, switch to `patterm/sb-<id>` (or create a worktree) manually on the host.
-   - Later retrievals can fast-forward `patterm/sb-<id>` safely as long as the local branch still points to the last imported commit and is not checked out in any worktree.
+Ask the agent to commit when you want to bring a branch back. It can use normal `git add` and `git commit`. For a proposed push or pull request it can also run `patterm-publish push` or `patterm-publish pr --title "..."`. These commands record a suggestion outside the checkout. You can edit or dismiss it after retrieval. The suggestion may be lost if the Sprite clears its temporary directory on a cold boot.
 
-4. **Push Reviewed Commit to `origin`**
-   - Confirm **Push** in Rune after reviewing the exact host name, repository path, sanitized `origin` URL, branch (`patterm/sb-<id>`), and commit SHA.
-   - Patterm pushes strictly non-force with `--no-follow-tags` and `--recurse-submodules=no`, bound to a server-derived destination fingerprint so a mid-review remote change is refused.
-   - Project `pre-push` hooks run normally; if a hook rejects the push, Patterm surfaces the hook output and aborts.
+## Review and publish
 
-5. **Open Pull Request (`gh` / `tea`)**
-   - After the reviewed commit is pushed, confirm **Open PR** with your chosen base branch, title, body, and draft toggle.
-   - Patterm re-verifies that `origin/patterm/sb-<id>` still points to the exact reviewed commit and that the target base branch exists on `origin`.
-   - Patterm invokes the host's native CLI targeting the exact validated repository:
-     - GitHub: `gh pr create --repo HOST/OWNER/REPO ...`
-     - Gitea / Forgejo: `tea pulls create --remote origin ...`
-   - Once created, Patterm attaches the verified PR URL as a session reference (Patterm stores the link and does not synchronize external PRs or issues).
+1. **Retrieve changes** before destroying the Sprite. Open **Git & Publish** to compare the committed diff with the separate patch of staged, unstaged and untracked edits. Ignored untracked files are excluded.
+2. **Import commits** to create the assigned branch on the host. This leaves your current checkout and staging area alone. Later imports can advance the branch if it still points to the last imported revision and no worktree has it checked out.
+3. **Push** after checking the host, repository, origin, branch and exact commit. Patterm pushes only that commit to the assigned branch. It runs the project’s pre-push hooks, never force-pushes and skips tags and submodules.
+4. **Create a pull request** if needed. Review the base branch, title, body and draft setting. Patterm checks the remote head and base, invokes the host CLI and attaches the resulting link to the conversation. Only one PR can be opened through this workflow per sandbox.
 
-## Provider Requirements
+Each of the last three steps requires its own confirmation. You can stop after any step. To include edits shown only in `changes.patch`, ask the agent to commit them and retrieve again. Alternatively, inspect the patch on the host and use `git apply --check <patch_path>` before applying it to your chosen checkout.
 
-- **Push** works with any valid single-destination Git `origin` remote configured on the host (HTTPS, SSH, or local bare mirror) whose effective push URL matches its fetch URL.
-- **GitHub PRs** require the GitHub CLI (`gh`) installed and authenticated on the host owning the sandbox (`gh auth status`).
-- **Gitea / Forgejo PRs** require the Gitea CLI (`tea`) installed with a configured login matching the `origin` remote (`tea logins list`).
-- **Custom / self-hosted domains**: Patterm detects `github.com`, `*.github.com`, `codeberg.org`, and hostnames containing `gitea`/`forgejo` or starting with `git.`. For other self-hosted domains, set `PATTERM_SANDBOX_GITHUB_HOSTS` or `PATTERM_SANDBOX_GITEA_HOSTS` (comma-separated hostnames) in the Patterm server environment.
+## Host requirements
 
-## Limits and Guardrails
+- Use a full Git checkout with at least one commit. For a shallow clone, fetch the full history with `git fetch --unshallow` first. The upload limit is 64 MiB for the Git bundle. Retrieval is limited to 32 MiB and diff reads to 2 MiB.
+- An empty folder works without Git. Its files come back in a compressed archive limited to 16 MiB by default. Branch import and publishing are unavailable.
+- Push requires one `origin` destination with matching effective fetch and push URLs. Patterm ignores ambient Git directory and provider repository overrides.
+- For GitHub, check `gh auth status` on the host. For Gitea or Forgejo, check `tea logins list`. Patterm recognises `github.com`, its subdomains, `codeberg.org`, names containing `gitea` or `forgejo` and names starting with `git.`. For custom domains, set `PATTERM_SANDBOX_GITHUB_HOSTS` or `PATTERM_SANDBOX_GITEA_HOSTS` to comma-separated hostnames in the server environment.
 
-- **Git preconditions**: Shallow repositories (`git rev-parse --is-shallow-repository == true`) are rejected before provisioning. Run `git fetch --unshallow` first, or use an empty folder.
-- **Empty-folder sandboxes**: Sandboxes started from an empty folder have no Git repository and use bounded `.tar.gz` archive retrieval (16 MiB default) instead of branch import, push, or PR actions.
-- **Transfer caps**: Clean Git bundle upload is capped at 64 MiB; retrieval payloads are capped at 32 MiB; patch preview reads are bounded to 2 MiB.
-- **Strict scope**:
-  - Assigned branch `patterm/sb-<id>` is immutable; a VM can never pick another branch, remote, or force flag.
-  - Multiple push URLs on `origin` or a `pushurl` / `pushInsteadOf` differing from the fetch URL are refused.
-  - Ambient `GIT_DIR` / `GIT_WORK_TREE` and ambient `GH_REPO` / `GH_HOST` / `TEA_REPO` environment overrides are ignored.
-  - Double submissions are prevented per sandbox; once a PR is opened for a sandbox, opening a duplicate PR is refused.
+## If an action is blocked
 
-## Recovery
-
-- **Pre-push hook rejected the push**: Inspect the surfaced hook error, fix the issue in the sandbox (or locally after checking out `patterm/sb-<id>`), re-retrieve/import if fixed in the sandbox, and retry Push.
-- **Branch checked out in a worktree**: Switch that worktree to another branch (`git switch main`) before importing newer commits into `patterm/sb-<id>`.
-- **Local branch already exists or diverged**: If you committed locally on `patterm/sb-<id>` or an older branch collided, rename or delete the local branch explicitly on the host before importing again.
-- **Remote branch collision**: If `origin/patterm/sb-<id>` already points to a commit not pushed by this sandbox, Patterm refuses to overwrite it. Inspect the remote branch manually.
-- **Uncommitted changes (`changes.patch`)**: Dirty edits stay in the retrieval directory on the host and are never mixed into imported commits. Review the dirty patch in Rune or apply it explicitly (`git apply <patch_path>`) on a branch of your choice.
-- **Stale retrieval or destination drift**: If a newer retrieval happened or `origin` changed while a confirmation modal was open, refresh Git status and confirm against the updated commit and destination.
+- **Branch collision or divergence** — Inspect the existing branch and preserve its work. Patterm refuses to overwrite an unrelated local or remote branch. Switch any worktree using the assigned branch to another branch before importing.
+- **Rejected push** — Read the hook output, fix the problem in the Sprite, commit and retrieve again. Import the updated commit before retrying.
+- **Changed destination or newer retrieval** — Refresh Git status and review the current commit and destination before confirming again.

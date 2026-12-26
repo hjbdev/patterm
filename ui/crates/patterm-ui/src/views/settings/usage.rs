@@ -4,8 +4,9 @@
 
 use patterm_protocol::usage::PlanHarness;
 use rune::{El, InputMode, TextEdit, Tx, col, row, text};
-use rune_kit::{Kit, Switch, TextInput};
+use rune_kit::{Kit, TextInput};
 
+use crate::components::forms;
 use crate::ds::{self, ty};
 use crate::state::AppState;
 
@@ -113,14 +114,14 @@ fn alerts_row(s: &AppState, fit: Fit, k: &Kit) -> El {
     } else {
         true
     };
-    let toggle = Switch::new(checked)
-        .flat()
-        .label("Runaway threads")
-        .hide_label()
-        .disabled(!loaded)
-        .on_toggle(|st: &mut AppState| st.settings_usage_toggle_alerts())
-        .build(k)
-        .key("settings-usage-runaway");
+    let toggle = forms::switch_only(
+        checked,
+        "Runaway threads",
+        !loaded,
+        |st: &mut AppState| st.settings_usage_toggle_alerts(),
+        k,
+    )
+    .key("settings-usage-runaway");
     settings_row(
         "Runaway threads",
         Some(
@@ -172,13 +173,6 @@ pub(super) fn sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .child(rate_input(s, fit, k));
     vec![
         settings_section("usage-plans", "Plans", None, None, plans, fit),
-        settings_section(
-            "usage-alerts",
-            "Alerts",
-            None,
-            None,
-            alerts_row(s, fit, k),
-            fit,
-        ),
+        settings_section("usage-alerts", "Alerts", None, None, alerts_row(s, fit, k), fit),
     ]
 }

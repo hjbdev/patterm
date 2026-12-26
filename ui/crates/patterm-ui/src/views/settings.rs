@@ -7,11 +7,10 @@
 //! - a "Search settings" field atop the rail that filters its sections by title, group and
 //!   keywords and stacks the matching pages, as `SettingsPage.vue` does.
 
-mod history;
-mod usage;
 pub mod figures;
+mod history;
 mod sandboxes;
-
+mod usage;
 
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
@@ -23,26 +22,27 @@ use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, Te
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
+use crate::views::host_picker;
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
 use crate::state::settings::{
-    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES,
-    LICENCE_TEXT, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
-    SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
-    idle_minutes_for, sections_for_host, source_level,
+    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
+    NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm, SettingsSection, TERMINAL_FONTS,
+    UI_FONTS, bounded_value, idle_compaction_on, idle_minutes_for, sections_for_host, source_level,
     wire_name,
 };
-use crate::state::{AppState, ConnState, StatusLabelEntry};
+use crate::state::{AppState, ConnState};
 
-mod telemetry;
-mod updates;
-mod notifications;
 mod access;
-mod mcp;
+mod auto_mode;
 mod bots;
+mod mcp;
+mod notifications;
 mod presets;
 mod summaries;
+mod telemetry;
+mod updates;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -167,13 +167,7 @@ fn slash_focuses_search(st: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 /// Every matching page stacked, or a no-results note (`SettingsPage.vue` search mode).
-fn search_results(
-    s: &AppState,
-    cx: &Cx<AppState>,
-    k: &Kit,
-    fit: Fit,
-    layer: &mut Vec<El>,
-) -> El {
+fn search_results(s: &AppState, cx: &Cx<AppState>, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let hits = shown_sections(s);
     if hits.is_empty() {
@@ -184,13 +178,10 @@ fn search_results(
             .gap(4.0)
             .items_center()
             .child(
-                text(format!(
-                    "No settings match “{}”",
-                    s.settings.search.text.trim()
-                ))
-                .font(ty::body())
-                .color(c.primary)
-                .wrap(),
+                text(format!("No settings match “{}”", s.settings.search.text.trim()))
+                    .font(ty::body())
+                    .color(c.primary)
+                    .wrap(),
             )
             .child(
                 text("Try another word, such as font, push, password, or model.")
@@ -203,10 +194,7 @@ fn search_results(
         .key("settings-search-results")
         .w_full()
         .gap(48.0)
-        .children(
-            hits.into_iter()
-                .map(|section| panel(s, section, cx, k, fit, layer)),
-        )
+        .children(hits.into_iter().map(|section| panel(s, section, cx, k, fit, layer)))
 }
 
 /// The rail's "Search settings" field with its `/` keycap (`SettingsPage.vue`).
@@ -263,45 +251,24 @@ fn search_field(s: &AppState, k: &Kit) -> El {
 /// The rail's pages for the search and the chosen host: a paired host offers only the pages
 /// that follow it.
 fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
-    sections_for_host(
-        &s.settings.search.text,
-        s.settings.host.selected().is_some(),
-    )
+    sections_for_host(&s.settings.search.text, s.settings.host.selected().is_some())
 }
 
 /// `SettingsPage.vue`'s Host select: This host, each connected paired host, and the chosen
 /// host marked offline. `None` without paired hosts.
-fn settings_host_picker(
-    s: &AppState,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    mobile: bool,
-) -> Option<El> {
+fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
     let choose = |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host);
-    if mobile {
-        components::host_picker_mobile(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::host_picker(
-            "settings-host",
-            s,
-            HostList::Connected,
-            &s.settings.host,
-            |st: &mut AppState| &mut st.settings.host,
-            choose,
-            k,
-            layer,
-        )
-    }
+    host_picker::host_picker(
+        "settings-host",
+        s,
+        HostList::Connected,
+        &s.settings.host,
+        |st: &mut AppState| &mut st.settings.host,
+        choose,
+        k,
+        layer,
+        mobile.then(|| s.sheet_bottom_inset()),
+    )
 }
 
 fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -317,23 +284,15 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y();
     if in_page {
         bar = bar.child(
-            row()
-                .key("settings-back")
-                .role("button")
-                .label("All settings")
-                .focusable(true)
-                .w(sz::TOUCH_MIN_H)
-                .h(sz::TOUCH_MIN_H)
-                .radius(r::LG)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.settings.mobile_list_open = true)
-                .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary)),
+            components::touch_icon_button(
+                "settings-back",
+                "All settings",
+                icon(&icons::ARROW_LEFT, 18.0).color(c.primary),
+            )
+            .on_press(|st: &mut AppState| st.settings.mobile_list_open = true),
         );
     } else if mobile {
-        bar = bar.child(components::mobile_back_button());
+        bar = bar.child(crate::views::mobile::mobile_back_button());
     }
     let title = if in_page {
         s.settings.section.label()
@@ -349,12 +308,9 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
             .truncate(),
     )
     .children(settings_host_picker(s, k, layer, mobile))
-    .children(conn_hint(s).map(|hint| {
-        text(hint)
-            .font(ty::caption())
-            .color(c.text_muted)
-            .single_line()
-    }))
+    .children(
+        conn_hint(s).map(|hint| text(hint).font(ty::caption()).color(c.text_muted).single_line()),
+    )
 }
 
 fn conn_hint(s: &AppState) -> Option<&'static str> {
@@ -412,6 +368,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Terminal => &icons::SQUARE_TERMINAL,
         SettingsSection::Harnesses => &icons::CPU,
         SettingsSection::Bots => &icons::BOT,
+        SettingsSection::AutoMode => &icons::SHIELD_CHECK,
         SettingsSection::AutoSummaries => &icons::SCROLL_TEXT,
         SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
         SettingsSection::StatusLabels => &icons::TAG,
@@ -488,12 +445,9 @@ fn nav_item(s: &AppState, section: SettingsSection, mobile: bool) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .children(hint.map(|h| {
-            text(h)
-                .font(ty::phone_tab(false))
-                .color(c.text_muted_80)
-                .single_line()
-        }))
+        .children(
+            hint.map(|h| text(h).font(ty::phone_tab(false)).color(c.text_muted_80).single_line()),
+        )
         .children(mobile.then(|| icon(&icons::CHEVRON_RIGHT, 14.0).color(c.text_muted)))
 }
 
@@ -521,10 +475,7 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
         {
             Some("Update".into())
         }
-        SettingsSection::RemoteAccess => st
-            .access
-            .nav_hint(st.remote.as_ref())
-            .map(str::to_owned),
+        SettingsSection::RemoteAccess => st.access.nav_hint(st.remote.as_ref()).map(str::to_owned),
         SettingsSection::Sandboxes => st.sandboxes.view.as_ref().and_then(|v| {
             if v.active_count > 0 {
                 Some(v.active_count.to_string())
@@ -540,27 +491,22 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
 
 fn mobile_list(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let mut list = col().w_full().gap(2.0).px(8.0).pb(32.0).child(
-        row()
-            .w_full()
-            .px(4.0)
-            .pt(4.0)
-            .pb(4.0)
-            .child(search_field(s, k)),
-    );
+    let mut list = col()
+        .w_full()
+        .gap(2.0)
+        .px(8.0)
+        .pb(32.0)
+        .child(row().w_full().px(4.0).pt(4.0).pb(4.0).child(search_field(s, k)));
     let sections = shown_sections(s);
     if sections.is_empty() {
         list = list.child(
-            text(format!(
-                "No settings match “{}”",
-                s.settings.search.text.trim()
-            ))
-            .key("settings-search-empty")
-            .px(12.0)
-            .pt(14.0)
-            .font(ty::caption())
-            .color(c.text_muted)
-            .wrap(),
+            text(format!("No settings match “{}”", s.settings.search.text.trim()))
+                .key("settings-search-empty")
+                .px(12.0)
+                .pt(14.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .wrap(),
         );
     }
     let mut last_group = "";
@@ -595,11 +541,26 @@ const TERMINAL_DESCRIPTION: &str = "Fonts are bundled with Patterm. A browser ca
 
 // ── Panel primitives ──────────────────────────────────────────────────────
 
-fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+fn panel(
+    s: &AppState,
+    section: SettingsSection,
+    cx: &Cx<AppState>,
+    k: &Kit,
+    fit: Fit,
+    layer: &mut Vec<El>,
+) -> El {
     if let Some(host) = s.settings.host.selected()
         && !s.host_connected(HostList::Connected, host)
     {
-        return settings_panel(section, section.label(), &format!("{host} is offline. Reconnect to edit these settings."), None, None, vec![], fit);
+        return settings_panel(
+            section,
+            section.label(),
+            &format!("{host} is offline. Reconnect to edit these settings."),
+            None,
+            None,
+            vec![],
+            fit,
+        );
     }
     if section == SettingsSection::Notifications {
         return notifications::panel(s, k, fit);
@@ -626,6 +587,12 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
             TERMINAL_DESCRIPTION,
             None,
             terminal_sections(s, k, fit, layer),
+        ),
+        SettingsSection::AutoMode => (
+            "Auto mode",
+            "Built-in central permission approver across Claude Code, Codex, Antigravity, OpenCode, and code-mode MCP tools.",
+            None,
+            auto_mode::auto_mode_sections(s, k, fit),
         ),
         SettingsSection::AutoSummaries => (
             "Auto-summaries",
@@ -659,7 +626,7 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
         ),
         SettingsSection::Figures => (
             "Figures",
-            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files. Legacy HTML pages from html_render stay available in the web client.",
+            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files.",
             None,
             figures::figure_sections(s, cx, k, fit),
         ),
@@ -669,9 +636,9 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
             Some(
                 forms::compact_outline_button(
                     if s.settings.models_refreshing {
-                        "Discovering…"
+                        "Rescanning…"
                     } else {
-                        "Discover models"
+                        "Rescan"
                     },
                     s.settings.models_refreshing,
                     |st: &mut AppState| st.settings_refresh_models(),
@@ -704,7 +671,7 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
             "Patterm imports conversations from every agent CLI it finds on this host, so you can search and resume them. New conversations import automatically.",
             None,
             history::sections(s, k, fit, layer),
-            ),
+        ),
         SettingsSection::Usage => (
             "Usage",
             "What each subscription costs, so the Usage page can compare it with what its quota buys at API prices. Leave a price empty to skip that comparison.",
@@ -725,12 +692,9 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
         ),
     };
     let error = match section {
-        SettingsSection::About => s
-            .settings
-            .updates
-            .error
-            .clone()
-            .or_else(|| s.settings.error.clone()),
+        SettingsSection::About => {
+            s.settings.updates.error.clone().or_else(|| s.settings.error.clone())
+        }
         SettingsSection::Telemetry => s.settings.telemetry.error.clone(),
         SettingsSection::Sandboxes => s.settings.sandboxes.error.clone(),
         _ => s.settings.error.clone(),
@@ -755,10 +719,7 @@ fn settings_panel(
         .min_w(0.0)
         .gap(4.0)
         .children((!fit.mobile).then(|| {
-            text(title.to_owned())
-                .font(ty::sidebar_title())
-                .color(c.primary)
-                .single_line()
+            text(title.to_owned()).font(ty::sidebar_title()).color(c.primary).single_line()
         }))
         .child(
             text(description.to_owned())
@@ -768,12 +729,7 @@ fn settings_panel(
                 .wrap(),
         );
     let head = if fit.roomy {
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_start()
-            .child(heading)
-            .children(actions)
+        row().w_full().gap(16.0).items_start().child(heading).children(actions)
     } else {
         col()
             .w_full()
@@ -792,15 +748,7 @@ fn settings_panel(
                 .pb(20.0)
                 .gap(8.0)
                 .child(head)
-                .children(
-                    error.map(|e| {
-                        text(e)
-                            .role("alert")
-                            .font(ty::caption())
-                            .color(c.danger)
-                            .wrap()
-                    }),
-                ),
+                .children(error.map(components::error_line)),
         )
         .child(divider());
     let count = sections.len();
@@ -830,18 +778,10 @@ fn settings_section(
     let heading = col()
         .min_w(0.0)
         .gap(4.0)
-        .child(
-            text(title.to_owned())
-                .font(ty::tool_row_medium())
-                .color(c.primary)
-                .wrap(),
+        .child(text(title.to_owned()).font(ty::tool_row_medium()).color(c.primary).wrap())
+        .children(
+            description.map(|d| text(d.to_owned()).font(ty::caption()).color(c.text_muted).wrap()),
         )
-        .children(description.map(|d| {
-            text(d.to_owned())
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap()
-        }))
         .children(actions.map(|a| row().pt(8.0).gap(8.0).child(a)));
     if fit.wide {
         row()
@@ -872,18 +812,26 @@ fn settings_row(
     toggle: bool,
     fit: Fit,
 ) -> El {
+    settings_row_with(label, description, None, control, toggle, fit)
+}
+
+/// [`settings_row`] with a note, such as an error, under its description.
+fn settings_row_with(
+    label: &str,
+    description: Option<String>,
+    below: Option<El>,
+    control: El,
+    toggle: bool,
+    fit: Fit,
+) -> El {
     let c = ds::c();
     let left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            text(label.to_owned())
-                .font(ty::tool_row())
-                .color(c.primary)
-                .wrap(),
-        )
-        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()));
+        .child(text(label.to_owned()).font(ty::tool_row()).color(c.primary).wrap())
+        .children(description.map(|d| text(d).font(ty::caption()).color(c.text_muted).wrap()))
+        .children(below);
     if toggle || fit.roomy {
         row()
             .w_full()
@@ -924,6 +872,33 @@ fn settings_list(key: &str, items: Vec<El>, empty: &str) -> El {
     frame
 }
 
+/// A settings list item: `main` with its actions and trailing control beside it when roomy, or
+/// the actions on their own line below.
+fn item_shell(key: String, main: El, actions: Vec<El>, control: Option<El>, fit: Fit) -> El {
+    let actions_row =
+        (!actions.is_empty()).then(|| row().gap(2.0).center_y().flex_wrap().children(actions));
+    let header = if fit.roomy {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(main)
+            .children(actions_row)
+            .children(control)
+    } else {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(row().w_full().gap(12.0).center_y().child(main).children(control))
+            .children(actions_row.map(|actions| actions.ml(-8.0)))
+    };
+    col().key(key).w_full().min_w(0.0).child(header)
+}
+
 /// `SettingsItem.vue`: title row, truncated meta, and actions inline when roomy or on their own
 /// line below otherwise; an optional trailing control (switch).
 fn settings_item(
@@ -941,35 +916,7 @@ fn settings_item(
         .gap(2.0)
         .child(title)
         .children(meta.map(|m| text(m).font(ty::caption()).color(c.text_muted).truncate()));
-    let actions_row = (!actions.is_empty()).then(|| row().gap(2.0).center_y().children(actions));
-    if fit.roomy {
-        row()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(12.0)
-            .center_y()
-            .child(main)
-            .children(actions_row)
-            .children(control)
-    } else {
-        col()
-            .key(key)
-            .w_full()
-            .px(14.0)
-            .py(12.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .center_y()
-                    .child(main)
-                    .children(control),
-            )
-            .children(actions_row.map(|a| a.ml(-8.0)))
-    }
+    item_shell(key, main, actions, control, fit)
 }
 
 fn item_title(name: String) -> El {
@@ -981,17 +928,11 @@ fn item_title(name: String) -> El {
 }
 
 fn subtle_badge(label: &str, k: &Kit) -> El {
-    Badge::new(label.to_owned())
-        .variant(BadgeVariant::Subtle)
-        .build(k)
+    Badge::new(label.to_owned()).variant(BadgeVariant::Subtle).build(k)
 }
 
 fn field(label: &str, control: El) -> El {
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(forms::field_label(label))
-        .child(control)
+    col().w_full().gap(6.0).child(forms::field_label(label)).child(control)
 }
 
 fn input(edit: &rune::TextEdit, placeholder: &str, label: &str) -> TextInput {
@@ -1043,24 +984,18 @@ fn preview_box(title: &str, sub: &str, mono: Option<rune::Family>) -> El {
         .gap(4.0)
         .radius(r::LG)
         .fill(c.row_hover)
-        .child(
-            text(title.to_owned())
-                .font(title_font)
-                .color(c.primary)
-                .wrap(),
-        )
-        .child(
-            text(sub.to_owned())
-                .font(sub_font)
-                .color(c.text_muted)
-                .wrap(),
-        )
+        .child(text(title.to_owned()).font(title_font).color(c.primary).wrap())
+        .child(text(sub.to_owned()).font(sub_font).color(c.text_muted).wrap())
 }
 
 /// What a font picker says under its label: the font standing in for one that isn't here.
 fn font_note(pick: Option<&crate::fonts::Pick>, custom: bool) -> Option<String> {
     if let Some((pick, missing)) = pick.and_then(|pick| Some((pick, pick.missing.as_ref()?))) {
-        let why = if cfg!(target_arch = "wasm32") { "can’t be used in a browser" } else { "isn’t installed on this device" };
+        let why = if cfg!(target_arch = "wasm32") {
+            "can’t be used in a browser"
+        } else {
+            "isn’t installed on this device"
+        };
         return Some(format!("{missing} {why}, so {} is shown.", pick.family));
     }
     custom.then(|| {
@@ -1096,12 +1031,7 @@ fn stepper(
             move |st: &mut AppState| down(st, value.saturating_sub(1).max(min)),
             k,
         ))
-        .child(
-            text(format!("{value} px"))
-                .font(ty::compact())
-                .color(c.text_soft)
-                .single_line(),
-        )
+        .child(text(format!("{value} px")).font(ty::compact()).color(c.text_soft).single_line())
         .child(forms::xs_secondary_button(
             "+",
             value >= max,
@@ -1127,6 +1057,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             forms::switch_only(
                 a.personal_project,
                 "Personal project",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.personal_project;
                     st.settings_set_personal_project(on);
@@ -1151,42 +1082,23 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     let ui_current = wire_name(&a.ui_font.preset);
     let ui_trigger = field_trigger(ui_label, trigger_w);
     let choose_ui_font = |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_ui_font(val);
-    let ui_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-ui-font",
-            &s.settings.ui_font_combo,
-            &ui_options,
-            |st: &mut AppState| &mut st.settings.ui_font_combo,
-            Some(ui_current.as_str()),
-            "Interface font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(ui_trigger),
-            None,
-            choose_ui_font,
-            k,
-            layer,
-        )
-    };
+    let ui_select = components::searchable_select(
+        "settings-ui-font",
+        &s.settings.ui_font_combo,
+        &ui_options,
+        |st: &mut AppState| &mut st.settings.ui_font_combo,
+        Some(ui_current.as_str()),
+        "Interface font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(ui_trigger),
+        None,
+        choose_ui_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
@@ -1245,78 +1157,26 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         settings_row(
             "Layout",
             Some(diff_desc.into()),
-            choice_segmented(
-                "settings-diff-layout",
+            forms::segmented(
                 &["File tree", "Review deck"],
-                diff_idx,
+                Some(diff_idx),
                 "Diff review layout",
-                |st: &mut AppState, i| {
+                false,
+                |st: &mut AppState, i, _| {
                     st.settings_set_diff_viewer(if i == 0 {
                         DiffViewer::Drawer
                     } else {
                         DiffViewer::Deck
                     })
                 },
-            ),
+            )
+            .key("settings-diff-layout"),
             false,
             fit,
         ),
         fit,
     );
     vec![projects, interface, diff]
-}
-
-/// `SettingsChoice segmented` (`SettingsChoice.vue:4-21`): an `h-8` fit-width radio group
-/// in a `bg-white/[0.02]` groove with a `border-input` edge, whose checked option is
-/// filled `bg-white/[0.1]`.
-fn choice_segmented(
-    key: &str,
-    labels: &[&str],
-    selected: usize,
-    accessible_label: &str,
-    on_pick: impl Fn(&mut AppState, usize) + Clone + 'static,
-) -> El {
-    let c = ds::c();
-    row()
-        .key(key.to_owned())
-        .role("radiogroup")
-        .label(accessible_label.to_owned())
-        .h(32.0)
-        .padding(2.0)
-        .gap(2.0)
-        .radius(r::MD)
-        .fill(Color::WHITE.alpha(0.02))
-        .border(1.0, c.border)
-        .shrink_by(0.0)
-        .children(labels.iter().enumerate().map(|(i, label)| {
-            let on = selected == i;
-            let pick = on_pick.clone();
-            row()
-                .key(format!("{key}-{i}"))
-                .role("radio")
-                .label((*label).to_owned())
-                .checked(on)
-                .focusable(true)
-                .h_full()
-                .px(10.0)
-                .radius(r::SEG)
-                .center()
-                .fill(if on {
-                    Color::WHITE.alpha(0.10)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    pick(st, i);
-                })
-                .child(
-                    text((*label).to_owned())
-                        .font(ty::caption())
-                        .color(if on { c.primary } else { c.text_muted })
-                        .single_line(),
-                )
-        }))
 }
 
 // ── Terminal ──────────────────────────────────────────────────────────────
@@ -1337,45 +1197,29 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
     let term_trigger = field_trigger(term_label, trigger_w);
     let choose_term_font =
         |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_terminal_font(val);
-    let term_select = if fit.mobile {
-        components::searchable_select_mobile(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "settings-terminal-font",
-            &s.settings.terminal_font_combo,
-            &term_options,
-            |st: &mut AppState| &mut st.settings.terminal_font_combo,
-            Some(term_current.as_str()),
-            "Terminal font",
-            "Search fonts…",
-            trigger_w,
-            Placement::BottomEnd,
-            Some(term_trigger),
-            None,
-            choose_term_font,
-            k,
-            layer,
-        )
-    };
+    let term_select = components::searchable_select(
+        "settings-terminal-font",
+        &s.settings.terminal_font_combo,
+        &term_options,
+        |st: &mut AppState| &mut st.settings.terminal_font_combo,
+        Some(term_current.as_str()),
+        "Terminal font",
+        "Search fonts…",
+        trigger_w,
+        Placement::BottomEnd,
+        Some(term_trigger),
+        None,
+        choose_term_font,
+        k,
+        layer,
+        fit.mobile.then(|| s.sheet_bottom_inset()),
+    );
     let mut term_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
-        font_note(s.typefaces.terminal(), a.terminal_font.preset == TerminalFontPreset::Custom),
+        font_note(
+            s.typefaces.terminal(),
+            a.terminal_font.preset == TerminalFontPreset::Custom,
+        ),
         term_select,
         false,
         fit,
@@ -1455,6 +1299,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
             forms::switch_only(
                 a.terminal_container,
                 "Frame terminals",
+                false,
                 |st: &mut AppState| {
                     let on = !st.settings.appearance.terminal_container;
                     st.settings_set_terminal_container(on);
@@ -1484,14 +1329,31 @@ fn conversation_preview(s: &AppState, fit: Fit) -> El {
     let media = s.conversation_breakout_width().unwrap_or(width);
     col()
         .key("settings-conversation-preview")
-        .w_full().items_center().padding(12.0).gap(8.0).radius(r::LG).fill(c.row_hover)
-        .child(col().w_full().max_w(width.min(1600.0) * scale)
-            .child(text("The tests passed. Here’s the change in response time.")
-                .font(rune::TextStyle::new(size, 400.0).lh(size * 1.5)).color(c.primary).wrap()))
-        .child(row().w_full().max_w(media.min(1600.0) * scale)
-            .padding(8.0).gap(12.0).radius(r::LG).fill(c.surface)
-            .child(text("Before   84 ms").font(ty::mono_xs()).color(c.text_muted))
-            .child(text("After   32 ms").font(ty::mono_xs()).color(c.primary)))
+        .w_full()
+        .items_center()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(r::LG)
+        .fill(c.row_hover)
+        .child(
+            col().w_full().max_w(width.min(1600.0) * scale).child(
+                text("The tests passed. Here’s the change in response time.")
+                    .font(rune::TextStyle::new(size, 400.0).lh(size * 1.5))
+                    .color(c.primary)
+                    .wrap(),
+            ),
+        )
+        .child(
+            row()
+                .w_full()
+                .max_w(media.min(1600.0) * scale)
+                .padding(8.0)
+                .gap(12.0)
+                .radius(r::LG)
+                .fill(c.surface)
+                .child(text("Before   84 ms").font(ty::mono_xs()).color(c.text_muted))
+                .child(text("After   32 ms").font(ty::mono_xs()).color(c.primary)),
+        )
 }
 
 fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -1549,23 +1411,18 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
-                None,
                 Some(s.prefetch_choice()),
                 "Prefetch conversations",
+                false,
                 |st: &mut AppState, index, _| st.set_prefetch_choice(index),
-                k,
             )
             .key("settings-conversation-prefetch"),
             false,
             fit,
         ));
     }
-    let width_idx = CONVERSATION_WIDTHS
-        .iter()
-        .position(|(w, _, _)| *w == a.conversation_width);
-    let width_desc = width_idx
-        .map(|i| CONVERSATION_WIDTHS[i].2)
-        .unwrap_or_default();
+    let width_idx = CONVERSATION_WIDTHS.iter().position(|(w, _, _)| *w == a.conversation_width);
+    let width_desc = width_idx.map(|i| CONVERSATION_WIDTHS[i].2).unwrap_or_default();
     let width_labels: Vec<&str> = CONVERSATION_WIDTHS.iter().map(|(_, l, _)| *l).collect();
     let full = a.conversation_width == patterm_protocol::settings::ConversationWidth::Full;
     let breakout_idx = CONVERSATION_BREAKOUTS
@@ -1574,28 +1431,21 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let breakout_desc = if full {
         "Conversations already use the full pane width."
     } else {
-        breakout_idx
-            .map(|i| CONVERSATION_BREAKOUTS[i].2)
-            .unwrap_or_default()
+        breakout_idx.map(|i| CONVERSATION_BREAKOUTS[i].2).unwrap_or_default()
     };
     let breakout_labels: Vec<&str> = CONVERSATION_BREAKOUTS.iter().map(|(_, l, _)| *l).collect();
     // The saved choice stays, and applies again once the column is narrower than the pane.
-    let breakout = if full {
-        forms::segmented_disabled(&breakout_labels, breakout_idx, "Wide tables and media", k)
-    } else {
-        forms::segmented(
-            &breakout_labels,
-            None,
-            breakout_idx,
-            "Wide tables and media",
-            |st: &mut AppState, i, _| {
-                if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
-                    st.settings_set_conversation_breakout(*b);
-                }
-            },
-            k,
-        )
-    };
+    let breakout = forms::segmented(
+        &breakout_labels,
+        breakout_idx,
+        "Wide tables and media",
+        full,
+        |st: &mut AppState, i, _| {
+            if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
+                st.settings_set_conversation_breakout(*b);
+            }
+        },
+    );
     vec![settings_section(
         "conversation-text",
         "Text and width",
@@ -1607,15 +1457,14 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 Some(width_desc.into()),
                 forms::segmented(
                     &width_labels,
-                    None,
                     width_idx,
                     "Conversation width",
+                    false,
                     |st: &mut AppState, i, _| {
                         if let Some((w, _, _)) = CONVERSATION_WIDTHS.get(i) {
                             st.settings_set_conversation_width(*w);
                         }
                     },
-                    k,
                 )
                 .key("settings-conversation-width"),
                 false,
@@ -1630,13 +1479,30 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             ))
             .child(settings_row(
                 "Tool names",
-                Some("Name the skills and MCP tools in a collapsed group of tool calls, such as MCP (notify_user).".into()),
+                Some("Name the skills and MCP tools in a collapsed group of tool calls, such as MCP (list_issues).".into()),
                 forms::switch_only(
                     a.conversation_tool_names,
                     "Tool names",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.conversation_tool_names;
                         st.settings_set_tool_names(on);
+                    },
+                    k,
+                ),
+                false,
+                fit,
+            ))
+            .child(settings_row(
+                "Agent messages",
+                Some("Show messages and reports from other agents in a conversation. Agents get them either way.".into()),
+                forms::switch_only(
+                    a.conversation_agent_messages,
+                    "Agent messages",
+                    false,
+                    |st: &mut AppState| {
+                        let on = !st.settings.appearance.conversation_agent_messages;
+                        st.settings_set_agent_messages(on);
                     },
                     k,
                 ),
@@ -1650,6 +1516,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 forms::switch_only(
                     a.history_import_toasts,
                     "Import notices",
+                    false,
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.history_import_toasts;
                         st.settings_set_import_toasts(on);
@@ -1671,24 +1538,11 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         .labels
         .iter()
         .map(|label| {
-            let pill = components::status_label_pill(
-                &StatusLabelEntry {
-                    name: label.name.clone(),
-                    color: label.color,
-                },
-                false,
+            let pill = components::status_label_pill(&label.name, label.color, false);
+            let title = row().min_w(0.0).gap(8.0).center_y().flex_wrap().child(pill).children(
+                (label.created_by == patterm_protocol::status_labels::StatusLabelCreator::Agent)
+                    .then(|| subtle_badge("Added by an agent", k)),
             );
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(pill)
-                .children(
-                    (label.created_by
-                        == patterm_protocol::status_labels::StatusLabelCreator::Agent)
-                        .then(|| subtle_badge("Added by an agent", k)),
-                );
             let edit_id = label.id.clone();
             let del_id = label.id.clone();
             settings_item(
@@ -1766,6 +1620,7 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             forms::switch_only(
                 idle_compaction_on(&st.idle_compaction, harness),
                 format!("Compact idle {label} agents"),
+                false,
                 move |st: &mut AppState| st.settings_toggle_idle_compaction(harness),
                 k,
             )
@@ -1799,21 +1654,14 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         sources = sources.child(settings_row(
             label,
             None,
-            forms::segmented(
-                &levels,
-                None,
-                Some(idx),
-                label,
-                move |st: &mut AppState, i, _| {
-                    let level = match i {
-                        0 => DeliveryLevel::Off,
-                        1 => DeliveryLevel::InApp,
-                        _ => DeliveryLevel::All,
-                    };
-                    st.settings_set_source(key, level);
-                },
-                k,
-            )
+            forms::segmented(&levels, Some(idx), label, false, move |st: &mut AppState, i, _| {
+                let level = match i {
+                    0 => DeliveryLevel::Off,
+                    1 => DeliveryLevel::InApp,
+                    _ => DeliveryLevel::All,
+                };
+                st.settings_set_source(key, level);
+            })
             .key(format!("settings-source-{key}")),
             false,
             fit,
@@ -1832,9 +1680,9 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             Some("Quieter notifications stay in the app.".into()),
             forms::segmented(
                 &["Low", "Normal", "High"],
-                None,
                 Some(urgency_idx),
                 "Minimum urgency",
+                false,
                 |st: &mut AppState, i, _| {
                     st.settings_set_urgency(match i {
                         0 => NotificationUrgency::Low,
@@ -1842,7 +1690,6 @@ fn notification_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                         _ => NotificationUrgency::High,
                     })
                 },
-                k,
             ),
             false,
             fit,
@@ -1898,6 +1745,7 @@ fn toggle_row(label: &str, desc: &str, on: bool, key: &'static str, k: &Kit, fit
         forms::switch_only(
             on,
             label.to_owned(),
+            false,
             move |st: &mut AppState| st.settings_toggle_notification(key),
             k,
         ),
@@ -2001,19 +1849,14 @@ fn about_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 k,
             ));
         }
-        notices = col()
-            .w_full()
-            .gap(12.0)
-            .child(notices)
-            .child(controls)
-            .child(
-                text(pages[page].clone())
-                    .key("settings-notices-text")
-                    .w_full()
-                    .font(ty::mono_xs())
-                    .color(c.text_muted)
-                    .wrap(),
-            );
+        notices = col().w_full().gap(12.0).child(notices).child(controls).child(
+            text(pages[page].clone())
+                .key("settings-notices-text")
+                .w_full()
+                .font(ty::mono_xs())
+                .color(c.text_muted)
+                .wrap(),
+        );
     }
     vec![
         settings_section(
@@ -2063,10 +1906,7 @@ fn dialog_width(mobile: bool) -> f32 {
 /// `grid sm:grid-cols-[90px_minmax(0,1fr)]` editor row.
 fn form_row(label: &str, control: El, mobile: bool) -> El {
     let c = ds::c();
-    let lbl = text(label.to_owned())
-        .font(ty::caption())
-        .color(c.text_muted)
-        .single_line();
+    let lbl = text(label.to_owned()).font(ty::caption()).color(c.text_muted).single_line();
     if mobile {
         col().w_full().gap(6.0).child(lbl).child(control)
     } else {
@@ -2097,11 +1937,6 @@ fn dialog_footer(
         ))
 }
 
-fn error_line(err: &Option<String>) -> Option<El> {
-    err.clone()
-        .map(|e| text(e).font(ty::caption()).color(ds::c().danger).wrap())
-}
-
 /// One 24px OKLCH swatch (`h-6 w-6 rounded-full border`, wash fill + 10px dot), with a
 /// `ring-2 ring-foreground/80 ring-offset-2` when chosen.
 fn swatch(color: StatusLabelColor, selected: bool) -> El {
@@ -2122,6 +1957,7 @@ fn swatch(color: StatusLabelColor, selected: bool) -> El {
         .help(color.as_str())
         .focusable(true)
         .checked(selected)
+        .focus_selected(selected)
         .w(32.0)
         .h(32.0)
         .radius(16.0)
@@ -2144,27 +1980,19 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(ed) = s.settings.label_editor.as_ref() else {
         return;
     };
-    let swatches = row()
+    let swatches = forms::radio_group(row(), "Colour")
         .key("label-swatches")
-        .role("radiogroup")
-        .label("Colour")
         .w_full()
         .flex_wrap()
-        .children(
-            faces::STATUS_COLORS
-                .into_iter()
-                .map(|col| swatch(col, ed.color == col)),
-        );
+        .children(faces::STATUS_COLORS.into_iter().map(|col| swatch(col, ed.color == col)));
     let preview_name = ed.name.text.trim();
     let preview = components::status_label_pill(
-        &StatusLabelEntry {
-            name: if preview_name.is_empty() {
-                "Label".into()
-            } else {
-                preview_name.to_owned()
-            },
-            color: ed.color,
+        if preview_name.is_empty() {
+            "Label"
+        } else {
+            preview_name
         },
+        ed.color,
         false,
     )
     .key("label-preview");
@@ -2181,12 +2009,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .height(32.0)
                 .autofocus()
                 .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .label_editor
-                        .as_mut()
-                        .expect("label editor")
-                        .name
+                    &mut st.settings.label_editor.as_mut().expect("label editor").name
                 })
                 .on_submit(|st: &mut AppState, _| st.settings_apply_label_editor())
                 .build(k),
@@ -2201,12 +2024,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 )
                 .label("When to use")
                 .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .label_editor
-                        .as_mut()
-                        .expect("label editor")
-                        .description
+                    &mut st.settings.label_editor.as_mut().expect("label editor").description
                 })
                 .build(k)
                 .w_full()
@@ -2214,7 +2032,7 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             mobile,
         ))
         .child(form_row("Preview", row().pt(6.0).child(preview), mobile))
-        .children(error_line(&ed.error));
+        .children(ed.error.clone().map(components::error_line));
     components::modal_dialog(
         "status-label-dialog",
         if ed.id.is_some() {
@@ -2223,7 +2041,6 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Add status label"
         },
         Some("Shown beside an agent's name while it is pinned.".into()),
-        true,
         dialog_width(mobile),
         body,
         Some(dialog_footer(
@@ -2241,22 +2058,15 @@ fn label_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 fn harness_picker(
     current: HarnessId,
     on_pick: impl Fn(&mut AppState, HarnessId) + Clone + 'static,
-    k: &Kit,
 ) -> El {
-    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| harness_label(*h)).collect();
+    let labels: Vec<&str> = HarnessId::ALL.iter().map(|h| h.label()).collect();
     let idx = HarnessId::ALL.iter().position(|h| *h == current);
-    forms::segmented(
-        &labels,
-        None,
-        idx,
-        "Harness",
-        move |st: &mut AppState, i, _| {
-            if let Some(h) = HarnessId::ALL.get(i) {
-                on_pick(st, *h);
-            }
-        },
-        k,
-    )
+    // Four names don't fit across a phone's dialog.
+    forms::segmented_scrolling(&labels, idx, "Harness", move |st: &mut AppState, i, _| {
+        if let Some(h) = HarnessId::ALL.get(i) {
+            on_pick(st, *h);
+        }
+    })
 }
 
 fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -2287,16 +2097,6 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched.".to_owned(),
             "Reset and re-import",
         ),
-        SettingsConfirm::RemoveHistoryModel { .. } => (
-            "Remove the embedding model?".to_owned(),
-            "Remove the embedding model and the semantic index from this host? Imported conversation history is not affected.".to_owned(),
-            "Remove",
-        ),
-        SettingsConfirm::RebuildHistoryIndex { .. } => (
-            "Rebuild the semantic index?".to_owned(),
-            "Discard the semantic index and embed all conversation history again? This runs in the background and can take hours on large histories.".to_owned(),
-            "Rebuild",
-        ),
     };
     components::confirm_dialog(
         "settings-confirm",
@@ -2304,8 +2104,6 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         body,
         None,
         label,
-        true,
-        true,
         mobile,
         |st: &mut AppState| st.settings_cancel_confirm(),
         |st: &mut AppState| st.settings_run_confirm(),
@@ -2329,9 +2127,7 @@ mod verification {
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn within(rt: &Runtime<AppState>, key: &str, vw: f32, vh: f32) {
@@ -2370,10 +2166,7 @@ mod verification {
                 if vw >= 640.0 {
                     within(&rt, "settings-nav", vw, vh);
                     let nav = find(&rt, "settings-nav").unwrap();
-                    assert!(
-                        (nav.target[2] - super::NAV_W).abs() < 0.5,
-                        "nav is 224px wide"
-                    );
+                    assert!((nav.target[2] - super::NAV_W).abs() < 0.5, "nav is 224px wide");
                 }
             }
         }
@@ -2390,7 +2183,8 @@ mod verification {
         // Presses Off, the first segment.
         let press_off = |rt: &mut Runtime<AppState>| {
             settle(rt);
-            let [x, y, w, h] = find(rt, "settings-conversation-breakout").expect("breakout control").rect;
+            let [x, y, w, h] =
+                find(rt, "settings-conversation-breakout").expect("breakout control").rect;
             rt.pointer_down(x + w / 6.0, y + h / 2.0);
             rt.pointer_up(x + w / 6.0, y + h / 2.0);
             settle(rt);
@@ -2474,8 +2268,7 @@ mod verification {
         ] {
             let el = find(&rt, key).unwrap_or_else(|| panic!("{key} missing"));
             let inner_disabled = rt.elements().iter().any(|e| {
-                e.disabled
-                    && (e.path == el.path || e.path.starts_with(&format!("{}/", el.path)))
+                e.disabled && (e.path == el.path || e.path.starts_with(&format!("{}/", el.path)))
             });
             assert!(inner_disabled, "{key} is disabled until loaded: {el:?}");
         }
@@ -2492,10 +2285,7 @@ mod verification {
         rt.update(|st, _| st.settings_select(SettingsSection::StatusLabels));
         settle(&mut rt);
         within(&rt, "settings-panel-status-labels", 390.0, 844.0);
-        assert!(
-            find(&rt, "settings-back").is_some(),
-            "page shows a back button"
-        );
+        assert!(find(&rt, "settings-back").is_some(), "page shows a back button");
     }
 
     #[test]
@@ -2575,7 +2365,10 @@ mod verification {
         let item = find(&rt, "settings-nav-look").unwrap();
         let next = find(&rt, "settings-nav-conversations").unwrap();
         assert!((item.target[3] - 32.0).abs() < 0.5);
-        assert!((next.target[1] - (item.target[1] + 32.0)).abs() < 0.5, "items sit flush");
+        assert!(
+            (next.target[1] - (item.target[1] + 32.0)).abs() < 0.5,
+            "items sit flush"
+        );
         assert_eq!(item.fill, Color::WHITE.alpha(0.07));
         let bar = find(&rt, "settings-active-bar").expect("active bar");
         assert!((bar.target[2] - 2.0).abs() < 0.1 && (bar.target[3] - 16.0).abs() < 0.1);
@@ -2589,12 +2382,52 @@ mod verification {
         let seg = find(&rt, "settings-diff-layout").expect("diff layout control");
         assert!(seg.target[2] < 190.0, "fit width: {:?}", seg.target);
         assert!((seg.target[3] - 32.0).abs() < 0.5);
-        assert_eq!(seg.fill, Color::WHITE.alpha(0.02));
-        let on = find(&rt, "settings-diff-layout-0").unwrap();
-        assert_eq!(on.fill, Color::WHITE.alpha(0.10));
-        rt.update(|st, _| st.settings_set_diff_viewer(DiffViewer::Deck));
+        let option = |rt: &Runtime<AppState>, name: &str| {
+            let [found] = &rt.find_all_by_role_in("settings-diff-layout", "radio", name)[..] else {
+                panic!("one {name} option");
+            };
+            found.clone()
+        };
+        let (tree, deck) = (option(&rt, "File tree"), option(&rt, "Review deck"));
+        assert!(tree.target[2] < deck.target[2], "each option is as wide as its label");
+        let pill = |rt: &Runtime<AppState>| {
+            let pill = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.path.contains("settings-diff-layout") && e.key.as_deref() == Some("indicator")
+                })
+                .expect("pill");
+            assert_eq!(pill.fill, Color::WHITE.alpha(0.10));
+            pill.target
+        };
+        assert_eq!(pill(&rt), tree.target, "the pill covers the chosen option");
+
+        // Arrow keys pick the next option, and the pill follows.
+        rt.click_by_role_in("settings-diff-layout", "radio", "File tree");
+        let press = |rt: &mut Runtime<AppState>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            settle(rt);
+        };
+        press(&mut rt, Key::Right);
+        assert!(option(&rt, "Review deck").focused);
+        assert_eq!(rt.state.settings.appearance.diff_viewer, DiffViewer::Deck);
+        // Tab comes back to the chosen option, not the first.
+        press(&mut rt, Key::Tab);
+        assert!(!option(&rt, "Review deck").focused);
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
         settle(&mut rt);
-        assert_eq!(find(&rt, "settings-diff-layout-1").unwrap().fill, Color::WHITE.alpha(0.10));
+        assert!(option(&rt, "Review deck").focused);
+        assert_eq!(pill(&rt), option(&rt, "Review deck").target);
     }
 
     #[test]
@@ -2663,10 +2496,7 @@ mod verification {
         });
         settle(&mut rt);
         assert!(rt.state.settings.search.focused);
-        assert!(
-            rt.state.settings.search.text.is_empty(),
-            "the slash isn't typed"
-        );
+        assert!(rt.state.settings.search.text.is_empty(), "the slash isn't typed");
     }
 
     #[test]
@@ -2871,9 +2701,7 @@ mod verification {
     #[test]
     fn mobile_font_and_preset_selects_open_bottom_sheets_and_desktop_keeps_popovers() {
         fn tap(rt: &mut Runtime<AppState>, key: &str) {
-            let [x, y, w, h] = find(rt, key)
-                .unwrap_or_else(|| panic!("{key} not mounted"))
-                .target;
+            let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key} not mounted")).target;
             rt.pointer_move(x + w * 0.5, y + h * 0.5);
             settle(rt);
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
@@ -2910,9 +2738,7 @@ mod verification {
                 .into_iter()
                 .filter(|e| !e.exiting)
                 .filter_map(|e| e.key)
-                .find(|key| {
-                    key.starts_with("settings-ui-font-option-") && key != &current
-                })
+                .find(|key| key.starts_with("settings-ui-font-option-") && key != &current)
                 .expect("another font option");
             tap(&mut rt, &option_key);
             assert_ne!(rt.state.settings.appearance.ui_font.preset, old);
@@ -2976,8 +2802,14 @@ mod verification {
             assert!(find(&rt, "mcp-server-auth-sheet").is_none());
             assert!(find(&rt, "mcp-server-auth-content").is_none());
             for (trigger, prefix) in [
-                ("settings-summary-model-select-trigger", "settings-summary-model-select"),
-                ("settings-summary-reasoning-select-trigger", "settings-summary-reasoning-select"),
+                (
+                    "settings-summary-model-select-trigger",
+                    "settings-summary-model-select",
+                ),
+                (
+                    "settings-summary-reasoning-select-trigger",
+                    "settings-summary-reasoning-select",
+                ),
             ] {
                 let mut s = settings_state(SettingsSection::AutoSummaries);
                 s.settings.mobile_list_open = false;
@@ -2985,7 +2817,8 @@ mod verification {
                 s.settings.auto_summaries.reasoning.claude = Some("high".into());
                 s.settings.summary_ui.saved = Some(s.settings.auto_summaries.clone());
                 let summary_vh = if mobile { 1100.0 } else { vh };
-                let mut rt = Runtime::new(s, crate::views::view, (vw, summary_vh), Env::new(true, 1.0));
+                let mut rt =
+                    Runtime::new(s, crate::views::view, (vw, summary_vh), Env::new(true, 1.0));
                 for &font in rune_theme_opencode::FONTS {
                     rt.add_font(font);
                 }
@@ -3039,7 +2872,8 @@ mod verification {
 
             // An unavailable provider explains itself and hides reasoning on OpenCode.
             rt.update(|st, _| {
-                st.settings.auto_summaries.provider = patterm_protocol::auto_summaries::SummaryProvider::Opencode
+                st.settings.auto_summaries.provider =
+                    patterm_protocol::auto_summaries::SummaryProvider::Opencode
             });
             settle(&mut rt);
             within(&rt, "settings-summary-provider-reason", vw, vh);
@@ -3061,7 +2895,9 @@ mod verification {
                 within(&rt, &format!("settings-harness-info-{harness}"), vw, vh);
             }
             within(&rt, "settings-section-installed", vw, vh);
-            rt.update(|st, _| st.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude));
+            rt.update(|st, _| {
+                st.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude)
+            });
             settle(&mut rt);
             assert!(
                 rt.state.settings.preset_editor.is_some(),
@@ -3096,10 +2932,7 @@ mod verification {
         assert!(st.updates.state.is_none(), "demo update state leaked");
         assert!(!st.telemetry.loaded && st.telemetry.api_key.text.is_empty());
         assert!(st.idle_minutes.is_none() && st.summary_providers.is_empty());
-        assert!(
-            st.catalog.providers.claude.is_none(),
-            "demo model catalogue leaked"
-        );
+        assert!(st.catalog.providers.claude.is_none(), "demo model catalogue leaked");
     }
 
     #[test]
@@ -3275,13 +3108,11 @@ mod verification {
             rt.update(|st, _| {
                 st.settings_mcp_editor_set_kind(crate::state::settings::McpKind::Http);
                 let ed = st.settings.mcp.editor.as_mut().unwrap();
-                ed.destination_review = Some(
-                    crate::state::settings::mcp::DestinationReview {
-                        old: "headers (Authorization); OAuth client ID, client secret; saved sign-in"
-                            .into(),
-                        current: "headers (Authorization)".into(),
-                    },
-                );
+                ed.destination_review = Some(crate::state::settings::mcp::DestinationReview {
+                    old: "headers (Authorization); OAuth client ID, client secret; saved sign-in"
+                        .into(),
+                    current: "headers (Authorization)".into(),
+                });
             });
             settle(&mut rt);
             for key in [
@@ -3292,24 +3123,13 @@ mod verification {
             ] {
                 within(&rt, key, vw, vh);
             }
-            assert!(
-                rt.state
-                    .settings
-                    .mcp
-                    .editor
-                    .as_ref()
-                    .unwrap()
-                    .destination_review
-                    .is_some()
-            );
+            assert!(rt.state.settings.mcp.editor.as_ref().unwrap().destination_review.is_some());
         }
     }
 
     #[test]
     fn mcp_permissions_dialog_filters_and_uses_a_phone_bottom_drawer() {
-        use patterm_protocol::mcp_servers::{
-            McpToolAnnotations, McpToolPermission, McpToolPolicy,
-        };
+        use patterm_protocol::mcp_servers::{McpToolAnnotations, McpToolPermission, McpToolPolicy};
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mobile = vw < 640.0;
             let mut s = settings_state(SettingsSection::McpServers);
@@ -3358,23 +3178,13 @@ mod verification {
             }
 
             rt.update(|st, _| {
-                st.settings
-                    .mcp
-                    .permissions
-                    .as_mut()
-                    .unwrap()
-                    .filter = rune::TextEdit::new("write");
+                st.settings.mcp.permissions.as_mut().unwrap().filter = rune::TextEdit::new("write");
             });
             settle(&mut rt);
             assert!(find(&rt, "mcp-permission-search").is_none());
             within(&rt, "mcp-permission-write_tool", vw, vh);
             rt.update(|st, _| {
-                st.settings
-                    .mcp
-                    .permissions
-                    .as_mut()
-                    .unwrap()
-                    .filter = rune::TextEdit::new("");
+                st.settings.mcp.permissions.as_mut().unwrap().filter = rune::TextEdit::new("");
             });
             settle(&mut rt);
 
@@ -3400,7 +3210,10 @@ mod verification {
                 .filter_map(|e| e.key)
                 .find(|key| key.ends_with("-option-deny"))
                 .expect("deny option");
-            assert!(option_key.starts_with("mcp-permission-policy-search-option-"), "{option_key}");
+            assert!(
+                option_key.starts_with("mcp-permission-policy-search-option-"),
+                "{option_key}"
+            );
             let [ox, oy, ow, oh] = find(&rt, &option_key).unwrap().target;
             rt.pointer_move(ox + ow * 0.5, oy + oh * 0.5);
             settle(&mut rt);
@@ -3507,12 +3320,8 @@ mod verification {
                 "settings-peer-host_mac-link-local",
                 "settings-peer-host_mac-link-remote",
             ] {
-                let mut picker = Runtime::new(
-                    seed(),
-                    crate::views::view,
-                    (vw, vh),
-                    Env::new(true, 1.0),
-                );
+                let mut picker =
+                    Runtime::new(seed(), crate::views::view, (vw, vh), Env::new(true, 1.0));
                 picker.on_key = Some(crate::app_on_key);
                 settle(&mut picker);
                 picker.update(|st, _| st.host_edit_start_linking("host_mac"));
@@ -3526,7 +3335,8 @@ mod verification {
                 picker.pointer_down(x + w * 0.5, y + h * 0.5);
                 picker.pointer_up(x + w * 0.5, y + h * 0.5);
                 settle(&mut picker);
-                let (sheet_key, pop_key) = (format!("{peer_key}-sheet"), format!("{peer_key}-content"));
+                let (sheet_key, pop_key) =
+                    (format!("{peer_key}-sheet"), format!("{peer_key}-content"));
                 if vw < 640.0 {
                     within(&picker, &sheet_key, vw, vh);
                     assert!(find(&picker, &pop_key).is_none(), "no anchored picker on a phone");
@@ -3558,52 +3368,29 @@ mod verification {
     }
 
     #[test]
-    fn history_page_shows_import_semantic_controls_and_remote_explanation() {
+    fn history_page_shows_import_controls_and_remote_explanation() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut s = settings_state(SettingsSection::History);
             s.settings.history.recent_open = true;
-            if let Some(status) = s.settings.history.semantic.as_mut() {
-                status.model.install =
-                    crate::state::settings::history::SemanticModelInstall::Downloading {
-                        received_bytes: 50,
-                        total_bytes: 100,
-                    };
-            }
             let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             for key in [
                 "settings-section-history-import",
-                "settings-section-history-semantic",
                 "settings-history-import-now",
                 "settings-history-import-toasts",
                 "settings-history-reset",
-                "settings-history-model-action",
-                "settings-history-model-progress",
-                "settings-history-model-progress-fill",
-                "settings-history-enabled",
-                "settings-history-rebuild",
                 "settings-history-recent",
                 "settings-history-recent-list",
             ] {
                 within(&rt, key, vw, vh);
             }
-            let track = find(&rt, "settings-history-model-progress").unwrap().target;
-            let fill = find(&rt, "settings-history-model-progress-fill").unwrap().target;
-            assert!(
-                fill[2] > track[2] * 0.45 && fill[2] < track[2] * 0.55,
-                "half downloaded fills half the bar: {fill:?} in {track:?}"
-            );
-
             let mut remote = settings_state(SettingsSection::History);
             remote.settings_choose_host(Some("mac-studio".into()));
             let mut rt = Runtime::new(remote, crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             within(&rt, "settings-panel-history", vw, vh);
             within(&rt, "settings-history-remote-import-note", vw, vh);
-            within(&rt, "settings-history-remote-semantic-note", vw, vh);
             assert!(find(&rt, "settings-history-import-now").is_none());
-            assert!(find(&rt, "settings-history-enabled").is_none());
-            assert!(find(&rt, "settings-history-model-action").is_none());
         }
     }
 
@@ -3633,16 +3420,7 @@ mod verification {
 
             rt.click("settings-update-auto-check");
             settle(&mut rt);
-            assert!(
-                !rt.state
-                    .settings
-                    .updates
-                    .state
-                    .as_ref()
-                    .unwrap()
-                    .settings
-                    .auto_check
-            );
+            assert!(!rt.state.settings.updates.state.as_ref().unwrap().settings.auto_check);
 
             rt.click("settings-update-restart");
             settle(&mut rt);
@@ -3663,43 +3441,21 @@ mod verification {
             rt.click("settings-update-restart");
             settle(&mut rt);
             rt.update(|st, _| {
-                st.settings
-                    .updates
-                    .state
-                    .as_mut()
-                    .unwrap()
-                    .latest
-                    .as_mut()
-                    .unwrap()
-                    .version = "0.9.1".into();
+                st.settings.updates.state.as_mut().unwrap().latest.as_mut().unwrap().version =
+                    "0.9.1".into();
             });
             settle(&mut rt);
             within(&rt, "settings-update-refresh", vw, vh);
             rt.click("settings-update-refresh");
             settle(&mut rt);
-            assert_eq!(
-                rt.state
-                    .settings
-                    .updates
-                    .confirm
-                    .as_ref()
-                    .unwrap()
-                    .version,
-                "0.9.1"
-            );
+            assert_eq!(rt.state.settings.updates.confirm.as_ref().unwrap().version, "0.9.1");
             assert!(find(&rt, "settings-update-refresh").is_none());
 
             rt.click("settings-update-apply");
             settle(&mut rt);
             assert!(find(&rt, "settings-update-dialog").is_none());
             assert_eq!(
-                rt.state
-                    .settings
-                    .updates
-                    .state
-                    .as_ref()
-                    .unwrap()
-                    .status,
+                rt.state.settings.updates.state.as_ref().unwrap().status,
                 UpdateStatus::Installing
             );
             assert!(rt.state.settings.updates.confirm.is_none());
@@ -3753,10 +3509,7 @@ mod verification {
             settle(&mut rt);
             rt.click("settings-telemetry-like");
             settle(&mut rt);
-            assert_eq!(
-                rt.state.settings.telemetry.feedback_status.as_deref(),
-                Some("Sent.")
-            );
+            assert_eq!(rt.state.settings.telemetry.feedback_status.as_deref(), Some("Sent."));
             assert!(rt.state.settings.telemetry.note.text.is_empty());
             within(&rt, "settings-telemetry-feedback-status", vw, vh);
         }
@@ -3833,12 +3586,8 @@ mod verification {
             let older = find(&rt, "settings-figure-template-cards-verdict-1")
                 .expect("older template listed");
             assert!(latest.target[1] < older.target[1], "newest version first");
-            let text = rt
-                .elements()
-                .into_iter()
-                .filter_map(|e| e.text)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text =
+                rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
             assert!(text.contains("cards/verdict"));
             assert!(text.contains("v2") && text.contains("Latest"));
             assert!(text.contains("Published by agent \"Builder\""));
@@ -3853,24 +3602,19 @@ mod verification {
 
     #[test]
     fn bots_settings_list_editor_and_dialogs_render_every_field() {
+        use crate::state::settings::bots::FacePart;
         use patterm_protocol::bots::{
             BotAvatarKind, DiscordBotStatus, DiscordState, DiscordUserStatus,
         };
         use patterm_protocol::harnesses::HarnessId;
         use rune::TextEdit;
         use rune::{Key, KeyEvent, Mods};
-        use crate::state::settings::bots::FacePart;
 
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut s = settings_state(SettingsSection::Bots);
             s.settings.bot_user_name = Some("Harry".into());
             s.settings.bots_ui.user_name = TextEdit::new("Harry");
-            s.settings
-                .bots
-                .iter_mut()
-                .find(|b| b.id == "bot_scout")
-                .unwrap()
-                .pinned = true;
+            s.settings.bots.iter_mut().find(|b| b.id == "bot_scout").unwrap().pinned = true;
             let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             let check = |rt: &mut Runtime<AppState>, key: &str| {
@@ -3892,12 +3636,7 @@ mod verification {
             }
 
             rt.update(|st, _| {
-                let bot = st
-                    .settings
-                    .bots
-                    .iter_mut()
-                    .find(|b| b.id == "bot_scout")
-                    .unwrap();
+                let bot = st.settings.bots.iter_mut().find(|b| b.id == "bot_scout").unwrap();
                 bot.voice.enabled = true;
                 bot.discord.enabled = true;
                 st.settings_edit_bot("bot_scout");
@@ -3923,41 +3662,25 @@ mod verification {
                 "bot-name",
                 "bot-about",
                 "bot-pinned",
-                "bot-avatar-kind-0",
-                "bot-avatar-kind-1",
-                "bot-avatar-kind-2",
-                "bot-avatar-kind-3",
-                "bot-face-part-0",
-                "bot-face-part-1",
-                "bot-face-part-2",
-                "bot-face-part-3",
+                "bot-avatar-kind",
+                "bot-face-part",
                 "bot-face-color-red",
                 "bot-face-shape-circle",
                 "bot-face-finish-soft",
                 "bot-face-marking-none",
-                "bot-model-harness-0",
-                "bot-model-harness-1",
-                "bot-model-harness-2",
-                "bot-model-harness-3",
+                "bot-model-harness",
                 "bot-copy-profile-trigger",
                 "bot-model-trigger",
                 "bot-reasoning-trigger",
-                "bot-projects-kind-0",
-                "bot-projects-kind-1",
-                "bot-projects-kind-2",
+                "bot-projects-kind",
                 "bot-project-proj_patterm",
-                "bot-memory",
-                "bot-memory-budget-trigger",
                 "bot-digests",
                 "bot-focus",
                 "bot-requests",
                 "bot-voice",
                 "bot-voice-name-trigger",
-                "bot-voice-profile-0",
-                "bot-voice-profile-1",
-                "bot-voice-acknowledgements-0",
-                "bot-voice-acknowledgements-1",
-                "bot-voice-acknowledgements-2",
+                "bot-voice-profile",
+                "bot-voice-acknowledgements",
                 "bot-discord",
                 "bot-discord-token",
                 "bot-discord-users",
@@ -3976,7 +3699,11 @@ mod verification {
             // FaceMaker tabs reveal their own option rows.
             rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Face));
             settle(&mut rt);
-            for key in ["bot-face-eyes-dots", "bot-face-mouth-smile", "bot-face-cheeks-off"] {
+            for key in [
+                "bot-face-eyes-dots",
+                "bot-face-mouth-smile",
+                "bot-face-cheeks-off",
+            ] {
                 check(&mut rt, key);
             }
             rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Hat));
@@ -4023,8 +3750,29 @@ mod verification {
             }
             rt.update(|st, _| st.settings_bot_choose_harness(HarnessId::Codex));
             settle(&mut rt);
-            for key in ["bot-model-trigger", "bot-reasoning-trigger", "bot-speed-trigger"] {
+            for key in [
+                "bot-model-trigger",
+                "bot-reasoning-trigger",
+                "bot-speed-trigger",
+            ] {
                 check(&mut rt, key);
+            }
+
+            // Each harness pick starts a new conversation, so arrow keys only move.
+            let harness = |st: &AppState| st.settings.bot_editor.as_ref().unwrap().model.harness;
+            rt.focus_by_role_in("bot-model-harness", "radio", "Codex");
+            for (key, then) in [
+                (Key::Right, HarnessId::Codex),
+                (Key::Text(" ".into()), HarnessId::OpenCode),
+                (Key::Left, HarnessId::OpenCode),
+                (Key::Text(" ".into()), HarnessId::Codex),
+            ] {
+                rt.key(KeyEvent {
+                    key,
+                    mods: Mods::default(),
+                });
+                settle(&mut rt);
+                assert_eq!(harness(&rt.state), then);
             }
 
             // The model dropdown is a bottom drawer on a phone and an anchored menu on desktop.
@@ -4049,10 +3797,18 @@ mod verification {
                 within(&rt, "bot-model-content", vw, vh);
                 assert!(find(&rt, "bot-model-sheet").is_none());
             }
-            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
             settle(&mut rt);
-            assert!(find(&rt, "bot-model-sheet").is_none() && find(&rt, "bot-model-content").is_none());
-            assert!(rt.state.settings.bot_editor.is_some(), "closing the select keeps the editor");
+            assert!(
+                find(&rt, "bot-model-sheet").is_none() && find(&rt, "bot-model-content").is_none()
+            );
+            assert!(
+                rt.state.settings.bot_editor.is_some(),
+                "closing the select keeps the editor"
+            );
 
             // A harness change shows the restart banner without the new-conversation action.
             for key in [
@@ -4084,12 +3840,7 @@ mod verification {
 
             // The assistant is fixed to All projects and has no Delete action.
             rt.update(|st, _| {
-                let assistant = st
-                    .settings
-                    .bots
-                    .iter_mut()
-                    .find(|b| b.id == "assistant")
-                    .unwrap();
+                let assistant = st.settings.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
                 assistant.voice.enabled = true;
                 st.settings_edit_bot("assistant");
             });
@@ -4104,16 +3855,16 @@ mod verification {
             for key in [
                 "bot-add-dialog",
                 "bot-add-name",
-                "bot-add-harness-0",
-                "bot-add-harness-1",
-                "bot-add-harness-2",
-                "bot-add-harness-3",
+                "bot-add-harness",
                 "bot-add-cancel",
                 "bot-add-submit",
             ] {
                 within(&rt, key, vw, vh);
             }
-            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
             settle(&mut rt);
             assert!(rt.state.settings.bots_ui.add.is_none());
             assert!(find(&rt, "bot-add-dialog").is_none());
@@ -4122,7 +3873,10 @@ mod verification {
             rt.update(|st, _| st.settings_bot_request_delete("bot_scout"));
             settle(&mut rt);
             within(&rt, "settings-bot-confirm-dialog", vw, vh);
-            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
             settle(&mut rt);
             assert!(rt.state.settings.bots_ui.confirm.is_none());
             assert!(find(&rt, "settings-bot-confirm-dialog").is_none());
@@ -4267,7 +4021,10 @@ mod verification {
             rt.update(|st, _| st.access_toggle_remote_owner());
             assert!(rt.state.settings.access.draft.owner_login.is_none());
             rt.update(|st, _| st.access_toggle_remote_owner());
-            assert_eq!(rt.state.settings.access.draft.owner_login.as_deref(), Some("me@example.com"));
+            assert_eq!(
+                rt.state.settings.access.draft.owner_login.as_deref(),
+                Some("me@example.com")
+            );
 
             // Press Network, the right-hand third of the segmented control.
             rt.update(|_, tx| tx.scroll_into_view("settings-remote-mode"));
@@ -4332,12 +4089,8 @@ mod verification {
             s.settings_choose_host(Some("mac-studio".into()));
             s.settings.section = SettingsSection::Bots;
             s.settings.bots = demo.settings.bots.clone();
-            s.settings
-                .bots
-                .iter_mut()
-                .find(|b| b.id == "bot_scout")
-                .unwrap()
-                .purview = BotPurview::None;
+            s.settings.bots.iter_mut().find(|b| b.id == "bot_scout").unwrap().purview =
+                BotPurview::None;
             s.settings_edit_bot("bot_scout");
             s.settings_bot_choose_purview(crate::state::settings::bots::BotPurviewDraft::Named);
             assert_eq!(
@@ -4367,7 +4120,10 @@ mod verification {
                 find(&rt, "bot-project-proj_patterm").is_none(),
                 "local workbench projects are not listed for a paired host"
             );
-            assert!(find(&rt, "bot-discord").is_none(), "Discord is hidden for a paired host");
+            assert!(
+                find(&rt, "bot-discord").is_none(),
+                "Discord is hidden for a paired host"
+            );
             assert!(find(&rt, "settings-bot-back").is_some());
         }
     }
@@ -4448,12 +4204,8 @@ module.exports = {
                 .expect("example preview mounted");
             assert!(preview.target[0] >= -0.5 && preview.target[0] + preview.target[2] <= vw + 0.5);
             assert!(find(&rt, "settings-figure-example-preview-cards-verdict-2:canvas").is_some());
-            let text = rt
-                .elements()
-                .into_iter()
-                .filter_map(|e| e.text)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text =
+                rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
             assert!(text.contains("Hide example"));
             assert!(text.contains("from mac-studio"));
             assert!(text.contains("Read-only preview"));
@@ -4474,16 +4226,15 @@ module.exports = {
             });
             settle(&mut rt);
             assert!(
-                rt.state
-                    .messages
-                    .iter()
-                    .all(|row| !row.text.starts_with("Answer to demo")),
+                rt.state.messages.iter().all(|row| !row.text.starts_with("Answer to demo")),
                 "a Settings example cannot send an answer prompt"
             );
             assert!(find(&rt, "figure-fig_demo-0:answer-confirm").is_none());
             assert!(rt.state.settings.figures.example.is_some());
 
-            rt.update(|_, tx| tx.scroll_into_view("settings-figure-example-cards-verdict-2".to_owned()));
+            rt.update(|_, tx| {
+                tx.scroll_into_view("settings-figure-example-cards-verdict-2".to_owned())
+            });
             settle(&mut rt);
             let [bx, by, bw, bh] = find(&rt, "settings-figure-example-cards-verdict-2")
                 .expect("example action")
@@ -4503,14 +4254,97 @@ module.exports = {
             rt.pointer_up(bx + bw * 0.5, by + bh * 0.5);
             settle(&mut rt);
             assert!(find(&rt, "settings-figure-example-preview-cards-verdict-2:error").is_some());
-            let text = rt
-                .elements()
-                .into_iter()
-                .filter_map(|e| e.text)
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text =
+                rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
             assert!(text.contains("Connect to load this template's example."));
             assert_eq!(rt.state.settings.figures.example.as_ref().unwrap().host, None);
         }
+    }
+
+    #[test]
+    fn harness_pickers_stay_inside_their_dialogs_on_a_phone() {
+        let dialogs: [fn(&mut AppState); 2] = [
+            |s| s.settings_add_bot(),
+            |s| s.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude),
+        ];
+        for open in dialogs {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.mobile_list_open = false;
+            open(&mut s);
+            let mut rt = Runtime::new(s, crate::views::view, (360.0, 844.0), Env::new(true, 1.0));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
+            let hidden = rt.scroll_max_f64("segments").expect("the names scroll").0;
+            assert!(hidden > 0.0);
+            let names = patterm_protocol::harnesses::HarnessId::ALL.map(|h| h.label());
+            rt.focus_by_role_in("segments", "radio", names[0]);
+            for _ in 1..names.len() {
+                rt.key(KeyEvent {
+                    key: Key::Right,
+                    mods: Mods::default(),
+                });
+                settle(&mut rt);
+            }
+            let name = names[names.len() - 1];
+            let last = rt.find_all_by_role_in("segments", "radio", name).remove(0);
+            let view = find(&rt, "segments").unwrap().rect;
+            assert!(
+                last.rect[0] + last.rect[2] <= view[0] + view[2] + 0.5,
+                "{name} at {:?} is cut off by {view:?}",
+                last.rect
+            );
+        }
+    }
+
+    #[test]
+    fn choosing_a_harness_shows_its_selected_preset() {
+        let mut s = AppState::demo();
+        s.mobile_screen = crate::state::MobileScreen::Detail;
+        s.open_new_agent();
+        let from = s.shell.launch_harness;
+        let to = s.launch_harnesses().into_iter().find(|h| *h != from).unwrap();
+        s.settings.presets.presets.clear();
+        for harness in [from, to] {
+            s.settings.presets.default_preset_id_by_harness.set(harness, None);
+            for i in 0..8 {
+                s.settings.presets.presets.push(patterm_protocol::harnesses::HarnessPreset {
+                    id: format!("{}-{i}", harness.as_str()),
+                    harness,
+                    name: format!("Preset number {i}"),
+                    model: None,
+                    reasoning: None,
+                    service_tier: None,
+                    look: None,
+                });
+            }
+        }
+        let mut rt = Runtime::new(s, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        settle(&mut rt);
+        rt.focus_by_role_in("launch-preset-row", "radio", "Preset number 0");
+        for _ in 0..7 {
+            rt.key(KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.shell.launch_preset, 7);
+        rt.click_by_role_in("launch-harness-row", "radio", to.label());
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_preset, 0);
+        let first = rt
+            .find_all_by_role_in("launch-preset-row", "radio", "Preset number 0")
+            .remove(0);
+        let row = find(&rt, "launch-preset-row").expect("presets").rect;
+        assert!(first.rect[0] >= row[0], "{:?} starts before {row:?}", first.rect);
     }
 }

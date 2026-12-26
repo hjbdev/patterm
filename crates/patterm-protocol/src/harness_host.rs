@@ -190,7 +190,7 @@ pub struct Start {
 ///
 /// MCP servers arrive already in each harness's form: the server applies
 /// each one's delivery (code mode or direct) and credentials stay behind
-/// Patterm's shims. The host writes the context and memory hook files
+/// Patterm's shims. The host writes the context file
 /// itself, owner-only, in the session's private directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "lowercase")]
@@ -247,10 +247,12 @@ pub struct ClaudeLaunch {
     pub mcp_config: PathBuf,
     pub context: String,
     pub settings: Option<PathBuf>,
-    /// Keep the memory hook's file current for this session.
-    pub memory_hook: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// When true, Patterm centrally owns permission approvals: force the
+    /// harness into ask-Patterm mode and disable native auto-approvers.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
     /// Remote Sprites sandbox configuration. When set, the session runs in
     /// fail-closed remote-only MCP mode with no host built-in tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +315,10 @@ pub struct CodexLaunch {
     /// The plan whose approval was last answered, so it isn't asked again.
     #[serde(default)]
     pub answered_plan: Option<String>,
+    /// When true, Patterm centrally owns permission approvals: force Codex
+    /// to route approval requests to `user` instead of `auto_review`.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
     /// Remote Sprites sandbox configuration. When set, Codex binds to this
     /// sole remote `exec-server` environment and fails closed if disconnected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,6 +345,10 @@ pub struct AgyLaunch {
     pub mcp_servers: Vec<Value>,
     pub settings_directory: PathBuf,
     pub brain: PathBuf,
+    /// When true, Patterm centrally owns permission approvals: force ACP into
+    /// default ask mode and disable the host MCP auto-approve short-circuit.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 /// An OpenCode session. The first one a host starts also sets up its shared
@@ -360,6 +370,10 @@ pub struct OpenCodeLaunch {
     /// Accepted prompts the transcript hadn't shown when last saved.
     #[serde(default)]
     pub tracked: Vec<TrackedPrompt>,
+    /// When true, Patterm centrally owns permission approvals: apply a
+    /// session-scoped `*: ask` ruleset without editing OpenCode's config.
+    #[serde(default)]
+    pub auto_approval_managed: bool,
 }
 
 /// An OpenCode prompt that was sent but not yet seen in the transcript.
@@ -401,6 +415,10 @@ pub struct OpenCodeDaemon {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sessions {
     pub sessions: Vec<SessionInfo>,
+    /// Session IDs whose start is still running on the host. `None` from
+    /// older hosts, which did not track pending starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,12 +528,6 @@ pub enum Command {
     Title {
         prompt: String,
     },
-    /// The saved memory: what changed, and the whole of it.
-    Memory {
-        changes: String,
-        snapshot: String,
-        full: bool,
-    },
     Goal {
         action: GoalAction,
         objective: Option<String>,
@@ -537,6 +549,10 @@ pub enum Command {
     /// announce.
     RealtimeAppendText {
         text: String,
+    },
+    /// Toggle Patterm Auto mode's forced ask-Patterm state on a live session.
+    SetAutoApprovalManaged {
+        enabled: bool,
     },
 }
 
@@ -680,7 +696,6 @@ mod tests {
             "mcp_config": "/tmp/mcp.json",
             "context": "",
             "settings": null,
-            "memory_hook": false,
             "model": null,
             "effort": null
         });
@@ -699,7 +714,6 @@ mod tests {
             "resume": true,
             "context": "",
             "settings": null,
-            "memory_hook": false,
             "model": null,
             "effort": null,
             "remote": {

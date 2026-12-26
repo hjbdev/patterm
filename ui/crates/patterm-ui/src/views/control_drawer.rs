@@ -54,11 +54,8 @@ fn root_page(s: &AppState, k: &Kit) -> Vec<El> {
         .selectors()
         .iter()
         .map(|selector| {
-            let section = col()
-                .key(format!("drawer-section-{}", selector.id))
-                .w_full()
-                .min_w(0.0)
-                .pb(8.0);
+            let section =
+                col().key(format!("drawer-section-{}", selector.id)).w_full().min_w(0.0).pb(8.0);
             if reasoning_levels(selector).len() > 1 {
                 section.children(reasoning_section(s, selector))
             } else {
@@ -197,19 +194,9 @@ fn reasoning_section(s: &AppState, selector: &ControlSelector) -> Vec<El> {
             .w_full()
             .px(12.0)
             .pb(8.0)
-            .child(
-                text(first)
-                    .font(ty::micro())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+            .child(text(first).font(ty::micro()).color(c.text_muted).single_line())
             .child(spacer())
-            .child(
-                text(last)
-                    .font(ty::micro())
-                    .color(c.text_muted)
-                    .single_line(),
-            ),
+            .child(text(last).font(ty::micro()).color(c.text_muted).single_line()),
     ]
 }
 
@@ -282,10 +269,7 @@ fn level_slider(
         .child(thumb);
 
     let id = selector.id.clone();
-    let value_text = levels
-        .get(index)
-        .map(|level| level.label.clone())
-        .unwrap_or_default();
+    let value_text = levels.get(index).map(|level| level.label.clone()).unwrap_or_default();
     Slider::new(format!("drawer-slider-{}", selector.id), index as f32)
         .range(0.0..=max)
         .step(1.0)
@@ -434,9 +418,7 @@ mod tests {
     }
 
     fn live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
     }
 
     fn escape(rt: &mut Runtime<AppState>) {
@@ -454,12 +436,7 @@ mod tests {
         state.drawer_open = false;
         state.conversation = ConversationUiState::demo_drawer();
         state.conversation.drawer.open = false;
-        let mut rt = Runtime::new(
-            state,
-            crate::views::view,
-            (390.0, 844.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
     }
@@ -491,14 +468,8 @@ mod tests {
         let sheet = live(&rt, "control-drawer-sheet").expect("drawer sheet mounted");
         let [sx, sy, sw, sh] = sheet.target;
         assert!(sx >= -0.5 && sx + sw <= 390.5 && sy >= 0.0 && sy + sh <= 844.5);
-        assert!(
-            live(&rt, "drawer-row-model").is_some(),
-            "model row on the root page"
-        );
-        assert!(
-            live(&rt, "drawer-row-mode").is_some(),
-            "mode row on the root page"
-        );
+        assert!(live(&rt, "drawer-row-model").is_some(), "model row on the root page");
+        assert!(live(&rt, "drawer-row-mode").is_some(), "mode row on the root page");
         assert!(
             live(&rt, "drawer-row-reasoning").is_none(),
             "reasoning slides instead"
@@ -586,10 +557,7 @@ mod tests {
 
         // A drag preview shows the level under the thumb before it commits.
         rt.update(|s, _| s.drawer_set_level("reasoning", 0, false));
-        assert_eq!(
-            rt.state.conversation.drawer.dragging.get("reasoning"),
-            Some(&0)
-        );
+        assert_eq!(rt.state.conversation.drawer.dragging.get("reasoning"), Some(&0));
         assert_eq!(selector_value(&rt, "reasoning"), "medium");
         rt.update(|s, _| s.drawer_set_level("reasoning", 4, true));
         assert_eq!(selector_value(&rt, "reasoning"), "max");

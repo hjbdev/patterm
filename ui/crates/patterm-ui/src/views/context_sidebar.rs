@@ -1,43 +1,20 @@
 //! Collapsible right-hand Session Context drawer and the mobile context sheet.
 //!
-//! Mirrors `resources/js/Components/session-context/SessionContextPanel.vue`: the agent's recap,
-//! then flat Worktrees, Todos, Scratchpads and Links sections with plain counts and rows whose
+//! The agent's recap, then flat Worktrees, Todos, Scratchpads and Links sections with plain counts and rows whose
 //! unlink actions appear on hover. The rows here are shared with the header chips' popovers
 //! (`ContextList.vue`), which show them `dense`.
 
-use patterm_protocol::context::{Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus};
-use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
-use rune_kit::Kit;
+use patterm_protocol::context::{
+    Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus,
+};
+use rune::{Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, text};
+use rune_kit::{Kit, TextInput};
 
 use crate::components;
-use crate::ds::{r, ty};
-use crate::state::context::ProjectPageKind;
-use crate::state::{AppState, Tab};
-use crate::theme::{self, icons as kit_icons};
-
-pub(crate) mod icons {
-    use rune::Icon;
-
-    pub static NOTE: Icon = Icon {
-        name: "context-note",
-        view: 24.0,
-        body: r#"<path d="M6 3.5h8.5L19 8v12.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3.8V8h4.2M8.5 12.5h7M8.5 16h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-    };
-
-    pub static LINK: Icon = Icon {
-        name: "context-link",
-        view: 24.0,
-        body: r#"<path d="M10 14a4 4 0 0 0 5.7 0l2.8-2.8a4 4 0 0 0-5.7-5.7L11.4 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M14 10a4 4 0 0 0-5.7 0l-2.8 2.8a4 4 0 0 0 5.7 5.7l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    };
-
-    pub static CLOCK: Icon = Icon {
-        name: "context-clock",
-        view: 24.0,
-        body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-    };
-
-
-}
+use crate::ds::{self, icons, r, sz, ty};
+use crate::state::AppState;
+use crate::state::context::{LINK_KINDS, LinkEdit};
+use crate::views::message_text;
 
 /// `ROW` text: `text-[13px] leading-5`.
 fn row_text() -> TextStyle {
@@ -46,7 +23,7 @@ fn row_text() -> TextStyle {
 
 /// Desktop drawer. Renders nothing (a zero-width column) unless open.
 pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     if !s.context.sidebar_open {
         return col().key("context-sidebar-closed").w(0.0).h_full();
     }
@@ -77,13 +54,7 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
                 .children(sections(s, k, false)),
         );
 
-    col()
-        .key("context-sidebar")
-        .w(304.0)
-        .h_full()
-        .py(8.0)
-        .pr(8.0)
-        .child(card)
+    col().key("context-sidebar").w(304.0).h_full().py(8.0).pr(8.0).child(card)
 }
 
 /// Mobile bottom sheet, mounted by the phone layout while open.
@@ -99,7 +70,7 @@ pub fn mobile_sheet(s: &AppState, k: &Kit, bottom_pad: f32) -> El {
 
 /// `SessionContextPanel.vue` header (`h-11 pl-4 pr-2.5`): the title and Close, no rule below.
 fn header() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("context-header")
         .w_full()
@@ -121,7 +92,7 @@ fn header() -> El {
 
 /// Close: a ghost `h-7 w-7` button holding a 16px `X` (`SessionContextPanel.vue:7`).
 fn close_button() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("context-close")
         .hover_group()
@@ -138,11 +109,7 @@ fn close_button() -> El {
         .press_fill(c.chip_active)
         .press_scale(0.95)
         .on_press(|st: &mut AppState| st.context.sidebar_open = false)
-        .child(
-            icon(&kit_icons::CLOSE, CLOSE_ICON_SIZE)
-                .color(c.text_muted)
-                .group_color(c.primary),
-        )
+        .child(icon(&icons::CLOSE, CLOSE_ICON_SIZE).color(c.text_muted).group_color(c.primary))
 }
 
 const CLOSE_ICON_SIZE: f32 = 16.0;
@@ -153,11 +120,12 @@ fn diff_stat_font() -> TextStyle {
 }
 
 fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
-    let c = theme::c();
+    let c = ds::c();
     let mut out = Vec::new();
 
     // The recap: its whole text, as the header's goal line opens to.
-    if let Some(goal) = s.active_session().and_then(|x| x.goal.clone()) {
+    let agent = s.active_session().filter(|_| !s.context_is_bots());
+    if let Some(goal) = agent.and_then(|x| x.goal.clone()) {
         out.push(
             col().key("context-summary").w_full().pt(2.0).pb(8.0).child(
                 text(goal)
@@ -175,7 +143,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|wt| worktree_row(s, wt, "ctx-wt", false, mobile))
         .collect();
-    out.push(section("Worktrees", worktrees));
+    out.push(section("Worktrees", None, worktrees));
 
     let todos: Vec<El> = s
         .context
@@ -183,7 +151,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|todo| todo_row(todo, "ctx-todo", false, mobile))
         .collect();
-    out.push(section("Todos", todos));
+    out.push(section("Todos", None, todos));
 
     let pads: Vec<El> = s
         .context
@@ -191,7 +159,7 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|pad| scratchpad_row(pad, "ctx-pad", false, mobile))
         .collect();
-    out.push(section("Scratchpads", pads));
+    out.push(section("Scratchpads", None, pads));
 
     let links: Vec<El> = s
         .context
@@ -199,29 +167,45 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .iter()
         .map(|reference| link_row(reference, "ctx-link", false, mobile))
         .collect();
-    out.push(section("Links", links));
+    out.push(section("Links", None, links));
 
-    if let Some(error) = s
-        .context
-        .session_error
-        .as_ref()
-        .or(s.context.error.as_ref())
-    {
-        out.push(
-            text(error.clone())
-                .font(ty::caption())
-                .color(c.danger)
-                .w_full()
-                .wrap(),
+    if s.secrets_owner().is_some() {
+        let rows: Vec<El> = s
+            .secrets
+            .secrets()
+            .iter()
+            .map(|secret| super::secrets::secret_row(secret, "ctx-secret", false, mobile))
+            .collect();
+        let add = row_action(
+            "ctx-secret-add".to_owned(),
+            &icons::PLUS,
+            "Add a secret".to_owned(),
+            "Add a secret",
+            true,
+            |st: &mut AppState| st.open_secret_form(None),
         );
+        let secrets = section("Secrets", Some(add), rows);
+        // First while the agent waits for one, so it isn't below the fold on a phone.
+        if s.secrets.requested() > 0 {
+            out.insert(0, secrets);
+        } else {
+            out.push(secrets);
+        }
+    }
+
+    if let Some(error) = &s.context.session_error {
+        // The conversation's header announces this one.
+        out.push(text(error.clone()).font(ty::caption()).color(c.danger).w_full().wrap());
+    } else if let Some(error) = &s.context.error {
+        out.push(components::error_line(error.clone()).w_full());
     }
     out
 }
 
 /// A flat section: `h-7` heading (`text-xs font-medium`, muted, or `muted/60` when empty) with
-/// its plain `11px muted/50` count, then rows pulled out to the panel's edge (`-mx-2`).
-fn section(title: &str, rows: Vec<El>) -> El {
-    let c = theme::c();
+/// its plain `11px muted/50` count and any action, then rows pulled out to the panel's edge (`-mx-2`).
+fn section(title: &str, action: Option<El>, rows: Vec<El>) -> El {
+    let c = ds::c();
     let count = rows.len();
     let header = row()
         .w_full()
@@ -231,7 +215,11 @@ fn section(title: &str, rows: Vec<El>) -> El {
         .child(
             text(title.to_owned())
                 .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                .color(if count > 0 { c.text_muted } else { c.text_muted.alpha(0.60) })
+                .color(if count > 0 {
+                    c.text_muted
+                } else {
+                    c.text_muted.alpha(0.60)
+                })
                 .single_line(),
         )
         .children((count > 0).then(|| {
@@ -239,7 +227,8 @@ fn section(title: &str, rows: Vec<El>) -> El {
                 .font(TextStyle::new(11.0, 400.0).lh(16.0))
                 .color(c.text_muted.alpha(0.50))
                 .single_line()
-        }));
+        }))
+        .children(action);
 
     col()
         .key(format!("context-section-{title}"))
@@ -258,7 +247,7 @@ pub(crate) fn row_action(
     always: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let btn = row()
         .key(key)
         .role("button")
@@ -277,12 +266,16 @@ pub(crate) fn row_action(
             on_press(st);
         })
         .child(icon(glyph, 14.0).color(c.text_muted.alpha(0.80)));
-    if always { btn } else { btn.group_opacity(0.0, 1.0) }
+    if always {
+        btn
+    } else {
+        btn.group_opacity(0.0, 1.0)
+    }
 }
 
 /// `DiffStat.vue`: `+adds −dels` in mono `text-[11px]`, or `WorktreeChanges` "No changes".
 pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let (adds, dels) = stats?;
     if adds == 0 && dels == 0 {
         return Some(
@@ -296,12 +289,7 @@ pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
         row()
             .gap(6.0)
             .center_y()
-            .child(
-                text(format!("+{adds}"))
-                    .font(diff_stat_font())
-                    .color(c.success)
-                    .single_line(),
-            )
+            .child(text(format!("+{adds}")).font(diff_stat_font()).color(c.success).single_line())
             .child(
                 text(format!("−{dels}"))
                     .font(diff_stat_font())
@@ -315,12 +303,7 @@ pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
 pub(crate) fn worktree_name(wt: &SessionWorktree) -> String {
     match wt.branch.as_deref() {
         Some(branch) => branch.rsplit('/').next().unwrap_or(branch).to_owned(),
-        None => wt
-            .worktree_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&wt.worktree_path)
-            .to_owned(),
+        None => wt.worktree_path.rsplit('/').next().unwrap_or(&wt.worktree_path).to_owned(),
     }
 }
 
@@ -333,7 +316,7 @@ pub(crate) fn worktree_row(
     dense: bool,
     mobile: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = wt.id.clone();
     let unlink_id = wt.id.clone();
     let name = worktree_name(wt);
@@ -348,7 +331,7 @@ pub(crate) fn worktree_row(
     } else {
         row_action(
             format!("{prefix}-unlink-{}", wt.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Unlink {name}"),
             "Unlink",
             mobile,
@@ -363,8 +346,16 @@ pub(crate) fn worktree_row(
         .min_w(0.0)
         .radius(r::MD)
         .center_y()
-        .fill(if active { c.muted.alpha(0.60) } else { Color::TRANSPARENT })
-        .hover_fill(if active { c.muted.alpha(0.60) } else { c.muted.alpha(0.40) })
+        .fill(if active {
+            c.muted.alpha(0.60)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            c.muted.alpha(0.60)
+        } else {
+            c.muted.alpha(0.40)
+        })
         .child(
             row()
                 .key(format!("{prefix}-open-{}", wt.id))
@@ -384,15 +375,8 @@ pub(crate) fn worktree_row(
                     st.close_context_popover();
                     st.open_session_worktree(&id);
                 })
-                .child(icon(&kit_icons::GIT_BRANCH, 14.0).color(c.text_muted))
-                .child(
-                    text(name)
-                        .font(row_text())
-                        .color(c.primary)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+                .child(icon(&icons::GIT_BRANCH, 14.0).color(c.text_muted))
+                .child(text(name).font(row_text()).color(c.primary).grow(1.0).min_w(0.0).truncate())
                 .children(worktree_changes(s.nav.worktree_stats.get(&wt.id).copied())),
         )
         .child(trailing)
@@ -400,16 +384,16 @@ pub(crate) fn worktree_row(
 
 /// `TodoStatusMenu.vue`'s 20px status button: the status glyph, cycling on press.
 fn todo_status_button(todo: &Todo) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let (glyph, color): (&'static Icon, Color) = if todo.blocked {
-        (&kit_icons::CIRCLE_SLASH, c.warning)
+        (&icons::CIRCLE_SLASH, c.warning)
     } else {
         match todo.status {
-            TodoStatus::InProgress => (&kit_icons::CIRCLE_DOT, c.primary),
-            TodoStatus::Completed => (&kit_icons::CIRCLE_CHECK, c.success),
-            TodoStatus::Backlog => (&kit_icons::CIRCLE_DASHED, c.text_muted),
-            TodoStatus::Open => (&kit_icons::CIRCLE, c.text_muted),
+            TodoStatus::InProgress => (&icons::CIRCLE_DOT, c.primary),
+            TodoStatus::Completed => (&icons::CIRCLE_CHECK, c.success),
+            TodoStatus::Backlog => (&icons::CIRCLE_DASHED, c.text_muted),
+            TodoStatus::Open => (&icons::CIRCLE, c.text_muted),
         }
     };
     row()
@@ -442,7 +426,7 @@ fn clock_from_ms(ms: i64) -> String {
 /// `ContextTodoRow.vue`: status button, the wrapping title, "Waiting for …" per open blocker
 /// and "Owned until …" while leased, then Unassign on hover.
 pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = todo.id.clone();
     let unassign_id = todo.id.clone();
     let completed = todo.status == TodoStatus::Completed;
@@ -462,8 +446,6 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                     tx.instant();
                     st.close_context_popover();
                     st.open_session_todo(&id);
-                    st.context.page = ProjectPageKind::Todos;
-                    st.open_tab(Tab::ProjectPages);
                 })
                 .child({
                     // `ContextTodoRow.vue:5`: completed titles are muted and struck through
@@ -481,16 +463,13 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                 }),
         )
         .children(
-            todo.blockers
-                .iter()
-                .filter(|b| b.status != TodoStatus::Completed)
-                .map(|b| {
-                    text(format!("Waiting for {}", b.title))
-                        .font(meta)
-                        .color(c.text_muted)
-                        .w_full()
-                        .truncate()
-                }),
+            todo.blockers.iter().filter(|b| b.status != TodoStatus::Completed).map(|b| {
+                text(format!("Waiting for {}", b.title))
+                    .font(meta)
+                    .color(c.text_muted)
+                    .w_full()
+                    .truncate()
+            }),
         )
         .children(todo.lease.as_ref().map(|lease| {
             text(format!("Owned until {}", clock_from_ms(lease.expires_at)))
@@ -517,7 +496,7 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
         .child(body)
         .child(row_action(
             format!("{prefix}-unassign-{}", todo.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Unassign {}", todo.title),
             "Unassign",
             mobile,
@@ -527,7 +506,7 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
 
 /// `ContextScratchpadRow.vue`: note icon, title (muted with "Archived" once archived), Detach.
 pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let id = pad.id.clone();
     let detach_id = pad.id.clone();
     let archived = pad.status == ScratchpadStatus::Archived;
@@ -558,10 +537,8 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
                     tx.instant();
                     st.close_context_popover();
                     st.select_scratchpad(&id);
-                    st.context.page = ProjectPageKind::Scratchpads;
-                    st.open_tab(Tab::ProjectPages);
                 })
-                .child(icon(&icons::NOTE, 14.0).color(c.text_muted))
+                .child(icon(&icons::CONTEXT_NOTE, 14.0).color(c.text_muted))
                 .child(
                     text(pad.title.clone())
                         .font(row_text())
@@ -579,7 +556,7 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
         )
         .child(row_action(
             format!("{prefix}-detach-{}", pad.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Detach {}", pad.title),
             "Detach",
             mobile,
@@ -587,28 +564,32 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
         ))
 }
 
+/// A field the owner cleared is saved empty.
+fn filled(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.is_empty())
+}
+
 /// `linkLabel`: an issue or PR's identifier, else its title, else the URL's host.
 pub(crate) fn link_label(reference: &Reference) -> String {
-    reference
-        .identifier
-        .clone()
-        .or_else(|| reference.title.clone())
-        .unwrap_or_else(|| host_of(&reference.url))
+    filled(&reference.identifier)
+        .or(filled(&reference.title))
+        .map_or_else(|| host_of(&reference.url), str::to_owned)
 }
 
 /// `linkDetail`: the title beside an identifier, else the URL's host.
 fn link_detail(reference: &Reference) -> String {
-    match (&reference.identifier, &reference.title) {
-        (Some(_), Some(title)) => title.clone(),
+    match (filled(&reference.identifier), filled(&reference.title)) {
+        (Some(_), Some(title)) => title.to_owned(),
         _ => host_of(&reference.url),
     }
 }
 
 /// `ContextLinkRow.vue`: link icon, medium label and muted detail; Detach on hover.
 pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile: bool) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let url = reference.url.clone();
     let detach_id = reference.id.clone();
+    let edit_id = reference.id.clone();
     let label = link_label(reference);
     row()
         .key(format!("{prefix}-{}", reference.id))
@@ -621,7 +602,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .child(
-            crate::components::overlay::link_hold(row(), &reference.url, mobile)
+            message_text::link_hold(row(), &reference.url, mobile)
                 .key(format!("{prefix}-open-{}", reference.id))
                 .role("link")
                 .label(format!("Open {label}"))
@@ -637,7 +618,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
                 .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
                 })
-                .child(icon(&icons::LINK, 14.0).color(c.text_muted))
+                .child(icon(&icons::CONTEXT_LINK, 14.0).color(c.text_muted))
                 .child(
                     text(label.clone())
                         .font(TextStyle::new(13.0, 500.0).lh(20.0))
@@ -657,13 +638,105 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
                 ),
         )
         .child(row_action(
+            format!("{prefix}-edit-{}", reference.id),
+            &icons::PENCIL,
+            format!("Edit {label}"),
+            "Edit",
+            mobile,
+            move |st: &mut AppState| st.open_link_edit(&edit_id),
+        ))
+        .child(row_action(
             format!("{prefix}-detach-{}", reference.id),
-            &kit_icons::CLOSE,
+            &icons::CLOSE,
             format!("Detach {label}"),
             "Detach",
             mobile,
             move |st: &mut AppState| st.detach_link(&detach_id),
         ))
+}
+
+/// An attached link's type, address, identifier and title (`LinkEditPopover.vue`).
+pub(crate) fn mount_link_edit(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
+    let Some(edit) = &s.context.link_edit else {
+        return;
+    };
+    let names: Vec<&str> = LINK_KINDS.iter().map(|(_, name)| *name).collect();
+    let saving = edit.saving.is_some();
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 key: &'static str,
+                 value: &TextEdit,
+                 edit: fn(&mut LinkEdit) -> &mut TextEdit| {
+        col().w_full().gap(6.0).child(components::forms::field_label(label)).child(
+            TextInput::new(value)
+                .placeholder(placeholder)
+                .label(label)
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit_opt(move |st: &mut AppState| st.context.link_edit.as_deref_mut().map(edit))
+                .on_submit(|st: &mut AppState, _| st.save_link_edit())
+                .build(k)
+                .key(key),
+        )
+    };
+    let body = col()
+        .w_full()
+        .gap(16.0)
+        .child(components::forms::segmented(
+            &names,
+            LINK_KINDS.iter().position(|(kind, _)| *kind == edit.kind),
+            "Link type",
+            saving,
+            |st: &mut AppState, picked, _| {
+                if let (Some(edit), Some((kind, _))) =
+                    (&mut st.context.link_edit, LINK_KINDS.get(picked))
+                {
+                    edit.kind = (*kind).to_owned();
+                }
+            },
+        ))
+        .child(field("URL", "https://…", "link-edit-url", &edit.url, |e| {
+            &mut e.url
+        }))
+        .child(field(
+            "Identifier",
+            "Such as PAT-1",
+            "link-edit-identifier",
+            &edit.identifier,
+            |e| &mut e.identifier,
+        ))
+        .child(field("Title", "Title", "link-edit-title", &edit.title, |e| {
+            &mut e.title
+        }))
+        .children(
+            edit.error
+                .clone()
+                .map(|error| components::error_line(error).key("link-edit-error")),
+        );
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::ghost_button(
+            "Cancel",
+            |st: &mut AppState| st.close_link_edit(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            if saving { "Saving…" } else { "Save" },
+            saving || edit.url.text.trim().is_empty(),
+            |st: &mut AppState| st.save_link_edit(),
+            k,
+        ));
+    components::modal_dialog(
+        "link-edit",
+        "Edit link",
+        None,
+        if mobile { 356.0 } else { 420.0 },
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_link_edit(),
+        k,
+        layer,
+    );
 }
 
 fn host_of(url: &str) -> String {
