@@ -1487,7 +1487,7 @@ fn behaviour_section(k: &Kit, fit: Fit, bot: &Bot) -> El {
         .child(
             settings_row(
                 "Digests",
-                Some("Sends it a short summary when agents in its projects need you or finish.".into()),
+                Some("Wakes it when agents in its projects need you or fail. It hears about finished turns the next time something else wakes it.".into()),
                 forms::switch_only(
                     bot.digests,
                     "Digests",

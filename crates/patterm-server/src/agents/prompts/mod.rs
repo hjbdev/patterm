@@ -29,6 +29,7 @@ use sha2::{Digest as _, Sha256};
 use super::compaction::{self, Signal};
 use super::{Agents, host_error, lock};
 use crate::app::App;
+use crate::bots::finished;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
@@ -521,6 +522,7 @@ impl Agents {
             return Err(Failed::Rejected(error));
         }
         let mut granted = Granted::default();
+        let mut finished = None;
         let result = match self.session_of(process_id) {
             Some(session_id) => {
                 // The source scope is checked again after waking,
@@ -541,8 +543,17 @@ impl Agents {
                 if resolved.from_owner {
                     granted = open_mentions(&app.db, process_id, &resolved.text).await;
                 }
+                let mut prompt = resolved.prompt(message_id);
+                // A nudge only settles the last turn, and a slash command
+                // would take the lines as its arguments.
+                if !resolved.is_bot_nudge && !resolved.text.trim_start().starts_with('/') {
+                    finished = take_finished(app, process_id).await;
+                }
+                if let Some(finished) = &finished {
+                    finished.append_to(&mut prompt.text);
+                }
                 app.harnesses
-                    .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
+                    .command(&session_id, Command::Prompt(prompt))
                     .await
             }
             None => {
@@ -559,6 +570,11 @@ impl Agents {
             Err(error) => Err(Failed::Uncertain(error.to_string())),
         };
         close_unsent_mentions(&app.db, &granted, &sent).await;
+        if let Err(Failed::Busy(_) | Failed::Rejected(_)) = &sent
+            && let Some(finished) = finished
+        {
+            finished.put_back(&app.db).await;
+        }
         // No turn follows a refused prompt.
         if let Err(Failed::Rejected(_)) = &sent {
             lock(&self.preserved_attention).remove(process_id);
@@ -929,6 +945,20 @@ impl Agents {
             }
         });
     }
+}
+
+/// Finished turns waiting for the bot in `process_id`, for a prompt about to
+/// go to it. A failure costs only those lines, never the prompt.
+async fn take_finished(app: &App, process_id: &str) -> Option<finished::Taken> {
+    let taken = match app.bots.bot_for(&app.db, process_id).await {
+        Ok(Some(bot_id)) => finished::take(&app.db, &bot_id).await,
+        Ok(None) => return None,
+        Err(error) => Err(error),
+    };
+    taken.unwrap_or_else(|error| {
+        tracing::warn!(%error, process = process_id, "finished turns could not be read");
+        None
+    })
 }
 
 /// Opens the threads the owner's `text` names before the agent reads it. A

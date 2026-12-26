@@ -1,6 +1,8 @@
 //! What reaches a bot's thread besides the user: agent messages, routine
 //! reports, notification digests and the Focus inbox. Each bot opts into
 //! digests and Focus in its settings; the assistant has them by default.
+//! Finished turns start nothing here: `finished` holds them for the bot's
+//! next prompt.
 //!
 //! The inbox is the gate. A producer asks it first; while Focus is on, or an
 //! earlier backlog is waiting, the item is stored with its immutable source
@@ -25,7 +27,7 @@ use patterm_protocol::notifications::{
 use serde_json::json;
 
 use super::inbox::{self, FocusAuthority, Input, Kind};
-use super::{emit, settings};
+use super::{emit, finished, settings};
 use crate::agent_messages::{Typed, type_into};
 use crate::agents;
 use crate::app::App;
@@ -46,7 +48,7 @@ const BOT_MESSAGES_PER_WINDOW: usize = 6;
 pub const BOT_MESSAGE_MAX_BYTES: usize = 8 * 1024;
 
 const DIGEST_DELAY: Duration = Duration::from_secs(5);
-const DIGEST_LIMIT: usize = 12;
+pub(super) const DIGEST_LIMIT: usize = 12;
 const FLUSH_RETRY: Duration = Duration::from_secs(5);
 const MCP_EVENT_DEDUPE_CAP: usize = 512;
 const MCP_EVENT_CHANGE_LIMIT: usize = 2_000;
@@ -857,7 +859,8 @@ impl Relay {
 
     /// A notification raised for the user reaches each bot with digests on,
     /// in its purview: held while Focus is on, otherwise batched briefly and
-    /// sent as one `[Patterm notifications]` prompt.
+    /// sent as one `[Patterm notifications]` prompt. A finished turn waits
+    /// for the bot's next prompt instead.
     pub async fn handle_notification(
         &self,
         app: &App,
@@ -890,6 +893,10 @@ impl Relay {
                 continue;
             }
             if app.bots.current_process(&app.db, &bot.id).await?.is_none() {
+                continue;
+            }
+            if notification.kind == NotificationKind::TurnFinished {
+                finished::hold(&app.db, &bot.id, &notification, &scope).await?;
                 continue;
             }
             let input = notification_input(&notification, &scope);
@@ -1042,9 +1049,9 @@ impl Relay {
     }
 }
 
-/// A notification's immutable inbox source.
-fn notification_input(notification: &NotificationRecord, scope: &str) -> Input {
-    let where_text = [
+/// Where a notification came from, as `Project / Agent`.
+pub(super) fn notification_source(notification: &NotificationRecord) -> String {
+    let source = [
         notification.project_name.as_deref(),
         notification.process_name.as_deref(),
     ]
@@ -1052,6 +1059,15 @@ fn notification_input(notification: &NotificationRecord, scope: &str) -> Input {
     .flatten()
     .collect::<Vec<_>>()
     .join(" / ");
+    if source.is_empty() {
+        "Patterm".to_owned()
+    } else {
+        source
+    }
+}
+
+/// A notification's immutable inbox source.
+fn notification_input(notification: &NotificationRecord, scope: &str) -> Input {
     let source = notification
         .process_id
         .as_deref()
@@ -1065,11 +1081,7 @@ fn notification_input(notification: &NotificationRecord, scope: &str) -> Input {
         title: format!(
             "[{}] {} — {}",
             kind_name(notification.kind),
-            if where_text.is_empty() {
-                "Patterm"
-            } else {
-                &where_text
-            },
+            notification_source(notification),
             notification.title
         ),
         body: notification.body.clone(),
@@ -1096,14 +1108,6 @@ fn digest_lines(items: &[NotificationRecord]) -> String {
 }
 
 fn describe_notification(notification: &NotificationRecord) -> String {
-    let where_text = [
-        notification.project_name.as_deref(),
-        notification.process_name.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" / ");
     let body = notification
         .body
         .split_whitespace()
@@ -1122,11 +1126,7 @@ fn describe_notification(notification: &NotificationRecord) -> String {
     format!(
         "- [{}] {} — {}{body}{process}",
         kind_name(notification.kind),
-        if where_text.is_empty() {
-            "Patterm"
-        } else {
-            &where_text
-        },
+        notification_source(notification),
         notification.title
     )
 }
@@ -1555,7 +1555,7 @@ fn scalar_field(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> 
     }
 }
 
-fn one_line(text: &str, max_chars: usize) -> String {
+pub(super) fn one_line(text: &str, max_chars: usize) -> String {
     let collapsed = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
