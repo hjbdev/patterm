@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use patterm_protocol::bots::{FINISHED_TURNS_CLOSE, FINISHED_TURNS_OPEN};
-use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
+use patterm_protocol::conversation::{DeliveryStatus, Message, MessageKind, Role, Snapshot};
 use patterm_protocol::harness_host::{Harness, SessionInfo};
 use patterm_protocol::notifications::{NotificationKind, NotificationRecord, NotificationSource};
 use serde_json::{Value, json};
@@ -1025,6 +1025,25 @@ async fn finished_turns_start_nothing_and_go_once_with_the_users_next_message() 
             "Thanks",
         ]
     );
+    // Whoever reads the conversation sees what the user wrote.
+    let row = Message::new("1", Role::User, MessageKind::Text, &prompts(&script)[0]);
+    assert_eq!(
+        crate::conversations::text::rows(&[row])[0].text,
+        "What's new?"
+    );
+}
+
+#[tokio::test]
+async fn finished_turns_stay_out_of_a_slash_commands_arguments() {
+    let (app, _data, script) = finished_app().await;
+    hear(&app, finished_turn("process_1", "2026-12-26T10:00:00.000Z")).await;
+    chat(&app, "/review the branch").await.expect("sent");
+    chat(&app, "/tmp/build.log shows an error")
+        .await
+        .expect("sent");
+    let sent = prompts(&script);
+    assert_eq!(sent[0], "/review the branch");
+    assert!(sent[1].starts_with("/tmp/build.log shows an error\n\n[Patterm finished turns"));
 }
 
 #[tokio::test]

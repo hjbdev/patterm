@@ -546,7 +546,7 @@ impl Agents {
                 let mut prompt = resolved.prompt(message_id);
                 // A nudge only settles the last turn, and a slash command
                 // would take the lines as its arguments.
-                if !resolved.is_bot_nudge && !resolved.text.trim_start().starts_with('/') {
+                if !resolved.is_bot_nudge && !is_slash_command(&resolved.text) {
                     finished = take_finished(app, process_id).await;
                 }
                 if let Some(finished) = &finished {
@@ -945,6 +945,14 @@ impl Agents {
             }
         });
     }
+}
+
+/// Whether `text` starts with a slash command, such as `/review`, rather than
+/// an absolute path.
+fn is_slash_command(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or_default();
+    word.strip_prefix('/')
+        .is_some_and(|name| !name.contains('/'))
 }
 
 /// Finished turns waiting for the bot in `process_id`, for a prompt about to
