@@ -1607,9 +1607,7 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             "claude" => {
                 "Claude Code keeps its cache for an hour on a subscription within its usage limits."
             }
-            "codex" => {
-                "Only on GPT-5.6 and later, which keep their cache for 30 minutes. The assistant is never compacted, because voice input that arrives during a compaction would be lost."
-            }
+            "codex" => "Only on GPT-5.6 and later, which keep their cache for 30 minutes.",
             _ => {
                 "Only on OpenAI's GPT-5.6 and later, and on the Claude Agent provider, which compacts after Claude's idle time. Other providers keep their cache for hours, or only 5 minutes."
             }
@@ -2094,7 +2092,7 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         ),
         SettingsConfirm::ResetHistoryImports { .. } => (
             "Reset imported history?".to_owned(),
-            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched.".to_owned(),
+            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched. Conversations whose files no longer exist will be lost for good.".to_owned(),
             "Reset and re-import",
         ),
     };

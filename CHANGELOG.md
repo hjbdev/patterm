@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The two security fixes in 0.9.1.
+
+### Fixed
+
+- The other fixes in 0.9.1.
+
 ## [0.10.0-beta.1] - 2026-12-26
 
 ### Added
@@ -25,6 +33,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `uninstall.sh` removes an install you put somewhere else with `PATTERM_HOME`. Before, it left it there and said Patterm was uninstalled. It keeps any other files in that directory.
 - `uninstall.sh` won’t start in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
 - When pairing is off because anyone on your tailnet can reach the server, Patterm names the settings that turn it on. Before, it told you to use an installer option that doesn’t exist.
+
+## [0.9.1] - 2026-12-26
+
+### Security
+
+- With Tailscale set to “Only me” and no password, someone else on your tailnet could get in by naming localhost. Patterm now checks the Tailscale login on localhost too, even if it starts before Tailscale. If switching data folders or reinstalling leaves you without a saved owner, Patterm refuses Tailscale logins on localhost. If you updated from 0.8.0 or an early beta to 0.9.0 in Settings › About on Linux, check `~/.config/patterm/patterm.env` for missing lines, including `PATTERM_OWNER_LOGIN`.
+- Auto mode no longer sends your OpenCode Zen key to TypeSafe AI or your own endpoint when you haven’t entered a key. Before, it sent OpenCode’s saved key or the key in `OPENCODE_ZEN_API_KEY`. If you use TypeSafe AI or your own endpoint, enter its key in Settings.
+
+### Changed
+
+- An agent finishing a turn no longer wakes a bot that has Digests on. The bot reads about finished turns with the next message or notification it gets, one line for each agent. Requests, failures, messages and the bot’s own child agents still wake it straight away, and your own notifications are the same as before.
+
+### Fixed
+
+- If an earlier installer started you with an empty Patterm and left your 0.6 desktop data behind, run `--update` first, then `--migrate` to print the commands that switch to the 0.6 data and keep your newer data. Before, `--migrate` only told you to use `--update`, which doesn’t bring the data over.
+- `uninstall.sh` now finds a custom install without `PATTERM_HOME` and no longer deletes the whole folder. In 0.9.0, with `PATTERM_HOME` unset, it left the install behind; with `PATTERM_HOME` set, it deleted everything in the folder, including your own files.
+- On Linux, a first install stops if `PATTERM_HOME` already contains `versions` or `previous`. Your files stay where they are.
+- `uninstall.sh` won’t run in a Patterm terminal. Before, it stopped Patterm, and itself with it, without removing anything.
+- On Linux, new installs and updates run with the command now point the app at the port you chose, matching macOS and Windows. Before, the app looked for the server on 8787. `uninstall.sh` removes that setting.
+- Agents started by an automation stop once they have reported and been idle for 10 minutes. Before, they stayed open until you closed them.
+- Restarting a busy agent from the command palette now works once you confirm. Before, Patterm asked, then refused.
+- “Reset and re-import…” warns that conversations whose files no longer exist will be lost for good.
+- When pairing is off because anyone on your tailnet can reach the server, Patterm now names the settings that turn pairing on. Before, it told you to use an installer option that doesn’t exist.
+- Settings › Auto-summaries no longer says it summarises shells. It only summarises agents.
+- Settings no longer says the assistant is never compacted. Patterm only skips compacting it during a voice call.
 
 ## [0.9.0] - 2026-12-25
 

@@ -341,7 +341,8 @@ pub async fn plan(
         mode: RemoteAccessMode::Local,
         origin: local.clone(),
         listen: Vec::new(),
-        owner_login: None,
+        // A background Serve route can resume when Tailscale connects.
+        owner_login: access.and_then(|access| access.owner_login.clone()),
         route: removal(),
         warnings,
     };

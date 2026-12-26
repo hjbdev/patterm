@@ -11,7 +11,7 @@ use crate::ds::{self, r, ty};
 use crate::state::AppState;
 use crate::views::settings::settings_section;
 
-const INTRO: &str = "Enabling this sends conversation prose and a compact recap to the selected provider and consumes its usage allowance. Tools and reasoning are excluded from agent recaps. Redaction is best-effort: this text can still contain secrets. Shell summaries use recent terminal output. Large existing conversations begin with partial coverage; rebuild them deliberately from Session context.";
+const INTRO: &str = "Enabling this sends conversation prose and a compact recap to the selected provider and consumes its usage allowance. Tools and reasoning are excluded from agent recaps. Redaction is best-effort: this text can still contain secrets. Large existing conversations begin with partial coverage; rebuild them deliberately from Session context.";
 
 pub(super) fn summary_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El> {
     let c = ds::c();

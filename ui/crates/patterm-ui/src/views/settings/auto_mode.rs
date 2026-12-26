@@ -215,18 +215,27 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let cred_badge = Badge::new(ui.view.credential_source.label())
         .variant(BadgeVariant::Subtle)
         .build(k);
-    classifier = classifier
-        .child(settings_row_with(
-            "API key",
-            Some("Stored sealed on disk and never echoed back. Falls back to OPENCODE_ZEN_API_KEY, then OpenCode Zen.".into()),
-            Some(row().mt(4.0).child(cred_badge)),
-            key_controls,
-            false,
-            fit,
-        ))
-        .child(settings_row(
+    let is_zen = cfg.provider == AutoPermissionProvider::OpencodeZen;
+    let key_hint = if is_zen {
+        "Stored sealed on disk and never echoed back. Falls back to OPENCODE_ZEN_API_KEY, then OpenCode Zen."
+    } else {
+        "Stored sealed on disk and never echoed back."
+    };
+    classifier = classifier.child(settings_row_with(
+        "API key",
+        Some(key_hint.into()),
+        Some(row().mt(4.0).child(cred_badge)),
+        key_controls,
+        false,
+        fit,
+    ));
+    if is_zen {
+        classifier = classifier.child(settings_row(
             "Reuse OpenCode Zen key",
-            Some("Read-only fallback to OpenCode's saved Zen credential when no key is stored here.".into()),
+            Some(
+                "Read-only fallback to OpenCode's saved Zen credential when no key is stored here."
+                    .into(),
+            ),
             forms::switch_only(
                 cfg.reuse_opencode_zen_key,
                 "Reuse OpenCode Zen key",
@@ -238,6 +247,7 @@ pub(super) fn auto_mode_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             true,
             fit,
         ));
+    }
 
     let test_below = ui.test_result.as_ref().map(|res| {
         text(res.message.clone())
