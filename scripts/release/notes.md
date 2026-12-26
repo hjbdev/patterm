@@ -10,6 +10,8 @@ If an earlier install missed your 0.6 desktop projects, update first, then run t
 
 On Linux, new installs and updates run with the command now point the app at the port you chose. A first install leaves existing `versions` and `previous` folders alone, and `uninstall.sh` no longer deletes your whole `PATTERM_HOME`.
 
+**An agent finishing a turn no longer wakes a bot that has Digests on.** The bot hears about finished turns with the next message or notification it gets. Requests, failures and messages still wake it straight away.
+
 Agents started by automations now stop after reporting and sitting idle for 10 minutes. See the [changelog](https://github.com/hjbdev/patterm/blob/v0.9.1/CHANGELOG.md) for all the fixes.
 
 ### Updating
